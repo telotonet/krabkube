@@ -1,4 +1,5 @@
 use crate::util::{self, base64_decode, name, ns, quantity, s, uid};
+use krab_runtime::policy::{dns_label, host_path, rel_path_ok};
 use krab_runtime::{ContainerSpec, MANAGED_LABEL, Mount, PortSpec, RestartPolicy, container_name};
 use krab_store::MemStore;
 use serde_json::Value;
@@ -52,37 +53,82 @@ fn data_of(
     Some(out)
 }
 
-fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), String> {
+    if !rel_path_ok(rel) {
+        return Err(format!("invalid file path {rel:?}"));
     }
-    let _ = fs::remove_file(path);
-    let mut f = fs::File::create(path).map_err(|e| e.to_string())?;
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut cur = dir.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let last = i + 1 == parts.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("refusing to follow symlink {}", cur.display()));
+            }
+            Ok(m) if !last && !m.is_dir() => {
+                return Err(format!("{} is not a directory", cur.display()));
+            }
+            Ok(_) if last => fs::remove_file(&cur).map_err(|e| e.to_string())?,
+            Ok(_) => {}
+            Err(_) if !last => fs::create_dir(&cur).map_err(|e| e.to_string())?,
+            Err(_) => {}
+        }
+    }
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(mode);
+    }
+    let mut f = o.open(&cur).map_err(|e| e.to_string())?;
     f.write_all(data).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
+        f.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
+fn real_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        _ => Err(format!("{} is not a directory", dir.display())),
+    }
+}
+
 pub enum VolSrc {
     Bind(String),
+    ReadOnly(String),
     Named(String),
     Tmpfs,
+}
+
+fn uid_ok(u: &str) -> bool {
+    !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 pub fn prepare_volumes(
     store: &MemStore,
     pod: &Value,
     root: &Path,
+    allow: &[PathBuf],
 ) -> Result<HashMap<String, VolSrc>, String> {
     let mut out = HashMap::new();
     let namespace = ns(pod);
+    if !uid_ok(uid(pod)) {
+        return Err(format!("invalid pod uid {:?}", uid(pod)));
+    }
     let pod_dir = root.join(uid(pod));
     for v in pod["spec"]["volumes"].as_array().into_iter().flatten() {
         let vname = s(v, "/name").to_string();
+        if !dns_label(&vname) {
+            return Err(format!("invalid volume name {vname:?}"));
+        }
         let src = if v["emptyDir"].is_object() {
             if s(v, "/emptyDir/medium") == "Memory" {
                 VolSrc::Tmpfs
@@ -90,7 +136,13 @@ pub fn prepare_volumes(
                 VolSrc::Named(volume_name(uid(pod), &vname))
             }
         } else if v["hostPath"].is_object() {
-            VolSrc::Bind(s(v, "/hostPath/path").to_string())
+            let path = s(v, "/hostPath/path");
+            let real = host_path(path, allow)?;
+            if !real.exists() {
+                fs::create_dir_all(&real).map_err(|e| e.to_string())?;
+            }
+            let real = host_path(path, allow)?;
+            VolSrc::Bind(real.to_string_lossy().into_owned())
         } else if v["configMap"].is_object() || v["secret"].is_object() {
             let secret = v["secret"].is_object();
             let (kind, src, obj) = if secret {
@@ -103,12 +155,12 @@ pub fn prepare_volumes(
             match data_of(store, kind, namespace, obj) {
                 None if !optional => return Err(format!("{kind} \"{obj}\" not found")),
                 found => {
-                    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    real_dir(&dir)?;
                     let data = found.unwrap_or_default();
                     let mode = if secret {
                         0o400
                     } else {
-                        src["defaultMode"].as_u64().unwrap_or(0o644) as u32
+                        src["defaultMode"].as_u64().unwrap_or(0o644) as u32 & 0o777
                     };
                     let items: Vec<(String, String)> = match src["items"].as_array() {
                         Some(items) => items
@@ -118,58 +170,81 @@ pub fn prepare_volumes(
                         None => data.keys().map(|k| (k.clone(), k.clone())).collect(),
                     };
                     for (k, rel) in items {
-                        if rel.contains("..") {
-                            continue;
-                        }
                         if let Some(bytes) = data.get(&k) {
-                            write_file(&dir.join(rel), bytes, mode)?;
+                            write_file(&dir, &rel, bytes, mode)?;
                         }
                     }
-                    VolSrc::Bind(dir.to_string_lossy().into_owned())
+                    VolSrc::ReadOnly(dir.to_string_lossy().into_owned())
                 }
             }
-        } else if v["persistentVolumeClaim"].is_object() {
-            return Err(format!(
-                "volume {vname}: persistentVolumeClaim is not supported"
-            ));
+        } else if v.as_object().is_some_and(|m| m.keys().any(|k| k != "name")) {
+            return Err(format!("volume {vname}: unsupported volume type"));
         } else {
-            let dir = pod_dir.join(&vname);
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            VolSrc::Bind(dir.to_string_lossy().into_owned())
+            VolSrc::Named(volume_name(uid(pod), &vname))
         };
         out.insert(vname, src);
     }
     Ok(out)
 }
 
-pub fn mounts(c: &Value, vols: &HashMap<String, VolSrc>) -> Vec<Mount> {
-    c["volumeMounts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| {
-            let dst = s(m, "/mountPath").to_string();
-            let ro = m["readOnly"].as_bool() == Some(true);
-            let sub = s(m, "/subPath");
-            Some(match vols.get(s(m, "/name"))? {
-                VolSrc::Bind(p) => Mount::Bind {
-                    src: if sub.is_empty() || sub.contains("..") {
-                        p.clone()
-                    } else {
-                        PathBuf::from(p).join(sub).to_string_lossy().into_owned()
-                    },
-                    dst,
-                    read_only: ro,
-                },
-                VolSrc::Named(n) => Mount::Volume {
-                    name: n.clone(),
-                    dst,
-                    read_only: ro,
-                },
-                VolSrc::Tmpfs => Mount::Tmpfs { dst },
-            })
-        })
-        .collect()
+fn sub_path(base: &str, sub: &str) -> Result<String, String> {
+    if sub.is_empty() {
+        return Ok(base.to_string());
+    }
+    if !rel_path_ok(sub) {
+        return Err(format!("invalid subPath {sub:?}"));
+    }
+    let root = fs::canonicalize(base).map_err(|e| format!("volume {base}: {e}"))?;
+    let mut cur = root.clone();
+    for part in sub.split('/') {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("subPath {sub:?} must not contain symlinks"));
+            }
+            Ok(_) => {}
+            Err(_) => fs::create_dir(&cur).map_err(|e| e.to_string())?,
+        }
+    }
+    let real = fs::canonicalize(&cur).map_err(|e| e.to_string())?;
+    if !real.starts_with(&root) {
+        return Err(format!("subPath {sub:?} escapes the volume"));
+    }
+    Ok(real.to_string_lossy().into_owned())
+}
+
+pub fn mounts(c: &Value, vols: &HashMap<String, VolSrc>) -> Result<Vec<Mount>, String> {
+    let mut out = Vec::new();
+    for m in c["volumeMounts"].as_array().into_iter().flatten() {
+        let dst = s(m, "/mountPath").to_string();
+        if !dst.starts_with('/') || dst.contains(':') {
+            return Err(format!("invalid mountPath {dst:?}"));
+        }
+        let ro = m["readOnly"].as_bool() == Some(true);
+        let sub = s(m, "/subPath");
+        let Some(v) = vols.get(s(m, "/name")) else {
+            continue;
+        };
+        out.push(match v {
+            VolSrc::Bind(p) => Mount::Bind {
+                src: sub_path(p, sub)?,
+                dst,
+                read_only: ro,
+            },
+            VolSrc::ReadOnly(p) => Mount::Bind {
+                src: sub_path(p, sub)?,
+                dst,
+                read_only: true,
+            },
+            VolSrc::Named(n) => Mount::Volume {
+                name: n.clone(),
+                dst,
+                read_only: ro,
+            },
+            VolSrc::Tmpfs => Mount::Tmpfs { dst },
+        });
+    }
+    Ok(out)
 }
 
 fn env_name(svc: &str) -> String {
@@ -413,9 +488,9 @@ pub fn container_spec(
         .flatten()
         .filter_map(|p| {
             Some(PortSpec {
-                container_port: p["containerPort"].as_u64()? as u16,
+                container_port: u16::try_from(p["containerPort"].as_u64()?).ok()?,
                 protocol: p["protocol"].as_str().unwrap_or("TCP").to_string(),
-                host_port: p["hostPort"].as_u64().map(|x| x as u16),
+                host_port: p["hostPort"].as_u64().and_then(|x| u16::try_from(x).ok()),
                 host_ip: p["hostIP"].as_str().map(str::to_string),
             })
         })
@@ -440,7 +515,7 @@ pub fn container_spec(
         },
         memory_bytes: limit("memory").map(|m| m as i64),
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
-        mounts: mounts(c, vols),
+        mounts: mounts(c, vols)?,
         hostname: Some(hostname.chars().take(63).collect()),
         dns_search: vec![
             format!("{namespace}.svc.cluster.local"),
@@ -453,6 +528,9 @@ pub fn container_spec(
         user,
         tty: c["tty"].as_bool() == Some(true),
         stdin: c["stdin"].as_bool() == Some(true),
+        allow_privilege_escalation: c["securityContext"]["allowPrivilegeEscalation"].as_bool()
+            == Some(true),
+        read_only_root: c["securityContext"]["readOnlyRootFilesystem"].as_bool() == Some(true),
     })
 }
 
@@ -542,7 +620,7 @@ mod tests {
             {"name": "e", "emptyDir": {}},
             {"name": "m", "emptyDir": {"medium": "Memory"}}
         ]}});
-        let vols = prepare_volumes(&st, &pod, &root).unwrap();
+        let vols = prepare_volumes(&st, &pod, &root, &[]).unwrap();
         let f = root.join("u2/s/token");
         assert_eq!(fs::read(&f).unwrap(), b"hunter2");
         #[cfg(unix)]
@@ -558,11 +636,87 @@ mod tests {
             "x=1"
         );
         let c = json!({"volumeMounts": [{"name": "s", "mountPath": "/s"}, {"name": "e", "mountPath": "/e"}, {"name": "m", "mountPath": "/m"}]});
-        let m = mounts(&c, &vols);
+        let m = mounts(&c, &vols).unwrap();
         assert!(matches!(&m[1], Mount::Volume { name, .. } if name == "krab_u2_e"));
         assert!(matches!(&m[2], Mount::Tmpfs { .. }));
         fs::remove_dir_all(&root).unwrap();
         let missing = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u3"}, "spec": {"volumes": [{"name": "s", "secret": {"secretName": "nope"}}]}});
-        assert!(prepare_volumes(&st, &missing, &root).is_err());
+        assert!(prepare_volumes(&st, &missing, &root, &[]).is_err());
+    }
+
+    #[test]
+    fn volume_paths_cannot_escape() {
+        let st = MemStore::new(1 << 20, 16);
+        let root = std::env::temp_dir().join(format!("krab-esc-{}", util::rand_suffix(8)));
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        util::create(
+            &st,
+            "configmaps/default/evil",
+            json!({"metadata": {"name": "evil"}, "data": {"/tmp/x": "pwn", "ok": "1"}}),
+        );
+        let pod = |uid: &str, vols: Value| json!({"metadata": {"name": "p", "namespace": "default", "uid": uid}, "spec": {"volumes": vols}});
+        let abs_key = pod("u1", json!([{"name": "c", "configMap": {"name": "evil"}}]));
+        assert!(prepare_volumes(&st, &abs_key, &root, &[]).is_err());
+        let abs_item = pod(
+            "u2",
+            json!([{"name": "c", "configMap": {"name": "evil", "items": [{"key": "ok", "path": outside.join("f").to_string_lossy()}]}}]),
+        );
+        assert!(prepare_volumes(&st, &abs_item, &root, &[]).is_err());
+        assert!(!outside.join("f").exists());
+        for bad in ["/", "../../etc", "a/b"] {
+            let p = pod("u3", json!([{"name": bad, "nfs": {}}]));
+            assert!(prepare_volumes(&st, &p, &root, &[]).is_err(), "{bad}");
+        }
+        let unknown = pod("u3", json!([{"name": "n", "nfs": {}}]));
+        assert!(prepare_volumes(&st, &unknown, &root, &[]).is_err());
+        let host = pod("u4", json!([{"name": "h", "hostPath": {"path": "/"}}]));
+        assert!(prepare_volumes(&st, &host, &root, &[]).is_err());
+        let sock = pod(
+            "u4",
+            json!([{"name": "h", "hostPath": {"path": "/var/run/docker.sock"}}]),
+        );
+        assert!(prepare_volumes(&st, &sock, &root, &[PathBuf::from("/")]).is_err());
+        let allowed = pod(
+            "u5",
+            json!([{"name": "h", "hostPath": {"path": outside.join("data").to_string_lossy()}}]),
+        );
+        let vols = prepare_volumes(&st, &allowed, &root, std::slice::from_ref(&outside)).unwrap();
+        assert!(outside.join("data").is_dir());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/", outside.join("data/up")).unwrap();
+        for sub in ["/etc", "../x", "up"] {
+            let c = json!({"volumeMounts": [{"name": "h", "mountPath": "/m", "subPath": sub}]});
+            assert!(mounts(&c, &vols).is_err(), "{sub}");
+        }
+        let c = json!({"volumeMounts": [{"name": "h", "mountPath": "/m", "subPath": "inner"}]});
+        let m = mounts(&c, &vols).unwrap();
+        assert!(matches!(&m[0], Mount::Bind { src, .. } if src.ends_with("data/inner")));
+        let link_dir = root.join("u6/c");
+        fs::create_dir_all(&link_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, link_dir.join("sub")).unwrap();
+        util::create(
+            &st,
+            "configmaps/default/good",
+            json!({"metadata": {"name": "good"}, "data": {"a": "1"}}),
+        );
+        let linked = pod(
+            "u6",
+            json!([{"name": "c", "configMap": {"name": "good", "items": [{"key": "a", "path": "sub/a"}]}}]),
+        );
+        assert!(prepare_volumes(&st, &linked, &root, &[]).is_err());
+        assert!(!outside.join("a").exists());
+        let ro = pod("u7", json!([{"name": "c", "configMap": {"name": "good"}}]));
+        let vols = prepare_volumes(&st, &ro, &root, &[]).unwrap();
+        let c = json!({"volumeMounts": [{"name": "c", "mountPath": "/c"}]});
+        assert!(matches!(
+            &mounts(&c, &vols).unwrap()[0],
+            Mount::Bind {
+                read_only: true,
+                ..
+            }
+        ));
+        fs::remove_dir_all(&root).unwrap();
     }
 }

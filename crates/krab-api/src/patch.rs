@@ -99,6 +99,79 @@ fn op_remove(doc: &mut Value, path: &str) -> Result<Value, String> {
     }
 }
 
+const MAX_OPS: usize = 10_000;
+const MAX_DEPTH: usize = 100;
+const MAX_COPY_BYTES: usize = 8 << 20;
+
+fn measure(v: &Value) -> (usize, usize) {
+    let mut stack = vec![(v, 1usize)];
+    let (mut depth, mut size) = (0, 0);
+    while let Some((v, d)) = stack.pop() {
+        depth = depth.max(d);
+        size += 8;
+        match v {
+            Value::String(s) => size += s.len(),
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, d + 1))),
+            Value::Object(m) => {
+                for (k, x) in m {
+                    size += k.len();
+                    stack.push((x, d + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth, size)
+}
+
+fn ptr_depth(p: &str) -> usize {
+    p.matches('/').count()
+}
+
+struct Budget {
+    depth: usize,
+    copied: usize,
+}
+
+impl Budget {
+    fn place(&mut self, path: &str, value_depth: usize) -> Result<(), String> {
+        let d = ptr_depth(path) + value_depth;
+        if d > MAX_DEPTH {
+            return Err(format!(
+                "resulting document is nested deeper than {MAX_DEPTH} levels"
+            ));
+        }
+        self.depth = self.depth.max(d);
+        Ok(())
+    }
+}
+
+fn guard(doc: &Value, op: &Value, b: &mut Budget) -> Result<(), String> {
+    let name = op.get("op").and_then(Value::as_str).unwrap_or("");
+    let path = op.get("path").and_then(Value::as_str).unwrap_or("");
+    match name {
+        "add" | "replace" => {
+            let vd = op.get("value").map(|v| measure(v).0).unwrap_or(0);
+            b.place(path, vd)
+        }
+        "move" => {
+            let from = op.get("from").and_then(Value::as_str).unwrap_or("");
+            let vd = b.depth.saturating_sub(ptr_depth(from));
+            b.place(path, vd)
+        }
+        "copy" => {
+            let from = op.get("from").and_then(Value::as_str).unwrap_or("");
+            let (vd, size) = doc.pointer(from).map(measure).unwrap_or((0, 0));
+            b.copied += size;
+            if b.copied > MAX_COPY_BYTES {
+                return Err("copy operations exceed the size limit".into());
+            }
+            b.place(path, vd)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn apply_op(doc: &mut Value, op: &Value) -> Result<(), String> {
     let name = op
         .get("op")
@@ -171,8 +244,16 @@ pub fn json_patch(target: &mut Value, ops: &Value) -> Result<(), String> {
     let Value::Array(list) = ops else {
         return Err("JSON patch must be an array".into());
     };
+    if list.len() > MAX_OPS {
+        return Err(format!("JSON patch has more than {MAX_OPS} operations"));
+    }
     let mut work = target.clone();
+    let mut b = Budget {
+        depth: measure(&work).0,
+        copied: 0,
+    };
     for (i, op) in list.iter().enumerate() {
+        guard(&work, op, &mut b).map_err(|e| format!("operation {i}: {e}"))?;
         apply_op(&mut work, op).map_err(|e| format!("operation {i}: {e}"))?;
     }
     *target = work;

@@ -281,7 +281,12 @@ impl<R: Runtime> Worker<R> {
             }
         }
         if self.vols.is_none() {
-            match prepare_volumes(&sh.store, &self.pod, &sh.cfg.volume_root) {
+            match prepare_volumes(
+                &sh.store,
+                &self.pod,
+                &sh.cfg.volume_root,
+                &sh.cfg.allow_host_paths,
+            ) {
                 Ok(v) => self.vols = Some(v),
                 Err(e) => {
                     self.event(
@@ -397,7 +402,9 @@ impl<R: Runtime> Worker<R> {
             pod_ip: &pod_ip,
             host_ip: &host_ip,
         };
-        let vols = self.vols.as_ref().expect("volumes prepared");
+        let Some(vols) = self.vols.as_ref() else {
+            return;
+        };
         let spec = match container_spec(&ctx, &cjson, init, vols, &sh.cfg.network, aliases.clone())
         {
             Ok(s) => s,

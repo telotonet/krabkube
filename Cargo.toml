@@ -32,5 +32,5 @@ krab-tls = { path = "crates/krab-tls" }
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true

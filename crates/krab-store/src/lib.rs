@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::broadcast;
 
 #[cfg(feature = "redb")]
@@ -83,15 +83,23 @@ impl MemStore {
     }
 
     pub fn rev(&self) -> u64 {
-        self.inner.lock().unwrap().rev
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rev
     }
 
     pub fn get(&self, key: &str) -> Option<Bytes> {
-        self.inner.lock().unwrap().data.get(key).cloned()
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .data
+            .get(key)
+            .cloned()
     }
 
     pub fn list(&self, prefix: &str) -> Snapshot {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let items = g
             .data
             .range::<str, _>((
@@ -105,7 +113,7 @@ impl MemStore {
     }
 
     pub fn put(&self, key: &str, build: impl FnOnce(u64) -> Bytes) -> u64 {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.rev += 1;
         let rev = g.rev;
         let obj = build(rev);
@@ -135,7 +143,7 @@ impl MemStore {
     }
 
     pub fn delete(&self, key: &str, build: impl FnOnce(u64, &Bytes) -> Bytes) -> Option<u64> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let (k, old) = g.data.remove_entry(key)?;
         g.rev += 1;
         let rev = g.rev;
@@ -161,7 +169,7 @@ impl MemStore {
         key: &str,
         build: impl FnOnce(Option<&Bytes>, u64) -> Result<Bytes, E>,
     ) -> Result<(u64, Bytes), E> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let rev = g.rev + 1;
         let obj = build(g.data.get(key), rev)?;
         g.rev = rev;
@@ -195,7 +203,7 @@ impl MemStore {
         key: &str,
         build: impl FnOnce(&Bytes, u64) -> Result<Bytes, E>,
     ) -> Result<Option<(u64, Bytes)>, E> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let rev = g.rev + 1;
         let Some(old) = g.data.get(key) else {
             return Ok(None);
@@ -231,7 +239,7 @@ impl MemStore {
     }
 
     pub fn watch(&self, prefix: &str, since: Option<u64>) -> Result<Watch, WatchError> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let rx = self.tx.subscribe();
         let initial = match since {
             None | Some(0) => g
@@ -269,7 +277,10 @@ impl MemStore {
     }
 
     pub fn log_bytes(&self) -> usize {
-        self.inner.lock().unwrap().log_bytes
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .log_bytes
     }
 }
 

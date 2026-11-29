@@ -14,6 +14,7 @@ fn usage() -> ! {
          \x20            [--cgroup-root PATH] [--poll-secs N] [--watch-log-kib N]\n\
          \x20            [--store-sync immediate|eventual] [--volume-root PATH] [--network NAME]\n\
          \x20            [--node-name NAME] [--insecure-http] [--no-controllers]\n\
+         \x20            [--allow-host-path DIR]...\n\
          \x20  krab kubeconfig [--server URL] [--data-dir DIR] [--out FILE]\n\
          \x20  krab token create USER [--data-dir DIR] [--groups G]"
     );
@@ -69,6 +70,15 @@ fn is_loopback(listen: &str) -> bool {
     matches!(IpAddr::from_str(&host), Ok(ip) if ip.is_loopback())
 }
 
+fn private_dir(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::create_dir_all(dir)
+        .and_then(|_| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
+    {
+        fail(&dir.display().to_string(), e);
+    }
+}
+
 fn ensure_pki(dir: &Path, node_name: &str, extra_hosts: &[String]) -> pki::Pki {
     match pki::ensure(&dir.join("pki"), node_name, extra_hosts) {
         Ok(p) => p,
@@ -120,6 +130,7 @@ fn serve(args: &[String]) {
     let mut store_sync = "immediate".to_string();
     let mut insecure = false;
     let mut no_controllers = false;
+    let mut allow_host: Vec<PathBuf> = Vec::new();
     while !rest.is_empty() {
         let name = rest.remove(0);
         match name.as_str() {
@@ -142,6 +153,17 @@ fn serve(args: &[String]) {
             "--store-sync" => store_sync = next_val(&mut rest, &name),
             "--insecure-http" => insecure = true,
             "--no-controllers" => no_controllers = true,
+            "--allow-host-path" => {
+                let d = next_val(&mut rest, &name);
+                match std::fs::canonicalize(&d) {
+                    Ok(p) if p.is_dir() && p != Path::new("/") => allow_host.push(p),
+                    Ok(_) => fail(
+                        &d,
+                        "--allow-host-path must be an existing directory other than /",
+                    ),
+                    Err(e) => fail(&d, e),
+                }
+            }
             other => {
                 eprintln!("unknown flag {other}");
                 std::process::exit(2);
@@ -151,10 +173,9 @@ fn serve(args: &[String]) {
     if cfg.token.is_none() {
         cfg.token = std::env::var("KRAB_TOKEN").ok();
     }
+    cfg.allow_host_paths = Arc::new(allow_host.clone());
     let dir = data_dir(data);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        fail(&dir.display().to_string(), e);
-    }
+    private_dir(&dir);
     let mode = match SyncMode::from_str(&store_sync) {
         Ok(m) => m,
         Err(e) => {
@@ -166,6 +187,13 @@ fn serve(args: &[String]) {
         Ok(s) => s,
         Err(e) => fail("store", e),
     };
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            dir.join("store.redb"),
+            std::fs::Permissions::from_mode(0o600),
+        );
+    }
     let node_ip = std::env::var("KRAB_NODE_IP").ok().filter(|s| !s.is_empty());
     let node_name = node_name
         .or_else(|| std::env::var("KRAB_NODE_NAME").ok())
@@ -204,6 +232,7 @@ fn serve(args: &[String]) {
                     vol_root,
                     network,
                     no_controllers,
+                    allow_host,
                 );
                 krab_api::serve(app, bind().await).await
             })
@@ -233,6 +262,7 @@ fn serve(args: &[String]) {
                     vol_root,
                     network,
                     no_controllers,
+                    allow_host,
                 );
                 krab_api::serve_tls(app, bind().await, p).await
             })
@@ -240,6 +270,7 @@ fn serve(args: &[String]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_controllers(
     dir: &Path,
     store: Arc<MemStore>,
@@ -248,6 +279,7 @@ fn start_controllers(
     vol_root: Option<String>,
     network: Option<String>,
     no_controllers: bool,
+    allow_host: Vec<PathBuf>,
 ) {
     if no_controllers {
         return;
@@ -260,6 +292,7 @@ fn start_controllers(
     if let Some(v) = network {
         kcfg.network = v;
     }
+    kcfg.allow_host_paths = allow_host;
     tokio::spawn(krab_controllers::run_with(store, Arc::new(docker), kcfg));
 }
 
@@ -337,10 +370,18 @@ fn token_cmd(args: &[String]) {
             _ => usage(),
         }
     }
-    let dir = data_dir(data);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        fail(&dir.display().to_string(), e);
+    let bad = |x: &str, extra: char| {
+        x.chars()
+            .any(|c| matches!(c, '"' | '\n' | '\r') || c == extra)
+    };
+    if user.is_empty() || bad(&user, ',') || bad(&groups, '"') {
+        fail(
+            "token",
+            "user and group names must not contain commas, quotes or newlines",
+        );
     }
+    let dir = data_dir(data);
+    private_dir(&dir);
     let token = match tokens::generate() {
         Ok(t) => t,
         Err(e) => fail("token", e),
@@ -350,14 +391,11 @@ fn token_cmd(args: &[String]) {
     let res = (|| -> std::io::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
-        let new = !path.exists();
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)?;
-        if new {
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         f.write_all(line.as_bytes())
     })();
     if let Err(e) = res {

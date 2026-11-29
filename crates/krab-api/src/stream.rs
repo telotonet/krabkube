@@ -1,6 +1,6 @@
 use crate::body::Body;
 use crate::spdy::{DataReader, Incoming, Session};
-use crate::{App, failure, header, not_found_kind, percent_decode};
+use crate::{App, failure, header, not_found_kind, percent_decode, pod_container};
 use bytes::Bytes;
 use hyper::body::Incoming as IncomingBody;
 use hyper::{Request, Response, StatusCode};
@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{self, Receiver, UnboundedReceiver};
+use tokio::sync::mpsc::{self, Receiver};
 
 const V4: &str = "v4.channel.k8s.io";
 const PF: &str = "portforward.k8s.io";
+const COLLECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Params {
     command: Vec<String>,
@@ -24,6 +25,7 @@ struct Params {
     stderr: bool,
     tty: bool,
     ports: Vec<u16>,
+    container: Option<String>,
 }
 
 impl Params {
@@ -35,6 +37,7 @@ impl Params {
             stderr: true,
             tty: false,
             ports: Vec::new(),
+            container: None,
         };
         for pair in raw.unwrap_or("").split('&').filter(|s| !s.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -46,6 +49,7 @@ impl Params {
                 "stderr" | "error" => p.stderr = v == "true",
                 "tty" => p.tty = v == "true",
                 "ports" => p.ports.extend(v.parse::<u16>().ok()),
+                "container" => p.container = Some(v).filter(|c| !c.is_empty()),
                 _ => {}
             }
         }
@@ -83,28 +87,31 @@ pub async fn handle<R: Runtime>(
         return not_found_kind("Pod", name);
     };
     let v: Value = serde_json::from_slice(&obj).unwrap_or(Value::Null);
-    let cid = v
-        .pointer("/metadata/annotations/krab.io~1container-id")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            v.pointer("/status/containerStatuses/0/containerID")
-                .and_then(Value::as_str)
-                .and_then(|s| s.strip_prefix("docker://"))
-        })
-        .unwrap_or("")
-        .to_string();
-    let pod_ip = v
-        .pointer("/status/podIP")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if cid.is_empty() {
+    let (info, managed) = match pod_container(&app, &v, p.container.as_deref()).await {
+        Ok(x) => x,
+        Err(e) => return failure(400, "BadRequest", &e),
+    };
+    if !managed {
         return failure(
-            400,
-            "BadRequest",
-            &format!("container for pod \"{name}\" is not running"),
+            403,
+            "Forbidden",
+            &format!("{sub} is only supported for pods managed by krab"),
         );
     }
+    let declared: Vec<u16> = v
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|c| {
+            c.get("ports")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|p| p.get("containerPort")?.as_u64()?.try_into().ok())
+        .collect();
+    let (cid, pod_ip) = (info.id, info.ip);
     let upgraded = hyper::upgrade::on(&mut req);
     let proto = if sub == "portforward" { PF } else { V4 };
     let resp = Response::builder()
@@ -120,11 +127,13 @@ pub async fn handle<R: Runtime>(
         let io = hyper_util::rt::TokioIo::new(io);
         let (sess, accept, dead) = Session::new(io);
         match sub.as_str() {
-            "portforward" => portforward(sess.clone(), accept, dead, pod_ip, p.ports).await,
+            "portforward" => {
+                portforward(sess.clone(), accept, dead, pod_ip, p.ports, declared).await
+            }
             "attach" => attach(sess.clone(), accept, dead).await,
             _ => exec(app, sess.clone(), accept, dead, cid, p).await,
         }
-        sess.close();
+        sess.close().await;
     });
     resp
 }
@@ -162,20 +171,23 @@ fn exit_status(code: i64) -> Bytes {
 
 async fn collect(
     need: usize,
-    accept: &mut UnboundedReceiver<Incoming>,
+    accept: &mut Receiver<Incoming>,
     dead: &mut Receiver<()>,
     sess: &Session,
 ) -> Option<HashMap<String, (u32, DataReader)>> {
     let mut got: HashMap<String, (u32, DataReader)> = HashMap::new();
+    let deadline = tokio::time::sleep(COLLECT_TIMEOUT);
+    tokio::pin!(deadline);
     while got.len() < need {
         tokio::select! {
             inc = accept.recv() => {
                 let Some(stream) = inc else { accept.close(); return None };
-                sess.reply(stream.id, vec![]);
+                sess.reply(stream.id, vec![]).await;
                 let t = stream.header("streamtype").unwrap_or("").to_string();
                 got.insert(t, (stream.id, DataReader::new(stream.data)));
             }
             _ = dead.recv() => return None,
+            _ = &mut deadline => return None,
         }
     }
     Some(got)
@@ -183,7 +195,7 @@ async fn collect(
 async fn exec<R: Runtime>(
     app: Arc<App<R>>,
     sess: Session,
-    mut accept: UnboundedReceiver<Incoming>,
+    mut accept: Receiver<Incoming>,
     mut dead: Receiver<()>,
     cid: String,
     p: Params,
@@ -212,14 +224,15 @@ async fn exec<R: Runtime>(
         Ok(h) => h,
         Err(e) => {
             for s in stdin_s.iter().chain(stdout_s.iter()).chain(stderr_s.iter()) {
-                sess.fin(s.0);
+                sess.fin(s.0).await;
             }
             if let Some(id) = err_id {
                 sess.data(
                     id,
                     failure_status("InternalError", &format!("exec failed: {e}")),
-                );
-                sess.fin(id);
+                )
+                .await;
+                sess.fin(id).await;
             }
             return;
         }
@@ -231,9 +244,9 @@ async fn exec<R: Runtime>(
         let tx = fin_tx.clone();
         tokio::spawn(async move {
             while let Some(b) = dock_out.recv().await {
-                sess.data(oid, b);
+                sess.data(oid, b).await;
             }
-            sess.fin(oid);
+            sess.fin(oid).await;
             drop(tx);
         });
     } else {
@@ -248,9 +261,9 @@ async fn exec<R: Runtime>(
         let tx = fin_tx.clone();
         tokio::spawn(async move {
             while let Some(b) = dock_err.recv().await {
-                sess.data(eid, b);
+                sess.data(eid, b).await;
             }
-            sess.fin(eid);
+            sess.fin(eid).await;
             drop(tx);
         });
     } else {
@@ -338,12 +351,12 @@ async fn exec<R: Runtime>(
         }
     }
     if let Some(id) = err_id {
-        sess.data(id, exit_status(code));
-        sess.fin(id);
+        sess.data(id, exit_status(code)).await;
+        sess.fin(id).await;
     }
 }
 
-async fn attach(sess: Session, mut accept: UnboundedReceiver<Incoming>, mut dead: Receiver<()>) {
+async fn attach(sess: Session, mut accept: Receiver<Incoming>, mut dead: Receiver<()>) {
     loop {
         tokio::select! {
             inc = accept.recv() => {
@@ -351,10 +364,10 @@ async fn attach(sess: Session, mut accept: UnboundedReceiver<Incoming>, mut dead
                 let is_err = inc.header("streamtype") == Some("error");
                 let id = inc.id;
                 drop(inc);
-                sess.reply(id, vec![]);
+                sess.reply(id, vec![]).await;
                 if is_err {
-                    sess.data(id, failure_status("NotImplemented", "attach is not supported yet"));
-                    sess.fin(id);
+                    sess.data(id, failure_status("NotImplemented", "attach is not supported yet")).await;
+                    sess.fin(id).await;
                 }
             }
             _ = dead.recv() => break,
@@ -370,17 +383,18 @@ struct PfPair {
 
 async fn portforward(
     sess: Session,
-    mut accept: UnboundedReceiver<Incoming>,
+    mut accept: Receiver<Incoming>,
     mut dead: Receiver<()>,
     pod_ip: String,
     ports: Vec<u16>,
+    declared: Vec<u16>,
 ) {
     let mut pairs: HashMap<String, PfPair> = HashMap::new();
     loop {
         tokio::select! {
             inc = accept.recv() => {
                 let Some(inc) = inc else { break };
-                sess.reply(inc.id, vec![]);
+                sess.reply(inc.id, vec![]).await;
                 let t = inc.header("streamtype").unwrap_or("").to_string();
                 let rid = inc.header("requestid").unwrap_or("0").to_string();
                 let port = inc.header("port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
@@ -413,6 +427,7 @@ async fn portforward(
                         dr,
                         pod_ip.clone(),
                         port,
+                        declared.contains(&port),
                     ));
                 }
             }
@@ -428,9 +443,14 @@ async fn pf_conn(
     mut dr: DataReader,
     pod_ip: String,
     port: u16,
+    declared: bool,
 ) {
     let finned = Arc::new(AtomicBool::new(false));
-    let addr = if pod_ip.is_empty() {
+    let addr = if !declared {
+        Err(std::io::Error::other(
+            "port is not declared in the pod spec (containerPort)",
+        ))
+    } else if pod_ip.is_empty() {
         Err(std::io::Error::other("pod has no IP"))
     } else {
         TcpStream::connect((pod_ip.as_str(), port)).await
@@ -441,13 +461,14 @@ async fn pf_conn(
             sess.data(
                 err_id,
                 format!("error upgrading connection: unable to connect to pod on port {port}: {e}"),
-            );
-            sess.fin(err_id);
-            sess.rst(data_id);
+            )
+            .await;
+            sess.fin(err_id).await;
+            sess.rst(data_id).await;
             return;
         }
     };
-    sess.fin(err_id);
+    sess.fin(err_id).await;
     let (mut tr, mut tw) = tcp.into_split();
     let up_f = finned.clone();
     let up = tokio::spawn(async move {
@@ -459,12 +480,12 @@ async fn pf_conn(
                     if up_f.load(Ordering::SeqCst) {
                         break;
                     }
-                    sess.data(data_id, Bytes::copy_from_slice(&buf[..n]));
+                    sess.data(data_id, Bytes::copy_from_slice(&buf[..n])).await;
                 }
             }
         }
         if !up_f.swap(true, Ordering::SeqCst) {
-            sess.fin(data_id);
+            sess.fin(data_id).await;
         }
     });
     loop {

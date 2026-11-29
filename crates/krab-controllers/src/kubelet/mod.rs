@@ -6,8 +6,8 @@ use crate::util::{self, Recorder, s, uid};
 use krab_runtime::{Runtime, is_managed};
 use krab_store::{Event, EventKind, MemStore};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -20,6 +20,7 @@ pub struct Config {
     pub volume_root: PathBuf,
     pub sync_period: Duration,
     pub resync: Duration,
+    pub allow_host_paths: Vec<PathBuf>,
 }
 
 impl Config {
@@ -31,6 +32,7 @@ impl Config {
             volume_root: PathBuf::from(home).join(".krab/volumes"),
             sync_period: Duration::from_secs(1),
             resync: Duration::from_secs(10),
+            allow_host_paths: Vec::new(),
         }
     }
 }
@@ -93,13 +95,35 @@ fn on_event<R: Runtime>(sh: &Arc<Shared<R>>, workers: &mut HashMap<String, Handl
     }
 }
 
+fn uid_like(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            matches!(i, 8 | 13 | 18 | 23) == (b == b'-') && (b == b'-' || b.is_ascii_hexdigit())
+        })
+}
+
+fn sweep_volume_dirs(root: &Path, live: &HashSet<String>) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if uid_like(&name) && !live.contains(&name) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 async fn resync<R: Runtime>(sh: &Arc<Shared<R>>, workers: &mut HashMap<String, Handle>) {
     workers.retain(|_, h| !h.task.is_finished());
+    let mut live: HashSet<String> = workers.keys().cloned().collect();
     for (key, pod) in util::list(&sh.store, "pods/") {
+        live.insert(uid(&pod).to_string());
         if mine(&sh.cfg, &pod) && !workers.contains_key(uid(&pod)) {
             spawn(sh, workers, &key, &pod);
         }
     }
+    sweep_volume_dirs(&sh.cfg.volume_root, &live);
     let Ok(list) = sh.rt.list().await else { return };
     let mut left = 0;
     let node = Some(&sh.cfg.node_name);
@@ -449,6 +473,21 @@ mod tests {
         .await;
     }
 
+    #[test]
+    fn orphan_volume_dirs_are_swept() {
+        let root = std::env::temp_dir().join(format!("krab-sweep-{}", util::rand_suffix(6)));
+        let live = "0123abcd-0000-4000-8000-00000000aaaa";
+        let dead = "0123abcd-0000-4000-8000-00000000bbbb";
+        for d in [live, dead, "keep-me"] {
+            std::fs::create_dir_all(root.join(d).join("s")).unwrap();
+        }
+        sweep_volume_dirs(&root, &HashSet::from([live.to_string()]));
+        assert!(root.join(live).exists());
+        assert!(!root.join(dead).exists());
+        assert!(root.join("keep-me").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[tokio::test]
     async fn http_and_tcp_probes() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -484,6 +523,17 @@ mod tests {
                 .contains("500")
         );
         assert!(probe::run(&rt, "x", &c, &tcp, "127.0.0.1").await.is_ok());
+        let inject = json!({"httpGet": {"path": "/ok HTTP/1.1\r\nX-A: b", "port": port}});
+        assert!(
+            probe::run(&rt, "x", &c, &inject, "127.0.0.1")
+                .await
+                .unwrap_err()
+                .contains("forbidden")
+        );
+        let hdr = json!({"httpGet": {"path": "/ok", "port": port, "httpHeaders": [{"name": "A", "value": "b\r\nPOST / HTTP/1.1"}]}});
+        assert!(probe::run(&rt, "x", &c, &hdr, "127.0.0.1").await.is_err());
+        let hosted = json!({"httpGet": {"path": "/ok", "port": port, "host": "192.0.2.1"}});
+        assert!(probe::run(&rt, "x", &c, &hosted, "127.0.0.1").await.is_ok());
         assert!(
             probe::run(&rt, "x", &c, &closed, "127.0.0.1")
                 .await

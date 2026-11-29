@@ -24,8 +24,11 @@ impl fmt::Debug for StaticTokens {
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
     for (x, y) in a.iter().zip(b) {
         diff |= x ^ y;
     }
@@ -124,6 +127,15 @@ mod tests {
     use super::*;
 
     const FILE: &str = "# comment\n\ntok-alpha,alice,uid1,\"dev,ops\"\ntok-beta,bob,uid2\ntok-gamma,carol,uid3,\"\"\n";
+
+    #[test]
+    fn ct_eq_requires_equal_length() {
+        let long = [7u8; 256 + 4];
+        assert!(!ct_eq(&long, &long[..4]));
+        assert!(!ct_eq(b"abc", b"abcd"));
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(!ct_eq(b"abc", b"abd"));
+    }
 
     #[test]
     fn parses_kube_format() {

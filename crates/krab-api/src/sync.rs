@@ -8,7 +8,7 @@ use krab_runtime::cgroup::container_usage;
 use krab_runtime::host::cpu_busy_ticks;
 use krab_runtime::{ContainerInfo, Runtime};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 const BASE_NAMESPACES: [&str; 4] = ["default", "kube-system", "kube-public", "kube-node-lease"];
@@ -256,7 +256,7 @@ fn sample<R: Runtime>(
     managed: Vec<(String, String)>,
 ) {
     let now = Instant::now();
-    let mut m = app.metrics.lock().unwrap();
+    let mut m = app.metrics.lock().unwrap_or_else(PoisonError::into_inner);
     m.window_secs = RATE_WINDOW.as_secs();
     let targets: Vec<(String, String)> = known
         .values()

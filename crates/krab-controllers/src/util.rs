@@ -2,8 +2,8 @@ use bytes::Bytes;
 use krab_store::{Event, MemStore};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
 
@@ -234,10 +234,31 @@ pub fn create(store: &MemStore, key: &str, mut v: Value) -> Option<Value> {
     Some(v)
 }
 
+pub fn fix_object(v: &mut Value, ptr: &str) {
+    if let Some(x) = v.pointer_mut(ptr)
+        && !x.is_null()
+        && !x.is_object()
+    {
+        *x = json!({});
+    }
+}
+
 pub fn update(store: &MemStore, key: &str, mut f: impl FnMut(&mut Value) -> bool) -> Option<Value> {
     for _ in 0..8 {
         let cur = store.get(key)?;
         let mut v = parse(&cur)?;
+        if !v.is_object() {
+            return None;
+        }
+        for p in [
+            "/metadata",
+            "/metadata/labels",
+            "/metadata/annotations",
+            "/spec",
+            "/status",
+        ] {
+            fix_object(&mut v, p);
+        }
         let spec_before = v["spec"].clone();
         if !f(&mut v) {
             return None;
@@ -525,7 +546,7 @@ impl Recorder {
         };
         let ident = format!("{}|{reason}|{msg}", uid(obj));
         let now = now_rfc();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(key) = st.index.get(&ident).cloned() {
             let bumped = update(store, &key, |e| {
                 let c = e["count"].as_i64().unwrap_or(1);
@@ -584,6 +605,26 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_survives_garbage_shapes() {
+        let st = MemStore::new(1 << 20, 16);
+        st.put("replicasets/d/r", |_| {
+            Bytes::from_static(br#"{"metadata":{"name":"r","annotations":"x","labels":[1]},"spec":"x","status":"x"}"#)
+        });
+        let v = update(&st, "replicasets/d/r", |r| {
+            r["status"]["replicas"] = json!(1);
+            r["spec"]["replicas"] = json!(1);
+            r["metadata"]["annotations"]["a"] = json!("b");
+            r["metadata"]["labels"]["l"] = json!("v");
+            true
+        })
+        .unwrap();
+        assert_eq!(v["status"]["replicas"], 1);
+        assert_eq!(v["metadata"]["annotations"]["a"], "b");
+        st.put("leases/n/x", |_| Bytes::from_static(b"[1]"));
+        assert!(update(&st, "leases/n/x", |_| true).is_none());
+    }
 
     #[test]
     fn helpers() {

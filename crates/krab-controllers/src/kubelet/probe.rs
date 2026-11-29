@@ -52,11 +52,14 @@ pub fn params(p: &Value) -> Params {
 
 fn resolve_port(c: &Value, port: &Value) -> Option<u16> {
     match port {
-        Value::Number(n) => n.as_u64().map(|p| p as u16),
+        Value::Number(n) => n.as_u64().and_then(|p| u16::try_from(p).ok()),
         Value::String(name) => name.parse().ok().or_else(|| {
             c["ports"].as_array()?.iter().find_map(|p| {
-                (p["name"].as_str() == Some(name))
-                    .then(|| p["containerPort"].as_u64().map(|x| x as u16))?
+                (p["name"].as_str() == Some(name)).then(|| {
+                    p["containerPort"]
+                        .as_u64()
+                        .and_then(|x| u16::try_from(x).ok())
+                })?
             })
         }),
         _ => None,
@@ -97,10 +100,27 @@ pub async fn run<R: Runtime>(
         return Ok(());
     };
     let port = resolve_port(c, &section["port"]).ok_or("invalid probe port")?;
-    let host = match s(section, "/host") {
-        "" => pod_ip,
-        h => h,
+    let host = pod_ip;
+    let path = match s(section, "/path") {
+        "" => "/",
+        x => x,
     };
+    let headers: Vec<(&str, &str)> = section["httpHeaders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| (s(h, "/name"), s(h, "/value")))
+        .collect();
+    let crlf = |x: &str| x.contains(['\r', '\n']);
+    if http
+        && (!path.starts_with('/')
+            || crlf(path)
+            || headers
+                .iter()
+                .any(|(k, v)| k.is_empty() || k.contains(':') || crlf(k) || crlf(v)))
+    {
+        return Err("invalid httpGet probe: path or headers contain forbidden characters".into());
+    }
     if host.is_empty() {
         return Err("pod has no IP".into());
     }
@@ -112,15 +132,11 @@ pub async fn run<R: Runtime>(
         if !http || s(section, "/scheme").eq_ignore_ascii_case("https") {
             return Ok(());
         }
-        let path = match s(section, "/path") {
-            "" => "/",
-            x => x,
-        };
         let mut req = format!(
             "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: kube-probe/1.34\r\nAccept: */*\r\nConnection: close\r\n"
         );
-        for h in section["httpHeaders"].as_array().into_iter().flatten() {
-            req.push_str(&format!("{}: {}\r\n", s(h, "/name"), s(h, "/value")));
+        for (k, v) in &headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
         stream

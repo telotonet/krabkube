@@ -3,8 +3,11 @@ use flate2::Decompress;
 use flate2::FlushDecompress;
 use std::collections::HashMap;
 use std::io;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::time::timeout;
 
 include!("spdy_dict.rs");
 
@@ -16,6 +19,15 @@ const TYPE_GOAWAY: u16 = 7;
 const TYPE_HEADERS: u16 = 8;
 const FLAG_FIN: u32 = 0x0100_0000;
 const FLAG_UNIDIRECTIONAL: u32 = 0x0200_0000;
+const MAX_CTRL: usize = 64 << 10;
+const MAX_HEADER_BLOCK: usize = 64 << 10;
+pub const MAX_DATA: usize = 1 << 20;
+const MAX_STREAMS: usize = 64;
+const DATA_CHAN: usize = 32;
+const ACCEPT_CHAN: usize = 16;
+const OUT_CHAN: usize = 64;
+const IDLE: Duration = Duration::from_secs(4 * 3600);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
@@ -105,10 +117,13 @@ struct HeaderDecoder {
     started: bool,
 }
 
-fn inflate(dec: &mut Decompress, input: &[u8]) -> io::Result<Vec<u8>> {
+fn inflate(dec: &mut Decompress, input: &[u8], limit: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     loop {
+        if out.len() > limit {
+            return Err(io::Error::other("spdy: header block too large"));
+        }
         let mut buf = [0u8; 16 * 1024];
         let (in0, out0) = (dec.total_in(), dec.total_out());
         let status = dec.decompress(&input[pos..], &mut buf, FlushDecompress::None)?;
@@ -152,9 +167,9 @@ impl HeaderDecoder {
             for chunk in SPDY_DICT.chunks(0xffff) {
                 priming.extend_from_slice(&stored_block(chunk));
             }
-            inflate(&mut self.dec, &priming)?;
+            inflate(&mut self.dec, &priming, usize::MAX)?;
         }
-        let block = inflate(&mut self.dec, p)?;
+        let block = inflate(&mut self.dec, p, MAX_HEADER_BLOCK)?;
         decode_block(&block)
     }
 }
@@ -181,7 +196,7 @@ enum Frame {
 pub struct Incoming {
     pub id: u32,
     pub headers: Vec<(String, String)>,
-    pub data: mpsc::UnboundedReceiver<(Bytes, bool)>,
+    pub data: mpsc::Receiver<(Bytes, bool)>,
 }
 
 impl Incoming {
@@ -195,7 +210,7 @@ impl Incoming {
 
 #[derive(Clone)]
 pub struct Session {
-    tx: mpsc::UnboundedSender<Frame>,
+    tx: mpsc::Sender<Frame>,
 }
 
 fn ctrl(buf: &mut Vec<u8>, typ: u16, flags: u32, len: usize) {
@@ -240,7 +255,7 @@ fn serialize(frame: Frame, enc: &mut HeaderEncoder) -> Vec<u8> {
     buf
 }
 
-async fn write_task<S>(mut w: WriteHalf<S>, mut rx: mpsc::UnboundedReceiver<Frame>)
+async fn write_task<S>(mut w: WriteHalf<S>, mut rx: mpsc::Receiver<Frame>)
 where
     S: AsyncWrite + Unpin + Send + 'static,
 {
@@ -259,123 +274,110 @@ where
 
 async fn read_task<S>(
     mut r: ReadHalf<S>,
-    out: mpsc::UnboundedSender<Frame>,
-    accept: mpsc::UnboundedSender<Incoming>,
+    out: mpsc::Sender<Frame>,
+    accept: mpsc::Sender<Incoming>,
     dead: mpsc::Sender<()>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut dec = HeaderDecoder::new();
-    let mut streams: HashMap<u32, mpsc::UnboundedSender<(Bytes, bool)>> = HashMap::new();
+    let mut streams: HashMap<u32, mpsc::Sender<(Bytes, bool)>> = HashMap::new();
     let mut next_id = 1u32;
-    while let Ok(w0) = r.read_u32().await {
-        if w0 & 0x8000_0000 == 0 {
+    loop {
+        let mut head = [0u8; 8];
+        if !matches!(timeout(IDLE, r.read_exact(&mut head)).await, Ok(Ok(_))) {
+            break;
+        }
+        let w0 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let w1 = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+        let len = (w1 & 0x00ff_ffff) as usize;
+        let ctrl = w0 & 0x8000_0000 != 0;
+        if len > if ctrl { MAX_CTRL } else { MAX_DATA } {
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if !matches!(
+            timeout(FRAME_TIMEOUT, r.read_exact(&mut payload)).await,
+            Ok(Ok(_))
+        ) {
+            break;
+        }
+        let fin = w1 & FLAG_FIN != 0;
+        let word = |i: usize| {
+            u32::from_be_bytes([payload[i], payload[i + 1], payload[i + 2], payload[i + 3]])
+        };
+        if !ctrl {
             let id = w0 & 0x7fff_ffff;
-            let Ok(w1) = r.read_u32().await else {
-                break;
-            };
-            let len = (w1 & 0x00ff_ffff) as usize;
-            let mut payload = vec![0u8; len];
-            if r.read_exact(&mut payload).await.is_err() {
-                break;
-            }
-            let fin = w1 & FLAG_FIN != 0;
-            if let Some(tx) = streams.get(&id).cloned()
-                && (!payload.is_empty() && tx.send((Bytes::from(payload), fin)).is_err() || fin)
-            {
-                streams.remove(&id);
+            if let Some(tx) = streams.get(&id).cloned() {
+                let gone = !payload.is_empty()
+                    && !matches!(
+                        timeout(IDLE, tx.send((Bytes::from(payload), fin))).await,
+                        Ok(Ok(()))
+                    );
+                if gone || fin {
+                    streams.remove(&id);
+                }
             }
             continue;
         }
-        let typ = (w0 & 0x1fff) as u16;
-        let Ok(w1) = r.read_u32().await else {
-            break;
-        };
-        let len = (w1 & 0x00ff_ffff) as usize;
-        match typ {
+        match (w0 & 0x1fff) as u16 {
             TYPE_SYN_STREAM => {
                 if len < 10 {
                     break;
                 }
-                let mut fixed = [0u8; 10];
-                if r.read_exact(&mut fixed).await.is_err() {
+                let id = word(0) & 0x7fff_ffff;
+                let Ok(headers) = dec.decode(&payload[10..]) else {
                     break;
-                }
-                let id = u32::from_be_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]) & 0x7fff_ffff;
-                let mut payload = vec![0u8; len - 10];
-                if r.read_exact(&mut payload).await.is_err() {
-                    break;
-                }
-                let headers = match dec.decode(&payload) {
-                    Ok(h) => h,
-                    Err(_) => break,
                 };
-                let fin = w1 & FLAG_FIN != 0;
                 let uni = w1 & FLAG_UNIDIRECTIONAL != 0;
                 if id < next_id || streams.contains_key(&id) || accept.is_closed() {
                     break;
                 }
                 next_id = id + 2;
-                let (tx, rx) = mpsc::unbounded_channel();
-                if !uni {
-                    streams.insert(id, tx.clone());
+                if streams.len() >= MAX_STREAMS {
+                    let _ = out.send(Frame::Rst { id }).await;
+                    continue;
                 }
-                if accept
-                    .send(Incoming {
-                        id,
-                        headers,
-                        data: rx,
-                    })
-                    .is_err()
-                {
-                    break;
+                let (tx, rx) = mpsc::channel(DATA_CHAN);
+                match accept.try_send(Incoming {
+                    id,
+                    headers,
+                    data: rx,
+                }) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        let _ = out.send(Frame::Rst { id }).await;
+                        continue;
+                    }
+                    Err(TrySendError::Closed(_)) => break,
                 }
                 if fin {
-                    let _ = tx.send((Bytes::new(), true));
-                    streams.remove(&id);
+                    let _ = tx.try_send((Bytes::new(), true));
+                } else if !uni {
+                    streams.insert(id, tx);
                 }
             }
             TYPE_SYN_REPLY | TYPE_HEADERS => {
-                if len < 4 {
+                if len < 4 || dec.decode(&payload[4..]).is_err() {
                     break;
                 }
-                let Ok(id) = r.read_u32().await else {
-                    break;
-                };
-                let mut payload = vec![0u8; len - 4];
-                if r.read_exact(&mut payload).await.is_err() {
-                    break;
-                }
-                let _ = dec.decode(&payload);
-                if w1 & FLAG_FIN != 0
-                    && let Some(tx) = streams.remove(&(id & 0x7fff_ffff))
-                {
-                    let _ = tx.send((Bytes::new(), true));
+                if fin && let Some(tx) = streams.remove(&(word(0) & 0x7fff_ffff)) {
+                    let _ = tx.try_send((Bytes::new(), true));
                 }
             }
             TYPE_RST_STREAM => {
-                if len < 8 {
+                if len != 8 {
                     break;
                 }
-                let Ok(id) = r.read_u32().await else {
-                    break;
-                };
-                let _ = r.read_u32().await;
-                streams.remove(&(id & 0x7fff_ffff));
+                streams.remove(&(word(0) & 0x7fff_ffff));
             }
             TYPE_PING => {
-                let Ok(id) = r.read_u32().await else {
-                    break;
-                };
-                let _ = out.send(Frame::Ping { id });
-            }
-            TYPE_GOAWAY => break,
-            _ => {
-                let mut payload = vec![0u8; len];
-                if r.read_exact(&mut payload).await.is_err() {
+                if len != 4 || out.send(Frame::Ping { id: word(0) }).await.is_err() {
                     break;
                 }
             }
+            TYPE_GOAWAY => break,
+            _ => {}
         }
     }
     drop(streams);
@@ -384,62 +386,71 @@ async fn read_task<S>(
 }
 
 impl Session {
-    pub fn new<S>(
-        stream: S,
-    ) -> (
-        Session,
-        mpsc::UnboundedReceiver<Incoming>,
-        mpsc::Receiver<()>,
-    )
+    pub fn new<S>(stream: S) -> (Session, mpsc::Receiver<Incoming>, mpsc::Receiver<()>)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (r, w) = tokio::io::split(stream);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let (acc_tx, acc_rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(OUT_CHAN);
+        let (acc_tx, acc_rx) = mpsc::channel(ACCEPT_CHAN);
         let (dead_tx, dead_rx) = mpsc::channel(1);
         tokio::spawn(write_task(w, rx));
         tokio::spawn(read_task(r, tx.clone(), acc_tx, dead_tx));
         (Session { tx }, acc_rx, dead_rx)
     }
 
-    pub fn reply(&self, id: u32, headers: Vec<(String, String)>) {
-        let _ = self.tx.send(Frame::Reply { id, headers });
+    pub async fn reply(&self, id: u32, headers: Vec<(String, String)>) {
+        let _ = self.tx.send(Frame::Reply { id, headers }).await;
     }
 
-    pub fn data(&self, id: u32, data: impl Into<Bytes>) {
-        let _ = self.tx.send(Frame::Data {
-            id,
-            data: data.into(),
-            fin: false,
-        });
+    pub async fn data(&self, id: u32, data: impl Into<Bytes>) {
+        let mut rest: Bytes = data.into();
+        loop {
+            let chunk = rest.split_to(rest.len().min(MAX_DATA));
+            if self
+                .tx
+                .send(Frame::Data {
+                    id,
+                    data: chunk,
+                    fin: false,
+                })
+                .await
+                .is_err()
+                || rest.is_empty()
+            {
+                return;
+            }
+        }
     }
 
-    pub fn fin(&self, id: u32) {
-        let _ = self.tx.send(Frame::Data {
-            id,
-            data: Bytes::new(),
-            fin: true,
-        });
+    pub async fn fin(&self, id: u32) {
+        let _ = self
+            .tx
+            .send(Frame::Data {
+                id,
+                data: Bytes::new(),
+                fin: true,
+            })
+            .await;
     }
 
-    pub fn rst(&self, id: u32) {
-        let _ = self.tx.send(Frame::Rst { id });
+    pub async fn rst(&self, id: u32) {
+        let _ = self.tx.send(Frame::Rst { id }).await;
     }
 
-    pub fn close(&self) {
-        let _ = self.tx.send(Frame::GoAway);
+    pub async fn close(&self) {
+        let _ = self.tx.send(Frame::GoAway).await;
     }
 }
 
 pub struct DataReader {
-    rx: mpsc::UnboundedReceiver<(Bytes, bool)>,
+    rx: mpsc::Receiver<(Bytes, bool)>,
     buf: BytesMut,
     eof: bool,
 }
 
 impl DataReader {
-    pub fn new(rx: mpsc::UnboundedReceiver<(Bytes, bool)>) -> Self {
+    pub fn new(rx: mpsc::Receiver<(Bytes, bool)>) -> Self {
         Self {
             rx,
             buf: BytesMut::new(),
@@ -522,6 +533,67 @@ mod tests {
         assert!(dec.decode(&[0x78, 0x9c, 0x00, 0x00, 0x00, 0x00]).is_err());
     }
 
+    #[test]
+    fn rejects_header_zlib_bomb() {
+        use flate2::{Compress, Compression, FlushCompress};
+        let zeros = vec![0u8; 4 << 20];
+        let mut c = Compress::new(Compression::best(), false);
+        let mut out = Vec::with_capacity(MAX_CTRL);
+        c.compress_vec(&zeros, &mut out, FlushCompress::Sync)
+            .unwrap();
+        assert_eq!(c.total_in() as usize, zeros.len());
+        let mut wire = vec![0x78, 0x20];
+        wire.extend_from_slice(&adler32(SPDY_DICT).to_be_bytes());
+        wire.extend_from_slice(&out);
+        assert!(wire.len() < MAX_CTRL);
+        let mut dec = HeaderDecoder::new();
+        assert!(dec.decode(&wire).is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_close_session() {
+        for (w0, len) in [
+            (0x8003_0001u32, 1u32 << 20),
+            (1u32, (1 << 20) + 1),
+            (0x8003_0006, 8),
+        ] {
+            let (a, b) = duplex(1024);
+            let (_sess, _accept, mut dead) = Session::new(b);
+            let (_r, mut w) = tokio::io::split(a);
+            let mut f = Vec::new();
+            f.extend(w0.to_be_bytes());
+            f.extend(len.to_be_bytes());
+            f.extend([0u8; 8]);
+            w.write_all(&f).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), dead.recv())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unaccepted_streams_are_reset() {
+        let (a, b) = duplex(1 << 20);
+        let (_sess, _accept, _dead) = Session::new(b);
+        let (mut cr, mut cw) = tokio::io::split(a);
+        let mut enc = HeaderEncoder { started: false };
+        for i in 0..(ACCEPT_CHAN as u32 + 4) {
+            let hdr = enc.encode(&encode_block(&[("streamtype", "data")]));
+            let mut f = Vec::new();
+            ctrl(&mut f, TYPE_SYN_STREAM, 0, 10 + hdr.len());
+            f.extend((1 + 2 * i).to_be_bytes());
+            f.extend(0u32.to_be_bytes());
+            f.extend([0u8; 2]);
+            f.extend(hdr);
+            cw.write_all(&f).await.unwrap();
+        }
+        let w0 = tokio::time::timeout(std::time::Duration::from_secs(2), cr.read_u32())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(w0 & 0x1fff, TYPE_RST_STREAM as u32);
+    }
+
     #[tokio::test]
     async fn frame_roundtrip_over_duplex() {
         let (a, b) = duplex(64 * 1024);
@@ -552,9 +624,9 @@ mod tests {
         dr.fill().await.unwrap();
         assert_eq!(&dr.take(100)[..], b"hello");
 
-        sess.reply(1, vec![(":status".into(), "200".into())]);
-        sess.data(1, "world");
-        sess.fin(1);
+        sess.reply(1, vec![(":status".into(), "200".into())]).await;
+        sess.data(1, "world").await;
+        sess.fin(1).await;
 
         let w0 = cr.read_u32().await.unwrap();
         assert_eq!(w0 & 0x8000_0000, 0x8000_0000);

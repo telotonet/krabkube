@@ -134,11 +134,19 @@ fn sync_one(store: &MemStore, rec: &Recorder, key: &str, d: &Value, rss: &[(Stri
         };
         let rs_name = format!("{}-{hash}", name(d));
         let mut tpl = template.clone();
+        if !tpl.is_object() {
+            tpl = json!({});
+        }
+        util::fix_object(&mut tpl, "/metadata");
+        util::fix_object(&mut tpl, "/metadata/labels");
         tpl["metadata"]["labels"][HASH] = json!(hash);
         let mut sel = d["spec"]["selector"].clone();
+        if !sel.is_object() {
+            sel = json!({});
+        }
+        util::fix_object(&mut sel, "/matchLabels");
         sel["matchLabels"][HASH] = json!(hash);
-        let mut labels = template["metadata"]["labels"].clone();
-        labels[HASH] = json!(hash);
+        let labels = tpl["metadata"]["labels"].clone();
         let rs = json!({
             "apiVersion": "apps/v1",
             "kind": "ReplicaSet",

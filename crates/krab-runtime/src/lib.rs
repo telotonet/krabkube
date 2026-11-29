@@ -1,6 +1,7 @@
 pub mod cgroup;
 pub mod docker;
 pub mod host;
+pub mod policy;
 
 use bytes::Bytes;
 use std::collections::BTreeMap;
@@ -123,6 +124,8 @@ pub struct ContainerSpec {
     pub user: Option<String>,
     pub tty: bool,
     pub stdin: bool,
+    pub allow_privilege_escalation: bool,
+    pub read_only_root: bool,
 }
 
 pub const MANAGED_LABEL: &str = "krab.io/managed";

@@ -288,7 +288,6 @@ fn create_body(spec: &ContainerSpec) -> Value {
             );
         }
     }
-    let mut binds = Vec::new();
     let mut mounts = Vec::new();
     let mut tmpfs = serde_json::Map::new();
     for m in &spec.mounts {
@@ -297,10 +296,12 @@ fn create_body(spec: &ContainerSpec) -> Value {
                 src,
                 dst,
                 read_only,
-            } => binds.push(format!(
-                "{src}:{dst}{}",
-                if *read_only { ":ro" } else { "" }
-            )),
+            } => mounts.push(json!({
+                "Type": "bind",
+                "Source": src,
+                "Target": dst,
+                "ReadOnly": read_only,
+            })),
             Mount::Volume {
                 name,
                 dst,
@@ -319,13 +320,18 @@ fn create_body(spec: &ContainerSpec) -> Value {
     }
     let mut host = json!({
         "RestartPolicy": {"Name": spec.restart.docker_name()},
-        "Binds": binds,
         "Mounts": mounts,
         "Tmpfs": tmpfs,
         "PortBindings": bindings,
         "DnsSearch": spec.dns_search,
         "DnsOptions": spec.dns_options,
+        "CapDrop": ["NET_RAW"],
+        "PidsLimit": 4096,
+        "ReadonlyRootfs": spec.read_only_root,
     });
+    if !spec.allow_privilege_escalation {
+        host["SecurityOpt"] = json!(["no-new-privileges"]);
+    }
     if let Some(m) = spec.memory_bytes {
         host["Memory"] = json!(m);
     }
@@ -424,7 +430,7 @@ impl Runtime for Docker {
 
     async fn inspect(&self, info: &mut ContainerInfo) -> io::Result<()> {
         let body = self
-            .get_json(&format!("/containers/{}/json", info.id))
+            .get_json(&format!("/containers/{}/json", enc(&info.id)))
             .await?;
         let i: Inspect = serde_json::from_slice(&body).map_err(io::Error::other)?;
         info.started_at = i.state.started_at;
@@ -467,7 +473,7 @@ impl Runtime for Docker {
         info: &ContainerInfo,
         opts: &LogOpts,
     ) -> io::Result<mpsc::Receiver<Bytes>> {
-        let mut path = format!("/containers/{}/logs?stdout=1&stderr=1", info.id);
+        let mut path = format!("/containers/{}/logs?stdout=1&stderr=1", enc(&info.id));
         if let Some(t) = opts.tail {
             path.push_str(&format!("&tail={t}"));
         }
@@ -566,16 +572,20 @@ impl Runtime for Docker {
 
     async fn start(&self, id: &str) -> io::Result<()> {
         self.ensure_managed(id).await?;
-        self.call(Method::POST, &format!("/containers/{id}/start"), None)
-            .await
-            .map(|_| ())
+        self.call(
+            Method::POST,
+            &format!("/containers/{}/start", enc(id)),
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn stop(&self, id: &str, timeout_secs: u64) -> io::Result<()> {
         self.ensure_managed(id).await?;
         self.call(
             Method::POST,
-            &format!("/containers/{id}/stop?t={timeout_secs}"),
+            &format!("/containers/{}/stop?t={timeout_secs}", enc(id)),
             None,
         )
         .await
@@ -587,7 +597,7 @@ impl Runtime for Docker {
         let f = if force { 1 } else { 0 };
         self.call(
             Method::DELETE,
-            &format!("/containers/{id}?force={f}&v=1"),
+            &format!("/containers/{}?force={f}&v=1", enc(id)),
             None,
         )
         .await
@@ -657,7 +667,11 @@ impl Runtime for Docker {
         self.ensure_managed(id).await?;
         let body = json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": false});
         let created = self
-            .call_bytes(Method::POST, &format!("/containers/{id}/exec"), Some(body))
+            .call_bytes(
+                Method::POST,
+                &format!("/containers/{}/exec", enc(id)),
+                Some(body),
+            )
             .await?;
         let v: Value = serde_json::from_slice(&created).map_err(io::Error::other)?;
         let eid = v["Id"]
@@ -667,7 +681,7 @@ impl Runtime for Docker {
         let resp = self
             .call(
                 Method::POST,
-                &format!("/exec/{eid}/start"),
+                &format!("/exec/{}/start", enc(&eid)),
                 Some(json!({"Detach": false, "Tty": false})),
             )
             .await?;
@@ -680,7 +694,7 @@ impl Runtime for Docker {
                 demux(&mut buf, &mut out, 64 * 1024);
             }
         }
-        let info = self.get_json(&format!("/exec/{eid}/json")).await?;
+        let info = self.get_json(&format!("/exec/{}/json", enc(&eid))).await?;
         let v: Value = serde_json::from_slice(&info).map_err(io::Error::other)?;
         Ok((v["ExitCode"].as_i64().unwrap_or(-1), out))
     }
@@ -695,7 +709,11 @@ impl Runtime for Docker {
             "Tty": opts.tty,
         });
         let created = self
-            .call_bytes(Method::POST, &format!("/containers/{id}/exec"), Some(body))
+            .call_bytes(
+                Method::POST,
+                &format!("/containers/{}/exec", enc(id)),
+                Some(body),
+            )
             .await?;
         let v: Value = serde_json::from_slice(&created).map_err(io::Error::other)?;
         let eid = v["Id"]
@@ -704,7 +722,7 @@ impl Runtime for Docker {
             .to_string();
         let (stream, head_buf) = self
             .hijack(
-                &format!("/exec/{eid}/start"),
+                &format!("/exec/{}/start", enc(&eid)),
                 json!({"Detach": false, "Tty": opts.tty}),
             )
             .await?;
@@ -770,7 +788,7 @@ impl Runtime for Docker {
     async fn exec_resize(&self, exec_id: &str, width: u32, height: u32) -> io::Result<()> {
         self.call(
             Method::POST,
-            &format!("/exec/{exec_id}/resize?h={height}&w={width}"),
+            &format!("/exec/{}/resize?h={height}&w={width}", enc(exec_id)),
             None,
         )
         .await
@@ -778,7 +796,9 @@ impl Runtime for Docker {
     }
 
     async fn exec_exit_code(&self, exec_id: &str) -> io::Result<i64> {
-        let info = self.get_json(&format!("/exec/{exec_id}/json")).await?;
+        let info = self
+            .get_json(&format!("/exec/{}/json", enc(exec_id)))
+            .await?;
         let v: Value = serde_json::from_slice(&info).map_err(io::Error::other)?;
         Ok(v["ExitCode"].as_i64().unwrap_or(-1))
     }
@@ -795,6 +815,15 @@ mod tests {
         assert_eq!(split_image("reg:5000/a/b"), ("reg:5000/a/b", "latest"));
         assert_eq!(split_image("reg:5000/a/b:1.2"), ("reg:5000/a/b", "1.2"));
         assert_eq!(split_image("a@sha256:ff"), ("a", "sha256:ff"));
+    }
+
+    #[test]
+    fn ids_are_escaped_in_paths() {
+        assert_eq!(
+            enc("abc/archive?path=/etc&"),
+            "abc%2Farchive%3Fpath%3D%2Fetc%26"
+        );
+        assert_eq!(enc("krab_default_p_c"), "krab_default_p_c");
     }
 
     #[test]
@@ -828,7 +857,12 @@ mod tests {
         assert_eq!(b["HostConfig"]["RestartPolicy"]["Name"], "on-failure");
         assert_eq!(b["HostConfig"]["Memory"], 1 << 20);
         assert_eq!(b["HostConfig"]["NanoCpus"], 500_000_000);
-        assert_eq!(b["HostConfig"]["Binds"][0], "/a:/b:ro");
+        assert_eq!(
+            b["HostConfig"]["Mounts"][0],
+            json!({"Type": "bind", "Source": "/a", "Target": "/b", "ReadOnly": true})
+        );
+        assert_eq!(b["HostConfig"]["SecurityOpt"][0], "no-new-privileges");
+        assert_eq!(b["HostConfig"]["CapDrop"][0], "NET_RAW");
         assert_eq!(
             b["HostConfig"]["PortBindings"]["80/tcp"][0]["HostPort"],
             "8080"

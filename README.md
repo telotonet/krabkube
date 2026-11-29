@@ -16,10 +16,10 @@ k3s and k0s need most of a gigabyte before they run a single pod. On an always-f
 
 | | krab | k3s |
 | --- | --- | --- |
-| idle control plane | 4.1 MiB | 387 MiB (anon), 509 MiB with page cache |
-| 20 pods running | 5.3 MiB | not measured |
-| peak under 1000 list requests with a watch open | 7.5 MiB | not measured |
-| binary (static musl, x86_64) | 3.65 MiB | not measured |
+| idle control plane | 4.3 MiB | 387 MiB (anon), 509 MiB with page cache |
+| 20 pods running | 5.7 MiB | not measured |
+| peak under 1000 list requests with a watch open | 8.0 MiB | not measured |
+| binary (static musl, x86_64) | 4.28 MiB | not measured |
 
 How it was measured, and what is not comparable, is in [bench/RESULTS.md](bench/RESULTS.md). Short version: krab figures are `VmRSS`/`VmHWM` of the `krab` process on the same host as k3s, three runs; krab drives the Docker daemon, whose memory is not included, while the k3s figure includes its embedded containerd.
 
@@ -41,7 +41,7 @@ This is not the CNCF conformance suite. It has not been run, and krab is not a c
 - API: discovery (legacy and aggregated v2), Table printing, watch with bookmarks and 410 Gone, list pagination, JSON/merge/strategic-merge patch, server-side apply (simplified), dry-run, `metrics.k8s.io`, `/metrics`
 - Resources: Namespace, Node, Pod, Service, Endpoints, ConfigMap, Secret, ServiceAccount, Event, Lease, Deployment, ReplicaSet (with `scale` and `status` subresources)
 - Controllers: scheduler, kubelet (probes, init containers, env from ConfigMap/Secret/fieldRef, volumes), ReplicaSet, Deployment (RollingUpdate, Recreate, history), Endpoints, node lease, ownerReference garbage collection
-- Security basics: TLS by default (generated CA, server and admin certificates), client-certificate and static-token authentication, constant-time token comparison, kubeconfig generation, `exec` restricted to containers krab itself created
+- Security basics: privileged pods, hostNetwork and hostPath outside `--allow-host-path` are rejected, TLS by default (generated CA, server and admin certificates), client-certificate and static-token authentication, constant-time token comparison, kubeconfig generation, `exec` restricted to containers krab itself created
 - Persistence: embedded [redb](https://github.com/cberner/redb) store that survives `kill -9` (30 consecutive crash tests, see [docs/research/c2-store-bench.md](docs/research/c2-store-bench.md))
 - Foreign containers already running on the host show up as read-only pods; krab never stops or changes them
 
@@ -58,7 +58,7 @@ Be aware before you rely on it:
 - Lens and Helm are not verified. `k9s` connects, passes its access checks and opens the pods view; the table rendering was not confirmed automatically.
 - Tested on Linux x86_64 only. Not run on ARM.
 
-A security review of the code is in [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md) (when present); until its findings are fixed, do not expose krab to untrusted networks.
+An independent security review (34 findings) is in [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md) with the status of each. All critical and high findings are fixed; a few medium ones are deferred and listed there. There is no RBAC and no secret encryption yet, so do not expose krab to untrusted networks.
 
 ## Quick start
 
@@ -74,7 +74,7 @@ kubectl get nodes
 kubectl apply -f your-manifests.yaml
 ```
 
-Useful flags: `--insecure-http` (local testing only), `--token`, `--no-controllers` (read-only facade over Docker), `--store-sync eventual`, `--poll-secs`.
+Useful flags: `--insecure-http` (local testing only), `--token`, `--no-controllers` (read-only facade over Docker), `--store-sync eventual`, `--poll-secs`. hostPath volumes, privileged containers, host namespaces and added capabilities are rejected with 403; `--allow-host-path DIR` (repeatable) permits hostPath volumes inside DIR.
 
 ## How it fits together
 

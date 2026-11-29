@@ -8,16 +8,16 @@
     <text x="684" y="113" fill="#ffffff" font-weight="700" text-anchor="end">387 MiB</text>
 
     <text x="28" y="172" fill="#e6edf3">krab idle</text>
-    <rect x="190" y="154" width="5.3" height="26" rx="2" fill="#3fb950"/>
-    <text x="206" y="173" fill="#e6edf3" font-weight="700">4.1 MiB</text>
+    <rect x="190" y="154" width="5.55" height="26" rx="2" fill="#3fb950"/>
+    <text x="206" y="173" fill="#e6edf3" font-weight="700">4.3 MiB</text>
 
     <text x="28" y="212" fill="#e6edf3">krab, 20 pods</text>
-    <rect x="190" y="194" width="6.9" height="26" rx="2" fill="#3fb950"/>
-    <text x="208" y="213" fill="#e6edf3" font-weight="700">5.3 MiB</text>
+    <rect x="190" y="194" width="7.4" height="26" rx="2" fill="#3fb950"/>
+    <text x="208" y="213" fill="#e6edf3" font-weight="700">5.7 MiB</text>
 
     <text x="28" y="252" fill="#e6edf3">krab, peak under load</text>
-    <rect x="190" y="234" width="9.7" height="26" rx="2" fill="#3fb950"/>
-    <text x="210" y="253" fill="#e6edf3" font-weight="700">7.5 MiB</text>
+    <rect x="190" y="234" width="10.3" height="26" rx="2" fill="#3fb950"/>
+    <text x="210" y="253" fill="#e6edf3" font-weight="700">8.0 MiB</text>
   </g>
   <text x="28" y="298" fill="#8b949e" font-family="Helvetica, Arial, sans-serif" font-size="12">krab: VmRSS/VmHWM of the krab process only (excludes the Docker daemon it drives). k3s: anon memory of its container (includes embedded containerd).</text>
 </svg>

@@ -1,7 +1,7 @@
 use crate::defaults;
 use crate::gc;
 use crate::objects_util::{
-    SOURCE_ANNOTATION, is_docker, new_uid, now_rfc3339, rand_u64, random_suffix, set_rv, to_bytes,
+    is_docker, new_uid, now_rfc3339, rand_u64, random_suffix, set_rv, to_bytes,
 };
 use crate::patch;
 use crate::registry::ResDef;
@@ -10,6 +10,8 @@ use bytes::Bytes;
 use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 pub const PROTECTED_NAMESPACES: [&str; 4] =
     ["default", "kube-system", "kube-public", "kube-node-lease"];
@@ -37,6 +39,7 @@ pub struct Opts {
     pub manager: Option<String>,
     pub force: bool,
     pub propagation: Option<String>,
+    pub allow_host: Arc<Vec<PathBuf>>,
 }
 
 enum Fail {
@@ -76,7 +79,45 @@ fn meta(v: &mut Value) -> &mut serde_json::Map<String, Value> {
     v["metadata"].as_object_mut().unwrap()
 }
 
+fn reserved(k: &str) -> bool {
+    k.starts_with("krab.io/")
+}
+
+fn keep_reserved(m: &mut serde_json::Map<String, Value>, old: Option<&Value>) {
+    if let Some(a) = m.get_mut("annotations").and_then(Value::as_object_mut) {
+        a.retain(|k, _| !reserved(k));
+    }
+    let Some(prev) = old
+        .and_then(|o| o.pointer("/metadata/annotations"))
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    for (k, v) in prev.iter().filter(|(k, _)| reserved(k)) {
+        if !m.get("annotations").is_some_and(Value::is_object) {
+            m.insert("annotations".into(), json!({}));
+        }
+        if let Some(a) = m.get_mut("annotations").and_then(Value::as_object_mut) {
+            a.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+fn admit(def: &ResDef, name: &str, o: &Value, opts: &Opts) -> Result<(), ApiError> {
+    match defaults::admit(def.kind, o, &opts.allow_host) {
+        Some(msg) => Err(status::forbidden(def, name, &msg)),
+        None => Ok(()),
+    }
+}
+
 fn check_type(def: &ResDef, o: &mut Value) -> Result<(), ApiError> {
+    if !o.is_object() {
+        return Err(ApiError::new(
+            422,
+            "Invalid",
+            "the resulting object must be a JSON object",
+        ));
+    }
     let av = def.api_version();
     let (got_av, got_kind) = (s(o, "/apiVersion"), s(o, "/kind"));
     if (!got_av.is_empty() && got_av != av) || (!got_kind.is_empty() && got_kind != def.kind) {
@@ -254,7 +295,11 @@ fn svc_alloc(
         let mut taken: HashSet<u64> = HashSet::new();
         let mut errs = Vec::new();
         if let Some(ports) = spec.get_mut("ports").and_then(Value::as_array_mut) {
-            for (i, p) in ports.iter_mut().enumerate() {
+            for (i, p) in ports
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, p)| Some((i, p.as_object_mut()?)))
+            {
                 let want = p.get("nodePort").and_then(Value::as_u64);
                 let prev = old_ports
                     .iter()
@@ -294,7 +339,7 @@ fn svc_alloc(
                     }
                 };
                 taken.insert(n);
-                p["nodePort"] = json!(n);
+                p.insert("nodePort".into(), json!(n));
             }
         }
         if !errs.is_empty() {
@@ -337,9 +382,7 @@ pub fn create(store: &MemStore, def: &ResDef, ns: Option<&str>, mut o: Value, op
     ] {
         m.remove(k);
     }
-    if let Some(a) = m.get_mut("annotations").and_then(Value::as_object_mut) {
-        a.remove(SOURCE_ANNOTATION);
-    }
+    keep_reserved(m, None);
     let gen_name = m
         .get("generateName")
         .and_then(Value::as_str)
@@ -380,6 +423,7 @@ pub fn create(store: &MemStore, def: &ResDef, ns: Option<&str>, mut o: Value, op
     if !errs.is_empty() {
         return Err(invalid(def, &name, errs));
     }
+    admit(def, &name, &o, opts)?;
     let key = def.key(ns, &name);
     if def.kind == "Service" {
         if !o.get("spec").is_some_and(Value::is_object) {
@@ -507,9 +551,7 @@ fn compose(
             {
                 m.insert("managedFields".into(), mf.clone());
             }
-            if let Some(a) = m.get_mut("annotations").and_then(Value::as_object_mut) {
-                a.remove(SOURCE_ANNOTATION);
-            }
+            keep_reserved(m, Some(old));
             if def.has_sub("status") {
                 match old.get("status") {
                     Some(st) => new["status"] = st.clone(),
@@ -588,7 +630,22 @@ fn update_with(
             )));
         }
         let new = f(&old)?;
+        if !new.is_object() {
+            return Err(Fail::Api(ApiError::new(
+                422,
+                "Invalid",
+                "the resulting object must be a JSON object",
+            )));
+        }
         let mut res = compose(def, sub, &old, new, name)?;
+        if sub == Sub::Main {
+            admit(def, name, &res, opts)?;
+        } else {
+            let errs = defaults::validate_shape(&res);
+            if !errs.is_empty() {
+                return Err(Fail::Api(invalid(def, name, errs)));
+            }
+        }
         if let Some(u) = &used {
             if !res.get("spec").is_some_and(Value::is_object) {
                 res["spec"] = json!({});

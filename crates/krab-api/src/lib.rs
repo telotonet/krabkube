@@ -21,9 +21,9 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use krab_runtime::host::{HostInfo, host_info, rss_kib};
-use krab_runtime::{ContainerInfo, LogOpts, Runtime};
+use krab_runtime::{ContainerInfo, LogOpts, Runtime, is_managed};
 use krab_store::WatchError;
 pub use krab_store::{MemStore, SyncMode};
 use krab_tls::sa::Signer;
@@ -33,9 +33,12 @@ use registry::ResDef;
 use select::Selector;
 use serde_json::{Value, json};
 use status::ApiError;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -43,6 +46,10 @@ use util::now_secs;
 use write::{Opts, Sub};
 
 const MAX_BODY: usize = 3 << 20;
+const MAX_CONNS: usize = 128;
+const MAX_CONNS_PER_IP: u32 = 64;
+const MAX_WATCH_SECS: u64 = 3600;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Config {
     pub listen: String,
@@ -51,6 +58,7 @@ pub struct Config {
     pub poll_interval: Duration,
     pub watch_log_bytes: usize,
     pub bookmark_interval: Duration,
+    pub allow_host_paths: Arc<Vec<PathBuf>>,
 }
 
 impl Default for Config {
@@ -62,6 +70,7 @@ impl Default for Config {
             poll_interval: Duration::from_secs(2),
             watch_log_bytes: 512 * 1024,
             bookmark_interval: Duration::from_secs(60),
+            allow_host_paths: Arc::default(),
         }
     }
 }
@@ -79,6 +88,7 @@ pub struct App<R> {
     cfg: Config,
     metrics: Mutex<sync::Metrics>,
     auth: Option<Authn>,
+    conns: Mutex<HashMap<IpAddr, u32>>,
 }
 
 impl<R: Runtime> App<R> {
@@ -97,6 +107,7 @@ impl<R: Runtime> App<R> {
             cfg,
             metrics: Mutex::new(sync::Metrics::default()),
             auth,
+            conns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -129,6 +140,11 @@ struct Query {
     manager: Option<String>,
     force: bool,
     propagation: Option<String>,
+    container: Option<String>,
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    (c as char).to_digit(16).map(|d| d as u8)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -138,8 +154,8 @@ fn percent_decode(s: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'%' if i + 2 < b.len() => {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(v);
+                if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                    out.push(h << 4 | l);
                     i += 3;
                     continue;
                 }
@@ -178,7 +194,7 @@ fn parse_query(q: Option<&str>) -> Query {
                 out.field = Selector::parse(&v);
                 out.field_s = v;
             }
-            "timeoutSeconds" => out.timeout = v.parse().unwrap_or(1800),
+            "timeoutSeconds" => out.timeout = v.parse().unwrap_or(1800).min(MAX_WATCH_SECS),
             "follow" => out.follow = v == "true",
             "tailLines" => out.tail = v.parse().ok(),
             "timestamps" => out.timestamps = v == "true",
@@ -190,6 +206,7 @@ fn parse_query(q: Option<&str>) -> Query {
             "fieldManager" => out.manager = Some(v),
             "force" => out.force = v == "true" || v == "1",
             "propagationPolicy" => out.propagation = Some(v),
+            "container" => out.container = Some(v).filter(|c| !c.is_empty()),
             _ => {}
         }
     }
@@ -197,12 +214,13 @@ fn parse_query(q: Option<&str>) -> Query {
 }
 
 impl Query {
-    fn opts(&self) -> Opts {
+    fn opts(&self, allow_host: &Arc<Vec<PathBuf>>) -> Opts {
         Opts {
             dry: self.dry,
             manager: self.manager.clone(),
             force: self.force,
             propagation: self.propagation.clone(),
+            allow_host: allow_host.clone(),
         }
     }
 }
@@ -271,17 +289,55 @@ pub async fn run_with_store<R: Runtime>(
     serve(App::new(cfg, rt, store), listener).await
 }
 
+struct ConnSlot<R: Runtime> {
+    app: Arc<App<R>>,
+    ip: IpAddr,
+}
+
+impl<R: Runtime> Drop for ConnSlot<R> {
+    fn drop(&mut self) {
+        let mut m = self
+            .app
+            .conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
+fn conn_slot<R: Runtime>(app: &Arc<App<R>>, ip: IpAddr) -> Option<ConnSlot<R>> {
+    let mut m = app.conns.lock().unwrap_or_else(PoisonError::into_inner);
+    let n = m.entry(ip).or_insert(0);
+    if *n >= MAX_CONNS_PER_IP {
+        return None;
+    }
+    *n += 1;
+    Some(ConnSlot {
+        app: app.clone(),
+        ip,
+    })
+}
+
 pub async fn serve<R: Runtime>(app: Arc<App<R>>, listener: TcpListener) -> io::Result<()> {
     spawn_background(&app);
-    let permits = Arc::new(tokio::sync::Semaphore::new(128));
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, addr) = listener.accept().await?;
         let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let Some(slot) = conn_slot(&app, addr.ip()) else {
             continue;
         };
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let _slot = slot;
             serve_conn(app, stream, None).await;
         });
     }
@@ -294,16 +350,20 @@ pub async fn serve_tls<R: Runtime>(
 ) -> io::Result<()> {
     let acceptor = krab_tls::tls::acceptor(pki).map_err(|e| io::Error::other(e.to_string()))?;
     spawn_background(&app);
-    let permits = Arc::new(tokio::sync::Semaphore::new(128));
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, addr) = listener.accept().await?;
         let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let Some(slot) = conn_slot(&app, addr.ip()) else {
             continue;
         };
         let app = app.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let _slot = slot;
             let Ok(Ok(tls)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
             else {
@@ -330,7 +390,16 @@ where
         let peer = peer.clone();
         async move { Ok::<_, Infallible>(handle(app, req, peer).await) }
     });
-    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+    let mut b = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    b.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT);
+    b.http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(64)
+        .keep_alive_interval(Duration::from_secs(60))
+        .keep_alive_timeout(Duration::from_secs(20));
+    let _ = b
         .serve_connection_with_upgrades(TokioIo::new(stream), svc)
         .await;
 }
@@ -342,33 +411,64 @@ fn bearer(req: &Request<Incoming>) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-fn authorized<R>(app: &App<R>, req: &Request<Incoming>, peer: Option<&Identity>) -> bool {
-    let p = req.uri().path();
-    if matches!(p, "/healthz" | "/livez" | "/readyz" | "/version")
+fn is_admin(id: &Identity) -> bool {
+    id.groups.iter().any(|g| g == "system:masters")
+}
+
+fn public_path(p: &str) -> bool {
+    matches!(p, "/healthz" | "/livez" | "/readyz" | "/version")
         || p.starts_with("/healthz/")
         || p.starts_with("/livez/")
         || p.starts_with("/readyz/")
+}
+
+fn authenticate<R>(app: &App<R>, req: &Request<Incoming>, peer: Option<&Identity>) -> Option<bool> {
+    if app.auth.is_some()
+        && let Some(id) = peer
+    {
+        return Some(is_admin(id));
+    }
+    if let Some(t) = &app.cfg.token {
+        return bearer(req)
+            .is_some_and(|b| krab_tls::tokens::ct_eq(b.as_bytes(), t.as_bytes()))
+            .then_some(true);
+    }
+    if let Some(auth) = &app.auth {
+        let b = bearer(req)?;
+        if let Some(id) = auth.static_tokens.authenticate(b) {
+            return Some(is_admin(&id));
+        }
+        if let Some(c) = auth.signer.as_ref().and_then(|s| s.verify(b).ok()) {
+            return Some(is_admin(&c.identity()));
+        }
+        return None;
+    }
+    Some(true)
+}
+
+const PRIVILEGED_SUBS: [&str; 5] = ["log", "exec", "attach", "portforward", "proxy"];
+
+fn reader_allowed(verb: &str, resource: &str, sub: &str) -> bool {
+    matches!(verb, "get" | "list" | "watch")
+        && resource != "secrets"
+        && !PRIVILEGED_SUBS.contains(&sub)
+}
+
+fn reader_request_allowed(req: &Request<Incoming>, segs: &[&str]) -> bool {
+    if req.method() == Method::POST
+        && segs
+            == [
+                "apis",
+                "authorization.k8s.io",
+                "v1",
+                "selfsubjectaccessreviews",
+            ]
     {
         return true;
     }
-    if app.auth.is_some() && peer.is_some() {
-        return true;
-    }
-    if let Some(t) = &app.cfg.token {
-        return bearer(req).is_some_and(|b| b == t);
-    }
-    if let Some(auth) = &app.auth {
-        if let Some(b) = bearer(req) {
-            if auth.static_tokens.authenticate(b).is_some() {
-                return true;
-            }
-            if auth.signer.as_ref().is_some_and(|s| s.verify(b).is_ok()) {
-                return true;
-            }
-        }
-        return false;
-    }
-    true
+    (req.method() == Method::GET || req.method() == Method::HEAD)
+        && !segs.contains(&"secrets")
+        && !segs.last().is_some_and(|s| PRIVILEGED_SUBS.contains(s))
 }
 
 fn discovery_response(accept: &str, legacy: bool, fallback: Value) -> Response<Body> {
@@ -397,15 +497,27 @@ async fn handle<R: Runtime>(
     req: Request<Incoming>,
     peer: Option<Identity>,
 ) -> Response<Body> {
-    if !authorized(&app, &req, peer.as_ref()) {
-        return failure(401, "Unauthorized", "Unauthorized");
-    }
+    let admin = if public_path(req.uri().path()) {
+        true
+    } else {
+        match authenticate(&app, &req, peer.as_ref()) {
+            Some(a) => a,
+            None => return failure(401, "Unauthorized", "Unauthorized"),
+        }
+    };
     let path = req.uri().path().trim_end_matches('/').to_string();
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if !admin && !reader_request_allowed(&req, &segs) {
+        return failure(
+            403,
+            "Forbidden",
+            "forbidden: only members of system:masters may modify objects, read secrets or use log, exec, attach and portforward",
+        );
+    }
     let q = parse_query(req.uri().query());
     let accept = header(&req, "accept").to_string();
     let table = accept.contains("as=Table");
     let get = req.method() == Method::GET || req.method() == Method::HEAD;
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match segs.as_slice() {
         ["api", "v1", rest @ ..] if !rest.is_empty() => {
             resource(&app, req, "", "v1", rest, &q, table).await
@@ -424,7 +536,7 @@ async fn handle<R: Runtime>(
             "selfsubjectaccessreviews",
         ] => {
             if req.method() == Method::POST {
-                ssar(req).await
+                ssar(req, admin).await
             } else {
                 error(ApiError::method_not_allowed())
             }
@@ -476,15 +588,33 @@ async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
     }
 }
 
-async fn ssar(req: Request<Incoming>) -> Response<Body> {
+async fn ssar(req: Request<Incoming>, admin: bool) -> Response<Body> {
     let bytes = match read_body(req).await {
         Ok(b) => b,
         Err(e) => return error(e),
     };
-    let mut v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let mut v: Value = serde_json::from_slice(&bytes)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let attr = |k: &str| -> String {
+        v.pointer(&format!("/spec/resourceAttributes/{k}"))
+            .or_else(|| v.pointer(&format!("/spec/nonResourceAttributes/{k}")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let allowed = admin || reader_allowed(&attr("verb"), &attr("resource"), &attr("subresource"));
+    let reason = if admin {
+        "system:masters may perform any action"
+    } else if allowed {
+        "authenticated users may read non-secret objects"
+    } else {
+        "only system:masters may perform this action"
+    };
     v["apiVersion"] = json!("authorization.k8s.io/v1");
     v["kind"] = json!("SelfSubjectAccessReview");
-    v["status"] = json!({"allowed": true, "reason": "krab allows all authenticated requests"});
+    v["status"] = json!({"allowed": allowed, "reason": reason});
     respond(
         StatusCode::CREATED,
         "application/json",
@@ -594,34 +724,51 @@ async fn resource<R: Runtime>(
             None => Err(status::not_found(def, n)),
         },
         (&Method::POST, None, None) if def.can("create") => match read_body(req).await {
-            Ok(b) => {
-                parse_body(&ctype, &b).and_then(|v| write::create(store, def, ns, v, &q.opts()))
-            }
+            Ok(b) => parse_body(&ctype, &b)
+                .and_then(|v| write::create(store, def, ns, v, &q.opts(&app.cfg.allow_host_paths))),
             Err(e) => Err(e),
         },
         (&Method::PUT, Some(n), None | Some("status") | Some("scale")) if def.can("update") => {
             match read_body(req).await {
-                Ok(b) => parse_body(&ctype, &b)
-                    .and_then(|v| write::update(store, def, ns, n, Sub::from(sub), v, &q.opts())),
+                Ok(b) => parse_body(&ctype, &b).and_then(|v| {
+                    write::update(
+                        store,
+                        def,
+                        ns,
+                        n,
+                        Sub::from(sub),
+                        v,
+                        &q.opts(&app.cfg.allow_host_paths),
+                    )
+                }),
                 Err(e) => Err(e),
             }
         }
         (&Method::PATCH, Some(n), None | Some("status") | Some("scale")) if def.can("patch") => {
             match read_body(req).await {
-                Ok(b) => write::patch(store, def, ns, n, Sub::from(sub), &ctype, &b, &q.opts()),
+                Ok(b) => write::patch(
+                    store,
+                    def,
+                    ns,
+                    n,
+                    Sub::from(sub),
+                    &ctype,
+                    &b,
+                    &q.opts(&app.cfg.allow_host_paths),
+                ),
                 Err(e) => Err(e),
             }
         }
         (&Method::DELETE, Some(n), None) if def.can("delete") => match read_body(req).await {
             Ok(b) => {
-                let mut opts = q.opts();
+                let mut opts = q.opts(&app.cfg.allow_host_paths);
                 let pre = write::delete_opts(&b, &mut opts);
                 write::delete(store, def, ns, n, &opts, pre)
             }
             Err(e) => Err(e),
         },
         (&Method::DELETE, None, None) if def.can("deletecollection") => {
-            let mut opts = q.opts();
+            let mut opts = q.opts(&app.cfg.allow_host_paths);
             if let Ok(b) = read_body(req).await {
                 write::delete_opts(&b, &mut opts);
             }
@@ -903,31 +1050,9 @@ async fn pod_log<R: Runtime>(app: &Arc<App<R>>, ns: &str, name: &str, q: &Query)
         return not_found_kind("Pod", name);
     };
     let v: Value = serde_json::from_slice(&obj).unwrap_or(Value::Null);
-    let id = v
-        .pointer("/metadata/annotations/krab.io~1container-id")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            v.pointer("/status/containerStatuses/0/containerID")
-                .and_then(Value::as_str)
-                .and_then(|s| s.strip_prefix("docker://"))
-        })
-        .unwrap_or("")
-        .to_string();
-    if id.is_empty() {
-        return failure(
-            400,
-            "BadRequest",
-            &format!("container for pod \"{name}\" is not running"),
-        );
-    }
-    let tty = v
-        .pointer("/metadata/annotations/krab.io~1tty")
-        .and_then(Value::as_str)
-        == Some("true");
-    let info = ContainerInfo {
-        id,
-        tty,
-        ..Default::default()
+    let info = match pod_container(app, &v, q.container.as_deref()).await {
+        Ok((info, _)) => info,
+        Err(e) => return failure(400, "BadRequest", &e),
     };
     let opts = LogOpts {
         tail: q.tail,
@@ -945,12 +1070,68 @@ async fn pod_log<R: Runtime>(app: &Arc<App<R>>, ns: &str, name: &str, q: &Query)
     }
 }
 
+fn docker_id_ok(id: &str) -> bool {
+    (12..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) async fn pod_container<R: Runtime>(
+    app: &App<R>,
+    pod: &Value,
+    want: Option<&str>,
+) -> Result<(ContainerInfo, bool), String> {
+    let name = pod
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let not_running = || format!("container for pod \"{name}\" is not running");
+    if objects_util::is_docker(pod) {
+        let id = pod
+            .pointer("/metadata/annotations/krab.io~1container-id")
+            .and_then(Value::as_str)
+            .filter(|id| docker_id_ok(id))
+            .ok_or_else(not_running)?;
+        let mut info = ContainerInfo {
+            id: id.to_string(),
+            ..Default::default()
+        };
+        app.rt.inspect(&mut info).await.map_err(|_| not_running())?;
+        if is_managed(&info) || info.id != id {
+            return Err(not_running());
+        }
+        return Ok((info, false));
+    }
+    let uid = pod
+        .pointer("/metadata/uid")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let first = pod
+        .pointer("/spec/containers/0/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cname = want.unwrap_or(first);
+    let list = app.rt.list().await.map_err(|e| e.to_string())?;
+    let mut info = list
+        .into_iter()
+        .find(|c| {
+            is_managed(c)
+                && !uid.is_empty()
+                && c.labels.get("krab.io/uid").map(String::as_str) == Some(uid)
+                && c.labels.get("krab.io/container").map(String::as_str) == Some(cname)
+        })
+        .ok_or_else(not_running)?;
+    app.rt.inspect(&mut info).await.map_err(|_| not_running())?;
+    if !is_managed(&info) {
+        return Err(not_running());
+    }
+    Ok((info, true))
+}
+
 fn quantity_cpu(n: u64) -> String {
     format!("{n}n")
 }
 
 fn metrics_api<R: Runtime>(app: &Arc<App<R>>, segs: &[&str], q: &Query) -> Response<Body> {
-    let m = app.metrics.lock().unwrap();
+    let m = app.metrics.lock().unwrap_or_else(PoisonError::into_inner);
     let window = format!("{}s", m.window_secs.max(10));
     let ts = util::rfc3339(now_secs());
     let node_item = |_: ()| {
@@ -1015,4 +1196,29 @@ fn prometheus<R: Runtime>(app: &Arc<App<R>>) -> Response<Body> {
         objects::VERSION
     );
     respond(StatusCode::OK, "text/plain; version=0.0.4", out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_is_byte_safe() {
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("é%4"), "é%4");
+        assert_eq!(percent_decode("%é%%41"), "%é%A");
+        assert_eq!(percent_decode("a%20b+c"), "a b c");
+        let q = parse_query(Some(
+            "timeoutSeconds=999999999&labelSelector=%aé&container=c",
+        ));
+        assert_eq!(q.timeout, MAX_WATCH_SECS);
+        assert_eq!(q.container.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn docker_ids_must_be_hex() {
+        assert!(docker_id_ok("abcdef012345"));
+        assert!(!docker_id_ok("victim/archive?path=/etc/shadow&"));
+        assert!(!docker_id_ok("abc"));
+    }
 }
