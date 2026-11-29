@@ -15,3 +15,4 @@ trap cleanup EXIT
 echo $! > $D/pid
 sleep 4
 bash "$(dirname "$0")/run.sh" http://127.0.0.1:$PORT krab
+awk '/VmRSS|VmHWM/{printf "%s %.1f MiB\n", $1, $2/1024}' /proc/$(cat $D/pid)/status
