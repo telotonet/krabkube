@@ -1,5 +1,12 @@
 # Прогресс
 
+## Состояние на 2026-11-30 (после handoff exec/port-forward)
+- Репозиторий опубликован: https://github.com/telotonet/krabkube, CI зелёный (fmt, clippy, 182 теста, musl-сборка, RSS-гейт).
+- exec и port-forward на SPDY работают с kubectl 1.33.4 (`tests/e2e/exec_pf.sh`, 10/10). Исправлены версия и флаги кадров SPDY, sync-flush маркер заголовков, приём 101 от Docker, защита exec чужих контейнеров.
+- compat: krab 45/45, k3s 44/45. Security-ревью: 34 находки, все critical и high исправлены (docs/SECURITY-REVIEW.md).
+- Замеры: bench/RESULTS.md (idle 4,3 МиБ, 20 подов 5,7, пик 8,0; k3s 387 МиБ anon).
+- Дальше: бэкенд containerd/systemd для oracle-1 (там нет Docker), ARM, Lens/Helm, отложенные находки ревью (M2, M3, M8), RBAC, шифрование Secret, публикация на crates.io (нужен `cargo login` от владельца), ClusterIP-маршрутизация.
+
 ## Handoff 2026-11-30 (сессия exec/port-forward, остановлена по просьбе владельца)
 
 Работа не закоммичена — в репозитории всё ещё нет ни одного коммита, всё лежит в рабочем дереве. Код оставлен как есть, дальше не правился.
