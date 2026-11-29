@@ -5,23 +5,28 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn writer_bin() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let path = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join("crash_writer");
-    if !path.exists() {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = Command::new(cargo)
-            .args(["build", "--example", "crash_writer", "-p", "krab-store"])
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-    path
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let out = Command::new(cargo)
+        .args([
+            "build",
+            "--example",
+            "crash_writer",
+            "-p",
+            "krab-store",
+            "--message-format=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.contains("crash_writer"))
+        .find_map(|l| {
+            let i = l.find("\"executable\":\"")? + "\"executable\":\"".len();
+            let rest = &l[i..];
+            Some(PathBuf::from(&rest[..rest.find('"')?]))
+        })
+        .expect("crash_writer executable")
 }
 
 fn run(mode: &str, iterations: usize, strict: bool) {
@@ -32,9 +37,10 @@ fn run(mode: &str, iterations: usize, strict: bool) {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .subsec_nanos() as u64;
+    let bin = writer_bin();
     let mut prev_rev = 1;
     for _ in 0..iterations {
-        let mut child = Command::new(writer_bin())
+        let mut child = Command::new(&bin)
             .arg(&path)
             .arg(mode)
             .stdout(Stdio::piped())
