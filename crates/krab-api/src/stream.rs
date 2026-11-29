@@ -86,6 +86,11 @@ pub async fn handle<R: Runtime>(
     let cid = v
         .pointer("/metadata/annotations/krab.io~1container-id")
         .and_then(Value::as_str)
+        .or_else(|| {
+            v.pointer("/status/containerStatuses/0/containerID")
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("docker://"))
+        })
         .unwrap_or("")
         .to_string();
     let pod_ip = v

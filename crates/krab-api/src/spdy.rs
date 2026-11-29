@@ -95,6 +95,7 @@ impl HeaderEncoder {
         for chunk in block.chunks(0xffff) {
             out.extend_from_slice(&stored_block(chunk));
         }
+        out.extend_from_slice(&stored_block(&[]));
         out
     }
 }

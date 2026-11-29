@@ -906,6 +906,11 @@ async fn pod_log<R: Runtime>(app: &Arc<App<R>>, ns: &str, name: &str, q: &Query)
     let id = v
         .pointer("/metadata/annotations/krab.io~1container-id")
         .and_then(Value::as_str)
+        .or_else(|| {
+            v.pointer("/status/containerStatuses/0/containerID")
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("docker://"))
+        })
         .unwrap_or("")
         .to_string();
     if id.is_empty() {

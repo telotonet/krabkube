@@ -217,7 +217,7 @@ impl Docker {
             .unwrap_or_default()
             .to_string();
         buf.advance(split + 4);
-        if !status.contains(" 200") {
+        if !status.contains(" 200") && !status.contains(" 101") {
             return Err(io::Error::other(format!("docker: {status}")));
         }
         Ok((stream, buf))
@@ -686,6 +686,7 @@ impl Runtime for Docker {
     }
 
     async fn exec_stream(&self, id: &str, opts: &ExecOpts) -> io::Result<ExecHandle> {
+        self.ensure_managed(id).await?;
         let body = json!({
             "Cmd": opts.cmd,
             "AttachStdin": opts.stdin,
