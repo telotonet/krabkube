@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 330" width="760" height="330" role="img" aria-label="Memory: krab uses about 4 to 7 MiB, k3s about 387 MiB">
+  <rect width="760" height="330" rx="12" fill="#0d1117"/>
+  <text x="28" y="40" fill="#e6edf3" font-family="Helvetica, Arial, sans-serif" font-size="20" font-weight="700">Resident memory of the control plane process</text>
+  <text x="28" y="62" fill="#8b949e" font-family="Helvetica, Arial, sans-serif" font-size="13">Same host, Docker backend, single node. Lower is better. Measured, see bench/RESULTS.md</text>
+  <g font-family="Helvetica, Arial, sans-serif" font-size="14">
+    <text x="28" y="112" fill="#e6edf3">k3s idle</text>
+    <rect x="190" y="94" width="500" height="26" rx="4" fill="#f85149"/>
+    <text x="684" y="113" fill="#ffffff" font-weight="700" text-anchor="end">387 MiB</text>
+
+    <text x="28" y="172" fill="#e6edf3">krab idle</text>
+    <rect x="190" y="154" width="5.3" height="26" rx="2" fill="#3fb950"/>
+    <text x="206" y="173" fill="#e6edf3" font-weight="700">4.1 MiB</text>
+
+    <text x="28" y="212" fill="#e6edf3">krab, 20 pods</text>
+    <rect x="190" y="194" width="6.9" height="26" rx="2" fill="#3fb950"/>
+    <text x="208" y="213" fill="#e6edf3" font-weight="700">5.3 MiB</text>
+
+    <text x="28" y="252" fill="#e6edf3">krab, peak under load</text>
+    <rect x="190" y="234" width="9.7" height="26" rx="2" fill="#3fb950"/>
+    <text x="210" y="253" fill="#e6edf3" font-weight="700">7.5 MiB</text>
+  </g>
+  <text x="28" y="298" fill="#8b949e" font-family="Helvetica, Arial, sans-serif" font-size="12">krab: VmRSS/VmHWM of the krab process only (excludes the Docker daemon it drives). k3s: anon memory of its container (includes embedded containerd).</text>
+</svg>

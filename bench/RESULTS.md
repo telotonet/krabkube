@@ -1,6 +1,6 @@
 # Результаты замеров
 
-Методика: `bench/rss.sh`, `tests/compat/krab_run.sh`. Бинарь собран статикой musl в `rust:alpine`, запуск на remote-work (Ubuntu 24.04, 16 CPU, Docker). Метрика — VmRSS и VmHWM из `/proc/<pid>/status` процесса `krab`. RSS самого Docker-демона не входит: он нужен любому Docker-бэкенду и остаётся отдельной строкой.
+Методика: `bench/rss.sh`, `tests/compat/krab_run.sh`. Бинарь собран статикой musl в `rust:alpine`, запуск на remote-work (Ubuntu 24.04, 16 CPU, Docker). Метрика — VmRSS и VmHWM из `/proc/<pid>/status` процесса `krab`. RSS Docker-демона, которым управляет krab, не входит. Цифра k3s наоборот включает его встроенный containerd, поэтому сравнение не равно по составу: на этапе с containerd-бэкендом krab добавит рантайм в свою цифру.
 
 ## krab 0.1 (stage 2 на Docker-бэкенде)
 
@@ -13,7 +13,7 @@
 | пик под нагрузкой (1000 запросов и watch) | 7,5 | 7,3–7,6 |
 | после нагрузки (через 10 с) | 5,5 | 5,5–5,6 |
 
-Полный набор `tests/compat/run.sh` (45 проверок, 20+ подов в разные моменты, rollout, exec, SSA, port-forward по отдельному сценарию): `VmRSS` 5,7 МиБ, `VmHWM` 6,7 МиБ.
+Полный набор `tests/compat/run.sh` (45 проверок, Deployment, rollout, exec, SSA, scale, cascade-delete): `VmRSS` 5,7 МиБ, `VmHWM` 6,7 МиБ.
 
 ## k3s на том же хосте
 
@@ -33,7 +33,6 @@
 |---|---|---|---|
 | idle | 4,1 МиБ | 387 МиБ anon | около 94× |
 | 20 подов, нагрузка | 5,3–7,5 МиБ | не измерялось | |
-| бинарь | 3,65 МиБ | около 70 МБ | около 19× |
 
 ## Совместимость
 
