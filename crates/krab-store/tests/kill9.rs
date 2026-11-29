@@ -6,12 +6,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn writer_bin() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    exe.parent()
+    let path = exe
+        .parent()
         .unwrap()
         .parent()
         .unwrap()
         .join("examples")
-        .join("crash_writer")
+        .join("crash_writer");
+    if !path.exists() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let status = Command::new(cargo)
+            .args(["build", "--example", "crash_writer", "-p", "krab-store"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    path
 }
 
 fn run(mode: &str, iterations: usize, strict: bool) {
