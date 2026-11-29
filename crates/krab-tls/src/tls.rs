@@ -1,0 +1,50 @@
+use std::sync::Arc;
+
+use rustls::crypto::ring::default_provider;
+use rustls::server::{ServerSessionMemoryCache, WebPkiClientVerifier};
+use rustls::version::{TLS12, TLS13};
+use rustls::{RootCertStore, ServerConfig, ServerConnection};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::TlsAcceptor;
+
+use crate::{Error, Identity, Pki, der};
+
+pub(crate) fn certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, Error> {
+    CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| Error::Cert(e.to_string()))
+}
+
+pub(crate) fn key(pem: &str) -> Result<PrivateKeyDer<'static>, Error> {
+    PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|e| Error::Cert(e.to_string()))
+}
+
+pub fn server_config(pki: &Pki) -> Result<Arc<ServerConfig>, Error> {
+    let provider = Arc::new(default_provider());
+    let mut roots = RootCertStore::empty();
+    for c in certs(&pki.ca_cert_pem)? {
+        roots.add(c)?;
+    }
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .allow_unauthenticated()
+        .build()
+        .map_err(|e| Error::Cert(e.to_string()))?;
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13, &TLS12])?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs(&pki.server_cert_pem)?, key(&pki.server_key_pem)?)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.session_storage = ServerSessionMemoryCache::new(32);
+    Ok(Arc::new(cfg))
+}
+
+pub fn acceptor(pki: &Pki) -> Result<TlsAcceptor, Error> {
+    Ok(TlsAcceptor::from(server_config(pki)?))
+}
+
+pub fn identity_from_peer(conn: &ServerConnection) -> Option<Identity> {
+    let leaf = conn.peer_certificates()?.first()?;
+    let (user, groups) = der::subject_cn_o(leaf.as_ref())?;
+    Some(Identity { user, groups })
+}

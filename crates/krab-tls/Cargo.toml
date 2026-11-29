@@ -1,0 +1,19 @@
+[package]
+name = "krab-tls"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+ring = { version = "0.17", default-features = false, features = ["std"] }
+time = { version = "0.3", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile = "3"

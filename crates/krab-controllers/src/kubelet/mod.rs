@@ -1,0 +1,493 @@
+pub mod probe;
+pub mod spec;
+mod worker;
+
+use crate::util::{self, Recorder, s, uid};
+use krab_runtime::{Runtime, is_managed};
+use krab_store::{Event, EventKind, MemStore};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
+
+pub struct Config {
+    pub node_name: String,
+    pub network: String,
+    pub volume_root: PathBuf,
+    pub sync_period: Duration,
+    pub resync: Duration,
+}
+
+impl Config {
+    pub fn new(node_name: impl Into<String>) -> Self {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        Self {
+            node_name: node_name.into(),
+            network: "krab".into(),
+            volume_root: PathBuf::from(home).join(".krab/volumes"),
+            sync_period: Duration::from_secs(1),
+            resync: Duration::from_secs(10),
+        }
+    }
+}
+
+pub struct Shared<R> {
+    pub store: Arc<MemStore>,
+    pub rt: Arc<R>,
+    pub rec: Arc<Recorder>,
+    pub cfg: Config,
+    pub net: tokio::sync::Mutex<bool>,
+}
+
+struct Handle {
+    notify: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn mine(cfg: &Config, pod: &Value) -> bool {
+    s(pod, "/spec/nodeName") == cfg.node_name
+        && pod["metadata"]["annotations"]["krab.io/source"].as_str() != Some("docker")
+}
+
+fn spawn<R: Runtime>(
+    sh: &Arc<Shared<R>>,
+    workers: &mut HashMap<String, Handle>,
+    key: &str,
+    pod: &Value,
+) {
+    let notify = Arc::new(Notify::new());
+    let w = worker::Worker::new(sh.clone(), key.to_string(), pod.clone());
+    let task = tokio::spawn(w.run(notify.clone()));
+    workers.insert(uid(pod).to_string(), Handle { notify, task });
+}
+
+fn on_event<R: Runtime>(sh: &Arc<Shared<R>>, workers: &mut HashMap<String, Handle>, e: &Event) {
+    if e.key.starts_with("endpoints/") {
+        for h in workers.values() {
+            h.notify.notify_one();
+        }
+        return;
+    }
+    if !e.key.starts_with("pods/") {
+        return;
+    }
+    let Some(pod) = util::parse(&e.obj) else {
+        return;
+    };
+    match workers.get(uid(&pod)) {
+        Some(h) => h.notify.notify_one(),
+        None if e.kind != EventKind::Deleted && mine(&sh.cfg, &pod) => {
+            spawn(sh, workers, &e.key, &pod)
+        }
+        None => {}
+    }
+}
+
+async fn resync<R: Runtime>(sh: &Arc<Shared<R>>, workers: &mut HashMap<String, Handle>) {
+    workers.retain(|_, h| !h.task.is_finished());
+    for (key, pod) in util::list(&sh.store, "pods/") {
+        if mine(&sh.cfg, &pod) && !workers.contains_key(uid(&pod)) {
+            spawn(sh, workers, &key, &pod);
+        }
+    }
+    let Ok(list) = sh.rt.list().await else { return };
+    let mut left = 0;
+    let node = Some(&sh.cfg.node_name);
+    for c in list
+        .iter()
+        .filter(|c| is_managed(c) && c.labels.get("krab.io/node") == node)
+    {
+        let owner = c
+            .labels
+            .get("krab.io/uid")
+            .map(String::as_str)
+            .unwrap_or("");
+        if workers.contains_key(owner) {
+            left += 1;
+            continue;
+        }
+        let _ = sh.rt.stop(&c.id, 10).await;
+        if sh.rt.remove(&c.id, true).await.is_err() {
+            left += 1;
+        }
+    }
+    if workers.is_empty() && left == 0 {
+        let mut net = sh.net.lock().await;
+        if *net && sh.rt.remove_network(&sh.cfg.network).await.is_ok() {
+            *net = false;
+        }
+    }
+}
+
+pub async fn run<R: Runtime>(store: Arc<MemStore>, rt: Arc<R>, rec: Arc<Recorder>, cfg: Config) {
+    let sh = Arc::new(Shared {
+        store,
+        rt,
+        rec,
+        cfg,
+        net: tokio::sync::Mutex::new(false),
+    });
+    let mut workers: HashMap<String, Handle> = HashMap::new();
+    let mut rx = util::subscribe(&sh.store);
+    let mut tick = tokio::time::interval(sh.cfg.resync);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(e) => on_event(&sh, &mut workers, &e),
+                Err(RecvError::Lagged(_)) => resync(&sh, &mut workers).await,
+                Err(RecvError::Closed) => return,
+            },
+            _ = tick.tick() => resync(&sh, &mut workers).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::Fake;
+    use serde_json::json;
+
+    fn cfg(tag: &str) -> Config {
+        let mut c = Config::new("n1");
+        c.volume_root =
+            std::env::temp_dir().join(format!("krab-kubelet-{tag}-{}", util::rand_suffix(6)));
+        c
+    }
+
+    fn pod(name: &str, uid: &str, spec: serde_json::Value) -> serde_json::Value {
+        let mut spec = spec;
+        spec["nodeName"] = json!("n1");
+        json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "default", "uid": uid}, "spec": spec})
+    }
+
+    async fn wait(mut f: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    fn start(st: &Arc<MemStore>, rt: &Arc<Fake>, c: Config) -> crate::Tasks {
+        crate::Tasks(vec![tokio::spawn(run(
+            st.clone(),
+            rt.clone(),
+            Arc::new(Recorder::default()),
+            c,
+        ))])
+    }
+
+    fn status(st: &MemStore, key: &str) -> serde_json::Value {
+        util::get(st, key)
+            .map(|p| p["status"].clone())
+            .unwrap_or_default()
+    }
+
+    fn reasons(st: &MemStore) -> Vec<String> {
+        util::list(st, "events/")
+            .into_iter()
+            .map(|(_, e)| e["reason"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creates_and_deletes_containers() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&[]));
+        let _t = start(&st, &rt, cfg("cd"));
+        util::create(
+            &st,
+            "pods/default/p1",
+            pod(
+                "p1",
+                "u-1",
+                json!({"containers": [{"name": "c", "image": "nginx:alpine", "ports": [{"containerPort": 80}]}]}),
+            ),
+        );
+        util::create(
+            &st,
+            "pods/default/other",
+            json!({"metadata": {"name": "other", "namespace": "default", "uid": "u-x"}, "spec": {"nodeName": "n2", "containers": [{"name": "c", "image": "nginx:alpine"}]}}),
+        );
+        wait(|| {
+            status(&st, "pods/default/p1")["phase"] == "Running"
+                && util::pod_ready(&util::get(&st, "pods/default/p1").unwrap())
+        })
+        .await;
+        let c = rt.by_name("krab_default_p1_c").unwrap();
+        assert_eq!(c.labels["krab.io/uid"], "u-1");
+        assert_eq!(c.labels["krab.io/managed"], "true");
+        assert!(rt.by_name("krab_default_other_c").is_none());
+        let s = status(&st, "pods/default/p1");
+        assert_eq!(s["podIP"], "127.0.0.1");
+        assert_eq!(
+            s["containerStatuses"][0]["containerID"],
+            format!("docker://{}", c.id)
+        );
+        assert!(s["containerStatuses"][0]["state"]["running"].is_object());
+        assert!(rt.st.lock().unwrap().networks.contains(&"krab".to_string()));
+        let r = reasons(&st);
+        for want in ["Pulling", "Pulled", "Created", "Started"] {
+            assert!(r.contains(&want.to_string()), "{want} missing in {r:?}");
+        }
+        util::update(&st, "pods/default/p1", |p| {
+            p["metadata"]["deletionTimestamp"] = json!(util::now_rfc());
+            true
+        });
+        wait(|| rt.by_name("krab_default_p1_c").is_none() && st.get("pods/default/p1").is_none())
+            .await;
+        assert!(reasons(&st).contains(&"Killing".to_string()));
+        util::create(
+            &st,
+            "pods/default/p2",
+            pod(
+                "p2",
+                "u-2",
+                json!({"containers": [{"name": "c", "image": "nginx:alpine"}]}),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p2_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::delete(&st, "pods/default/p2");
+        wait(|| rt.by_name("krab_default_p2_c").is_none()).await;
+        wait(|| rt.st.lock().unwrap().networks.is_empty()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recreated_pod_with_same_name_gets_new_container() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["nginx:alpine"]));
+        let _t = start(&st, &rt, cfg("re"));
+        let spec = json!({"containers": [{"name": "c", "image": "nginx:alpine"}]});
+        util::create(&st, "pods/default/p", pod("p", "old-uid", spec.clone()));
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::delete(&st, "pods/default/p");
+        util::create(&st, "pods/default/p", pod("p", "new-uid", spec));
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.labels["krab.io/uid"] == "new-uid" && c.state == "running")
+                && status(&st, "pods/default/p")["phase"] == "Running"
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let all = rt.st.lock().unwrap().containers.len();
+        assert_eq!(all, 1);
+        assert_eq!(
+            rt.by_name("krab_default_p_c").unwrap().labels["krab.io/uid"],
+            "new-uid"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probes_gate_readiness_and_restart() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("pr"));
+        rt.set_exec("krab_default_p_c", 1);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-p",
+                json!({"containers": [{"name": "c", "image": "app:1",
+            "readinessProbe": {"exec": {"command": ["true"]}, "periodSeconds": 1, "failureThreshold": 1},
+            "livenessProbe": {"exec": {"command": ["true"]}, "initialDelaySeconds": 30, "periodSeconds": 1, "failureThreshold": 2}}]}),
+            ),
+        );
+        wait(|| status(&st, "pods/default/p")["phase"] == "Running").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let p = util::get(&st, "pods/default/p").unwrap();
+        assert!(!util::pod_ready(&p));
+        assert_eq!(p["status"]["containerStatuses"][0]["ready"], false);
+        assert!(reasons(&st).contains(&"Unhealthy".to_string()));
+        rt.set_exec("krab_default_p_c", 0);
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+        assert_eq!(rt.count("stop"), 0);
+        rt.set_exec("krab_default_p_c", 1);
+        wait(|| status(&st, "pods/default/p")["containerStatuses"][0]["restartCount"] == 1).await;
+        assert!(rt.count("stop") >= 1);
+        assert!(rt.count("start") >= 2);
+        assert!(
+            status(&st, "pods/default/p")["containerStatuses"][0]["lastState"]["terminated"]
+                .is_object()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_policy_and_backoff() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("rs"));
+        util::create(
+            &st,
+            "pods/default/a",
+            pod(
+                "a",
+                "u-a",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        util::create(
+            &st,
+            "pods/default/n",
+            pod(
+                "n",
+                "u-n",
+                json!({"restartPolicy": "Never", "containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| rt.running().len() == 2).await;
+        rt.set_state("krab_default_a_c", "exited", 1);
+        rt.set_state("krab_default_n_c", "exited", 0);
+        wait(|| {
+            status(&st, "pods/default/a")["containerStatuses"][0]["state"]["waiting"]["reason"]
+                == "CrashLoopBackOff"
+        })
+        .await;
+        wait(|| status(&st, "pods/default/a")["containerStatuses"][0]["restartCount"] == 1).await;
+        assert_eq!(rt.by_name("krab_default_a_c").unwrap().state, "running");
+        assert!(reasons(&st).contains(&"BackOff".to_string()));
+        wait(|| status(&st, "pods/default/n")["phase"] == "Succeeded").await;
+        assert_eq!(rt.by_name("krab_default_n_c").unwrap().state, "exited");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn init_containers_run_first() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["busybox:1", "app:1"]));
+        let _t = start(&st, &rt, cfg("in"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-i",
+                json!({
+            "initContainers": [{"name": "i1", "image": "busybox:1"}, {"name": "i2", "image": "busybox:1"}],
+            "containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_i1")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(rt.by_name("krab_default_p_i2").is_none());
+        assert!(rt.by_name("krab_default_p_c").is_none());
+        assert_eq!(status(&st, "pods/default/p")["phase"], "Pending");
+        rt.set_state("krab_default_p_i1", "exited", 0);
+        wait(|| rt.by_name("krab_default_p_i2").is_some()).await;
+        rt.set_state("krab_default_p_i2", "exited", 0);
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        wait(|| {
+            util::condition(&util::get(&st, "pods/default/p").unwrap(), "Initialized")
+                .is_some_and(|c| c["status"] == "True")
+        })
+        .await;
+        assert_eq!(
+            status(&st, "pods/default/p")["initContainerStatuses"][1]["ready"],
+            true
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn service_aliases_follow_endpoints() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("al"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-al",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| rt.running().len() == 1).await;
+        util::create(
+            &st,
+            "endpoints/default/web",
+            json!({"metadata": {"name": "web", "namespace": "default"},
+            "subsets": [{"addresses": [{"ip": "127.0.0.1", "targetRef": {"kind": "Pod", "uid": "u-al"}}], "ports": [{"port": 80}]}]}),
+        );
+        let id = rt.by_name("krab_default_p_c").unwrap().id;
+        wait(|| {
+            rt.st.lock().unwrap().aliases.get(&id)
+                == Some(&vec![
+                    "web".to_string(),
+                    "web.default.svc.cluster.local".to_string(),
+                ])
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn http_and_tcp_probes() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let code = if req.starts_with("GET /ok ") {
+                    "200 OK"
+                } else {
+                    "500 Internal"
+                };
+                let _ = s
+                    .write_all(format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await;
+            }
+        });
+        let rt = Fake::default();
+        let c = json!({"ports": [{"name": "http", "containerPort": port}]});
+        let ok = json!({"httpGet": {"path": "/ok", "port": "http"}});
+        let bad = json!({"httpGet": {"path": "/bad", "port": port}});
+        let tcp = json!({"tcpSocket": {"port": port}});
+        let closed = json!({"tcpSocket": {"port": 1}});
+        assert!(probe::run(&rt, "x", &c, &ok, "127.0.0.1").await.is_ok());
+        assert!(
+            probe::run(&rt, "x", &c, &bad, "127.0.0.1")
+                .await
+                .unwrap_err()
+                .contains("500")
+        );
+        assert!(probe::run(&rt, "x", &c, &tcp, "127.0.0.1").await.is_ok());
+        assert!(
+            probe::run(&rt, "x", &c, &closed, "127.0.0.1")
+                .await
+                .is_err()
+        );
+    }
+}

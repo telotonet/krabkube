@@ -1,0 +1,106 @@
+use std::fs;
+
+#[derive(Clone, Debug, Default)]
+pub struct HostInfo {
+    pub hostname: String,
+    pub os_image: String,
+    pub kernel: String,
+    pub arch: &'static str,
+    pub cpus: u64,
+    pub mem_total_kib: u64,
+    pub machine_id: String,
+    pub boot_id: String,
+}
+
+pub fn host_info() -> HostInfo {
+    let hostname = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "krab-node".into());
+    let os_image = fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                .map(|v| v.trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| std::env::consts::OS.to_string());
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        o => o,
+    };
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
+    HostInfo {
+        hostname: sanitize(&hostname),
+        os_image,
+        kernel,
+        arch,
+        cpus,
+        mem_total_kib: meminfo().0,
+        machine_id: fs::read_to_string("/etc/machine-id")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+pub fn sanitize(s: &str) -> String {
+    let out: String = s
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let t = out.trim_matches(|c| c == '-' || c == '.');
+    if t.is_empty() {
+        "unnamed".into()
+    } else {
+        t.chars().take(63).collect()
+    }
+}
+
+pub fn meminfo() -> (u64, u64) {
+    let s = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let get = |k: &str| {
+        s.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| {
+                v.trim_start_matches(':')
+                    .split_whitespace()
+                    .next()
+                    .and_then(|x| x.parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    };
+    (get("MemTotal"), get("MemAvailable"))
+}
+
+pub fn cpu_busy_ticks() -> Option<u64> {
+    crate::cgroup::parse_stat_cpu(&fs::read_to_string("/proc/stat").ok()?)
+}
+
+pub fn rss_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .and_then(|v| v.split_whitespace().next().and_then(|x| x.parse().ok()))
+        })
+        .unwrap_or(0)
+}

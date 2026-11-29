@@ -1,0 +1,73 @@
+# Прогресс
+
+## Handoff 2026-11-30 (сессия exec/port-forward, остановлена по просьбе владельца)
+
+Работа не закоммичена — в репозитории всё ещё нет ни одного коммита, всё лежит в рабочем дереве. Код оставлен как есть, дальше не правился.
+
+### Что изменено в этой сессии
+- `crates/krab-api/src/spdy.rs` (новый) — сервер SPDY/3.1: фреймы SYN_STREAM/SYN_REPLY/DATA/RST/PING/GOAWAY, сжатие заголовков zlib-потоком со словарём SPDY (отправка stored-блоками, приём primed raw-inflate с разбором FDICT/DICTID), юнит-тесты на duplex.
+- `crates/krab-api/src/spdy_dict.rs` (новый, сгенерирован) — словарь, побайтово равный dictionary.go из moby/spdystream: 1423 байта, adler32 `0xe3c6a7c2` (тест сверяет).
+- `crates/krab-api/src/stream.rs` (новый) — обработчики exec/attach/portforward: разбор query (повторяющиеся `command`, `ports`), ответ 101 с `X-Stream-Protocol-Version` (exec/attach — `v4.channel.k8s.io`, PF — `portforward.k8s.io`), SPDY-сессия поверх `hyper::upgrade` (`TokioIo<Upgraded>`), SYN_REPLY каждый поток, помпаж stdin/stdout/stderr между docker-exec и SPDY, resize JSON → `exec_resize`, error-stream с metav1.Status (Success / Failure+NonZeroExitCode+cause=exit code), PF: пара error+data на requestid, TCP-dial на podIP:port, FIN error при успехе, текст ошибки + RST data при отказе. Attach отвечает NotImplemented в error-stream.
+- `crates/krab-api/src/lib.rs` — `mod stream;`; `serve_conn` переведён на `serve_connection_with_upgrades`; в `resource()` хук: GET/POST + subresource exec/attach/portforward + Upgrade → `stream::handle` (до основного match, тело не читается).
+- `crates/krab-api/src/registry.rs` — у pods subresources += exec/attach/portforward; sub_verbs: exec/portforward → create+get, attach → get.
+- `Cargo.toml` (workspace) и `crates/krab-api/Cargo.toml` — добавлен flate2.
+
+До этой сессии (тоже не закоммичено, из прошлых сессий): интеграция бинаря (serve TLS+auth, kubeconfig, токены, восстановление после kill -9), exec-обвязка в krab-runtime (`ExecOpts`/`ExecHandle`, docker `exec_stream`/`exec_resize`/`exec_exit_code`, hijack).
+
+### Состояние сборки после последних правок
+- `cargo check -p krab-api` — чисто.
+- `cargo clippy --workspace --all-targets -- -D warnings` — чисто (прогон после последних правок stream.rs).
+- `cargo fmt --check` — чисто (проверено при остановке).
+- `cargo test -p krab-api spdy::` — 4 теста прошли (roundtrip заголовков через словарь, сверка adler32 со словарём Go, отказ чужому zlib, roundtrip кадров поверх duplex).
+- `cargo test --workspace` после интеграции stream.rs — НЕ запускался (прогон прерван на остановке). Предыдущий зелёный baseline всего workspace — до начала SPDY: /tmp/cargo-test-full.out, /tmp/clippy.out.
+- Ни один exec/port-forward через настоящий kubectl не проверялся.
+
+### Не завершено по exec/port-forward
+- E2E с реальным kubectl: `kubectl exec -it -- sh`, exec с stdin/stdout редиректами, `kubectl port-forward` — ни разу не запускались.
+- Механика hyper upgrade проверена только чтением исходников hyper 1.13 / hyper-util 0.1.21 (101 без тела, `with_upgrades` → `pending.fulfill`, `TokioIo<Upgraded>` даёт tokio-трейты) — живьём не подтверждено.
+- WebStreams exec v5 / PF v4 не реализованы; расчёт, что kubectl 1.33.4 после отказа WS упадёт на SPDY, не проверена на этом клиенте.
+- Resize (JSON width/height) — поток сменён на потоговый Deserializer, не проверялся.
+- Паутина закрытий (FIN/RST/GoAway) против moby spdystream местами прикрывалась по логике исходников, живых подтверждений нет.
+
+### Точный следующий шаг
+1. `cargo test --workspace` (первое — подтвердить, что интеграция stream.rs не сломала остальное).
+2. Поднять Docker Desktop (или идти на Linux-стенд, podIP с Mac не диалится), собрать бинарь по docs/DEV.md, `krab serve`, создать под и вручную проверить `kubectl exec -it <pod> -- sh` и `kubectl port-forward` сначала Mac kubectl 1.30.5, затем на remote-work kubectl 1.33.4. SPDY-несостыковки триажить по референсам в /tmp/spdyref.
+
+### Команды для 45 compat и RSS
+- Compat (45 проверок): `tests/compat/run.sh <server-url|kubeconfig> [label]` (переменные COMPAT_IMAGE/COMPAT_IMAGE2, images nginx:1.27/1.26-alpine по умолчанию). Зависят от exec: exec-command, pod-env-resolved, volume-configmap.
+- Сборка для стенда (musl, с remote-work): см. docs/DEV.md строка 16 (docker-контейнер rust:alpine, target-musl/release/krab).
+- RSS: `bench/rss.sh /path/to/krab [pods=20] [port=16443]` (BENCH_IMAGE=busybox:1.37), 5 повторов медианой, цели ≤40 MB idle / ≤60 MB на 20 подах; цифры писать в bench/RESULTS.md.
+
+### Состояние стендов и временных артефактов
+- Mac: Docker Desktop в этой сессии не поднимался. После остановки сессии отдельно завершены оставшиеся локальный krab на порту 16443 и зависший прогон `cargo test -p krab-api spdy`. При повторном полном прогоне проверь, завершаются ли все тесты и процессы.
+- remote-work: в этой сессии ничего не запускалось и не менялось.
+- /tmp/spdyref — копии Go-исходников (moby/spdystream, remotecommand) для триажа SPDY + dict.rs; можно удалить, словарь уже в репозитории. /tmp/cargo-test-full.out и /tmp/clippy.out — прошлые зелёные прогоны.
+- Bench/стендовых контейнеров, созданных в этой сессии, нет.
+
+---
+
+## Готово (этап 1, MVP)
+- Cargo workspace: krab-store (MemStore: ревизия, CAS-free put/delete, watch-лог с лимитом в байтах), krab-runtime (Docker по unix-сокету, cgroup v2, host), krab-api (hyper, discovery legacy, Table, watch, selectors, metrics.k8s.io, /metrics, SelfSubjectAccessReview), krab (бинарь, current_thread).
+- Проверено на remote-work: kubectl get nodes/ns/pods/events, describe node/pod, logs, top nodes/pods, get -w, api-resources, label selectors.
+- k9s 0.51: стартует, проходит подключение, проверки доступа и metrics, открывает вид pods; отрисовку таблицы в автотесте не подтвердил.
+- CI-файл и bench/rss.sh написаны (CI не запускался: репозитория на GitHub нет).
+
+## Поздние вехи (сессии до handoff, не закоммичено)
+- Store на redb, TLS/PKI/auth (mTLS, bearer, SA-подписанты, kubeconfig), run_all контроллеров, восстановление после kill -9; чужие Docker-контейнеры read-only.
+- Замеры: бинарь 1.27 MiB, idle RSS 1.8 MiB, peak 4.3 MiB; k3s на том же хосте ~387 MiB anon.
+- Открытые items: CRI containerd, CNI/nftables, hickory DNS, shared localhost/ClusterIP на Docker-бэкенде, Docker events, runtime version в node.status, allocator A/B, fjall bench, systemd-бэкенд для oracle-1 (там нет Docker), Helm/Lens не верифицированы, kubectl top не работает на k3s (44/45, metrics-server отключён), редкий flake scale_up_down_and_status.
+
+## Не сделано в этапе 1
+- Aggregated discovery v2 (kubectl откатывается на legacy).
+- Docker events вместо опроса раз в 2 с.
+- Lease для node (kubectl describe node пишет «Failed to get lease»).
+- Версия контейнерного рантайма в node.status.
+- Запуск на oracle-1 и ARM; медиана из 5 замеров; mimalloc против system.
+- Микробенч хранилища redb/rusqlite/fjall (нужен для ADR 0001 до этапа 2).
+- Lens и Helm не проверялись (Helm нужен этап 2).
+
+## Бэклог этапа 2
+Containerd CRI, nftables Services, hickory DNS, strategic merge patch, WebStreams exec v5 / PF v4, CNI.
+
+## Находка
+На oracle-1 нет Docker, поэтому этап 1 там нельзя показать на подах. Нужен бэкенд Runtime для systemd-юнитов или containerd. Приоритет следующей итерации.

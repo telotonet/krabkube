@@ -1,0 +1,22 @@
+[package]
+name = "krab-api"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+krab-store.workspace = true
+krab-runtime.workspace = true
+krab-tls.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

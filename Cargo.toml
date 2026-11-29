@@ -1,0 +1,32 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+rust-version = "1.90"
+
+[workspace.dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util", "fs", "macros", "signal"] }
+hyper = { version = "1", default-features = false, features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-auto", "http1", "http2"] }
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+krab-store = { path = "crates/krab-store" }
+krab-runtime = { path = "crates/krab-runtime" }
+krab-api = { path = "crates/krab-api" }
+krab-controllers = { path = "crates/krab-controllers" }
+krab-tls = { path = "crates/krab-tls" }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

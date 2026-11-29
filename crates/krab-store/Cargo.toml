@@ -1,0 +1,18 @@
+[package]
+name = "krab-store"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+redb = { version = "5.0.0", optional = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+libc = "0.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[features]
+default = ["redb"]
+redb = ["dep:redb"]

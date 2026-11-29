@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all
+      - run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: RSS gate
+        run: |
+          GIT_REV=${GITHUB_SHA::8} bench/rss.sh target/x86_64-unknown-linux-musl/release/krab 20 | tee rss.md
+          IDLE=$(awk -F'|' 'NR==3{gsub(/ /,"",$4);print $4}' rss.md)
+          awk -v v="$IDLE" 'BEGIN{exit !(v<=24)}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krab-musl
+          path: |
+            target/x86_64-unknown-linux-musl/release/krab
+            rss.md

@@ -1,0 +1,13 @@
+[package]
+name = "krab"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+krab-api.workspace = true
+krab-runtime.workspace = true
+krab-store.workspace = true
+krab-controllers.workspace = true
+krab-tls.workspace = true
+tokio.workspace = true

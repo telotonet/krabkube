@@ -1,0 +1,383 @@
+use krab_api::{App, Authn, Config, MemStore, SyncMode};
+use krab_runtime::docker::Docker;
+use krab_runtime::host::host_info;
+use krab_tls::{kubeconfig, pki, sa::Signer, tokens};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: krab serve [--listen ADDR] [--data-dir DIR] [--docker-sock PATH] [--token TOKEN]\n\
+         \x20            [--cgroup-root PATH] [--poll-secs N] [--watch-log-kib N]\n\
+         \x20            [--store-sync immediate|eventual] [--volume-root PATH] [--network NAME]\n\
+         \x20            [--node-name NAME] [--insecure-http] [--no-controllers]\n\
+         \x20  krab kubeconfig [--server URL] [--data-dir DIR] [--out FILE]\n\
+         \x20  krab token create USER [--data-dir DIR] [--groups G]"
+    );
+    std::process::exit(2);
+}
+
+fn fail(what: &str, e: impl std::fmt::Display) -> ! {
+    eprintln!("krab: {what}: {e}");
+    std::process::exit(1);
+}
+
+fn next_val(rest: &mut Vec<String>, name: &str) -> String {
+    if rest.is_empty() || rest[0].starts_with("--") {
+        eprintln!("missing value for {name}");
+        std::process::exit(2);
+    }
+    rest.remove(0)
+}
+
+fn data_dir(cli: Option<String>) -> PathBuf {
+    match cli {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            PathBuf::from(home).join(".krab")
+        }
+    }
+}
+
+fn split_listen(listen: &str) -> (String, u16) {
+    let (host, port) = listen.rsplit_once(':').unwrap_or(("127.0.0.1", "6443"));
+    let port = port.parse().unwrap_or(6443);
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(h) => (h.to_string(), port),
+        None => (host.to_string(), port),
+    }
+}
+
+fn server_url(listen: &str) -> String {
+    let (host, port) = split_listen(listen);
+    let host = match host.as_str() {
+        "" | "0.0.0.0" | "::" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    };
+    format!("https://{host}:{port}")
+}
+
+fn is_loopback(listen: &str) -> bool {
+    let (host, _) = split_listen(listen);
+    if host == "localhost" {
+        return true;
+    }
+    matches!(IpAddr::from_str(&host), Ok(ip) if ip.is_loopback())
+}
+
+fn ensure_pki(dir: &Path, node_name: &str, extra_hosts: &[String]) -> pki::Pki {
+    match pki::ensure(&dir.join("pki"), node_name, extra_hosts) {
+        Ok(p) => p,
+        Err(e) => fail("pki", e),
+    }
+}
+
+fn extra_sans(listen: &str, node_ip: Option<&str>) -> Vec<String> {
+    let (host, _) = split_listen(listen);
+    let mut out = Vec::new();
+    for candidate in std::iter::once(host).chain(node_ip.map(str::to_string)) {
+        let covered = candidate.is_empty()
+            || candidate == "0.0.0.0"
+            || candidate == "::"
+            || candidate == "localhost"
+            || matches!(IpAddr::from_str(&candidate), Ok(ip) if ip.is_loopback());
+        if !covered {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn load_tokens(dir: &Path) -> tokens::StaticTokens {
+    let path = dir.join("tokens.csv");
+    match std::fs::read(&path) {
+        Ok(b) => match tokens::StaticTokens::parse(&String::from_utf8_lossy(&b)) {
+            Ok(t) => t,
+            Err(e) => fail("tokens.csv", e),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match tokens::StaticTokens::parse("") {
+                Ok(t) => t,
+                Err(e) => fail("tokens", e),
+            }
+        }
+        Err(e) => fail("tokens.csv", e),
+    }
+}
+
+fn serve(args: &[String]) {
+    let mut cfg = Config::default();
+    let mut rest = args.to_vec();
+    let mut sock = "/var/run/docker.sock".to_string();
+    let mut data: Option<String> = None;
+    let mut vol_root: Option<String> = None;
+    let mut network: Option<String> = None;
+    let mut node_name: Option<String> = None;
+    let mut store_sync = "immediate".to_string();
+    let mut insecure = false;
+    let mut no_controllers = false;
+    while !rest.is_empty() {
+        let name = rest.remove(0);
+        match name.as_str() {
+            "--listen" => cfg.listen = next_val(&mut rest, &name),
+            "--docker-sock" => sock = next_val(&mut rest, &name),
+            "--token" => cfg.token = Some(next_val(&mut rest, &name)),
+            "--cgroup-root" => cfg.cgroup_root = next_val(&mut rest, &name),
+            "--poll-secs" => {
+                cfg.poll_interval =
+                    Duration::from_secs(next_val(&mut rest, &name).parse().unwrap_or(2))
+            }
+            "--watch-log-kib" => {
+                cfg.watch_log_bytes =
+                    next_val(&mut rest, &name).parse::<usize>().unwrap_or(512) * 1024
+            }
+            "--data-dir" => data = Some(next_val(&mut rest, &name)),
+            "--volume-root" => vol_root = Some(next_val(&mut rest, &name)),
+            "--network" => network = Some(next_val(&mut rest, &name)),
+            "--node-name" => node_name = Some(next_val(&mut rest, &name)),
+            "--store-sync" => store_sync = next_val(&mut rest, &name),
+            "--insecure-http" => insecure = true,
+            "--no-controllers" => no_controllers = true,
+            other => {
+                eprintln!("unknown flag {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if cfg.token.is_none() {
+        cfg.token = std::env::var("KRAB_TOKEN").ok();
+    }
+    let dir = data_dir(data);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        fail(&dir.display().to_string(), e);
+    }
+    let mode = match SyncMode::from_str(&store_sync) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("krab: {e}");
+            std::process::exit(2);
+        }
+    };
+    let store = match MemStore::open_with(dir.join("store.redb"), cfg.watch_log_bytes, 256, mode) {
+        Ok(s) => s,
+        Err(e) => fail("store", e),
+    };
+    let node_ip = std::env::var("KRAB_NODE_IP").ok().filter(|s| !s.is_empty());
+    let node_name = node_name
+        .or_else(|| std::env::var("KRAB_NODE_NAME").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| host_info().hostname);
+    let docker = Docker::new(sock);
+    let bind_addr = cfg.listen.clone();
+    let tls_pki = if insecure {
+        if !is_loopback(&cfg.listen) && cfg.token.is_none() {
+            eprintln!("krab: --insecure-http outside loopback requires --token");
+            std::process::exit(2);
+        }
+        None
+    } else {
+        Some(ensure_pki(
+            &dir,
+            &node_name,
+            &extra_sans(&cfg.listen, node_ip.as_deref()),
+        ))
+    };
+    let bind = move || async move {
+        match tokio::net::TcpListener::bind(&bind_addr).await {
+            Ok(l) => l,
+            Err(e) => fail(&format!("bind {bind_addr}"), e),
+        }
+    };
+    match &tls_pki {
+        None => {
+            let app = App::new(cfg, docker.clone(), store.clone());
+            run_serve(async move {
+                start_controllers(
+                    &dir,
+                    store,
+                    docker,
+                    node_name,
+                    vol_root,
+                    network,
+                    no_controllers,
+                );
+                krab_api::serve(app, bind().await).await
+            })
+        }
+        Some(p) => {
+            let signer = match Signer::new(&dir) {
+                Ok(s) => s,
+                Err(e) => fail("service account signer", e),
+            };
+            let auth = Authn {
+                static_tokens: load_tokens(&dir),
+                signer: Some(signer),
+            };
+            let url = server_url(&cfg.listen);
+            let kc_path = dir.join("kubeconfig");
+            match kubeconfig::write(&kc_path, &kubeconfig::render(&url, p, "krab")) {
+                Ok(()) => println!("kubeconfig: {}", kc_path.display()),
+                Err(e) => fail("kubeconfig", e),
+            }
+            let app = App::with_auth(cfg, docker.clone(), store.clone(), Some(auth));
+            run_serve(async move {
+                start_controllers(
+                    &dir,
+                    store,
+                    docker,
+                    node_name,
+                    vol_root,
+                    network,
+                    no_controllers,
+                );
+                krab_api::serve_tls(app, bind().await, p).await
+            })
+        }
+    }
+}
+
+fn start_controllers(
+    dir: &Path,
+    store: Arc<MemStore>,
+    docker: Docker,
+    node_name: String,
+    vol_root: Option<String>,
+    network: Option<String>,
+    no_controllers: bool,
+) {
+    if no_controllers {
+        return;
+    }
+    let mut kcfg = krab_controllers::Config::new(node_name);
+    kcfg.volume_root = match vol_root {
+        Some(v) => v.into(),
+        None => dir.join("volumes"),
+    };
+    if let Some(v) = network {
+        kcfg.network = v;
+    }
+    tokio::spawn(krab_controllers::run_with(store, Arc::new(docker), kcfg));
+}
+
+fn run_serve<R>(future: R)
+where
+    R: std::future::Future<Output = std::io::Result<()>>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    if let Err(e) = rt.block_on(future) {
+        eprintln!("krab: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn kubeconfig_cmd(args: &[String]) {
+    let mut rest = args.to_vec();
+    let mut server = "https://127.0.0.1:6443".to_string();
+    let mut data: Option<String> = None;
+    let mut out: Option<String> = None;
+    while !rest.is_empty() {
+        let name = rest.remove(0);
+        let mut next = || next_val(&mut rest, &name);
+        match name.as_str() {
+            "--server" => server = next(),
+            "--data-dir" => data = Some(next()),
+            "--out" => out = Some(next()),
+            _ => usage(),
+        }
+    }
+    let dir = data_dir(data);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        fail(&dir.display().to_string(), e);
+    }
+    let host = server
+        .split_once("://")
+        .map(|(_, r)| r.rsplit_once(':').map_or(r, |(h, _)| h).to_string())
+        .unwrap_or_default();
+    let pki = ensure_pki(&dir, "krab", &[host]);
+    let kc = kubeconfig::render(&server, &pki, "krab");
+    match out {
+        Some(p) => {
+            if let Err(e) = kubeconfig::write(Path::new(&p), &kc) {
+                fail("kubeconfig", e);
+            }
+        }
+        None => {
+            use std::io::Write;
+            let mut so = std::io::stdout().lock();
+            let _ = so.write_all(kc.as_bytes());
+        }
+    }
+}
+
+fn token_cmd(args: &[String]) {
+    let mut rest = args.to_vec();
+    if rest.first().map(String::as_str) != Some("create") {
+        usage();
+    }
+    rest.remove(0);
+    if rest.is_empty() || rest[0].starts_with("--") {
+        usage();
+    }
+    let user = rest.remove(0);
+    let mut data: Option<String> = None;
+    let mut groups = "system:masters".to_string();
+    while !rest.is_empty() {
+        let name = rest.remove(0);
+        let mut next = || next_val(&mut rest, &name);
+        match name.as_str() {
+            "--data-dir" => data = Some(next()),
+            "--groups" => groups = next(),
+            _ => usage(),
+        }
+    }
+    let dir = data_dir(data);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        fail(&dir.display().to_string(), e);
+    }
+    let token = match tokens::generate() {
+        Ok(t) => t,
+        Err(e) => fail("token", e),
+    };
+    let path = dir.join("tokens.csv");
+    let line = format!("{token},{user},krab,\"{groups}\"\n");
+    let res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let new = !path.exists();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        if new {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(line.as_bytes())
+    })();
+    if let Err(e) = res {
+        fail(&path.display().to_string(), e);
+    }
+    println!("{token}");
+    eprintln!(
+        "user {user} added to {}; restart krab serve to load it",
+        path.display()
+    );
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let cmd = args.next().unwrap_or_default();
+    let rest: Vec<String> = args.collect();
+    match cmd.as_str() {
+        "serve" => serve(&rest),
+        "kubeconfig" => kubeconfig_cmd(&rest),
+        "token" => token_cmd(&rest),
+        _ => usage(),
+    }
+}
