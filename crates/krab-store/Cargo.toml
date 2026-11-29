@@ -3,6 +3,11 @@ name = "krab-store"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "In-memory Kubernetes-style object store with revisions, watch log and redb persistence"
 
 [dependencies]
 bytes.workspace = true

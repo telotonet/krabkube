@@ -1,8 +1,19 @@
 [package]
-name = "krab"
+name = "krabkube"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Lightweight Kubernetes-compatible runtime for 1 GB machines (krab binary)"
+
+readme = "../../README.md"
+
+[[bin]]
+name = "krab"
+path = "src/main.rs"
 
 [dependencies]
 krab-api.workspace = true

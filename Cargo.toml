@@ -7,6 +7,10 @@ edition = "2024"
 version = "0.1.0"
 license = "MIT"
 rust-version = "1.90"
+repository = "https://github.com/telotonet/krabkube"
+homepage = "https://github.com/telotonet/krabkube"
+keywords = ["kubernetes", "k8s", "lightweight", "edge", "runtime"]
+categories = ["command-line-utilities", "network-programming"]
 
 [workspace.dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util", "fs", "macros", "signal"] }
@@ -18,10 +22,10 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"
-krab-store = { path = "crates/krab-store" }
-krab-runtime = { path = "crates/krab-runtime" }
-krab-api = { path = "crates/krab-api" }
-krab-controllers = { path = "crates/krab-controllers" }
+krab-store = { path = "crates/krab-store", version = "0.1.0" }
+krab-runtime = { path = "crates/krab-runtime", version = "0.1.0" }
+krab-api = { path = "crates/krab-api", version = "0.1.0" }
+krab-controllers = { path = "crates/krab-controllers", version = "0.1.0" }
 krab-tls = { path = "crates/krab-tls" }
 
 [profile.release]

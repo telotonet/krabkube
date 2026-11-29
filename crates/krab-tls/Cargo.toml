@@ -3,6 +3,11 @@ name = "krab-tls"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "PKI, TLS, token and service account JWT helpers for krabkube"
 
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
