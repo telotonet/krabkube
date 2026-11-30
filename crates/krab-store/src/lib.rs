@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tokio::sync::broadcast;
 
 #[cfg(feature = "redb")]
@@ -48,6 +48,19 @@ pub enum WatchError {
     Expired { oldest: u64 },
 }
 
+pub trait Codec: Send + Sync {
+    fn applies(&self, key: &str) -> bool;
+    fn seal(&self, key: &str, plain: &[u8]) -> Bytes;
+    fn open(&self, key: &str, stored: &Bytes) -> Option<Bytes>;
+    fn sealed(&self, stored: &[u8]) -> bool;
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Resealed {
+    pub rewritten: usize,
+    pub unreadable: usize,
+}
+
 struct Inner {
     rev: u64,
     data: BTreeMap<Arc<str>, Bytes>,
@@ -60,6 +73,7 @@ pub struct MemStore {
     inner: Mutex<Inner>,
     tx: broadcast::Sender<Event>,
     log_limit: usize,
+    codec: OnceLock<Box<dyn Codec>>,
     #[cfg(feature = "redb")]
     persist: Option<persist::Persist>,
 }
@@ -77,6 +91,7 @@ impl MemStore {
             }),
             tx,
             log_limit: log_limit_bytes,
+            codec: OnceLock::new(),
             #[cfg(feature = "redb")]
             persist: None,
         })
@@ -89,13 +104,68 @@ impl MemStore {
             .rev
     }
 
+    pub fn set_codec(&self, codec: Box<dyn Codec>) -> bool {
+        self.codec.set(codec).is_ok()
+    }
+
+    fn seal(&self, key: &str, obj: &Bytes) -> Bytes {
+        match self.codec.get() {
+            Some(c) if c.applies(key) => c.seal(key, obj),
+            _ => obj.clone(),
+        }
+    }
+
+    fn unseal(&self, key: &str, obj: &Bytes) -> Bytes {
+        match self.codec.get() {
+            Some(c) if c.applies(key) => c.open(key, obj).unwrap_or_default(),
+            _ => obj.clone(),
+        }
+    }
+
+    fn open_event(&self, mut ev: Event) -> Event {
+        ev.obj = self.unseal(&ev.key, &ev.obj);
+        ev
+    }
+
+    pub fn reseal(&self, all: bool) -> std::io::Result<Resealed> {
+        let mut out = Resealed::default();
+        let Some(c) = self.codec.get() else {
+            return Ok(out);
+        };
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: Vec<Arc<str>> = g.data.keys().filter(|k| c.applies(k)).cloned().collect();
+        for k in keys {
+            let cur = g.data[&k].clone();
+            let Some(plain) = c.open(&k, &cur) else {
+                out.unreadable += 1;
+                continue;
+            };
+            if c.sealed(&cur) && !all {
+                continue;
+            }
+            let new = c.seal(&k, &plain);
+            if new == cur {
+                continue;
+            }
+            #[cfg(feature = "redb")]
+            if let Some(p) = &self.persist {
+                p.put(&k, g.rev, &new)?;
+            }
+            g.data.insert(k, new);
+            out.rewritten += 1;
+        }
+        Ok(out)
+    }
+
     pub fn get(&self, key: &str) -> Option<Bytes> {
-        self.inner
+        let b = self
+            .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .data
             .get(key)
-            .cloned()
+            .cloned()?;
+        Some(self.unseal(key, &b))
     }
 
     pub fn list(&self, prefix: &str) -> Snapshot {
@@ -108,8 +178,17 @@ impl MemStore {
             ))
             .take_while(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Vec<_>>();
+        let rev = g.rev;
+        drop(g);
+        let items = items
+            .into_iter()
+            .map(|(k, v)| {
+                let v = self.unseal(&k, &v);
+                (k, v)
+            })
             .collect();
-        Snapshot { rev: g.rev, items }
+        Snapshot { rev, items }
     }
 
     pub fn put(&self, key: &str, build: impl FnOnce(u64) -> Bytes) -> u64 {
@@ -117,15 +196,16 @@ impl MemStore {
         g.rev += 1;
         let rev = g.rev;
         let obj = build(rev);
+        let stored = self.seal(key, &obj);
         #[cfg(feature = "redb")]
         if let Some(p) = &self.persist {
-            p.put(key, rev, &obj).expect("store write failed");
+            p.put(key, rev, &stored).expect("store write failed");
         }
         let key: Arc<str> = match g.data.get_key_value(key) {
             Some((k, _)) => k.clone(),
             None => Arc::from(key),
         };
-        let kind = if g.data.insert(key.clone(), obj.clone()).is_some() {
+        let kind = if g.data.insert(key.clone(), stored.clone()).is_some() {
             EventKind::Modified
         } else {
             EventKind::Added
@@ -136,8 +216,9 @@ impl MemStore {
                 rev,
                 kind,
                 key,
-                obj,
+                obj: stored,
             },
+            obj,
         );
         rev
     }
@@ -147,19 +228,21 @@ impl MemStore {
         let (k, old) = g.data.remove_entry(key)?;
         g.rev += 1;
         let rev = g.rev;
-        let obj = build(rev, &old);
+        let obj = build(rev, &self.unseal(&k, &old));
         #[cfg(feature = "redb")]
         if let Some(p) = &self.persist {
             p.delete(&k, rev).expect("store write failed");
         }
+        let stored = self.seal(&k, &obj);
         self.record(
             &mut g,
             Event {
                 rev,
                 kind: EventKind::Deleted,
                 key: k,
-                obj,
+                obj: stored,
             },
+            obj,
         );
         Some(rev)
     }
@@ -171,17 +254,19 @@ impl MemStore {
     ) -> Result<(u64, Bytes), E> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let rev = g.rev + 1;
-        let obj = build(g.data.get(key), rev)?;
+        let cur = g.data.get(key).map(|b| self.unseal(key, b));
+        let obj = build(cur.as_ref(), rev)?;
         g.rev = rev;
+        let stored = self.seal(key, &obj);
         #[cfg(feature = "redb")]
         if let Some(p) = &self.persist {
-            p.put(key, rev, &obj).expect("store write failed");
+            p.put(key, rev, &stored).expect("store write failed");
         }
         let key: Arc<str> = match g.data.get_key_value(key) {
             Some((k, _)) => k.clone(),
             None => Arc::from(key),
         };
-        let kind = if g.data.insert(key.clone(), obj.clone()).is_some() {
+        let kind = if g.data.insert(key.clone(), stored.clone()).is_some() {
             EventKind::Modified
         } else {
             EventKind::Added
@@ -192,8 +277,9 @@ impl MemStore {
                 rev,
                 kind,
                 key,
-                obj: obj.clone(),
+                obj: stored,
             },
+            obj.clone(),
         );
         Ok((rev, obj))
     }
@@ -208,40 +294,47 @@ impl MemStore {
         let Some(old) = g.data.get(key) else {
             return Ok(None);
         };
-        let obj = build(old, rev)?;
+        let obj = build(&self.unseal(key, old), rev)?;
         let (k, _) = g.data.remove_entry(key).unwrap();
         g.rev = rev;
         #[cfg(feature = "redb")]
         if let Some(p) = &self.persist {
             p.delete(&k, rev).expect("store write failed");
         }
+        let stored = self.seal(&k, &obj);
         self.record(
             &mut g,
             Event {
                 rev,
                 kind: EventKind::Deleted,
                 key: k,
-                obj: obj.clone(),
+                obj: stored,
             },
+            obj.clone(),
         );
         Ok(Some((rev, obj)))
     }
 
-    fn record(&self, g: &mut Inner, ev: Event) {
+    fn record(&self, g: &mut Inner, ev: Event, plain: Bytes) {
         g.log_bytes += ev.obj.len() + ev.key.len() + 32;
-        g.log.push_back(ev.clone());
+        let sent = Event {
+            obj: plain,
+            key: ev.key.clone(),
+            ..ev
+        };
+        g.log.push_back(ev);
         while g.log_bytes > self.log_limit && g.log.len() > 1 {
             let old = g.log.pop_front().unwrap();
             g.log_bytes -= old.obj.len() + old.key.len() + 32;
             g.oldest_rev = old.rev + 1;
         }
-        let _ = self.tx.send(ev);
+        let _ = self.tx.send(sent);
     }
 
     pub fn watch(&self, prefix: &str, since: Option<u64>) -> Result<Watch, WatchError> {
         let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let rx = self.tx.subscribe();
-        let initial = match since {
+        let initial: Vec<Event> = match since {
             None | Some(0) => g
                 .data
                 .range::<str, _>((
@@ -269,10 +362,16 @@ impl MemStore {
                     .collect()
             }
         };
+        let last_rev = g.rev;
+        drop(g);
+        let initial = initial
+            .into_iter()
+            .map(|e: Event| self.open_event(e))
+            .collect();
         Ok(Watch {
             initial,
             rx,
-            last_rev: g.rev,
+            last_rev,
         })
     }
 
@@ -325,6 +424,72 @@ mod tests {
         assert!(s.delete("pods/a/x", |_, o| o.clone()).is_some());
         let w = s.watch("pods/", Some(r)).ok().unwrap();
         assert_eq!(w.initial[0].kind, EventKind::Deleted);
+    }
+
+    struct Rev;
+
+    impl Codec for Rev {
+        fn applies(&self, key: &str) -> bool {
+            key.starts_with("s/")
+        }
+        fn seal(&self, _: &str, plain: &[u8]) -> Bytes {
+            let mut v = vec![0u8];
+            v.extend(plain.iter().rev());
+            Bytes::from(v)
+        }
+        fn open(&self, _: &str, stored: &Bytes) -> Option<Bytes> {
+            match stored.split_first() {
+                Some((0, rest)) => {
+                    Some(Bytes::from(rest.iter().rev().copied().collect::<Vec<_>>()))
+                }
+                Some((b'!', _)) => None,
+                _ => Some(stored.clone()),
+            }
+        }
+        fn sealed(&self, stored: &[u8]) -> bool {
+            stored.first() == Some(&0)
+        }
+    }
+
+    #[test]
+    fn codec_seals_data_and_log_but_serves_plain() {
+        let s = MemStore::new(1 << 20, 16);
+        s.put("s/a/x", |_| Bytes::from_static(b"old"));
+        s.put("c/a/x", |_| Bytes::from_static(b"cm"));
+        s.put("s/a/bad", |_| Bytes::from_static(b"!x"));
+        assert!(s.set_codec(Box::new(Rev)));
+        assert_eq!(
+            s.reseal(false).unwrap(),
+            Resealed {
+                rewritten: 1,
+                unreadable: 1
+            }
+        );
+        let start = s.rev();
+        let mut w = s.watch("s/", Some(start)).ok().unwrap();
+        let (_, b) = s
+            .put_checked("s/a/x", |cur, _| {
+                assert_eq!(cur.unwrap().as_ref(), b"old");
+                Ok::<_, ()>(Bytes::from_static(b"abc"))
+            })
+            .unwrap();
+        assert_eq!(b.as_ref(), b"abc");
+        assert_eq!(w.rx.try_recv().unwrap().obj.as_ref(), b"abc");
+        {
+            let g = s.inner.lock().unwrap();
+            assert_eq!(g.data["s/a/x"].as_ref(), b"\0cba");
+            assert_eq!(g.data["c/a/x"].as_ref(), b"cm");
+            assert_eq!(g.log.back().unwrap().obj.as_ref(), b"\0cba");
+        }
+        assert_eq!(s.get("s/a/x").unwrap().as_ref(), b"abc");
+        assert!(s.get("s/a/bad").unwrap().is_empty());
+        let w = s.watch("s/", Some(start)).ok().unwrap();
+        assert_eq!(w.initial[0].obj.as_ref(), b"abc");
+        s.delete("s/a/x", |_, o| {
+            assert_eq!(o.as_ref(), b"abc");
+            o.clone()
+        });
+        assert_eq!(s.list("s/").items.len(), 1);
     }
 
     #[test]

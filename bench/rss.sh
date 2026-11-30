@@ -18,7 +18,7 @@ cleanup() {
   rm -rf "$D"
 }
 trap cleanup EXIT
-"$BIN" serve --listen 127.0.0.1:$PORT --insecure-http --poll-secs 2 --data-dir "$D" --volume-root "$D/vol" >"$D/log" 2>&1 &
+"$BIN" serve --listen 127.0.0.1:$PORT --insecure-http --poll-secs 2 --data-dir "$D" --volume-root "$D/vol" ${KRAB_EXTRA:-} >"$D/log" 2>&1 &
 KPID=$!
 sleep 6
 IDLE=$(status $KPID VmRSS)

@@ -28,6 +28,18 @@ krab kubeconfig --server https://127.0.0.1:16443 --data-dir /var/lib/krab --out 
 kubectl --kubeconfig krab.kubeconfig get pods
 ```
 
+## Шифрование Secret
+Ключ создаётся один раз и хранится вне `/var/lib/krab` и его бэкапов, права 0600:
+```
+install -d -m 0700 /etc/krab
+krab keygen --out /etc/krab/secrets.key
+```
+В unit добавить `--encryption-key-file /etc/krab/secrets.key` к `krab serve`. При старте открытые Secret перешифровываются, в журнал пишется только счётчик. Небезопасные права или испорченный файл ключа останавливают запуск с понятной ошибкой.
+
+Ротация: новый ключ первой строкой файла (`krab keygen --out new --id key2`, затем `cat new old > secrets.key`), остановить сервис, `krab rekey --data-dir /var/lib/krab --encryption-key-file /etc/krab/secrets.key`, запустить. Старую строку можно удалить после rekey.
+
+Ограничения: ключ лежит на диске рядом с процессом, KMS нет, nonce случайные 96-битные (ротировать ключ задолго до 2^32 записей Secret), обратной расшифровки нет: откат на бинарь без шифрования отдаст Secret шифртекстом. Свободные страницы `store.redb` после миграции могут ещё содержать старый открытый текст.
+
 ## iptables FORWARD на Oracle-образах
 На Oracle-образах чужие правила iptables отбывают транзит и новые соединения с `krab0`: без правки у под нет интернета, внешнего DNS и внешних hostPort (pod-to-pod, hostPort через 127.0.0.1 и port-forward работают). krab при старте пишет warning и сам чужие цепочки не трогает — правила добавляет вручную владелец:
 ```

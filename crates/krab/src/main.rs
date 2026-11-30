@@ -1,4 +1,5 @@
-use krab_api::{App, Authn, Config, MemStore, SyncMode};
+use krab_api::crypt::SecretCodec;
+use krab_api::{App, Authn, Config, Keyring, MemStore, Resealed, SyncMode};
 use krab_runtime::Runtime;
 use krab_runtime::docker::Docker;
 use krab_runtime::host::host_info;
@@ -17,12 +18,15 @@ fn usage() -> ! {
          \x20            [--cgroup-root PATH] [--poll-secs N] [--watch-log-kib N]\n\
          \x20            [--store-sync immediate|eventual] [--volume-root PATH] [--network NAME]\n\
          \x20            [--node-name NAME] [--insecure-http] [--no-controllers]\n\
+         \x20            [--encryption-key-file PATH]\n\
          \x20            [--allow-host-path DIR]... [--runtime docker|native]\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-hostnet]\n\
          \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-allow-cidr CIDR]...\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
          \x20  krab kubeconfig [--server URL] [--data-dir DIR] [--out FILE]\n\
-         \x20  krab token create USER [--data-dir DIR] [--groups G]"
+         \x20  krab token create USER [--data-dir DIR] [--groups G]\n\
+         \x20  krab keygen --out PATH [--id ID]\n\
+         \x20  krab rekey --encryption-key-file PATH [--data-dir DIR]"
     );
     std::process::exit(2);
 }
@@ -144,10 +148,12 @@ fn serve(args: &[String]) {
     let mut native_bridge = "krab0".to_string();
     let mut native_subnet = "10.88.0.0/16".to_string();
     let mut native_allow: Vec<String> = Vec::new();
+    let mut key_file: Option<String> = None;
     while !rest.is_empty() {
         let name = rest.remove(0);
         match name.as_str() {
             "--listen" => cfg.listen = next_val(&mut rest, &name),
+            "--encryption-key-file" => key_file = Some(next_val(&mut rest, &name)),
             "--docker-sock" => sock = next_val(&mut rest, &name),
             "--token" => cfg.token = Some(next_val(&mut rest, &name)),
             "--cgroup-root" => cfg.cgroup_root = next_val(&mut rest, &name),
@@ -217,6 +223,10 @@ fn serve(args: &[String]) {
             dir.join("store.redb"),
             std::fs::Permissions::from_mode(0o600),
         );
+    }
+    let migrated = seal_secrets(&store, key_file.as_deref(), false).rewritten;
+    if migrated > 0 {
+        eprintln!("krab: encrypted {migrated} plaintext secrets");
     }
     let node_ip = std::env::var("KRAB_NODE_IP").ok().filter(|s| !s.is_empty());
     let node_name = node_name
@@ -529,6 +539,80 @@ fn token_cmd(args: &[String]) {
     );
 }
 
+fn load_keyring(path: &str) -> Keyring {
+    match Keyring::from_file(Path::new(path)) {
+        Ok(k) => k,
+        Err(e) => fail(&format!("encryption key file {path}"), e),
+    }
+}
+
+fn seal_secrets(store: &MemStore, key_file: Option<&str>, all: bool) -> Resealed {
+    store.set_codec(Box::new(SecretCodec::new(key_file.map(load_keyring))));
+    let r = match store.reseal(all && key_file.is_some()) {
+        Ok(r) => r,
+        Err(e) => fail("secret encryption", e),
+    };
+    if r.unreadable > 0 {
+        eprintln!(
+            "krab: {} stored secrets cannot be decrypted: missing or wrong --encryption-key-file",
+            r.unreadable
+        );
+    }
+    r
+}
+
+fn keygen_cmd(args: &[String]) {
+    let mut rest = args.to_vec();
+    let mut out: Option<String> = None;
+    let mut id = "key1".to_string();
+    while !rest.is_empty() {
+        let name = rest.remove(0);
+        let mut next = || next_val(&mut rest, &name);
+        match name.as_str() {
+            "--out" => out = Some(next()),
+            "--id" => id = next(),
+            _ => usage(),
+        }
+    }
+    let Some(out) = out else { usage() };
+    if let Err(e) = Keyring::generate_file(Path::new(&out), &id) {
+        fail(&out, e);
+    }
+    eprintln!("key {id} written to {out}");
+}
+
+fn rekey_cmd(args: &[String]) {
+    let mut rest = args.to_vec();
+    let mut data: Option<String> = None;
+    let mut key_file: Option<String> = None;
+    while !rest.is_empty() {
+        let name = rest.remove(0);
+        let mut next = || next_val(&mut rest, &name);
+        match name.as_str() {
+            "--data-dir" => data = Some(next()),
+            "--encryption-key-file" => key_file = Some(next()),
+            _ => usage(),
+        }
+    }
+    let Some(key_file) = key_file else { usage() };
+    let path = data_dir(data).join("store.redb");
+    if !path.exists() {
+        fail(&path.display().to_string(), "store not found");
+    }
+    let store = match MemStore::open(&path, 1 << 20, 16) {
+        Ok(s) => s,
+        Err(e) => fail("store", e),
+    };
+    let r = seal_secrets(&store, Some(&key_file), true);
+    eprintln!(
+        "krab: re-encrypted {} secrets with the first key",
+        r.rewritten
+    );
+    if r.unreadable > 0 {
+        std::process::exit(1);
+    }
+}
+
 fn check_native_auth(runtime: &str, insecure: bool, token: Option<&str>) -> Result<(), String> {
     if runtime == "native" && insecure && token.is_none_or(str::is_empty) {
         return Err(
@@ -574,6 +658,8 @@ fn main() {
         "kubeconfig" => kubeconfig_cmd(&rest),
         "token" => token_cmd(&rest),
         "net-clean" => net_clean_cmd(&rest),
+        "keygen" => keygen_cmd(&rest),
+        "rekey" => rekey_cmd(&rest),
         _ => usage(),
     }
 }

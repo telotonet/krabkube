@@ -408,6 +408,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "krab-crypt",
  "krab-runtime",
  "krab-store",
  "krab-tls",
@@ -424,6 +425,20 @@ dependencies = [
  "krab-runtime",
  "krab-store",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "krab-crypt"
+version = "0.1.0"
+dependencies = [
+ "ring",
+]
+
+[[package]]
+name = "krab-dns"
+version = "0.1.0"
+dependencies = [
  "tokio",
 ]
 

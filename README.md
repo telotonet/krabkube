@@ -51,14 +51,28 @@ Be aware before you rely on it:
 
 - Containers are run through the Docker API. A containerd/CRI backend is planned. There is no Docker on the Oracle 1 GB VM this project targets, so that machine needs the next backend.
 - No `ClusterIP` routing. Services get an IP and Endpoints, and pods reach each other by name through Docker network aliases (`web`, `web.ns.svc.cluster.local`). NodePort and Ingress are not implemented.
-- No RBAC enforcement: every authenticated user is an administrator. Secrets are stored unencrypted in the data directory.
+- No RBAC enforcement: every authenticated user is an administrator. Secrets are stored unencrypted unless `--encryption-key-file` is set (see Security).
 - One node. No HA, no multi-node join yet.
 - No OpenAPI schemas (`kubectl explain` shows nothing), no CRDs, no admission webhooks, no PersistentVolumes.
 - `kubectl create deployment` and a few other typed commands send protobuf bodies for types krab does not decode; use `kubectl apply -f` for those.
 - Lens and Helm are not verified. `k9s` connects, passes its access checks and opens the pods view; the table rendering was not confirmed automatically.
 - Tested on Linux x86_64 only. Not run on ARM.
 
-An independent security review (34 findings) is in [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md) with the status of each. All critical and high findings are fixed; a few medium ones are deferred and listed there. There is no RBAC and no secret encryption yet, so do not expose krab to untrusted networks.
+An independent security review (34 findings) is in [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md) with the status of each. All critical and high findings are fixed; a few medium ones are deferred and listed there. There is no RBAC yet, so do not expose krab to untrusted networks.
+
+## Security
+
+Secrets can be encrypted at rest with AES-256-GCM:
+
+```sh
+krab keygen --out /etc/krab/secrets.key
+krab serve --encryption-key-file /etc/krab/secrets.key ...
+```
+
+- Only `Secret` objects are encrypted, in memory and in `store.redb`; ConfigMaps, Events and other objects are not. Clients and watches always get plaintext.
+- On start with a key, existing plaintext Secrets are re-encrypted in place. To rotate, put a new key on the first line of the file (old keys stay below for reading) and run `krab rekey --data-dir DIR --encryption-key-file FILE` while the server is stopped.
+- The key file must be mode 0600 or stricter and should live outside the data directory and its backups. Losing it makes the Secrets unreadable (the API answers 500).
+- Limitations: the key sits on the same disk as the process (no KMS), nonces are random 96-bit values, there is no command to decrypt back to plaintext, and pages of `store.redb` freed by migration may still hold old plaintext until redb reuses them.
 
 ## Quick start
 

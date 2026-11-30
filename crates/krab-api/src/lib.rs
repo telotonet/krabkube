@@ -1,4 +1,5 @@
 mod body;
+pub mod crypt;
 mod defaults;
 mod discovery;
 mod gc;
@@ -22,10 +23,11 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+pub use krab_crypt::{CryptError, Keyring};
 use krab_runtime::host::{HostInfo, host_info, rss_kib};
 use krab_runtime::{ContainerInfo, LogOpts, Runtime, is_managed};
 use krab_store::WatchError;
-pub use krab_store::{MemStore, SyncMode};
+pub use krab_store::{MemStore, Resealed, SyncMode};
 use krab_tls::sa::Signer;
 use krab_tls::tokens::StaticTokens;
 use krab_tls::{Identity, Pki, identity_from_peer};
@@ -247,6 +249,10 @@ fn json_code(code: u16, b: Bytes) -> Response<Body> {
         "application/json",
         b,
     )
+}
+
+fn unreadable() -> ApiError {
+    ApiError::new(500, "InternalError", "stored object could not be decrypted")
 }
 
 fn error(e: ApiError) -> Response<Body> {
@@ -792,6 +798,9 @@ fn get_one<R: Runtime>(
     let Some(obj) = app.store.get(&def.key(ns, name)) else {
         return error(status::not_found(def, name));
     };
+    if obj.is_empty() {
+        return error(unreadable());
+    }
     if !table {
         return respond(StatusCode::OK, "application/json", obj);
     }
@@ -868,6 +877,9 @@ fn list_or_watch<R: Runtime>(
         return start_watch(app, def, prefix, q, table);
     }
     let snap = app.store.list(&prefix);
+    if snap.items.iter().any(|(_, b)| b.is_empty()) {
+        return error(unreadable());
+    }
     let after = q.cont.as_deref().and_then(hex_decode);
     let filtered = !q.label.is_empty() || !q.field.is_empty();
     let limit = q.limit.unwrap_or(usize::MAX);
@@ -974,6 +986,13 @@ fn start_watch<R: Runtime>(
         let last = w.last_rev;
         let mut seen = last;
         let send = |ev: krab_store::Event, first: bool| -> Option<Bytes> {
+            if ev.obj.is_empty() {
+                let mut line =
+                    serde_json::to_vec(&json!({"type": "ERROR", "object": unreadable().to_json()}))
+                        .ok()?;
+                line.push(b'\n');
+                return Some(Bytes::from(line));
+            }
             if !filter_needed {
                 let mut line = Vec::with_capacity(ev.obj.len() + 40);
                 line.extend_from_slice(

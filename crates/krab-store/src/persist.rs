@@ -197,6 +197,7 @@ impl MemStore {
             }),
             tx,
             log_limit: log_limit_bytes,
+            codec: std::sync::OnceLock::new(),
             persist: Some(persist),
         }))
     }
