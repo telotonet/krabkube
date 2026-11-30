@@ -21,4 +21,5 @@ krab-runtime.workspace = true
 krab-store.workspace = true
 krab-controllers.workspace = true
 krab-tls.workspace = true
+krab-agent.workspace = true
 tokio.workspace = true

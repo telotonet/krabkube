@@ -29,6 +29,29 @@
 
 Контейнер остановлен, образ оставлен для повторных сравнений.
 
+## k3s worker (k3s agent отдельным контейнером), 2026-11-30
+
+Методика и разбор по процессам: docs/research/h-worker-baseline.md. k3s v1.34.1, server без kubelet, agent в отдельном контейнере `krab-k3s-agent`, busybox sleep. Медиана из 3 прогонов, МиБ.
+
+| Сценарий | memory.current | anon | worker anon (k3s+exe+containerd, без shim) | shim anon |
+|---|---|---|---|---|
+| 0 подов | 94,4 | 86,6 | 86,6 | 0 |
+| 5 подов | 158,1 | 126,2 | 105,3 | 20,1 |
+| 20 подов | 267,5 | 204,1 | 121,4 | 79,4 |
+
+В состав «worker» входят kubelet, kube-proxy, flannel и containerd, в состав krab agent войдёт только kubelet-часть; сравнивать с krab agent нужно по строке «worker anon» с оговоркой о составе.
+
+## krab agent против k3s (этап 2 ADR 0008), 2026-11-30
+
+`krab agent --runtime docker` на remote-work, server k3s v1.34.1 в контейнере (без kubelet), kubeconfig admin. Метрика: VmRSS и VmHWM процесса `krab`, бинарь musl 5,6 МиБ (после правок по ревью). Не входят: Docker-демон, контейнеры подов. Медиана из 3 прогонов (`bench/agent-k3s.sh`, пауза 20 с после Ready).
+
+| Сценарий | VmRSS, МиБ | VmHWM, МиБ |
+|---|---|---|
+| idle (нода зарегистрирована, подов нет) | 4,8 | 5,0–5,1 |
+| 20 подов busybox Running | 6,2 | 6,3–6,4 |
+
+Бюджет ADR 0008: idle до 10, 20 подов до 15 МиБ. Для сравнения worker-часть k3s: 87 МиБ anon idle и 121 МиБ на 20 подах без shim (docs/research/h-worker-baseline.md), то есть в 18 и 20 раз больше.
+
 ## Сравнение
 
 | | krab | k3s | во сколько раз |

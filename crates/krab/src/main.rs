@@ -22,6 +22,10 @@ fn usage() -> ! {
          \x20            [--allow-host-path DIR]... [--runtime docker|native]\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-hostnet]\n\
          \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-allow-cidr CIDR]...\n\
+         \x20  krab agent --kubeconfig FILE --node-name NAME [--runtime docker|native] [--node-ip IP]\n\
+         \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path DIR]...\n\
+         \x20            [--youki PATH] [--native-root DIR] [--native-bridge NAME] [--native-subnet CIDR]\n\
+         \x20            [--native-allow-cidr CIDR]...\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
          \x20  krab kubeconfig [--server URL] [--data-dir DIR] [--out FILE]\n\
          \x20  krab token create USER [--data-dir DIR] [--groups G]\n\
@@ -126,6 +130,109 @@ fn load_tokens(dir: &Path) -> tokens::StaticTokens {
             }
         }
         Err(e) => fail("tokens.csv", e),
+    }
+}
+
+fn agent(args: &[String]) {
+    let mut rest = args.to_vec();
+    let mut kubeconfig: Option<String> = None;
+    let mut node_name: Option<String> = None;
+    let mut node_ip: Option<String> = None;
+    let mut sock = "/var/run/docker.sock".to_string();
+    let mut vol_root: Option<String> = None;
+    let mut network: Option<String> = None;
+    let mut allow_host: Vec<PathBuf> = Vec::new();
+    let mut runtime = "docker".to_string();
+    let mut youki = "youki".to_string();
+    let mut native_root: Option<String> = None;
+    let mut native_bridge = "krab0".to_string();
+    let mut native_subnet = "10.88.0.0/16".to_string();
+    let mut native_allow: Vec<String> = Vec::new();
+    while !rest.is_empty() {
+        let name = rest.remove(0);
+        match name.as_str() {
+            "--kubeconfig" => kubeconfig = Some(next_val(&mut rest, &name)),
+            "--node-name" => node_name = Some(next_val(&mut rest, &name)),
+            "--node-ip" => node_ip = Some(next_val(&mut rest, &name)),
+            "--docker-sock" => sock = next_val(&mut rest, &name),
+            "--volume-root" => vol_root = Some(next_val(&mut rest, &name)),
+            "--network" => network = Some(next_val(&mut rest, &name)),
+            "--runtime" => runtime = next_val(&mut rest, &name),
+            "--youki" => youki = next_val(&mut rest, &name),
+            "--native-root" => native_root = Some(next_val(&mut rest, &name)),
+            "--native-bridge" => native_bridge = next_val(&mut rest, &name),
+            "--native-subnet" => native_subnet = next_val(&mut rest, &name),
+            "--native-allow-cidr" => native_allow.push(next_val(&mut rest, &name)),
+            "--allow-host-path" => {
+                let d = next_val(&mut rest, &name);
+                match std::fs::canonicalize(&d) {
+                    Ok(p) if p.is_dir() && p != Path::new("/") => allow_host.push(p),
+                    Ok(_) => fail(
+                        &d,
+                        "--allow-host-path must be an existing directory other than /",
+                    ),
+                    Err(e) => fail(&d, e),
+                }
+            }
+            other => {
+                eprintln!("unknown flag {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let Some(kubeconfig) = kubeconfig.or_else(|| std::env::var("KUBECONFIG").ok()) else {
+        eprintln!("krab agent: --kubeconfig is required");
+        std::process::exit(2);
+    };
+    let node_name = node_name
+        .or_else(|| std::env::var("KRAB_NODE_NAME").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| host_info().hostname);
+    let opts = krab_agent::Options {
+        kubeconfig: kubeconfig.into(),
+        node_name,
+        node_ip: node_ip
+            .or_else(|| std::env::var("KRAB_NODE_IP").ok())
+            .filter(|s| !s.is_empty()),
+        volume_root: vol_root.map(PathBuf::from),
+        network,
+        allow_host_paths: allow_host,
+    };
+    match runtime.as_str() {
+        "docker" => run_agent(opts, Docker::new(sock)),
+        "native" => {
+            let root = native_root.map(PathBuf::from).unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                PathBuf::from(home).join(".krab").join("native")
+            });
+            let net = match NetConfig::new(&native_bridge, &native_subnet)
+                .and_then(|c| c.with_allow(&native_allow))
+            {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("krab: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match Native::new_with(root, youki, net) {
+                Ok(rt) => run_agent(opts, rt),
+                Err(e) => fail("native runtime", e),
+            }
+        }
+        other => {
+            eprintln!("krab: unknown runtime {other}, expected docker or native");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_agent<R: Runtime>(opts: krab_agent::Options, rt: R) {
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    if let Err(e) = tokio_rt.block_on(krab_agent::run(opts, Arc::new(rt))) {
+        fail("agent", e);
     }
 }
 
@@ -655,6 +762,7 @@ fn main() {
     let rest: Vec<String> = args.collect();
     match cmd.as_str() {
         "serve" => serve(&rest),
+        "agent" => agent(&rest),
         "kubeconfig" => kubeconfig_cmd(&rest),
         "token" => token_cmd(&rest),
         "net-clean" => net_clean_cmd(&rest),
