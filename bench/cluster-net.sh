@@ -195,7 +195,7 @@ spec:
 ---
 apiVersion: v1
 kind: Pod
-metadata: {name: web2, labels: {app: web}}
+metadata: {name: web2, labels: {app: web, endpoint: local}}
 spec:
   nodeSelector: {kubernetes.io/hostname: node-a}
   containers:
@@ -219,6 +219,13 @@ kind: Service
 metadata: {name: web}
 spec:
   selector: {app: web}
+  ports: [{name: http, port: 80, targetPort: http}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web-local}
+spec:
+  selector: {app: web, endpoint: local}
   ports: [{name: http, port: 80, targetPort: http}]
 ---
 apiVersion: v1
@@ -250,6 +257,7 @@ probe() {
 wait_until probe web wget -qO- -T 5 "http://$BIP:8080/hostname"
 VIP=$(kc get svc web -o jsonpath='{.spec.clusterIP}')
 wait_until probe "$VIP" nslookup web.default.svc.cluster.local
+wait_until probe web2 wget -qO- -T 5 http://web-local.default.svc.cluster.local/hostname
 probe web wget -qO- -T 5 http://web/hostname
 probe "$BIP" nslookup web-hl.default.svc.cluster.local
 probe example.com nslookup example.com

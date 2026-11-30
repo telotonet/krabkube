@@ -751,6 +751,14 @@ pub fn nft_script(
         let set: Vec<String> = cfg.cluster.iter().map(|c| c.to_string()).collect();
         format!(" ip daddr != {{ {} }}", set.join(", "))
     };
+    let service_hairpin = if cfg.cluster.is_empty() {
+        String::new()
+    } else {
+        let net = cfg.subnet;
+        format!(
+            "\t\tiifname \"{br}\" oifname \"{br}\" ip saddr {net} ip daddr {net} ct status dnat masquerade\n"
+        )
+    };
     let guard = format!(
         "\t\tiifname \"{br}\" meta nfproto ipv6 drop\n\
 \t\tiifname \"{br}\" ip saddr != {net} drop\n\
@@ -771,6 +779,7 @@ table inet {table} {{\n\
 \t}}\n\
 \tchain postrouting {{\n\
 \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
+{service_hairpin}\
 \t\tip saddr {net} oifname != \"{br}\"{nomasq} masquerade\n\
 \t\toifname \"{br}\" ip saddr 127.0.0.0/8 masquerade\n\
 \t}}\n\
@@ -1825,6 +1834,7 @@ table inet x {
             "ip saddr 10.42.1.0/24 oifname != \"krab1\" ip daddr != { 10.42.0.0/16 } masquerade"
         ));
         assert!(s.contains("iifname \"krab1\" ip daddr 10.42.1.1 udp dport 53 accept\n"));
+        assert!(s.contains("iifname \"krab1\" oifname \"krab1\" ip saddr 10.42.1.0/24 ip daddr 10.42.1.0/24 ct status dnat masquerade"));
         assert!(s.contains("iifname \"krab1\" ip daddr 10.42.0.0/16 accept\n"));
         let idx = |p: &str| s.find(p).unwrap();
         assert!(idx("udp dport 53 accept") < idx("iifname \"krab1\" drop\n"));
