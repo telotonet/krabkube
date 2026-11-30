@@ -1,5 +1,8 @@
 # Прогресс
 
+## Стратегия 2026-11-30
+Вместо своего multi-node control plane развиваем `krab agent`: лёгкий kubelet для настоящего Kubernetes (ADR 0008, заменяет 0007). Кластер владельца: control plane на отдельной мощной машине, агенты на oracle-1 и MacBook (remote-work в кластер не входит, стенд Docker-бэкенда). Следующий шаг: базовая линия worker-части k3s, затем регистрация Node и запуск пода. Приоритет: память, замеры на каждом этапе.
+
 ## Состояние на 2026-11-30 (после handoff exec/port-forward)
 - Репозиторий опубликован: https://github.com/telotonet/krabkube, CI зелёный (fmt, clippy, 182 теста, musl-сборка, RSS-гейт).
 - exec и port-forward на SPDY работают с kubectl 1.33.4 (`tests/e2e/exec_pf.sh`, 10/10). Исправлены версия и флаги кадров SPDY, sync-flush маркер заголовков, приём 101 от Docker, защита exec чужих контейнеров.
