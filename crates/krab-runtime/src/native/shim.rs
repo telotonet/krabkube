@@ -77,6 +77,23 @@ impl Args {
     }
 }
 
+pub fn proc_starttime(pid: i32) -> Option<u64> {
+    let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    s.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+pub fn read_shim_pid(dir: &Path) -> Option<(i32, u64)> {
+    let s = fs::read_to_string(dir.join("shim.pid")).ok()?;
+    let mut it = s.split_whitespace();
+    let pid = it.next()?.parse().ok().filter(|p: &i32| *p > 0)?;
+    Some((pid, it.next()?.parse().ok()?))
+}
+
 pub fn read_exit(dir: &Path) -> Option<Exit> {
     serde_json::from_slice(&fs::read(dir.join("exit")).ok()?).ok()
 }
@@ -272,7 +289,11 @@ pub fn main(args: &[String]) -> i32 {
         libc::setsid();
     }
     set_subreaper();
-    if fs::write(a.dir.join("shim.pid"), std::process::id().to_string()).is_err() {
+    let me = std::process::id() as i32;
+    let Some(start) = proc_starttime(me) else {
+        return 1;
+    };
+    if fs::write(a.dir.join("shim.pid"), format!("{me} {start}")).is_err() {
         return 1;
     }
     let code = run(&a).unwrap_or(-1);

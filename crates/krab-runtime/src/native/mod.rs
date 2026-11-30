@@ -30,6 +30,10 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 const LOG_MAX: u64 = 8 << 20;
+#[cfg(not(test))]
+const START_TRIES: u32 = 300;
+#[cfg(test)]
+const START_TRIES: u32 = 4;
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const POD_IP: &str = "127.0.0.1";
 
@@ -248,7 +252,19 @@ impl Native {
         youki: impl Into<PathBuf>,
         net_cfg: Option<net::NetConfig>,
     ) -> io::Result<Self> {
-        let root: PathBuf = root.into();
+        let shim = std::env::var_os("KRAB_SHIM")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("krab"));
+        Self::open(root.into(), youki.into(), net_cfg, shim)
+    }
+
+    fn open(
+        root: PathBuf,
+        youki: PathBuf,
+        net_cfg: Option<net::NetConfig>,
+        shim: PathBuf,
+    ) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
         let root = fs::canonicalize(&root)?;
         if !sys::option_safe(&root) {
@@ -275,11 +291,8 @@ impl Native {
         let me = Self {
             inner: Arc::new(Inner {
                 root,
-                youki: youki.into(),
-                shim: std::env::var_os("KRAB_SHIM")
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::current_exe().ok())
-                    .unwrap_or_else(|| PathBuf::from("krab")),
+                youki,
+                shim,
                 adopt: Mutex::new(Vec::new()),
                 state: Mutex::new(HashMap::new()),
                 execs: Mutex::new(HashMap::new()),
@@ -391,7 +404,7 @@ impl Native {
                 m.pid = 0;
                 let _ = self.persist(&m);
             } else if m.state == "running"
-                && let Some(pid) = shim_alive(&d.path(), &m.id)
+                && let Some(pid) = self.shim_alive(&d.path())
             {
                 self.inner
                     .adopt
@@ -557,6 +570,17 @@ impl Native {
         sys::mount_overlay(&lower, &d.join("upper"), &d.join("work"), &rootfs)
     }
 
+    fn shim_alive(&self, dir: &Path) -> Option<i32> {
+        let (pid, start) = shim::read_shim_pid(dir)?;
+        if shim::proc_starttime(pid)? != start {
+            return None;
+        }
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let exe = exe.to_string_lossy();
+        let want = fs::canonicalize(&self.inner.shim).unwrap_or_else(|_| self.inner.shim.clone());
+        (exe.trim_end_matches(" (deleted)") == want.to_string_lossy()).then_some(pid)
+    }
+
     fn rewrite_hosts(&self) {
         let g = self.lock();
         let ips: HashMap<&str, String> = g
@@ -655,7 +679,7 @@ impl Native {
             code: -1,
             finished_at: logfile::now_ts(),
         });
-        for _ in 0..300 {
+        for _ in 0..START_TRIES {
             if early.is_some() {
                 break;
             }
@@ -670,6 +694,18 @@ impl Native {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if early.is_none() && pid == 0 {
+            if let Some(sp) = self.shim_alive(&d) {
+                unsafe {
+                    libc::kill(sp, libc::SIGKILL);
+                }
+            }
+            let _ = self.youki_status(&["delete", "--force", &id]).await;
+            early = Some(shim::Exit {
+                code: -1,
+                finished_at: logfile::now_ts(),
+            });
         }
         if let Some(x) = early {
             let mut g = self.lock();
@@ -686,10 +722,7 @@ impl Native {
                 x.code
             )));
         }
-        let shim_pid = fs::read_to_string(d.join("shim.pid"))
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(0);
+        let shim_pid = self.shim_alive(&d).unwrap_or(0);
         {
             let mut g = self.lock();
             if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
@@ -876,18 +909,6 @@ fn ensure_volume(v: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && v.is_dir() => Ok(()),
         Err(e) => Err(e),
     }
-}
-
-fn shim_alive(dir: &Path, id: &str) -> Option<i32> {
-    let pid: i32 = fs::read_to_string(dir.join("shim.pid"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let cmd = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let mut parts = cmd.split(|b| *b == 0);
-    let ok = parts.clone().any(|p| p == b"shim") && parts.any(|p| p == id.as_bytes());
-    (pid > 0 && ok).then_some(pid)
 }
 
 fn pid_alive(pid: i32) -> bool {
@@ -1731,19 +1752,31 @@ mod tests {
         for id in [live, done, lost] {
             mk(id);
         }
-        let mut shim = std::process::Command::new("sh")
-            .args(["-c", "sleep 30; true", "shim", "--id", live])
+        let sleep = net::which("sleep").unwrap();
+        let mut shim = std::process::Command::new(&sleep)
+            .arg("30")
             .spawn()
             .unwrap();
-        fs::write(n.dir(live).join("shim.pid"), shim.id().to_string()).unwrap();
-        fs::write(n.dir(lost).join("shim.pid"), shim.id().to_string()).unwrap();
+        let sp = shim.id() as i32;
+        let start = shim::proc_starttime(sp).unwrap();
+        fs::write(n.dir(live).join("shim.pid"), format!("{sp} {start}")).unwrap();
+        fs::write(n.dir(lost).join("shim.pid"), format!("{sp} {}", start + 1)).unwrap();
         fs::write(
             n.dir(done).join("exit"),
             br#"{"code":3,"finished_at":"2026-11-30T00:00:00Z"}"#,
         )
         .unwrap();
         drop(n);
-        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let n = Native::open(
+            fs::canonicalize(&r).unwrap(),
+            "/nonexistent/youki".into(),
+            None,
+            fs::canonicalize(&sleep).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(n.shim_alive(&n.dir(live)), Some(sp));
+        let other = Native::new(r.join("other"), "/nonexistent/youki").unwrap();
+        assert_eq!(other.shim_alive(&n.dir(live)), None);
         let get = |n: &Native, id: &str| n.meta(id).unwrap();
         assert_eq!(get(&n, live).state, "running");
         assert_eq!(get(&n, live).restart_count, 4);
@@ -1779,6 +1812,34 @@ mod tests {
                 (5, 4, "2026-11-30T00:00:01Z")
             );
         });
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
+    fn launch_without_pid_or_exit_fails() {
+        let r = root("nostart");
+        let n = Native::open(
+            {
+                fs::create_dir_all(&r).unwrap();
+                fs::canonicalize(&r).unwrap()
+            },
+            "/nonexistent/youki".into(),
+            None,
+            net::which("true").unwrap(),
+        )
+        .unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "exited");
+        fs::create_dir_all(n.dir(id)).unwrap();
+        let meta = n.meta(id).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt.block_on(n.run_launch(id, &meta, 5)).unwrap_err();
+        assert!(err.to_string().contains("failed to start"), "{err}");
+        let m = n.meta(id).unwrap();
+        assert_eq!((m.state.as_str(), m.exit_code), ("exited", -1));
         fs::remove_dir_all(&r).unwrap();
     }
 
