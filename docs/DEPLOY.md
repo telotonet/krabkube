@@ -62,4 +62,4 @@ rm -f /etc/systemd/system/krab.service /usr/local/bin/krab
 systemctl daemon-reload
 rm -rf /var/lib/krab
 ```
-После `kill -9` или OOM netns/veth/мост убирает `ExecStopPost` (`krab net-clean`); вручную — `deploy/krab-net-clean.sh`.
+Контейнеры и сеть подов переживают перезапуск krab (`KillMode=process` в юните, поэтому `net-clean` в `ExecStopPost` не ставим). Остановка самого krab по SIGTERM убирает контейнеры; после аварии и при ручной зачистке сирот: `deploy/krab-net-clean.sh` при остановленных контейнерах.
