@@ -1,4 +1,5 @@
 use crate::client::Client;
+use crate::projected::Projector;
 use krab_controllers::util::{self, name, ns, s, uid};
 use krab_store::MemStore;
 use serde_json::{Value, json};
@@ -26,23 +27,14 @@ pub fn sanitize(pod: &mut Value) {
     if let Some(m) = pod["metadata"].as_object_mut() {
         m.remove("managedFields");
     }
-    let mut dropped: HashSet<String> = HashSet::new();
-    if let Some(vols) = pod["spec"]["volumes"].as_array_mut() {
-        vols.retain(|v| {
-            let sa = s(v, "/name").starts_with("kube-api-access-") && v["projected"].is_object();
-            if sa {
-                dropped.insert(s(v, "/name").to_string());
-            }
-            !sa
-        });
+}
+
+pub async fn admit(store: &MemStore, proj: &Projector, mut pod: Value) {
+    let known = util::get(store, &key(&pod)).is_some_and(|c| uid(&c) == uid(&pod));
+    if !known {
+        proj.prepare(store, &mut pod).await;
     }
-    for field in ["initContainers", "containers", "ephemeralContainers"] {
-        for c in pod["spec"][field].as_array_mut().into_iter().flatten() {
-            if let Some(m) = c["volumeMounts"].as_array_mut() {
-                m.retain(|m| !dropped.contains(s(m, "/name")));
-            }
-        }
-    }
+    apply(store, pod);
 }
 
 pub fn apply(store: &MemStore, mut pod: Value) {
@@ -63,7 +55,11 @@ pub fn apply(store: &MemStore, mut pod: Value) {
             );
             util::update(store, &k, |p| {
                 let before = (p["spec"].clone(), p["metadata"].clone());
+                let volumes = p["spec"]["volumes"].clone();
                 p["spec"] = spec.clone();
+                if !volumes.is_null() {
+                    p["spec"]["volumes"] = volumes;
+                }
                 p["metadata"]["labels"] = labels.clone();
                 p["metadata"]["annotations"] = annotations.clone();
                 p["metadata"]["deletionTimestamp"] = dts.clone();
@@ -83,7 +79,12 @@ fn remove(store: &MemStore, pod: &Value) {
     }
 }
 
-async fn list_and_watch(c: &Client, store: &MemStore, node: &str) -> Result<(), String> {
+async fn list_and_watch(
+    c: &Client,
+    store: &MemStore,
+    proj: &Projector,
+    node: &str,
+) -> Result<(), String> {
     let base = format!(
         "/api/v1/pods?fieldSelector=spec.nodeName%3D{}",
         encode(node)
@@ -99,12 +100,13 @@ async fn list_and_watch(c: &Client, store: &MemStore, node: &str) -> Result<(), 
     let mut seen = HashSet::new();
     for item in list["items"].as_array().cloned().unwrap_or_default() {
         seen.insert(key(&item));
-        apply(store, item);
+        admit(store, proj, item).await;
     }
     for (k, p) in util::list(store, "pods/") {
         if !seen.contains(&k)
             && p["metadata"]["annotations"]["krab.io/source"].as_str() != Some("docker")
         {
+            proj.forget(store, &p);
             util::delete(store, &k);
         }
     }
@@ -125,10 +127,11 @@ async fn list_and_watch(c: &Client, store: &MemStore, node: &str) -> Result<(), 
             match s(&ev, "/type") {
                 "ADDED" | "MODIFIED" => {
                     rv = s(&obj, "/metadata/resourceVersion").to_string();
-                    apply(store, obj);
+                    admit(store, proj, obj).await;
                 }
                 "DELETED" => {
                     rv = s(&obj, "/metadata/resourceVersion").to_string();
+                    proj.forget(store, &obj);
                     remove(store, &obj);
                 }
                 "BOOKMARK" => rv = s(&obj, "/metadata/resourceVersion").to_string(),
@@ -139,11 +142,11 @@ async fn list_and_watch(c: &Client, store: &MemStore, node: &str) -> Result<(), 
     }
 }
 
-pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
+pub async fn run(c: Arc<Client>, store: Arc<MemStore>, proj: Arc<Projector>, node: String) {
     let mut backoff = 1u64;
     loop {
         let started = tokio::time::Instant::now();
-        if let Err(e) = list_and_watch(&c, &store, &node).await {
+        if let Err(e) = list_and_watch(&c, &store, &proj, &node).await {
             eprintln!("krab-agent: pod watch: {e}");
         }
         backoff = if started.elapsed() > Duration::from_secs(30) {
@@ -172,18 +175,10 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_drops_projected_token_volume() {
+    fn sanitize_strips_managed_fields() {
         let mut p = pod("u1", "a");
         sanitize(&mut p);
         assert!(p["metadata"]["managedFields"].is_null());
-        assert_eq!(p["spec"]["volumes"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            p["spec"]["containers"][0]["volumeMounts"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
     }
 
     #[test]

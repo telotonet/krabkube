@@ -66,7 +66,41 @@ for run in $(seq 1 "$RUNS"); do
     echo "E2E port-forward: $(docker exec krab-k3s-server sh -c 'kubectl port-forward deployment/web 18080:8080 >/dev/null 2>&1 & sleep 4; wget -qO- http://127.0.0.1:18080/hostname; kill %1' | head -c 80)"
     echo "E2E metrics: $(kc get --raw /api/v1/nodes/krab-agent-bench/proxy/metrics/resource | grep -c container_memory_working_set_bytes) container series"
     kc get --raw /api/v1/nodes/krab-agent-bench/proxy/stats/summary | head -c 300; echo
-    kc delete pod logger --wait=false >/dev/null
+    kc create configmap cfg --from-literal=greeting=hello-cm >/dev/null
+    kc create secret generic sec --from-literal=pw=s3cret >/dev/null
+    kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata:
+  name: refs
+spec:
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+    env:
+    - name: GREETING
+      valueFrom: {configMapKeyRef: {name: cfg, key: greeting}}
+    - name: PW
+      valueFrom: {secretKeyRef: {name: sec, key: pw}}
+    volumeMounts:
+    - {name: cfgv, mountPath: /cfg}
+    - {name: secv, mountPath: /sec}
+  volumes:
+  - {name: cfgv, configMap: {name: cfg}}
+  - {name: secv, secret: {secretName: sec}}
+EOY
+    kc wait --for=condition=Ready pod/refs --timeout=120s >/dev/null
+    echo "E2E env: $(kc exec refs -- sh -c 'echo $GREETING/$PW')"
+    echo "E2E volumes: $(kc exec refs -- sh -c 'cat /cfg/greeting; echo -n " "; cat /sec/pw')"
+    SA=/var/run/secrets/kubernetes.io/serviceaccount
+    echo "E2E sa files: $(kc exec refs -- ls $SA | tr '\n' ' ') token bytes: $(kc exec refs -- cat $SA/token | wc -c) ns: $(kc exec refs -- cat $SA/namespace)"
+    tok=$(kc exec refs -- cat $SA/token)
+    echo "E2E sa identity: $(docker exec krab-k3s-server kubectl --kubeconfig=/dev/null --server=https://127.0.0.1:6443 --insecure-skip-tls-verify --token="$tok" auth whoami -o jsonpath='{.status.userInfo.username}' 2>&1 | tail -1)"
+    kc delete pod refs logger --wait=false >/dev/null
+    kc delete configmap cfg >/dev/null
+    kc delete secret sec >/dev/null
+
     kc delete deployment web --wait=false >/dev/null
   fi
   kc scale deployment bb --replicas="$PODS" >/dev/null

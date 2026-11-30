@@ -2,6 +2,7 @@ pub mod client;
 pub mod kubelet_api;
 pub mod mirror;
 pub mod node;
+pub mod projected;
 pub mod push;
 pub mod yaml;
 
@@ -72,9 +73,12 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     cfg.allow_host_paths = opts.allow_host_paths;
     let rec = Arc::new(Recorder::new("kubelet"));
     let mut tasks = tokio::task::JoinSet::new();
+    let proj = projected::Projector::new(client.clone(), cfg.volume_root.clone());
+    tasks.spawn(proj.clone().refresh_loop());
     tasks.spawn(mirror::run(
         client.clone(),
         store.clone(),
+        proj,
         opts.node_name.clone(),
     ));
     tasks.spawn(push::run(

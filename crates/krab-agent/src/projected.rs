@@ -1,0 +1,415 @@
+use crate::client::Client;
+use krab_controllers::util::{self, name, ns, s, uid};
+use krab_store::MemStore;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const DEFAULT_SECONDS: u64 = 3607;
+const MIN_SECONDS: u64 = 600;
+
+struct Token {
+    sa: String,
+    pod: String,
+    namespace: String,
+    uid: String,
+    vol: String,
+    path: String,
+    audiences: Vec<String>,
+    seconds: u64,
+    issued: Instant,
+}
+
+pub struct Projector {
+    client: Arc<Client>,
+    root: PathBuf,
+    tokens: Mutex<HashMap<String, Token>>,
+}
+
+fn encode_b64(data: &[u8]) -> String {
+    krab_tls::b64::encode_std(data)
+}
+
+fn put_cm(
+    store: &MemStore,
+    namespace: &str,
+    cm_name: &str,
+    data: Map<String, Value>,
+    bin: Map<String, Value>,
+) {
+    let key = format!("configmaps/{namespace}/{cm_name}");
+    let obj = json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": cm_name, "namespace": namespace},
+        "data": data, "binaryData": bin
+    });
+    if util::get(store, &key).is_some() {
+        util::update(store, &key, |c| {
+            c["data"] = obj["data"].clone();
+            c["binaryData"] = obj["binaryData"].clone();
+            true
+        });
+    } else {
+        util::create(store, &key, obj);
+    }
+}
+
+fn downward(pod: &Value, field: &str) -> String {
+    match field {
+        "metadata.name" => name(pod).to_string(),
+        "metadata.namespace" => ns(pod).to_string(),
+        "metadata.uid" => uid(pod).to_string(),
+        "spec.nodeName" => s(pod, "/spec/nodeName").to_string(),
+        "spec.serviceAccountName" => s(pod, "/spec/serviceAccountName").to_string(),
+        "metadata.labels" | "metadata.annotations" => {
+            let key = field.trim_start_matches("metadata.");
+            let mut lines: Vec<String> = pod["metadata"][key]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| format!("{k}={:?}", v.as_str().unwrap_or("")))
+                .collect();
+            lines.sort();
+            lines.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+fn mirror_object(store: &MemStore, kind: &str, mut obj: Value) {
+    let namespace = ns(&obj).to_string();
+    let key = format!("{kind}/{namespace}/{}", name(&obj));
+    for f in ["managedFields", "ownerReferences"] {
+        if let Some(m) = obj["metadata"].as_object_mut() {
+            m.remove(f);
+        }
+    }
+    if util::get(store, &key).is_some() {
+        util::update(store, &key, |c| {
+            let changed = c["data"] != obj["data"] || c["binaryData"] != obj["binaryData"];
+            c["data"] = obj["data"].clone();
+            c["binaryData"] = obj["binaryData"].clone();
+            changed
+        });
+    } else {
+        util::create(store, &key, obj);
+    }
+}
+
+fn refs(pod: &Value) -> BTreeSet<(&'static str, String)> {
+    let mut out = BTreeSet::new();
+    for v in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+        if let Some(n) = v["configMap"]["name"].as_str() {
+            out.insert(("configmaps", n.to_string()));
+        }
+        if let Some(n) = v["secret"]["secretName"].as_str() {
+            out.insert(("secrets", n.to_string()));
+        }
+    }
+    for field in ["initContainers", "containers"] {
+        for c in pod["spec"][field].as_array().into_iter().flatten() {
+            for e in c["env"].as_array().into_iter().flatten() {
+                if let Some(n) = e["valueFrom"]["configMapKeyRef"]["name"].as_str() {
+                    out.insert(("configmaps", n.to_string()));
+                }
+                if let Some(n) = e["valueFrom"]["secretKeyRef"]["name"].as_str() {
+                    out.insert(("secrets", n.to_string()));
+                }
+            }
+            for e in c["envFrom"].as_array().into_iter().flatten() {
+                if let Some(n) = e["configMapRef"]["name"].as_str() {
+                    out.insert(("configmaps", n.to_string()));
+                }
+                if let Some(n) = e["secretRef"]["name"].as_str() {
+                    out.insert(("secrets", n.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+impl Projector {
+    pub fn new(client: Arc<Client>, root: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            client,
+            root,
+            tokens: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn fetch(&self, kind: &str, namespace: &str, n: &str) -> Option<Value> {
+        let path = format!("/api/v1/namespaces/{namespace}/{kind}/{n}");
+        match self.client.get(&path).await {
+            Ok((200, o)) => Some(o),
+            _ => None,
+        }
+    }
+
+    async fn token(&self, t: &Token) -> Option<(String, u64)> {
+        let mut spec = json!({
+            "expirationSeconds": t.seconds,
+            "boundObjectRef": {"apiVersion": "v1", "kind": "Pod", "name": t.pod, "uid": t.uid}
+        });
+        if !t.audiences.is_empty() {
+            spec["audiences"] = json!(t.audiences);
+        }
+        let body =
+            json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": spec});
+        let path = format!(
+            "/api/v1/namespaces/{}/serviceaccounts/{}/token",
+            t.namespace, t.sa
+        );
+        match self.client.post(&path, &body).await {
+            Ok((200 | 201, out)) => {
+                let tok = s(&out, "/status/token").to_string();
+                (!tok.is_empty()).then_some((tok, t.seconds))
+            }
+            Ok((code, out)) => {
+                eprintln!(
+                    "krab-agent: token request {}/{}: HTTP {code} {}",
+                    t.namespace,
+                    t.sa,
+                    s(&out, "/message")
+                );
+                None
+            }
+            Err(e) => {
+                eprintln!("krab-agent: token request {}/{}: {e}", t.namespace, t.sa);
+                None
+            }
+        }
+    }
+
+    pub async fn prepare(&self, store: &MemStore, pod: &mut Value) {
+        let namespace = ns(pod).to_string();
+        for (kind, n) in refs(pod) {
+            if let Some(o) = self.fetch(kind, &namespace, &n).await {
+                mirror_object(store, kind, o);
+            }
+        }
+        let sa = match s(pod, "/spec/serviceAccountName") {
+            "" => "default".to_string(),
+            n => n.to_string(),
+        };
+        let pod_uid = uid(pod).to_string();
+        let snapshot = pod.clone();
+        let Some(vols) = pod["spec"]["volumes"].as_array_mut() else {
+            return;
+        };
+        for v in vols.iter_mut() {
+            if !v["projected"].is_object() {
+                continue;
+            }
+            let vname = s(v, "/name").to_string();
+            let mut data: Map<String, Value> = Map::new();
+            let mut bin: Map<String, Value> = Map::new();
+            let mut put = |path: &str, bytes: Vec<u8>| match String::from_utf8(bytes) {
+                Ok(t) => {
+                    data.insert(path.to_string(), json!(t));
+                }
+                Err(e) => {
+                    bin.insert(path.to_string(), json!(encode_b64(e.as_bytes())));
+                }
+            };
+            let mut token_state = None;
+            for src in v["projected"]["sources"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            {
+                if src["serviceAccountToken"].is_object() {
+                    let t = &src["serviceAccountToken"];
+                    let tok = Token {
+                        sa: sa.clone(),
+                        pod: name(&snapshot).to_string(),
+                        namespace: namespace.clone(),
+                        uid: pod_uid.clone(),
+                        vol: vname.clone(),
+                        path: s(t, "/path").to_string(),
+                        audiences: t["audience"]
+                            .as_str()
+                            .filter(|a| !a.is_empty())
+                            .map(|a| vec![a.to_string()])
+                            .unwrap_or_default(),
+                        seconds: t["expirationSeconds"]
+                            .as_u64()
+                            .unwrap_or(DEFAULT_SECONDS)
+                            .max(MIN_SECONDS),
+                        issued: Instant::now(),
+                    };
+                    if let Some((token, _)) = self.token(&tok).await {
+                        put(&tok.path, token.into_bytes());
+                        token_state = Some(tok);
+                    }
+                } else if src["configMap"].is_object() || src["secret"].is_object() {
+                    let secret = src["secret"].is_object();
+                    let (kind, body) = if secret {
+                        ("secrets", &src["secret"])
+                    } else {
+                        ("configmaps", &src["configMap"])
+                    };
+                    let Some(o) = self.fetch(kind, &namespace, s(body, "/name")).await else {
+                        continue;
+                    };
+                    let all: Vec<(String, Vec<u8>)> = o["data"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, val)| {
+                            let raw = val.as_str().unwrap_or("");
+                            let bytes = if secret {
+                                util::base64_decode(raw).unwrap_or_default()
+                            } else {
+                                raw.as_bytes().to_vec()
+                            };
+                            (k.clone(), bytes)
+                        })
+                        .collect();
+                    let items: Vec<(String, String)> = match body["items"].as_array() {
+                        Some(items) => items
+                            .iter()
+                            .map(|i| (s(i, "/key").to_string(), s(i, "/path").to_string()))
+                            .collect(),
+                        None => all.iter().map(|(k, _)| (k.clone(), k.clone())).collect(),
+                    };
+                    for (k, p) in items {
+                        if let Some((_, b)) = all.iter().find(|(n, _)| *n == k) {
+                            put(&p, b.clone());
+                        }
+                    }
+                } else if src["downwardAPI"].is_object() {
+                    for i in src["downwardAPI"]["items"].as_array().into_iter().flatten() {
+                        let field = s(i, "/fieldRef/fieldPath");
+                        if !field.is_empty() {
+                            put(s(i, "/path"), downward(&snapshot, field).into_bytes());
+                        }
+                    }
+                }
+            }
+            let cm = format!("krab-proj-{pod_uid}-{vname}");
+            put_cm(store, &namespace, &cm, data, bin);
+            let mode = v["projected"]["defaultMode"].clone();
+            *v = json!({"name": vname, "configMap": {"name": cm, "defaultMode": if mode.is_null() { json!(420) } else { mode }}});
+            if let Some(t) = token_state {
+                self.tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(format!("{pod_uid}/{vname}"), t);
+            }
+        }
+    }
+
+    pub fn forget(&self, store: &MemStore, pod: &Value) {
+        let pod_uid = uid(pod);
+        self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| !k.starts_with(&format!("{pod_uid}/")));
+        let prefix = format!("configmaps/{}/krab-proj-{pod_uid}-", ns(pod));
+        for (k, _) in store.list(&prefix).items {
+            util::delete(store, &k);
+        }
+    }
+
+    pub async fn refresh_loop(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let due: Vec<String> = self
+                .tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(_, t)| t.issued.elapsed().as_secs() * 5 >= t.seconds * 4)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in due {
+                let snapshot = {
+                    let g = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+                    g.get(&key).map(|t| Token {
+                        sa: t.sa.clone(),
+                        pod: t.pod.clone(),
+                        namespace: t.namespace.clone(),
+                        uid: t.uid.clone(),
+                        vol: t.vol.clone(),
+                        path: t.path.clone(),
+                        audiences: t.audiences.clone(),
+                        seconds: t.seconds,
+                        issued: t.issued,
+                    })
+                };
+                let Some(t) = snapshot else { continue };
+                let Some((token, _)) = self.token(&t).await else {
+                    continue;
+                };
+                let dir = self.root.join(&t.uid).join(&t.vol);
+                let target = dir.join(&t.path);
+                let tmp = dir.join(format!(".{}.tmp", t.path.replace('/', "_")));
+                let ok = std::fs::write(&tmp, token.as_bytes())
+                    .and_then(|_| {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+                    })
+                    .and_then(|_| std::fs::rename(&tmp, &target))
+                    .is_ok();
+                if ok
+                    && let Some(e) = self
+                        .tokens
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&key)
+                {
+                    e.issued = Instant::now();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_references() {
+        let pod = json!({"spec": {
+            "volumes": [{"name": "a", "configMap": {"name": "cm1"}}, {"name": "b", "secret": {"secretName": "s1"}}, {"name": "c", "emptyDir": {}}],
+            "containers": [{"name": "x", "env": [{"name": "E", "valueFrom": {"secretKeyRef": {"name": "s2", "key": "k"}}}], "envFrom": [{"configMapRef": {"name": "cm2"}}]}]
+        }});
+        let r: Vec<(&str, String)> = refs(&pod).into_iter().collect();
+        assert_eq!(
+            r,
+            vec![
+                ("configmaps", "cm1".to_string()),
+                ("configmaps", "cm2".to_string()),
+                ("secrets", "s1".to_string()),
+                ("secrets", "s2".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn downward_fields() {
+        let pod = json!({"metadata": {"name": "p", "namespace": "n", "uid": "u", "labels": {"a": "b"}}, "spec": {"nodeName": "node"}});
+        assert_eq!(downward(&pod, "metadata.namespace"), "n");
+        assert_eq!(downward(&pod, "spec.nodeName"), "node");
+        assert_eq!(downward(&pod, "metadata.labels"), "a=\"b\"");
+        assert_eq!(downward(&pod, "nope"), "");
+    }
+
+    #[test]
+    fn local_configmap_roundtrip() {
+        let st = MemStore::new(1 << 20, 16);
+        let mut d = Map::new();
+        d.insert("token".into(), json!("t1"));
+        put_cm(&st, "d", "krab-proj-u-v", d.clone(), Map::new());
+        d.insert("token".into(), json!("t2"));
+        put_cm(&st, "d", "krab-proj-u-v", d, Map::new());
+        let c = util::get(&st, "configmaps/d/krab-proj-u-v").unwrap();
+        assert_eq!(c["data"]["token"], "t2");
+    }
+}
