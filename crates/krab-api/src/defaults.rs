@@ -4,7 +4,13 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-const VOLUME_TYPES: [&str; 4] = ["emptyDir", "hostPath", "configMap", "secret"];
+const VOLUME_TYPES: [&str; 5] = [
+    "emptyDir",
+    "hostPath",
+    "configMap",
+    "secret",
+    "persistentVolumeClaim",
+];
 
 fn obj<'a>(v: &'a mut Value, k: &str) -> Option<&'a mut Map<String, Value>> {
     if !v.get(k).is_some_and(Value::is_object) {
@@ -147,6 +153,31 @@ pub fn apply(kind: &str, o: &mut Value) {
                 dflt(s, "phase", json!("Active"));
             }
         }
+        "PersistentVolumeClaim" => {
+            if let Some(m) = obj(o, "metadata") {
+                let f = m.entry("finalizers").or_insert_with(|| json!([]));
+                if let Some(a) = f.as_array_mut()
+                    && !a.iter().any(|x| x == "kubernetes.io/pvc-protection")
+                {
+                    a.push(json!("kubernetes.io/pvc-protection"));
+                }
+            }
+            if let Some(s) = obj(o, "spec") {
+                dflt(s, "volumeMode", json!("Filesystem"));
+            }
+        }
+        "PersistentVolume" => {
+            if let Some(s) = obj(o, "spec") {
+                dflt(s, "persistentVolumeReclaimPolicy", json!("Retain"));
+                dflt(s, "volumeMode", json!("Filesystem"));
+            }
+        }
+        "StorageClass" => {
+            if let Some(m) = o.as_object_mut() {
+                dflt(m, "reclaimPolicy", json!("Delete"));
+                dflt(m, "volumeBindingMode", json!("Immediate"));
+            }
+        }
         "Secret" => {
             if let Some(m) = o.as_object_mut() {
                 dflt(m, "type", json!("Opaque"));
@@ -174,6 +205,7 @@ pub fn initial_status(kind: &str) -> Option<Value> {
         "Deployment" | "ReplicaSet" => Some(json!({})),
         "Service" => Some(json!({"loadBalancer": {}})),
         "Namespace" => Some(json!({"phase": "Active"})),
+        "PersistentVolumeClaim" | "PersistentVolume" => Some(json!({"phase": "Pending"})),
         _ => None,
     }
 }
@@ -282,7 +314,7 @@ fn check_volumes(spec: &Value, at: &str, out: &mut Vec<(String, String)>) -> Has
         {
             out.push((
                 format!("{vat}.{k}"),
-                "Unsupported value: supported volume types: emptyDir, hostPath, configMap, secret"
+                "Unsupported value: supported volume types: emptyDir, hostPath, configMap, secret, persistentVolumeClaim"
                     .into(),
             ));
         }
@@ -298,6 +330,16 @@ fn check_volumes(spec: &Value, at: &str, out: &mut Vec<(String, String)>) -> Has
                 .is_none_or(str::is_empty)
         {
             out.push((format!("{vat}.hostPath.path"), "Required value".into()));
+        }
+        if let Some(c) = m.get("persistentVolumeClaim")
+            && c.get("claimName")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            out.push((
+                format!("{vat}.persistentVolumeClaim.claimName"),
+                "Required value".into(),
+            ));
         }
         for t in ["configMap", "secret"] {
             let Some(src) = m.get(t) else { continue };
@@ -585,6 +627,24 @@ pub fn validate(kind: &str, o: &Value) -> Vec<(String, String)> {
                     );
                 }
             }
+        }
+        "PersistentVolumeClaim" => {
+            if o.pointer("/spec/accessModes")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            {
+                out.push(("spec.accessModes".into(), "Required value".into()));
+            }
+            if o.pointer("/spec/resources/requests/storage").is_none() {
+                out.push(("spec.resources[storage]".into(), "Required value".into()));
+            }
+        }
+        "StorageClass"
+            if o.get("provisioner")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty) =>
+        {
+            out.push(("provisioner".into(), "Required value".into()));
         }
         _ => {}
     }

@@ -124,6 +124,41 @@ pub static RESOURCES: &[ResDef] = &[
             true,
         )
     },
+    ResDef {
+        short: &["pvc"],
+        subresources: &["status"],
+        ..res(
+            "",
+            "v1",
+            "persistentvolumeclaims",
+            "persistentvolumeclaim",
+            "PersistentVolumeClaim",
+            true,
+        )
+    },
+    ResDef {
+        short: &["pv"],
+        subresources: &["status"],
+        ..res(
+            "",
+            "v1",
+            "persistentvolumes",
+            "persistentvolume",
+            "PersistentVolume",
+            false,
+        )
+    },
+    ResDef {
+        short: &["sc"],
+        ..res(
+            "storage.k8s.io",
+            "v1",
+            "storageclasses",
+            "storageclass",
+            "StorageClass",
+            false,
+        )
+    },
     res(
         "coordination.k8s.io",
         "v1",
@@ -256,6 +291,18 @@ mod tests {
         let n = find("", "v1", "namespaces").unwrap();
         assert_eq!(n.key(Some("x"), "t1"), "namespaces/t1");
         assert!(!find("", "v1", "nodes").unwrap().can("create"));
+        assert_eq!(
+            find("", "v1", "persistentvolumeclaims")
+                .unwrap()
+                .key(Some("t1"), "data"),
+            "persistentvolumeclaims/t1/data"
+        );
+        assert_eq!(
+            find("storage.k8s.io", "v1", "storageclasses")
+                .unwrap()
+                .key(Some("t1"), "local-path"),
+            "storageclasses/local-path"
+        );
         assert_eq!(group_versions()[0], ("apps", "v1"));
     }
 }

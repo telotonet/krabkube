@@ -122,6 +122,45 @@ fn uid_ok(u: &str) -> bool {
     !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+fn claim_volume(
+    store: &MemStore,
+    namespace: &str,
+    claim: &str,
+    root: &Path,
+) -> Result<String, String> {
+    let pvc = util::get(
+        store,
+        &format!("persistentvolumeclaims/{namespace}/{claim}"),
+    )
+    .ok_or_else(|| format!("persistentvolumeclaim \"{claim}\" not found"))?;
+    if !pvc["metadata"]["deletionTimestamp"].is_null() {
+        return Err(format!(
+            "persistentvolumeclaim \"{claim}\" is being deleted"
+        ));
+    }
+    if s(&pvc, "/status/phase") != "Bound" {
+        return Err(format!("persistentvolumeclaim \"{claim}\" is not bound"));
+    }
+    let pv_ok = util::get(
+        store,
+        &format!("persistentvolumes/{}", s(&pvc, "/spec/volumeName")),
+    )
+    .is_some_and(|pv| {
+        s(&pv, "/spec/claimRef/uid") == uid(&pvc)
+            && s(
+                &pv,
+                "/metadata/annotations/pv.kubernetes.io~1provisioned-by",
+            ) == crate::pvc::PROVISIONER
+    });
+    if !pv_ok {
+        return Err(format!(
+            "persistentvolumeclaim \"{claim}\" has no local-path volume"
+        ));
+    }
+    crate::pvc::checked_dir(root, namespace, claim, uid(&pvc))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 pub fn prepare_volumes(
     store: &MemStore,
     pod: &Value,
@@ -186,6 +225,18 @@ pub fn prepare_volumes(
                     }
                     VolSrc::ReadOnly(dir.to_string_lossy().into_owned())
                 }
+            }
+        } else if v["persistentVolumeClaim"].is_object() {
+            let dir = claim_volume(
+                store,
+                namespace,
+                s(v, "/persistentVolumeClaim/claimName"),
+                root,
+            )?;
+            if v["persistentVolumeClaim"]["readOnly"].as_bool() == Some(true) {
+                VolSrc::ReadOnly(dir)
+            } else {
+                VolSrc::Bind(dir)
             }
         } else if v.as_object().is_some_and(|m| m.keys().any(|k| k != "name")) {
             return Err(format!("volume {vname}: unsupported volume type"));
@@ -657,6 +708,58 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         let missing = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u3"}, "spec": {"volumes": [{"name": "s", "secret": {"secretName": "nope"}}]}});
         assert!(prepare_volumes(&st, &missing, &root, &[]).is_err());
+    }
+
+    #[test]
+    fn pvc_volume_binds_provisioned_dir() {
+        let st = MemStore::new(1 << 20, 16);
+        let rec = util::Recorder::default();
+        let root = std::env::temp_dir().join(format!("krab-pvcvol-{}", util::rand_suffix(8)));
+        crate::pvc::ensure_default_class(&st);
+        let pod = |claim: &str, ro: bool| json!({"metadata": {"name": "p", "namespace": "default", "uid": "u9"}, "spec": {"volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": claim, "readOnly": ro}}]}});
+        assert!(prepare_volumes(&st, &pod("data", false), &root, &[]).is_err());
+        util::create(
+            &st,
+            "persistentvolumeclaims/default/data",
+            json!({"metadata": {"name": "data", "namespace": "default"}, "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}, "status": {"phase": "Pending"}}),
+        );
+        assert!(prepare_volumes(&st, &pod("data", false), &root, &[]).is_err());
+        crate::pvc::sync_all(&st, &rec, &root);
+        let vols = prepare_volumes(&st, &pod("data", false), &root, &[]).unwrap();
+        let c = json!({"volumeMounts": [{"name": "d", "mountPath": "/data"}, {"name": "d", "mountPath": "/sub", "subPath": "a/b", "readOnly": true}]});
+        let m = mounts(&c, &vols).unwrap();
+        let claim = util::get(&st, "persistentvolumeclaims/default/data").unwrap();
+        let dir = fs::canonicalize(
+            root.join("pvc")
+                .join(format!("default_data_{}", uid(&claim))),
+        )
+        .unwrap();
+        assert!(
+            matches!(&m[0], Mount::Bind { src, read_only: false, .. } if Path::new(src) == dir)
+        );
+        assert!(
+            matches!(&m[1], Mount::Bind { src, read_only: true, .. } if Path::new(src) == dir.join("a/b"))
+        );
+        let bad = json!({"volumeMounts": [{"name": "d", "mountPath": "/x", "subPath": "../.."}]});
+        assert!(mounts(&bad, &vols).is_err());
+        let vols = prepare_volumes(&st, &pod("data", true), &root, &[]).unwrap();
+        assert!(matches!(
+            &mounts(&c, &vols).unwrap()[0],
+            Mount::Bind {
+                read_only: true,
+                ..
+            }
+        ));
+        util::update(
+            &st,
+            &format!("persistentvolumes/pvc-{}", uid(&claim)),
+            |pv| {
+                pv["spec"]["claimRef"]["uid"] = json!("other");
+                true
+            },
+        );
+        assert!(prepare_volumes(&st, &pod("data", false), &root, &[]).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

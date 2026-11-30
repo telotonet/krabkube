@@ -899,6 +899,27 @@ pub fn delete(
         check(&v)?;
         gc::orphan(store, s(&v, "/metadata/uid"));
     }
+    if def.kind == "PersistentVolumeClaim"
+        && let Some(b) = store.get(&key)
+        && let Ok(v) = serde_json::from_slice::<Value>(&b)
+        && v.pointer("/metadata/finalizers")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        check(&v)?;
+        let (_, b) = store.put_checked(&key, |cur, rev| {
+            let cur = cur.ok_or_else(|| status::not_found(def, name))?;
+            let mut v: Value = serde_json::from_slice(cur)
+                .map_err(|_| ApiError::new(500, "InternalError", "corrupt object"))?;
+            if v["metadata"]["deletionTimestamp"].is_null() {
+                v["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                v["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            }
+            set_rv(&mut v, rev);
+            Ok(to_bytes(&v))
+        })?;
+        return Ok((200, b));
+    }
     let r = store.delete_checked(&key, |old, rev| {
         let mut v: Value = serde_json::from_slice(old)
             .map_err(|_| ApiError::new(500, "InternalError", "corrupt object"))?;
@@ -925,6 +946,59 @@ mod tests {
         let s = MemStore::new(1 << 20, 16);
         s.put("namespaces/d", |_| Bytes::from_static(b"{}"));
         s
+    }
+
+    #[test]
+    fn pvc_defaults_and_deletion_protection() {
+        let st = store();
+        let d = find("", "v1", "persistentvolumeclaims").unwrap();
+        let bad = json!({"metadata": {"name": "data"}, "spec": {}});
+        assert_eq!(
+            create(&st, d, Some("d"), bad, &Opts::default())
+                .unwrap_err()
+                .code,
+            422
+        );
+        let o = json!({"metadata": {"name": "data"}, "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}});
+        let (_, b) = create(&st, d, Some("d"), o, &Opts::default()).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(
+            v["metadata"]["finalizers"],
+            json!(["kubernetes.io/pvc-protection"])
+        );
+        assert_eq!(v["status"]["phase"], "Pending");
+        assert_eq!(v["spec"]["volumeMode"], "Filesystem");
+        let (code, b) = delete(&st, d, Some("d"), "data", &Opts::default(), (None, None)).unwrap();
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert!(v["metadata"]["deletionTimestamp"].is_string());
+        let kept: Value =
+            serde_json::from_slice(&st.get("persistentvolumeclaims/d/data").unwrap()).unwrap();
+        assert_eq!(
+            kept["metadata"]["deletionTimestamp"],
+            v["metadata"]["deletionTimestamp"]
+        );
+        let sc = find("storage.k8s.io", "v1", "storageclasses").unwrap();
+        let (_, b) = create(
+            &st,
+            sc,
+            None,
+            json!({"metadata": {"name": "fast"}, "provisioner": "krab.io/local-path"}),
+            &Opts::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["reclaimPolicy"], "Delete");
+        assert!(
+            create(
+                &st,
+                sc,
+                None,
+                json!({"metadata": {"name": "x"}}),
+                &Opts::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]

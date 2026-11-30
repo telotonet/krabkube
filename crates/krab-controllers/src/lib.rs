@@ -2,6 +2,7 @@ pub mod deployment;
 pub mod endpoints;
 pub mod kubelet;
 pub mod node;
+pub mod pvc;
 pub mod replicaset;
 pub mod scheduler;
 pub mod util;
@@ -40,6 +41,11 @@ pub async fn run_with<R: Runtime>(store: Arc<MemStore>, rt: Arc<R>, cfg: Config)
         tokio::spawn(deployment::run(store.clone(), rec.clone())),
         tokio::spawn(endpoints::run(store.clone())),
         tokio::spawn(node::run(store.clone(), rt.clone(), node)),
+        tokio::spawn(pvc::run(
+            store.clone(),
+            rec.clone(),
+            cfg.volume_root.clone(),
+        )),
         tokio::spawn(kubelet::run(store, rt, rec, cfg)),
     ]);
     for t in tasks.0.iter_mut() {

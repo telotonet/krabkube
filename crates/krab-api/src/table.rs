@@ -92,8 +92,57 @@ pub fn columns(kind: &str) -> &'static [Col] {
             Col("Holder", "string", 0),
             Col("Age", "string", 0),
         ],
+        "PersistentVolumeClaim" => &[
+            Col("Name", "string", 0),
+            Col("Status", "string", 0),
+            Col("Volume", "string", 0),
+            Col("Capacity", "string", 0),
+            Col("Access Modes", "string", 0),
+            Col("StorageClass", "string", 0),
+            Col("Age", "string", 0),
+            Col("VolumeMode", "string", 1),
+        ],
+        "PersistentVolume" => &[
+            Col("Name", "string", 0),
+            Col("Capacity", "string", 0),
+            Col("Access Modes", "string", 0),
+            Col("Reclaim Policy", "string", 0),
+            Col("Status", "string", 0),
+            Col("Claim", "string", 0),
+            Col("StorageClass", "string", 0),
+            Col("Reason", "string", 0),
+            Col("Age", "string", 0),
+            Col("VolumeMode", "string", 1),
+        ],
+        "StorageClass" => &[
+            Col("Name", "string", 0),
+            Col("Provisioner", "string", 0),
+            Col("ReclaimPolicy", "string", 0),
+            Col("VolumeBindingMode", "string", 0),
+            Col("AllowVolumeExpansion", "string", 0),
+            Col("Age", "string", 0),
+        ],
         _ => &[Col("Name", "string", 0), Col("Age", "string", 0)],
     }
+}
+
+fn access_modes(o: &Value, p: &str) -> String {
+    o.pointer(p)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(|m| match m {
+                    "ReadWriteOnce" => "RWO",
+                    "ReadOnlyMany" => "ROX",
+                    "ReadWriteMany" => "RWX",
+                    "ReadWriteOncePod" => "RWOP",
+                    x => x,
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
 }
 
 fn n(o: &Value, p: &str) -> i64 {
@@ -417,6 +466,85 @@ pub fn cells(kind: &str, o: &Value) -> Vec<Value> {
                 json!(age_of(o, "/metadata/creationTimestamp")),
             ]
         }
+        "PersistentVolumeClaim" => {
+            let bound = s(o, "/status/phase") == "Bound";
+            let phase = if o
+                .pointer("/metadata/deletionTimestamp")
+                .is_some_and(Value::is_string)
+            {
+                "Terminating"
+            } else {
+                s(o, "/status/phase")
+            };
+            vec![
+                json!(name),
+                json!(phase),
+                json!(s(o, "/spec/volumeName")),
+                json!(if bound {
+                    s(o, "/status/capacity/storage")
+                } else {
+                    ""
+                }),
+                json!(if bound {
+                    access_modes(o, "/status/accessModes")
+                } else {
+                    String::new()
+                }),
+                json!(s(o, "/spec/storageClassName")),
+                json!(age_of(o, "/metadata/creationTimestamp")),
+                json!(s(o, "/spec/volumeMode")),
+            ]
+        }
+        "PersistentVolume" => {
+            let claim = match (
+                s(o, "/spec/claimRef/namespace"),
+                s(o, "/spec/claimRef/name"),
+            ) {
+                (_, "") => String::new(),
+                (n, c) => format!("{n}/{c}"),
+            };
+            vec![
+                json!(name),
+                json!(s(o, "/spec/capacity/storage")),
+                json!(access_modes(o, "/spec/accessModes")),
+                json!(s(o, "/spec/persistentVolumeReclaimPolicy")),
+                json!(s(o, "/status/phase")),
+                json!(claim),
+                json!(s(o, "/spec/storageClassName")),
+                json!(s(o, "/status/reason")),
+                json!(age_of(o, "/metadata/creationTimestamp")),
+                json!(s(o, "/spec/volumeMode")),
+            ]
+        }
+        "StorageClass" => {
+            let default = o
+                .pointer("/metadata/annotations/storageclass.kubernetes.io~1is-default-class")
+                .and_then(Value::as_str)
+                == Some("true");
+            vec![
+                json!(if default {
+                    format!("{name} (default)")
+                } else {
+                    name.to_string()
+                }),
+                json!(s(o, "/provisioner")),
+                json!(match s(o, "/reclaimPolicy") {
+                    "" => "Delete",
+                    r => r,
+                }),
+                json!(match s(o, "/volumeBindingMode") {
+                    "" => "Immediate",
+                    m => m,
+                }),
+                json!(
+                    o.get("allowVolumeExpansion")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        .to_string()
+                ),
+                json!(age_of(o, "/metadata/creationTimestamp")),
+            ]
+        }
         _ => vec![json!(name), json!(age_of(o, "/metadata/creationTimestamp"))],
     }
 }
@@ -460,6 +588,29 @@ mod tests {
     }
 
     #[test]
+    fn storage_rows() {
+        let pvc = json!({"metadata": {"name": "data"}, "spec": {"volumeName": "pvc-1", "storageClassName": "local-path", "volumeMode": "Filesystem"}, "status": {"phase": "Bound", "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce", "ReadOnlyMany"]}});
+        let c = cells("PersistentVolumeClaim", &pvc);
+        assert_eq!(
+            &c[1..6],
+            &[
+                json!("Bound"),
+                json!("pvc-1"),
+                json!("1Gi"),
+                json!("RWO,ROX"),
+                json!("local-path")
+            ]
+        );
+        let pv = json!({"metadata": {"name": "pvc-1"}, "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"], "persistentVolumeReclaimPolicy": "Delete", "claimRef": {"namespace": "default", "name": "data"}}, "status": {"phase": "Bound"}});
+        assert_eq!(cells("PersistentVolume", &pv)[5], "default/data");
+        let mut gone = pvc.clone();
+        gone["metadata"]["deletionTimestamp"] = json!("2026-11-30T00:00:00Z");
+        assert_eq!(cells("PersistentVolumeClaim", &gone)[1], "Terminating");
+        let sc = json!({"metadata": {"name": "local-path", "annotations": {"storageclass.kubernetes.io/is-default-class": "true"}}, "provisioner": "krab.io/local-path"});
+        assert_eq!(cells("StorageClass", &sc)[0], "local-path (default)");
+    }
+
+    #[test]
     fn cells_match_columns() {
         for k in [
             "Node",
@@ -474,6 +625,9 @@ mod tests {
             "Endpoints",
             "ServiceAccount",
             "Lease",
+            "PersistentVolumeClaim",
+            "PersistentVolume",
+            "StorageClass",
         ] {
             assert_eq!(
                 cells(k, &json!({"metadata": {"name": "x"}})).len(),
