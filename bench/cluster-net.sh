@@ -30,6 +30,15 @@ record_rss() {
 }
 
 cleanup() {
+  local status=$? n
+  if (( status != 0 )); then
+    for n in a b; do
+      if docker inspect --type container "${NODE}-$n" >/dev/null 2>&1; then
+        echo "node-$n agent log" >&2
+        docker logs --tail 40 "${NODE}-$n" >&2 || true
+      fi
+    done
+  fi
   [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
   [ -n "$KEEP" ] && return 0
   docker rm -f ${NODE}-a ${NODE}-b $SERVER >/dev/null 2>&1 || true
