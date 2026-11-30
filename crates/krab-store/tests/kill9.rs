@@ -2,6 +2,7 @@ use krab_store::MemStore;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn writer_bin() -> PathBuf {
@@ -37,17 +38,24 @@ fn run(mode: &str, iterations: usize, strict: bool) {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .subsec_nanos() as u64;
-    let bin = writer_bin();
+    static WRITER: OnceLock<PathBuf> = OnceLock::new();
+    let bin = WRITER.get_or_init(writer_bin);
     let mut prev_rev = 1;
     for _ in 0..iterations {
-        let mut child = Command::new(&bin)
+        let mut child = Command::new(bin)
             .arg(&path)
             .arg(mode)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut confirmed: u64 = lines.next().unwrap().unwrap().parse().unwrap();
+        let first = lines.next().unwrap_or_else(|| {
+            panic!(
+                "crash_writer exited before starting {mode}: {:?}",
+                child.wait()
+            );
+        });
+        let mut confirmed: u64 = first.unwrap().parse().unwrap();
         seed = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
