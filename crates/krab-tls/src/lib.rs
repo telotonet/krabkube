@@ -2,6 +2,7 @@ use std::fmt;
 use std::io;
 
 pub mod b64;
+pub mod csr;
 mod der;
 mod fsutil;
 pub mod kubeconfig;

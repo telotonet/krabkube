@@ -39,7 +39,7 @@ async fn push_pod(c: &Client, pod: &Value, last: &mut HashMap<String, (Value, St
                 name(pod),
                 s(&out, "/message")
             );
-            code < 500 && code != 409 && code != 429
+            code < 500 && code != 409 && code != 429 && code != 403
         }
         Err(e) => {
             eprintln!("krab-agent: pod status {}/{}: {e}", ns(pod), name(pod));
@@ -72,7 +72,7 @@ async fn push_event(c: &Client, ev: &Value, node: &str, posted: &mut HashSet<Str
         }
         Ok((code, out)) => {
             eprintln!("krab-agent: event: HTTP {code} {}", s(&out, "/message"));
-            code < 500 && code != 429
+            code < 500 && code != 429 && code != 403
         }
         Err(_) => false,
     }
@@ -84,6 +84,8 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
     let mut deleted: Vec<Value> = Vec::new();
     let mut last: HashMap<String, (Value, String)> = HashMap::new();
     let mut posted: HashSet<String> = HashSet::new();
+    let mut retry: HashSet<String> = HashSet::new();
+    let mut ticks = 0u32;
     let mut tick = tokio::time::interval(FLUSH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -127,6 +129,10 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
                 Err(RecvError::Closed) => return,
             },
             _ = tick.tick() => {
+                ticks = ticks.wrapping_add(1);
+                if ticks.is_multiple_of(20) {
+                    dirty.extend(retry.drain());
+                }
                 let keys: Vec<String> = dirty.drain().collect();
                 for k in keys {
                     let Some(obj) = util::get(&store, &k) else { continue };
@@ -136,7 +142,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
                         push_event(&c, &obj, &node, &mut posted).await
                     };
                     if !ok {
-                        dirty.insert(k);
+                        retry.insert(k);
                     }
                 }
                 for p in std::mem::take(&mut deleted) {

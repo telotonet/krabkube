@@ -21,9 +21,36 @@ pub(crate) fn key(pem: &str) -> Result<PrivateKeyDer<'static>, Error> {
 }
 
 pub fn server_config(pki: &Pki) -> Result<Arc<ServerConfig>, Error> {
+    server_config_with_client_ca(pki, &pki.ca_cert_pem)
+}
+
+pub fn server_config_with_client_ca(
+    pki: &Pki,
+    client_ca_pem: &str,
+) -> Result<Arc<ServerConfig>, Error> {
+    server_config_for(&pki.server_cert_pem, &pki.server_key_pem, client_ca_pem)
+}
+
+pub fn acceptor_for(
+    cert_pem: &str,
+    key_pem: &str,
+    client_ca_pem: &str,
+) -> Result<TlsAcceptor, Error> {
+    Ok(TlsAcceptor::from(server_config_for(
+        cert_pem,
+        key_pem,
+        client_ca_pem,
+    )?))
+}
+
+fn server_config_for(
+    cert_pem: &str,
+    key_pem: &str,
+    client_ca_pem: &str,
+) -> Result<Arc<ServerConfig>, Error> {
     let provider = Arc::new(default_provider());
     let mut roots = RootCertStore::empty();
-    for c in certs(&pki.ca_cert_pem)? {
+    for c in certs(client_ca_pem)? {
         roots.add(c)?;
     }
     let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
@@ -33,10 +60,17 @@ pub fn server_config(pki: &Pki) -> Result<Arc<ServerConfig>, Error> {
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13, &TLS12])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(certs(&pki.server_cert_pem)?, key(&pki.server_key_pem)?)?;
+        .with_single_cert(certs(cert_pem)?, key(key_pem)?)?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     cfg.session_storage = ServerSessionMemoryCache::new(32);
     Ok(Arc::new(cfg))
+}
+
+pub fn acceptor_with_client_ca(pki: &Pki, client_ca_pem: &str) -> Result<TlsAcceptor, Error> {
+    Ok(TlsAcceptor::from(server_config_with_client_ca(
+        pki,
+        client_ca_pem,
+    )?))
 }
 
 pub fn acceptor(pki: &Pki) -> Result<TlsAcceptor, Error> {

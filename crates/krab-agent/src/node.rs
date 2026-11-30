@@ -31,13 +31,21 @@ fn conditions(ready: bool, since: &str) -> Value {
     ])
 }
 
-fn status(host: &HostInfo, node: &str, ip: &str, runtime: &str, ready: bool, since: &str) -> Value {
+fn status(
+    host: &HostInfo,
+    node: &str,
+    (ip, kport): (&str, u16),
+    runtime: &str,
+    ready: bool,
+    since: &str,
+) -> Value {
     let mem = format!("{}Ki", host.mem_total_kib);
     json!({
         "capacity": {"cpu": host.cpus.to_string(), "memory": mem, "pods": "110"},
         "allocatable": {"cpu": host.cpus.to_string(), "memory": mem, "pods": "110"},
         "conditions": conditions(ready, since),
         "addresses": [{"type": "InternalIP", "address": ip}, {"type": "Hostname", "address": node}],
+        "daemonEndpoints": {"kubeletEndpoint": {"Port": if kport == 0 { 10250 } else { kport }}},
         "nodeInfo": {
             "machineID": host.machine_id,
             "systemUUID": host.machine_id,
@@ -65,11 +73,17 @@ fn bad(what: &str, code: u16, body: &Value) -> io::Error {
     io::Error::other(format!("{what}: HTTP {code} {}", s(body, "/message")))
 }
 
-pub async fn register<R: Runtime>(c: &Client, node: &str, ip: &str, rt: &R) -> io::Result<Value> {
+pub async fn register<R: Runtime>(
+    c: &Client,
+    node: &str,
+    ip: &str,
+    kport: u16,
+    rt: &R,
+) -> io::Result<Value> {
     let host = host_info();
     let runtime = format!("krab-{}://{}", rt.name(), env!("CARGO_PKG_VERSION"));
     let now = now_rfc();
-    let st = status(&host, node, ip, &runtime, true, &now);
+    let st = status(&host, node, (ip, kport), &runtime, true, &now);
     let (code, existing) = c.get(&node_path(node)).await?;
     if code == 404 {
         let body = json!({
@@ -139,7 +153,14 @@ async fn renew_lease(c: &Client, node: &str, uid: &str) -> io::Result<()> {
     }
 }
 
-pub async fn run<R: Runtime>(c: &Client, node: &str, ip: &str, rt: &R, mut node_obj: Value) {
+pub async fn run<R: Runtime>(
+    c: &Client,
+    node: &str,
+    ip: &str,
+    kport: u16,
+    rt: &R,
+    mut node_obj: Value,
+) {
     let host = host_info();
     let runtime = format!("krab-{}://{}", rt.name(), env!("CARGO_PKG_VERSION"));
     let mut since = now_rfc();
@@ -161,7 +182,7 @@ pub async fn run<R: Runtime>(c: &Client, node: &str, ip: &str, rt: &R, mut node_
             if ready != last_ready {
                 since = now_rfc();
             }
-            let st = status(&host, node, ip, &runtime, ready, &since);
+            let st = status(&host, node, (ip, kport), &runtime, ready, &since);
             match c
                 .patch(
                     &format!("{}/status", node_path(node)),
@@ -176,7 +197,7 @@ pub async fn run<R: Runtime>(c: &Client, node: &str, ip: &str, rt: &R, mut node_
                     n = 0;
                 }
                 Ok((404, _)) => {
-                    if let Ok(out) = register(c, node, ip, rt).await {
+                    if let Ok(out) = register(c, node, ip, kport, rt).await {
                         node_obj = out;
                         last_ready = ready;
                         n = 0;

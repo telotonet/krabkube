@@ -24,12 +24,30 @@ fn err(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
-pub struct Client {
+struct Conn {
     host: String,
     port: u16,
     tls: TlsConnector,
     name: ServerName<'static>,
     token: Option<String>,
+    token_file: Option<std::path::PathBuf>,
+}
+
+struct Loaded {
+    conn: Arc<Conn>,
+    mtime: Option<std::time::SystemTime>,
+    checked: std::time::Instant,
+}
+
+pub struct Client {
+    path: std::path::PathBuf,
+    cur: std::sync::Mutex<Loaded>,
+}
+
+const RELOAD_CHECK: Duration = Duration::from_secs(30);
+
+fn mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 fn field(v: &Value, key: &str) -> Option<String> {
@@ -62,6 +80,38 @@ fn named<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
 
 impl Client {
     pub fn from_kubeconfig(path: &std::path::Path) -> Result<Self, String> {
+        let conn = Arc::new(Conn::load(path)?);
+        Ok(Self {
+            path: path.to_path_buf(),
+            cur: std::sync::Mutex::new(Loaded {
+                conn,
+                mtime: mtime(path),
+                checked: std::time::Instant::now(),
+            }),
+        })
+    }
+
+    fn conn(&self) -> Arc<Conn> {
+        let mut g = self.cur.lock().unwrap_or_else(|e| e.into_inner());
+        if g.checked.elapsed() >= RELOAD_CHECK {
+            g.checked = std::time::Instant::now();
+            let m = mtime(&self.path);
+            if m != g.mtime {
+                match Conn::load(&self.path) {
+                    Ok(c) => {
+                        g.conn = Arc::new(c);
+                        g.mtime = m;
+                    }
+                    Err(e) => eprintln!("krab-agent: reload kubeconfig: {e}"),
+                }
+            }
+        }
+        g.conn.clone()
+    }
+}
+
+impl Conn {
+    fn load(path: &std::path::Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let dir = path.parent().unwrap_or(std::path::Path::new("."));
         let cfg = yaml::parse(&text);
@@ -117,18 +167,14 @@ impl Client {
         };
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         tls.resumption = rustls::client::Resumption::disabled();
-        let token = match field(user, "token") {
-            Some(t) => Some(t),
-            None => match field(user, "tokenFile") {
-                Some(p) => Some(
-                    std::fs::read_to_string(dir.join(p))
-                        .map_err(|e| e.to_string())?
-                        .trim()
-                        .to_string(),
-                ),
-                None => None,
-            },
+        let token = field(user, "token");
+        let token_file = match &token {
+            None => field(user, "tokenFile").map(|p| dir.join(p)),
+            Some(_) => None,
         };
+        if let Some(f) = &token_file {
+            std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
         let name = ServerName::try_from(host.clone()).map_err(|e| e.to_string())?;
         Ok(Self {
             host,
@@ -136,11 +182,25 @@ impl Client {
             tls: TlsConnector::from(Arc::new(tls)),
             name,
             token,
+            token_file,
         })
     }
 
+    fn token(&self) -> Option<String> {
+        match &self.token_file {
+            Some(f) => std::fs::read_to_string(f)
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+            None => self.token.clone(),
+        }
+    }
+}
+
+impl Client {
     pub fn authority(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        let c = self.conn();
+        format!("{}:{}", c.host, c.port)
     }
 
     async fn send(
@@ -150,9 +210,10 @@ impl Client {
         ctype: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> io::Result<hyper::Response<Incoming>> {
-        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let c = self.conn();
+        let tcp = TcpStream::connect((c.host.as_str(), c.port)).await?;
         tcp.set_nodelay(true)?;
-        let tls = self.tls.connect(self.name.clone(), tcp).await?;
+        let tls = c.tls.connect(c.name.clone(), tcp).await?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(|e| err(e.to_string()))?;
@@ -162,10 +223,10 @@ impl Client {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
-            .header("host", format!("{}:{}", self.host, self.port))
+            .header("host", format!("{}:{}", c.host, c.port))
             .header("accept", "application/json")
             .header("user-agent", "krab-agent");
-        if let Some(t) = &self.token {
+        if let Some(t) = c.token() {
             req = req.header("authorization", format!("Bearer {t}"));
         }
         if let Some(c) = ctype {

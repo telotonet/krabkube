@@ -6,6 +6,18 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 fn key(pod: &Value) -> String {
     format!("pods/{}/{}", ns(pod), name(pod))
 }
@@ -72,7 +84,10 @@ fn remove(store: &MemStore, pod: &Value) {
 }
 
 async fn list_and_watch(c: &Client, store: &MemStore, node: &str) -> Result<(), String> {
-    let base = format!("/api/v1/pods?fieldSelector=spec.nodeName%3D{node}");
+    let base = format!(
+        "/api/v1/pods?fieldSelector=spec.nodeName%3D{}",
+        encode(node)
+    );
     let (code, list) = c.get(&base).await.map_err(|e| e.to_string())?;
     if code != 200 {
         return Err(format!("list pods: HTTP {code}"));

@@ -25,7 +25,8 @@ fn usage() -> ! {
          \x20  krab agent --kubeconfig FILE --node-name NAME [--runtime docker|native] [--node-ip IP]\n\
          \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path DIR]...\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-bridge NAME] [--native-subnet CIDR]\n\
-         \x20            [--native-allow-cidr CIDR]...\n\
+         \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR]\n\
+         \x20            [--client-ca FILE]\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
          \x20  krab kubeconfig [--server URL] [--data-dir DIR] [--out FILE]\n\
          \x20  krab token create USER [--data-dir DIR] [--groups G]\n\
@@ -138,6 +139,9 @@ fn agent(args: &[String]) {
     let mut kubeconfig: Option<String> = None;
     let mut node_name: Option<String> = None;
     let mut node_ip: Option<String> = None;
+    let mut kubelet_listen = "0.0.0.0:10250".to_string();
+    let mut serving_dir: Option<String> = None;
+    let mut client_ca: Option<String> = None;
     let mut sock = "/var/run/docker.sock".to_string();
     let mut vol_root: Option<String> = None;
     let mut network: Option<String> = None;
@@ -154,6 +158,9 @@ fn agent(args: &[String]) {
             "--kubeconfig" => kubeconfig = Some(next_val(&mut rest, &name)),
             "--node-name" => node_name = Some(next_val(&mut rest, &name)),
             "--node-ip" => node_ip = Some(next_val(&mut rest, &name)),
+            "--kubelet-listen" => kubelet_listen = next_val(&mut rest, &name),
+            "--serving-dir" => serving_dir = Some(next_val(&mut rest, &name)),
+            "--client-ca" => client_ca = Some(next_val(&mut rest, &name)),
             "--docker-sock" => sock = next_val(&mut rest, &name),
             "--volume-root" => vol_root = Some(next_val(&mut rest, &name)),
             "--network" => network = Some(next_val(&mut rest, &name)),
@@ -180,6 +187,13 @@ fn agent(args: &[String]) {
             }
         }
     }
+    let kubelet_bind = match kubelet_listen.as_str() {
+        "off" => None,
+        addr => match addr.parse() {
+            Ok(a) => Some(a),
+            Err(e) => fail("--kubelet-listen", e),
+        },
+    };
     let Some(kubeconfig) = kubeconfig.or_else(|| std::env::var("KUBECONFIG").ok()) else {
         eprintln!("krab agent: --kubeconfig is required");
         std::process::exit(2);
@@ -197,6 +211,12 @@ fn agent(args: &[String]) {
         volume_root: vol_root.map(PathBuf::from),
         network,
         allow_host_paths: allow_host,
+        kubelet_bind,
+        serving_dir: serving_dir.map(PathBuf::from).unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            PathBuf::from(home).join(".krab").join("agent")
+        }),
+        client_ca: client_ca.map(PathBuf::from),
     };
     match runtime.as_str() {
         "docker" => run_agent(opts, Docker::new(sock)),
@@ -226,7 +246,7 @@ fn agent(args: &[String]) {
     }
 }
 
-fn run_agent<R: Runtime>(opts: krab_agent::Options, rt: R) {
+fn run_agent<R: Runtime + Clone>(opts: krab_agent::Options, rt: R) {
     let tokio_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -3,6 +3,7 @@ pub mod crypt;
 mod defaults;
 mod discovery;
 mod gc;
+pub mod kubelet_bridge;
 mod objects;
 pub mod objects_util;
 pub mod patch;
@@ -17,7 +18,7 @@ mod table;
 mod util;
 mod write;
 
-use body::Body;
+pub use body::Body;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;

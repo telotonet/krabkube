@@ -1,4 +1,5 @@
 pub mod client;
+pub mod kubelet_api;
 pub mod mirror;
 pub mod node;
 pub mod push;
@@ -9,7 +10,7 @@ use krab_controllers::kubelet::{self, Config};
 use krab_controllers::util::{self, Recorder};
 use krab_runtime::Runtime;
 use krab_store::MemStore;
-use std::net::{ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,9 @@ pub struct Options {
     pub volume_root: Option<PathBuf>,
     pub network: Option<String>,
     pub allow_host_paths: Vec<PathBuf>,
+    pub kubelet_bind: Option<SocketAddr>,
+    pub serving_dir: PathBuf,
+    pub client_ca: Option<PathBuf>,
 }
 
 fn detect_ip(server: &str) -> Option<String> {
@@ -35,15 +39,16 @@ fn detect_ip(server: &str) -> Option<String> {
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 
-pub async fn run<R: Runtime>(opts: Options, rt: Arc<R>) -> Result<(), String> {
+pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), String> {
     let client = Arc::new(Client::from_kubeconfig(&opts.kubeconfig)?);
     let ip = opts
         .node_ip
         .clone()
         .or_else(|| detect_ip(&client.authority()))
         .ok_or("cannot detect node ip, pass --node-ip")?;
+    let kport = opts.kubelet_bind.map_or(0, |a| a.port());
     let node_obj = loop {
-        match node::register(&client, &opts.node_name, &ip, &*rt).await {
+        match node::register(&client, &opts.node_name, &ip, kport, &*rt).await {
             Ok(n) => break n,
             Err(e) => {
                 eprintln!("krab-agent: register: {e}");
@@ -78,9 +83,25 @@ pub async fn run<R: Runtime>(opts: Options, rt: Arc<R>) -> Result<(), String> {
         opts.node_name.clone(),
     ));
     tasks.spawn(kubelet::run(store.clone(), rt.clone(), rec, cfg));
+    if let Some(bind) = opts.kubelet_bind {
+        let app = krab_api::App::new(krab_api::Config::default(), (*rt).clone(), store.clone());
+        let kopts = kubelet_api::Opts {
+            bind,
+            serving_dir: opts.serving_dir.clone(),
+            client_ca: opts.client_ca.clone(),
+            node_name: opts.node_name.clone(),
+            node_ip: ip.clone(),
+        };
+        let (rt, store, client) = ((*rt).clone(), store.clone(), client.clone());
+        tasks.spawn(async move {
+            if let Err(e) = kubelet_api::run(app, rt, store, client, kopts).await {
+                eprintln!("krab-agent: kubelet api: {e}");
+            }
+        });
+    }
     {
         let (c, rt, name) = (client.clone(), rt.clone(), opts.node_name.clone());
-        tasks.spawn(async move { node::run(&c, &name, &ip, &*rt, node_obj).await });
+        tasks.spawn(async move { node::run(&c, &name, &ip, kport, &*rt, node_obj).await });
     }
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
