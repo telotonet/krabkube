@@ -15,7 +15,7 @@
 ## Совместимость krab agent
 
 - Двухнодовый сценарий с native-рантаймом прошёл на k3s 1.30.0, 1.31.0, 1.32.0, 1.33.0 и 1.34.1 на Linux x86_64. В GitHub Actions добавлена такая же матрица. В варианте 1.34.1 проверяются RSS в простое и после rollout 20 подов.
-- Сетевая матрица использует админский kubeconfig из временного кластера. Проверка сети с учётными данными `system:node`, kubeadm и Node Conformance остаются открытыми.
+- На k3s 1.34.1 двухнодовый сценарий дополнительно прошёл с отдельными сертификатами `system:node` и привязанной к двум именам ролью `list/watch` для Nodes и EndpointSlices. Без этой роли Node authorizer возвращал 403. Запросы на список Secret по всем namespace с обоих kubeconfig получили Forbidden. Этот режим добавлен в CI для 1.34.1. Kubeadm и Node Conformance остаются открытыми.
 
 ## krab agent, этапы 1-2 (2026-11-30)
 - Этап 1 (базовая линия): docs/research/h-worker-baseline.md, bench/k3s-worker.sh. Worker k3s (kubelet+kube-proxy+flannel+containerd, без shim) 87 МиБ anon idle, 121 МиБ на 20 подах, memory.current 94 и 268 МиБ.

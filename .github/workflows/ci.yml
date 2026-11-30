@@ -5,6 +5,7 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -16,7 +17,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
-      - run: cargo build --release --target x86_64-unknown-linux-musl
+      - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
       - name: RSS gate
         run: |
           set -o pipefail
@@ -24,6 +25,7 @@ jobs:
           IDLE=$(awk -F'|' 'NR==3{gsub(/ /,"",$4);print $4}' rss.md)
           awk -v v="$IDLE" 'BEGIN{exit !(v ~ /^[0-9]+([.][0-9]+)?$/ && v>0 && v<=24)}'
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: krab-musl
           path: |

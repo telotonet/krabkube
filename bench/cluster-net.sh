@@ -7,6 +7,7 @@ IMAGE=${K3S_IMAGE:-rancher/k3s:v1.34.1-k3s1}
 BB=${BENCH_IMAGE:-busybox:1.37}
 KEEP=${KEEP:-}
 RSS_PODS=${RSS_PODS:-0}
+NODEAUTH=${NODEAUTH:-0}
 [[ "$RSS_PODS" =~ ^(0|[1-9][0-9]?)$ ]]
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
@@ -66,15 +67,86 @@ sed "s#https://127.0.0.1:6443#https://$SERVER:6443#" "$TMP/kubeconfig" > "$TMP/c
 mv "$TMP/config" "$TMP/kubeconfig"
 chmod 600 "$TMP/kubeconfig"
 
-(while true; do for csr in $(kc get csr -o name 2>/dev/null); do kc certificate approve "$csr" >/dev/null 2>&1 || true; done; sleep 2; done) &
+(
+  while true; do
+    while read -r csr signer; do
+      case "$csr:$signer" in
+        csr-krab-node-a-*:kubernetes.io/kubelet-serving|csr-krab-node-b-*:kubernetes.io/kubelet-serving)
+          kc certificate approve "$csr" >/dev/null 2>&1 || true
+          ;;
+      esac
+    done < <(kc get csr --no-headers -o 'custom-columns=NAME:.metadata.name,SIGNER:.spec.signerName' 2>/dev/null)
+    sleep 2
+  done
+) &
 APPROVER=$!
 
+certificate_ready() { [[ -n "$(kc get csr "$1" -o jsonpath='{.status.certificate}')" ]]; }
+node_credentials() {
+  local node=$1 cfg=$2 request csr
+  csr="krab-client-$node"
+  mkdir -m 700 "$cfg"
+  openssl ecparam -name prime256v1 -genkey -noout -out "$cfg/node.key"
+  request=$(openssl req -new -key "$cfg/node.key" -subj "/O=system:nodes/CN=system:node:$node" | openssl base64 -A)
+  kci create -f - >/dev/null <<EOY
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata: {name: $csr}
+spec:
+  request: $request
+  signerName: kubernetes.io/kube-apiserver-client-kubelet
+  usages: [digital signature, key encipherment, client auth]
+EOY
+  kc certificate approve "$csr" >/dev/null
+  wait_until certificate_ready "$csr"
+  kc get csr "$csr" -o jsonpath='{.status.certificate}' > "$cfg/cert.b64"
+  openssl base64 -A -in "$cfg/node.key" > "$cfg/key.b64"
+  awk -v cert="$cfg/cert.b64" -v key="$cfg/key.b64" '
+    /client-certificate-data:/ { getline value < cert; $0 = "    client-certificate-data: " value }
+    /client-key-data:/ { getline value < key; $0 = "    client-key-data: " value }
+    { print }
+  ' "$TMP/kubeconfig" > "$cfg/kubeconfig"
+  chmod 600 "$cfg/kubeconfig"
+  rm "$cfg"/{node.key,cert.b64,key.b64}
+  docker cp "$SERVER:/var/lib/rancher/k3s/server/tls/client-ca.crt" "$cfg/client-ca.crt" >/dev/null
+}
+
+if [[ "$NODEAUTH" == 1 ]]; then
+  kci apply -f - >/dev/null <<'EOY'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: krab-network-reader}
+rules:
+- apiGroups: [""]
+  resources: [nodes]
+  verbs: [list, watch]
+- apiGroups: [discovery.k8s.io]
+  resources: [endpointslices]
+  verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: krab-network-reader}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: krab-network-reader}
+subjects:
+- {apiGroup: rbac.authorization.k8s.io, kind: User, name: "system:node:node-a"}
+- {apiGroup: rbac.authorization.k8s.io, kind: User, name: "system:node:node-b"}
+EOY
+fi
+
 for n in a b; do
-  docker run -d --name ${NODE}-$n --privileged --network $NETWORK --hostname node-$n --label krab.io/bench=1 \
-    -v "$TMP":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data krab-node:dev \
+  cfg="$TMP"
+  auth_args=()
+  if [[ "$NODEAUTH" == 1 ]]; then
+    cfg="$TMP/node-$n"
+    node_credentials "node-$n" "$cfg"
+    auth_args=(--client-ca /cfg/client-ca.crt)
+  fi
+  docker run -d --name ${NODE}-$n --privileged --cgroupns=private --network $NETWORK --hostname node-$n --label krab.io/bench=1 \
+    -v "$cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data krab-node:dev \
     sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
     krab agent --kubeconfig /cfg/kubeconfig --node-name node-$n --runtime native --youki /usr/local/bin/youki \
-    --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving \
+    --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving "${auth_args[@]}" \
     --native-allow-cidr "$API_IP/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
 done
 node_registered() { kc get node "$1" >/dev/null 2>&1; }
@@ -85,6 +157,17 @@ done
 peer_ready() { docker exec "${NODE}-$1" wg show wg-krab peers 2>/dev/null | grep -q .; }
 for n in a b; do
   wait_until peer_ready "$n"
+  if [[ "$NODEAUTH" == 1 ]]; then
+    if result=$(kci --kubeconfig=/dev/stdin get secrets -A -o name < "$TMP/node-$n/kubeconfig" 2>&1); then
+      echo "node-$n could list Secrets across namespaces" >&2
+      exit 1
+    fi
+    if [[ "$result" != *Forbidden* ]]; then
+      echo "node-$n Secret access check failed before authorization" >&2
+      exit 1
+    fi
+    echo "node-$n cluster-wide Secret list denied"
+  fi
 done
 kc get nodes -o custom-columns=NAME:.metadata.name,CIDR:.spec.podCIDR,IP:.status.addresses[0].address
 record_rss idle 10240
