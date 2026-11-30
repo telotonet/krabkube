@@ -1,0 +1,18 @@
+[Unit]
+Description=krab Kubernetes-compatible runtime
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/krab serve --runtime native --listen 127.0.0.1:16443 --data-dir /var/lib/krab --volume-root /var/lib/krab/vol --native-root /var/lib/krab/native --youki /usr/local/bin/youki
+ExecStopPost=/usr/local/bin/krab net-clean --native-root /var/lib/krab/native
+Restart=on-failure
+MemoryMax=256M
+NoNewPrivileges=no
+ProtectHome=yes
+PrivateTmp=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
