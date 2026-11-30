@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 const MAX_BACKOFF: u64 = 300;
+const HOOK_TIMEOUT: u64 = 30;
 
 struct CState {
     spec: Value,
@@ -301,8 +302,40 @@ impl<R: Runtime> Worker<R> {
         ok
     }
 
+    async fn deadline_exceeded(&mut self) -> bool {
+        let Some(limit) = self.pod["spec"]["activeDeadlineSeconds"].as_i64() else {
+            return false;
+        };
+        let started = util::parse_rfc3339(s(&self.pod, "/status/startTime"));
+        if started.is_none_or(|t| util::now_secs() - t <= limit) {
+            return false;
+        }
+        self.event(
+            "DeadlineExceeded",
+            "Pod was active on the node longer than the specified deadline",
+            true,
+        );
+        self.teardown(false).await;
+        let uid = self.uid.clone();
+        util::update(&self.sh.store, &self.key, |p| {
+            if util::uid(p) != uid {
+                return false;
+            }
+            p["status"]["phase"] = json!("Failed");
+            p["status"]["reason"] = json!("DeadlineExceeded");
+            p["status"]["message"] =
+                json!("Pod was active on the node longer than the specified deadline");
+            true
+        });
+        self.terminal = true;
+        true
+    }
+
     async fn sync(&mut self) {
         if self.terminal {
+            return;
+        }
+        if self.deadline_exceeded().await {
             return;
         }
         if !self.adopted {
@@ -527,8 +560,10 @@ impl<R: Runtime> Worker<R> {
             c.waiting = None;
             c.reset_probes();
         }
+        let mut started = false;
         match rt.start(&id).await {
             Ok(()) => {
+                started = true;
                 self.event("Started", &format!("Started container {cname}"), false);
                 let c = self.slot(init, i);
                 c.next_start = None;
@@ -548,6 +583,27 @@ impl<R: Runtime> Worker<R> {
             }
         }
         self.refresh(init, i).await;
+        if started && let Err(e) = self.run_hook(init, i, "postStart").await {
+            self.event(
+                "FailedPostStartHook",
+                &format!("PostStartHook failed: {e}"),
+                true,
+            );
+            let _ = rt.stop(&id, 2).await;
+            self.refresh(init, i).await;
+        }
+    }
+
+    async fn run_hook(&mut self, init: bool, i: usize, which: &str) -> Result<(), String> {
+        let c = self.slot(init, i);
+        let mut hook = c.spec["lifecycle"][which].clone();
+        if !hook.is_object() {
+            return Ok(());
+        }
+        hook["timeoutSeconds"] = json!(HOOK_TIMEOUT);
+        let (id, spec) = (c.id.clone().unwrap_or_default(), c.spec.clone());
+        let ip = self.pod_ip();
+        probe::run(&*self.sh.rt, &id, &spec, &hook, &ip).await
     }
 
     async fn restart_exited(&mut self, init: bool, i: usize) {
@@ -931,6 +987,23 @@ impl<R: Runtime> Worker<R> {
             }
         }
         for (id, cname) in ids {
+            if finalize {
+                let pos = self.main.iter().position(|c| c.name() == cname);
+                if let Some(i) = pos
+                    && self.main[i].spec["lifecycle"]["preStop"].is_object()
+                {
+                    let budget = Duration::from_secs(grace.max(1));
+                    if let Ok(Err(e)) =
+                        tokio::time::timeout(budget, self.run_hook(false, i, "preStop")).await
+                    {
+                        self.event(
+                            "FailedPreStopHook",
+                            &format!("PreStopHook failed: {e}"),
+                            true,
+                        );
+                    }
+                }
+            }
             self.event("Killing", &format!("Stopping container {cname}"), false);
             let _ = rt.stop(&id, grace).await;
             let _ = rt.remove(&id, true).await;

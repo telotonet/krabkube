@@ -731,6 +731,9 @@ impl Native {
                 e.meta.pid = 0;
                 let _ = self.persist(&e.meta);
             }
+            if x.code == 0 || d.join("pid").exists() {
+                return Ok(());
+            }
             return Err(io::Error::other(format!(
                 "container {id} failed to start (exit code {}), see its logs",
                 x.code

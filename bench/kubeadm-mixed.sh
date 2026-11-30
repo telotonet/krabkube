@@ -157,13 +157,28 @@ install_cni w1 "$W1"
 mkdir -m 700 "$TMP/cfg"
 printf '%s' "$TOKEN" > "$TMP/cfg/token"
 chmod 644 "$TMP/cfg/token"
+seccomp_args=()
+if [[ -n "${NODE_CHECKS:-}" ]]; then
+  KC="docker exec -i $CP kubectl --kubeconfig=/etc/kubernetes/admin.conf" NODE=krab1 BENCH_IMAGE="$BB" \
+    RESULTS="${NODE_CHECKS_LOG:-$PWD/node-checks.txt}" bash "$PWD/node-checks.sh" || true
+fi
+if [[ -n "${E2E_FOCUS:-}" ]]; then
+  python3 - "$TMP/cfg/seccomp.json" <<'EOPY'
+import json, re, sys
+names = sorted(set(re.findall(r"#define __NR_(\w+) ", open("/usr/include/x86_64-linux-gnu/asm/unistd_64.h").read())))
+json.dump({"defaultAction": "SCMP_ACT_ERRNO", "architectures": ["SCMP_ARCH_X86_64"],
+           "syscalls": [{"names": names, "action": "SCMP_ACT_ALLOW"}]}, open(sys.argv[1], "w"))
+EOPY
+  chmod 644 "$TMP/cfg/seccomp.json"
+  seccomp_args=(--native-seccomp-profile /cfg/seccomp.json)
+fi
 docker run -d --name "$KN" --privileged --cgroupns=private --network "$NET" --ip $SUBNET.4 --hostname krab1 --label krab.io/bench=1 \
   -v "$TMP/cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v "$KN-data":/data krab-node:dev \
   sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
   krab agent join --server "https://$SUBNET.2:6443" --token-file /cfg/token --ca-hash "$HASH" --data-dir /data/agent \
   --node-name krab1 --runtime native --youki /usr/local/bin/youki --native-root /data/native --volume-root /data/volumes \
   --serving-dir /data/serving --native-allow-cidr "$SUBNET.2/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 \
-  --service-proxy --cluster-dns >/dev/null
+  --service-proxy --cluster-dns "${seccomp_args[@]}" >/dev/null
 
 node_ready() { [[ "$(kc get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == True ]]; }
 wait_until node_ready w1
@@ -215,13 +230,14 @@ done
 if [[ -n "${E2E_FOCUS:-}" ]]; then
   kc delete deployment spread --wait=true >/dev/null
   kc taint node w1 krab.io/e2e-skip=true:NoSchedule >/dev/null
+  kc -n kube-system delete deployment/coredns daemonset/kube-proxy --wait=true >/dev/null
   docker cp "$CP:/etc/kubernetes/admin.conf" "$TMP/admin.conf" >/dev/null
   mkdir -m 777 "$TMP/e2e"
   docker run --rm --network "$NET" -v "$TMP/admin.conf":/kube.conf:ro -v "$TMP/e2e":/out \
     --entrypoint /usr/local/bin/ginkgo "registry.k8s.io/conformance:${E2E_VERSION:-v1.34.0}" --procs="${E2E_PROCS:-4}" --no-color \
     --focus="$E2E_FOCUS" --skip="${E2E_SKIP:-}" --timeout=3h /usr/local/bin/e2e.test -- \
     --kubeconfig=/kube.conf --provider=skeleton --report-dir=/out \
-    --non-blocking-taints=node-role.kubernetes.io/control-plane,krab.io/e2e-skip > "${E2E_LOG:-$PWD/e2e-node.log}" 2>&1 || true
+    ${E2E_EXTRA:-} --non-blocking-taints=node-role.kubernetes.io/control-plane,krab.io/e2e-skip > "${E2E_LOG:-$PWD/e2e-node.log}" 2>&1 || true
   cp "$TMP"/e2e/junit*.xml "${E2E_LOG:-$PWD/e2e-node.log}.xml" 2>/dev/null || true
   grep -E "^Ran |^(SUCCESS|FAIL)!|Passed|Failed" "${E2E_LOG:-$PWD/e2e-node.log}" | tail -5
 fi

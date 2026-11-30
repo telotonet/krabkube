@@ -1,0 +1,216 @@
+#!/bin/bash
+set -uo pipefail
+KC=${KC:?kubectl command prefix, for example "kubectl --kubeconfig f"}
+NODE=${NODE:?node name}
+BB=${BENCH_IMAGE:-busybox:1.37}
+NS=nc
+RESULTS=${RESULTS:-/tmp/node-checks.txt}
+: > "$RESULTS"
+kc() { $KC "$@"; }
+
+jp() { kc -n $NS get pod "$1" -o "jsonpath=$2" 2>/dev/null; }
+until_true() {
+  local timeout=$1
+  shift
+  local deadline=$((SECONDS + timeout))
+  until "$@"; do
+    [ "$SECONDS" -ge "$deadline" ] && return 1
+    sleep 2
+  done
+}
+phase_is() { [[ "$(jp "$1" '{.status.phase}')" == "$2" ]]; }
+logs_have() { kc -n $NS logs "$1" 2>/dev/null | grep -qF -- "$2"; }
+check() {
+  local name=$1
+  shift
+  if "$@"; then
+    echo "PASS $name" | tee -a "$RESULTS"
+  else
+    echo "FAIL $name" | tee -a "$RESULTS"
+  fi
+}
+
+until [[ "$(kc get namespace $NS -o jsonpath='{.status.phase}' 2>/dev/null)" == Active ]]; do
+  kc create namespace $NS >/dev/null 2>&1
+  sleep 2
+done
+kc -n $NS create configmap cm1 --from-literal=k=cmval --from-literal=a=aval >/dev/null
+kc -n $NS create secret generic sec1 --from-literal=k=secval --from-literal=pw=s3cret >/dev/null
+
+pod() {
+  local name=$1 policy=$2 extra=$3 cmd=$4 more=${5:-}
+  cat <<EOY
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: $name, namespace: $NS, labels: {app: $name, tier: check}, annotations: {note: hello}}
+spec:
+  nodeName: $NODE
+  restartPolicy: $policy
+$extra
+  containers:
+  - name: c
+    image: $BB
+    command: $cmd
+$more
+EOY
+}
+
+{
+pod p-ok Never "" '["sh","-c","echo hi-ok"]'
+pod p-false Never "" '["false"]'
+pod p-onfail OnFailure "" '["sh","-c","echo run; exit 1"]'
+pod p-crash Always "" '["sh","-c","exit 3"]'
+pod p-env Never "" '["env"]' '    resources: {limits: {memory: 64Mi, cpu: 200m}, requests: {memory: 32Mi}}
+    env:
+    - {name: A, value: lit}
+    - {name: PNAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+    - {name: PIP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+    - {name: PNODE, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+    - {name: PLBL, valueFrom: {fieldRef: {fieldPath: "metadata.labels['"'"'app'"'"']"}}}
+    - {name: MEMLIM, valueFrom: {resourceFieldRef: {resource: limits.memory}}}
+    - {name: CMK, valueFrom: {configMapKeyRef: {name: cm1, key: k}}}
+    - {name: SECK, valueFrom: {secretKeyRef: {name: sec1, key: k}}}
+    - {name: EXP, value: "$(A)-expanded"}
+    envFrom:
+    - {prefix: P_, configMapRef: {name: cm1}}'
+pod p-vol Never '  volumes:
+  - {name: ed, emptyDir: {}}
+  - {name: cmv, configMap: {name: cm1, defaultMode: 0400, items: [{key: a, path: sub/a.txt}]}}
+  - {name: secv, secret: {secretName: sec1}}
+  - name: dw
+    downwardAPI:
+      items:
+      - {path: name, fieldRef: {fieldPath: metadata.name}}
+      - {path: labels, fieldRef: {fieldPath: metadata.labels}}
+  - name: pj
+    projected:
+      sources:
+      - configMap: {name: cm1, items: [{key: k, path: cmk}]}
+      - secret: {name: sec1, items: [{key: pw, path: pw}]}' '["sh","-c","echo data > /ed/f; cat /ed/f; cat /cm/sub/a.txt; echo; stat -c %a /cm/sub/a.txt; cat /sec/pw; echo; cat /dw/name; echo; cat /dw/labels; cat /pj/cmk; echo; cat /pj/pw; echo; touch /cm/x 2>&1 || echo ro-ok; cat /one"]' '    volumeMounts:
+    - {name: ed, mountPath: /ed}
+    - {name: cmv, mountPath: /one, subPath: sub/a.txt, readOnly: true}
+    - {name: cmv, mountPath: /cm, readOnly: true}
+    - {name: secv, mountPath: /sec}
+    - {name: dw, mountPath: /dw}
+    - {name: pj, mountPath: /pj}'
+pod p-tmpfs Never '  volumes:
+  - {name: mem, emptyDir: {medium: Memory, sizeLimit: 16Mi}}' '["sh","-c","df /mem | tail -1"]' '    volumeMounts: [{name: mem, mountPath: /mem}]'
+pod p-init Never '  volumes: [{name: sh, emptyDir: {}}]
+  initContainers:
+  - {name: i1, image: '"$BB"', command: ["sh","-c","echo a > /shared/x"], volumeMounts: [{name: sh, mountPath: /shared}]}
+  - {name: i2, image: '"$BB"', command: ["sh","-c","echo b >> /shared/x"], volumeMounts: [{name: sh, mountPath: /shared}]}' '["sh","-c","cat /shared/x"]' '    volumeMounts: [{name: sh, mountPath: /shared}]'
+pod p-initfail Never '  initContainers:
+  - {name: bad, image: '"$BB"', command: ["false"]}' '["sh","-c","echo main-ran"]'
+pod p-termmsg Never "" '["sh","-c","echo -n done > /dev/termination-log"]'
+pod p-deadline Always '  activeDeadlineSeconds: 8' '["sleep","3600"]'
+pod p-oom Never "" '["sh","-c","tail /dev/zero"]' '    resources: {limits: {memory: 32Mi}}'
+pod p-user Never '  securityContext: {runAsUser: 1234, runAsGroup: 1234}' '["sh","-c","id -u; touch /rootfile 2>&1 | head -1; echo done"]' '    securityContext: {readOnlyRootFilesystem: true}'
+pod p-host Never '  hostname: myhost' '["sh","-c","hostname; cat /etc/hosts; cat /etc/resolv.conf"]'
+pod p-live Always "" '["sh","-c","touch /tmp/h; sleep 5; rm /tmp/h; sleep 3600"]' '    livenessProbe: {exec: {command: [cat, /tmp/h]}, initialDelaySeconds: 1, periodSeconds: 2, failureThreshold: 1}'
+pod p-live-http Always "" '["httpd","-f","-p","8080","-h","/tmp"]' '    livenessProbe: {httpGet: {path: /nope, port: 8080}, initialDelaySeconds: 1, periodSeconds: 2, failureThreshold: 1}'
+pod p-ready-http Always "" '["sh","-c","mkdir -p /www; (sleep 40; echo ok > /www/ready) & httpd -f -p 8080 -h /www"]' '    readinessProbe: {httpGet: {path: /ready, port: 8080}, initialDelaySeconds: 1, periodSeconds: 2}'
+pod p-ready-tcp Always "" '["sh","-c","sleep 12; httpd -f -p 9000 -h /tmp"]' '    readinessProbe: {tcpSocket: {port: 9000}, initialDelaySeconds: 1, periodSeconds: 2}'
+pod p-startup Always "" '["sh","-c","sleep 10; touch /tmp/up; sleep 3600"]' '    startupProbe: {exec: {command: [cat, /tmp/up]}, periodSeconds: 2, failureThreshold: 15}
+    livenessProbe: {exec: {command: [cat, /tmp/up]}, periodSeconds: 2, failureThreshold: 1}'
+pod p-poststart Always "" '["sh","-c","sleep 2; cat /tmp/ps; sleep 3600"]' '    lifecycle: {postStart: {exec: {command: [sh, -c, "echo started > /tmp/ps"]}}}'
+pod p-poststart-fail Always "" '["sleep","3600"]' '    lifecycle: {postStart: {exec: {command: ["false"]}}}'
+pod p-sigterm Always '  terminationGracePeriodSeconds: 30' '["sh","-c","trap \"echo got-term; exit 0\" TERM; while true; do sleep 1; done"]'
+pod p-ignore Always '  terminationGracePeriodSeconds: 4' '["sh","-c","trap \"\" TERM; while true; do sleep 1; done"]'
+} | kc apply -f - || echo "manifest apply reported errors" >&2
+
+sleep 14
+EARLY_READY=$(jp p-ready-http '{.status.containerStatuses[0].ready}')
+check "exit 0 container reaches Succeeded with Completed" bash -c "
+  for _ in \$(seq 45); do [[ \"\$($KC -n $NS get pod p-ok -o jsonpath='{.status.phase}')\" == Succeeded ]] && break; sleep 2; done
+  [[ \"\$($KC -n $NS get pod p-ok -o jsonpath='{.status.containerStatuses[0].state.terminated.reason}')\" == Completed ]] && $KC -n $NS logs p-ok | grep -q hi-ok"
+check "exit 1 container reaches Failed with Error and exit code 1" bash -c "
+  for _ in \$(seq 45); do [[ \"\$($KC -n $NS get pod p-false -o jsonpath='{.status.phase}')\" == Failed ]] && break; sleep 2; done
+  [[ \"\$($KC -n $NS get pod p-false -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}')\" == 1 ]]"
+check "OnFailure restarts a failing container" bash -c "
+  for _ in \$(seq 45); do r=\$($KC -n $NS get pod p-onfail -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && exit 0; sleep 2; done; exit 1"
+check "Always shows CrashLoopBackOff and counts restarts" bash -c "
+  for _ in \$(seq 50); do r=\$($KC -n $NS get pod p-crash -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && break; sleep 2; done
+  [ \"\${r:-0}\" -ge 1 ] && [[ \"\$($KC -n $NS get pod p-crash -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}')\" == 3 ]]"
+
+env_out() { until_true 90 phase_is p-env Succeeded; kc -n $NS logs p-env 2>/dev/null; }
+ENV=$(env_out)
+check "env literal and \$(VAR) expansion" bash -c "grep -q '^A=lit' <<<'$ENV' && grep -q '^EXP=lit-expanded' <<<'$ENV'"
+check "env fieldRef name, podIP, nodeName, label" bash -c "grep -q '^PNAME=p-env' <<<'$ENV' && grep -qE '^PIP=[0-9.]+' <<<'$ENV' && grep -q '^PNODE=$NODE' <<<'$ENV' && grep -q '^PLBL=p-env' <<<'$ENV'"
+check "env resourceFieldRef limits.memory" bash -c "grep -q '^MEMLIM=67108864' <<<'$ENV'"
+check "env configMapKeyRef, secretKeyRef, envFrom prefix" bash -c "grep -q '^CMK=cmval' <<<'$ENV' && grep -q '^SECK=secval' <<<'$ENV' && grep -q '^P_k=cmval' <<<'$ENV'"
+
+until_true 90 phase_is p-vol Succeeded
+VOL=$(kc -n $NS logs p-vol 2>/dev/null)
+check "emptyDir shared file" bash -c "grep -q '^data' <<<'$VOL'"
+check "configMap volume with items path" bash -c "grep -q '^aval' <<<'$VOL'"
+check "configMap items mode from defaultMode 0400" bash -c "grep -q '^400' <<<'$VOL'"
+check "secret volume" bash -c "grep -q '^s3cret' <<<'$VOL'"
+check "downwardAPI volume name and labels" bash -c "grep -q '^p-vol' <<<'$VOL' && grep -q 'app=\"p-vol\"' <<<'$VOL'"
+check "projected configMap and secret" bash -c "grep -q 'cmval' <<<'$VOL'"
+check "readOnly mount rejects writes" bash -c "grep -q 'ro-ok' <<<'$VOL'"
+check "subPath mount of a single configMap file" bash -c "[ \$(grep -c '^aval' <<<'$VOL') -ge 2 ]"
+until_true 90 phase_is p-tmpfs Succeeded
+check "emptyDir medium Memory is tmpfs" bash -c "$KC -n $NS logs p-tmpfs | grep -q tmpfs"
+until_true 90 phase_is p-init Succeeded
+check "init containers run in order and share a volume" bash -c "$KC -n $NS logs p-init | tr '\n' ' ' | grep -q 'a b'"
+check "failing init container with restartPolicy Never fails the pod and blocks main" bash -c "
+  sleep 8; [[ \"\$($KC -n $NS get pod p-initfail -o jsonpath='{.status.phase}')\" == Failed ]] &&
+  [[ \"\$($KC -n $NS get pod p-initfail -o jsonpath='{.status.initContainerStatuses[0].lastState.terminated.exitCode}{.status.initContainerStatuses[0].state.terminated.exitCode}')\" == *1* ]] &&
+  ! $KC -n $NS logs p-initfail -c c 2>/dev/null | grep -q main-ran"
+until_true 60 phase_is p-termmsg Succeeded
+check "terminationMessagePath content in status" bash -c "[[ \"\$($KC -n $NS get pod p-termmsg -o jsonpath='{.status.containerStatuses[0].state.terminated.message}')\" == done ]]"
+check "activeDeadlineSeconds fails the pod with DeadlineExceeded" bash -c "
+  for _ in \$(seq 30); do [[ \"\$($KC -n $NS get pod p-deadline -o jsonpath='{.status.phase}')\" == Failed ]] && break; sleep 2; done
+  [[ \"\$($KC -n $NS get pod p-deadline -o jsonpath='{.status.reason}')\" == DeadlineExceeded ]]"
+check "memory limit kills the container with OOMKilled" bash -c "
+  for _ in \$(seq 40); do [[ \"\$($KC -n $NS get pod p-oom -o jsonpath='{.status.phase}')\" == Failed ]] && break; sleep 2; done
+  [[ \"\$($KC -n $NS get pod p-oom -o jsonpath='{.status.containerStatuses[0].state.terminated.reason}')\" == OOMKilled ]]"
+until_true 60 phase_is p-user Succeeded
+USR=$(kc -n $NS logs p-user 2>/dev/null)
+check "runAsUser and readOnlyRootFilesystem" bash -c "grep -q '^1234' <<<'$USR' && grep -qi 'read-only' <<<'$USR'"
+until_true 60 phase_is p-host Succeeded
+HOSTS=$(kc -n $NS logs p-host 2>/dev/null)
+check "hostname, /etc/hosts with pod IP, resolv.conf search" bash -c "grep -q '^myhost' <<<'$HOSTS' && grep -qE '^[0-9.]+[[:space:]]+myhost' <<<'$HOSTS' && grep -q 'search nc.svc' <<<'$HOSTS'"
+
+check "exec liveness probe restarts the container" bash -c "
+  for _ in \$(seq 40); do r=\$($KC -n $NS get pod p-live -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && exit 0; sleep 2; done; exit 1"
+check "httpGet liveness probe restarts the container" bash -c "
+  for _ in \$(seq 40); do r=\$($KC -n $NS get pod p-live-http -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && exit 0; sleep 2; done; exit 1"
+check "httpGet readiness: not ready first, then ready" bash -c "
+  [[ \"$EARLY_READY\" != true ]] || exit 1
+  for _ in \$(seq 40); do [[ \"\$($KC -n $NS get pod p-ready-http -o jsonpath='{.status.containerStatuses[0].ready}')\" == true ]] && exit 0; sleep 2; done; exit 1"
+check "tcpSocket readiness becomes ready after the port opens" bash -c "
+  for _ in \$(seq 45); do [[ \"\$($KC -n $NS get pod p-ready-tcp -o jsonpath='{.status.containerStatuses[0].ready}')\" == true ]] && exit 0; sleep 2; done; exit 1"
+check "startupProbe holds liveness until the app is up (no restart)" bash -c "
+  for _ in \$(seq 40); do [[ \"\$($KC -n $NS get pod p-startup -o jsonpath='{.status.containerStatuses[0].started}')\" == true ]] && break; sleep 2; done
+  [[ \"\$($KC -n $NS get pod p-startup -o jsonpath='{.status.containerStatuses[0].started}')\" == true && \"\$($KC -n $NS get pod p-startup -o jsonpath='{.status.containerStatuses[0].restartCount}')\" == 0 ]]"
+check "postStart exec hook runs before the app reads its file" bash -c "
+  for _ in \$(seq 20); do $KC -n $NS logs p-poststart 2>/dev/null | grep -q started && exit 0; sleep 2; done; exit 1"
+check "failing postStart hook kills and restarts the container" bash -c "
+  for _ in \$(seq 40); do r=\$($KC -n $NS get pod p-poststart-fail -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && exit 0; sleep 2; done; exit 1"
+
+{
+pod p-prestop Always '  terminationGracePeriodSeconds: 20' '["sleep","3600"]' '    lifecycle: {preStop: {exec: {command: ["sh","-c","echo prestop-ran > /proc/1/fd/1; sleep 1"]}}}'
+} | kc apply -f - >/dev/null
+until_true 60 bash -c "[[ \"\$($KC -n $NS get pod p-prestop -o jsonpath='{.status.containerStatuses[0].ready}')\" == true ]]"
+($KC -n $NS logs -f p-prestop > /tmp/prestop.log 2>&1 &)
+sleep 2
+kc -n $NS delete pod p-prestop --wait=false >/dev/null
+check "preStop exec hook runs before the container stops" bash -c "
+  for _ in \$(seq 20); do grep -q prestop-ran /tmp/prestop.log 2>/dev/null && exit 0; sleep 2; done; exit 1"
+
+until_true 40 bash -c "[[ \"\$($KC -n $NS get pod p-sigterm -o jsonpath='{.status.containerStatuses[0].ready}')\" == true ]]"
+T0=$SECONDS
+kc -n $NS delete pod p-sigterm --timeout=60s >/dev/null 2>&1
+check "SIGTERM handler lets the pod stop within 15 seconds" bash -c "[ $((SECONDS - T0)) -lt 15 ]"
+until_true 40 bash -c "[[ \"\$($KC -n $NS get pod p-ignore -o jsonpath='{.status.containerStatuses[0].ready}')\" == true ]]"
+T1=$SECONDS
+kc -n $NS delete pod p-ignore --timeout=60s >/dev/null 2>&1
+check "SIGKILL after terminationGracePeriodSeconds when SIGTERM is ignored" bash -c "[ $((SECONDS - T1)) -lt 25 ]"
+
+pass=$(grep -c '^PASS' "$RESULTS")
+fail=$(grep -c '^FAIL' "$RESULTS")
+echo "node checks: $pass passed, $fail failed"
+[ -n "${KEEP_NS:-}" ] || kc delete namespace $NS --wait=false >/dev/null 2>&1
+[ "$fail" -eq 0 ]

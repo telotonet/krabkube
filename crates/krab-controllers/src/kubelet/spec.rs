@@ -322,6 +322,12 @@ pub fn mounts_in(
                 dst,
                 read_only: true,
             },
+            VolSrc::Named(_) if !sub.is_empty() => {
+                return Err(format!(
+                    "subPath {sub:?} is not supported for emptyDir volume {:?}",
+                    s(m, "/name")
+                ));
+            }
             VolSrc::Named(n) => Mount::Volume {
                 name: n.clone(),
                 dst,
@@ -454,8 +460,8 @@ fn resource_ref(c: &Value, r: &Value) -> String {
     let div = r["divisor"]
         .as_str()
         .and_then(quantity)
-        .unwrap_or(1.0)
-        .max(1e-9);
+        .filter(|d| *d > 0.0)
+        .unwrap_or(1.0);
     format!("{}", (val.unwrap_or(0.0) / div).ceil() as i64)
 }
 
@@ -956,6 +962,38 @@ mod tests {
             }
         ));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn subpath_on_emptydir_is_rejected() {
+        let mut vols = HashMap::new();
+        vols.insert("e".to_string(), VolSrc::Named("krab_x_e".into()));
+        let c = json!({"volumeMounts": [{"name": "e", "mountPath": "/m", "subPath": "s"}]});
+        let e = mounts(&c, &vols).unwrap_err();
+        assert!(e.contains("not supported for emptyDir"), "{e}");
+        let ok = json!({"volumeMounts": [{"name": "e", "mountPath": "/m"}]});
+        assert!(mounts(&ok, &vols).is_ok());
+    }
+
+    #[test]
+    fn resource_ref_treats_zero_divisor_as_one() {
+        let c = json!({"resources": {"limits": {"memory": "64Mi", "cpu": "250m"}}});
+        assert_eq!(
+            resource_ref(&c, &json!({"resource": "limits.memory", "divisor": "0"})),
+            "67108864"
+        );
+        assert_eq!(
+            resource_ref(&c, &json!({"resource": "limits.memory"})),
+            "67108864"
+        );
+        assert_eq!(
+            resource_ref(&c, &json!({"resource": "limits.cpu", "divisor": "1m"})),
+            "250"
+        );
+        assert_eq!(
+            resource_ref(&c, &json!({"resource": "limits.cpu", "divisor": "0"})),
+            "1"
+        );
     }
 
     #[test]

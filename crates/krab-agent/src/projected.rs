@@ -224,6 +224,14 @@ impl Projector {
             return;
         };
         for v in vols.iter_mut() {
+            if v["downwardAPI"].is_object() && !v["projected"].is_object() {
+                let d = v["downwardAPI"].take();
+                v["projected"] =
+                    json!({"sources": [{"downwardAPI": d}], "defaultMode": d["defaultMode"]});
+                if let Some(m) = v.as_object_mut() {
+                    m.remove("downwardAPI");
+                }
+            }
             if !v["projected"].is_object() {
                 continue;
             }
