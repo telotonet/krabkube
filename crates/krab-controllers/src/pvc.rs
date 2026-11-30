@@ -39,9 +39,14 @@ pub fn claim_dir(
     if !safe_part(namespace) || !safe_part(claim) || !safe_uid(claim_uid) {
         return Err(format!("invalid claim {namespace}/{claim}"));
     }
+    let short = if claim.len() > 100 {
+        format!("{}-{:08x}", &claim[..100], util::fnv32a(claim.as_bytes()))
+    } else {
+        claim.to_string()
+    };
     Ok(root
         .join("pvc")
-        .join(format!("{namespace}_{claim}_{claim_uid}")))
+        .join(format!("{namespace}_{short}_{claim_uid}")))
 }
 
 pub fn checked_dir(
@@ -138,8 +143,26 @@ pub fn sync_all(store: &MemStore, rec: &Recorder, root: &Path) {
     for (key, pvc) in &pvcs {
         let (pns, pname, puid) = (ns(pvc), name(pvc), uid(pvc));
         if !pvc["metadata"]["deletionTimestamp"].is_null() {
-            if !claim_in_use(&pods, pns, pname) {
+            if claim_in_use(&pods, pns, pname) {
+                continue;
+            }
+            let others = pvc["metadata"]["finalizers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|f| f != PROTECTION);
+            if !others {
                 util::delete(store, key);
+            } else if pvc["metadata"]["finalizers"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|f| f == PROTECTION))
+            {
+                util::update(store, key, |o| {
+                    if let Some(a) = o["metadata"]["finalizers"].as_array_mut() {
+                        a.retain(|f| f != PROTECTION);
+                    }
+                    true
+                });
             }
             continue;
         }
@@ -225,7 +248,7 @@ pub fn sync_all(store: &MemStore, rec: &Recorder, root: &Path) {
         if live.get(&(cns, cname)) == Some(&cuid) {
             continue;
         }
-        if pv["spec"]["persistentVolumeReclaimPolicy"] == "Retain" {
+        if pv["spec"]["persistentVolumeReclaimPolicy"] != "Delete" {
             if s(pv, "/status/phase") != "Released" {
                 util::update(store, key, |o| {
                     o["status"]["phase"] = json!("Released");
@@ -234,13 +257,28 @@ pub fn sync_all(store: &MemStore, rec: &Recorder, root: &Path) {
             }
             continue;
         }
-        let gone = match claim_dir(root, cns, cname, cuid) {
-            Ok(d) if real_dir(&d) => fs::remove_dir_all(&d).is_ok(),
-            Ok(d) => fs::symlink_metadata(&d).is_err(),
-            Err(_) => true,
+        let dir = claim_dir(root, cns, cname, cuid).ok();
+        let path = s(pv, "/spec/local/path");
+        let matches = name(pv) == format!("pvc-{cuid}")
+            && dir.as_ref().is_some_and(|d| {
+                fs::symlink_metadata(d).is_err()
+                    || fs::canonicalize(d).is_ok_and(|c| c == Path::new(path))
+            });
+        let gone = match dir {
+            Some(d) if matches && real_dir(&d) => fs::remove_dir_all(&d).is_ok(),
+            Some(d) if matches => fs::symlink_metadata(&d).is_err(),
+            _ => false,
         };
         if gone {
             util::delete(store, key);
+        } else {
+            rec.event(
+                store,
+                pv,
+                "VolumeFailedDelete",
+                &format!("not deleting {path}: it does not match claim {cns}/{cname}"),
+                true,
+            );
         }
     }
 }
@@ -347,6 +385,57 @@ mod tests {
         assert!(kept_dir.is_dir());
         let kpv = util::get(&st, &format!("persistentvolumes/pvc-{}", uid(&kept))).unwrap();
         assert_eq!(s(&kpv, "/status/phase"), "Released");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reclaim_checks_volume_identity_and_finalizers() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rec = Recorder::default();
+        let root = std::env::temp_dir().join(format!("krab-pvcid-{}", util::rand_suffix(6)));
+        ensure_default_class(&st);
+        let long = "n".repeat(253);
+        util::create(
+            &st,
+            &format!("persistentvolumeclaims/default/{long}"),
+            pvc(&long, None),
+        );
+        util::create(&st, "persistentvolumeclaims/default/a", pvc("a", None));
+        sync_all(&st, &rec, &root);
+        let lc = util::get(&st, &format!("persistentvolumeclaims/default/{long}")).unwrap();
+        let ld = checked_dir(&root, "default", &long, uid(&lc)).unwrap();
+        assert!(ld.file_name().unwrap().len() < 255);
+        let a = util::get(&st, "persistentvolumeclaims/default/a").unwrap();
+        let adir = checked_dir(&root, "default", "a", uid(&a)).unwrap();
+        let apv = format!("persistentvolumes/pvc-{}", uid(&a));
+        util::update(&st, &apv, |o| {
+            o["spec"]["local"]["path"] = json!("/etc");
+            true
+        });
+        util::update(&st, "persistentvolumeclaims/default/a", |o| {
+            o["metadata"]["deletionTimestamp"] = json!(util::now_rfc());
+            o["metadata"]["finalizers"] = json!([PROTECTION, "example.com/keep"]);
+            true
+        });
+        sync_all(&st, &rec, &root);
+        let a2 = util::get(&st, "persistentvolumeclaims/default/a").unwrap();
+        assert_eq!(a2["metadata"]["finalizers"], json!(["example.com/keep"]));
+        util::delete(&st, "persistentvolumeclaims/default/a");
+        sync_all(&st, &rec, &root);
+        assert!(adir.is_dir());
+        assert!(st.get(&apv).is_some());
+        let lpv = format!("persistentvolumes/pvc-{}", uid(&lc));
+        util::update(&st, &lpv, |o| {
+            o["spec"]["persistentVolumeReclaimPolicy"] = json!("Recycle");
+            true
+        });
+        util::delete(&st, &format!("persistentvolumeclaims/default/{long}"));
+        sync_all(&st, &rec, &root);
+        assert!(ld.is_dir());
+        assert_eq!(
+            s(&util::get(&st, &lpv).unwrap(), "/status/phase"),
+            "Released"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
