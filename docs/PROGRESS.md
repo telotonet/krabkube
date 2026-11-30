@@ -35,6 +35,12 @@
 - CI: в `agent-compat.yml` добавлены job `kubeadm` (1.30.13, 1.33.1, 1.34.0) и `k3s-join-top` (режимы JOIN и TOP на k3s 1.34.1).
 - Не проверено: сетевой трафик между подом на containerd-ноде и подом на ноде krab (разные CNI, ходят только через ClusterIP/DNS ноды krab, что отдельно не настроено), kubeadm 1.31 и 1.32, HA control plane.
 
+## krab agent, этап 5, п.5-6: установка и Mac (2026-12-01)
+- Установка: `deploy/krab-agent.service` (`KillMode=process`, без `net-clean` в `ExecStopPost`, `EnvironmentFile=/etc/krab/agent.env`, токен в `/etc/krab/join-token`), `deploy/install-agent.sh` (ставит krab, youki, юнит, создаёт `/etc/krab` и `/var/lib/krab-agent` с правами 0700, шаблон env 0600) и `docs/AGENT.md`: требования к машине и кластеру, присоединение oracle-1 одной командой через `krab agent join`, работа с токенами, проверка, ограничения. `krab agent join` теперь не требует токена, если в `--data-dir` уже есть действующий сертификат ноды, поэтому файл токена после первого запуска можно удалить.
+- Mac и ARM (ADR 0010, предложен): агент собран для aarch64-musl и прошёл `bench/agent-k3s.sh` против k3s arm64 в Colima VM (idle 4,9, 20 подов 6,5 МиБ). Стоимость VM: гость в простое 186 МиБ, хост-процесс VZ 123-128 МиБ, после сборки и pull образов около 1 ГиБ (нет balloon). Решение: Mac остаётся клиентом, worker на Mac не поддерживается по умолчанию (нода за NAT недоступна для kubelet API и агрегированных API, нужен туннель от агента к control plane, которого нет).
+- Colima возвращена в исходное состояние (остановлена, `colima.yaml` восстановлен 2 CPU / 2 ГиБ, образы, которые я тянул, удалены). Docker CLI на Mac зависает на credential helper `desktop` (Docker Desktop не установлен): внутри VM использовать `colima ssh -- sudo docker ...`.
+- Не проверено: native-рантайм на ARM, `krab agent` внутри Lima-VM с WireGuard (нет `wg`).
+
 ## Совместимость krab agent
 
 - Двухнодовый сценарий с native-рантаймом прошёл на k3s 1.30.0, 1.31.0, 1.32.0, 1.33.0 и 1.34.1 на Linux x86_64. В GitHub Actions добавлена такая же матрица. В варианте 1.34.1 проверяются RSS в простое и после rollout 20 подов.

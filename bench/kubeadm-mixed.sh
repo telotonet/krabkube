@@ -30,6 +30,7 @@ cleanup() {
   [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
   [ -n "$KEEP" ] && return 0
   docker rm -fv "$KN" "$W1" "$CP" >/dev/null 2>&1 || true
+  docker volume rm "$KN-data" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "$TMP"
 }
@@ -211,5 +212,18 @@ for p in $(kc get pods -l app=spread -o name); do
   [[ "$ex" == exec-ok ]] || { echo "exec failed on $node" >&2; exit 1; }
   echo "$node: logs and exec through kubeadm apiserver ok"
 done
+if [[ -n "${E2E_FOCUS:-}" ]]; then
+  kc delete deployment spread --wait=true >/dev/null
+  kc taint node w1 krab.io/e2e-skip=true:NoSchedule >/dev/null
+  docker cp "$CP:/etc/kubernetes/admin.conf" "$TMP/admin.conf" >/dev/null
+  mkdir -m 777 "$TMP/e2e"
+  docker run --rm --network "$NET" -v "$TMP/admin.conf":/kube.conf:ro -v "$TMP/e2e":/out \
+    --entrypoint /usr/local/bin/ginkgo "registry.k8s.io/conformance:${E2E_VERSION:-v1.34.0}" --procs="${E2E_PROCS:-4}" --no-color \
+    --focus="$E2E_FOCUS" --skip="${E2E_SKIP:-}" --timeout=3h /usr/local/bin/e2e.test -- \
+    --kubeconfig=/kube.conf --provider=skeleton --report-dir=/out \
+    --non-blocking-taints=node-role.kubernetes.io/control-plane,krab.io/e2e-skip > "${E2E_LOG:-$PWD/e2e-node.log}" 2>&1 || true
+  cp "$TMP"/e2e/junit*.xml "${E2E_LOG:-$PWD/e2e-node.log}.xml" 2>/dev/null || true
+  grep -E "^Ran |^(SUCCESS|FAIL)!|Passed|Failed" "${E2E_LOG:-$PWD/e2e-node.log}" | tail -5
+fi
 echo "Passed kubeadm cluster with a containerd node and a krab node"
 echo "RSS krab1: $(docker exec "$KN" awk '$1 == "VmRSS:" { print $2 }' /proc/1/status) KiB"

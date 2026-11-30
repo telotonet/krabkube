@@ -1,0 +1,20 @@
+[Unit]
+Description=krab agent (lightweight kubelet for a Kubernetes cluster)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/krab/agent.env
+ExecStart=/usr/local/bin/krab agent join --server ${KRAB_SERVER} --token-file /etc/krab/join-token --ca-hash ${KRAB_CA_HASH} --data-dir /var/lib/krab-agent --runtime native --youki /usr/local/bin/youki --native-root /var/lib/krab-agent/native --volume-root /var/lib/krab-agent/volumes --serving-dir /var/lib/krab-agent/serving --native-subnet auto --cluster-cidr ${KRAB_CLUSTER_CIDR} --service-proxy --cluster-dns $KRAB_ARGS
+KillMode=process
+Restart=on-failure
+RestartSec=5
+MemoryMax=300M
+NoNewPrivileges=no
+PrivateTmp=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

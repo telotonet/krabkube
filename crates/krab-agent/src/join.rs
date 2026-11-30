@@ -367,9 +367,13 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn existing(dir: &Path, node: &str) -> Option<PathBuf> {
+    let kubeconfig = dir.join("kubeconfig");
+    (kubeconfig.exists() && cert_valid(dir, node)).then_some(kubeconfig)
+}
+
 pub async fn join(o: &JoinOpts) -> Result<PathBuf, String> {
-    let kubeconfig = o.dir.join("kubeconfig");
-    if kubeconfig.exists() && cert_valid(&o.dir, &o.node_name) {
+    if let Some(kubeconfig) = existing(&o.dir, &o.node_name) {
         return Ok(kubeconfig);
     }
     let (host, port) = parse_server(&o.server)?;

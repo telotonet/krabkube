@@ -150,17 +150,39 @@ fn take_flag(rest: &mut Vec<String>, name: &str) -> Option<String> {
 }
 
 fn join_step(rest: &mut Vec<String>) -> PathBuf {
-    let server = take_flag(rest, "--server").unwrap_or_else(|| {
+    let server = take_flag(rest, "--server");
+    let ca_hash = take_flag(rest, "--ca-hash");
+    let token_file = take_flag(rest, "--token-file");
+    let token_arg = take_flag(rest, "--token");
+    let dir = take_flag(rest, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            PathBuf::from(home).join(".krab").join("agent")
+        });
+    let node_name = rest
+        .iter()
+        .position(|a| a == "--node-name")
+        .and_then(|i| rest.get(i + 1).cloned())
+        .or_else(|| std::env::var("KRAB_NODE_NAME").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| host_info().hostname);
+    if let Some(kubeconfig) = krab_agent::join::existing(&dir, &node_name) {
+        rest.push("--kubeconfig".into());
+        rest.push(kubeconfig.to_string_lossy().into_owned());
+        return dir;
+    }
+    let server = server.unwrap_or_else(|| {
         eprintln!("krab agent join: --server is required");
         std::process::exit(2);
     });
-    let ca_hash = take_flag(rest, "--ca-hash").unwrap_or_else(|| {
+    let ca_hash = ca_hash.unwrap_or_else(|| {
         eprintln!("krab agent join: --ca-hash is required");
         std::process::exit(2);
     });
     let token = match (
-        take_flag(rest, "--token-file"),
-        take_flag(rest, "--token"),
+        token_file,
+        token_arg,
         std::env::var("KRAB_JOIN_TOKEN")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -175,19 +197,6 @@ fn join_step(rest: &mut Vec<String>) -> PathBuf {
             std::process::exit(2);
         }
     };
-    let dir = take_flag(rest, "--data-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            PathBuf::from(home).join(".krab").join("agent")
-        });
-    let node_name = rest
-        .iter()
-        .position(|a| a == "--node-name")
-        .and_then(|i| rest.get(i + 1).cloned())
-        .or_else(|| std::env::var("KRAB_NODE_NAME").ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| host_info().hostname);
     let r = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

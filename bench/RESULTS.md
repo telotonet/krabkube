@@ -86,6 +86,10 @@
 
 Бюджет ADR 0008 (idle до 10, до 15 с 20 подами) выполнен. На ноде с metrics-server RSS агента растёт примерно на 0,3 МиБ (TLS-соединения kubelet API и /metrics/resource).
 
+## krab agent на ARM (Colima VM, aarch64), 2026-12-01
+
+Linux VM Colima (vz, Ubuntu aarch64, 3 CPU, 3 ГиБ) на MacBook, aarch64-musl сборка, k3s 1.34 в контейнере, Docker-бэкенд, `bench/agent-k3s.sh`, медиана из 3: idle 4,9 МиБ (VmRSS), 20 подов 6,5 МиБ (HWM 6,8). Стоимость самой VM (ADR 0010): гость в простое 186 МиБ, хост-процесс VZ 123-128 МиБ в простое и около 1 ГиБ после сборки Rust и pull образов.
+
 ## Сравнение
 
 | | krab | k3s | во сколько раз |
