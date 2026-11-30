@@ -39,6 +39,7 @@ jobs:
         env:
           K3S_IMAGE: rancher/k3s:${{ matrix.version }}
           NODEAUTH: ${{ matrix.version == 'v1.34.1-k3s1' && '1' || '0' }}
+          SECURITY_CASES: ${{ matrix.version == 'v1.34.1-k3s1' && '1' || '0' }}
           RSS_PODS: ${{ matrix.version == 'v1.34.1-k3s1' && '20' || '0' }}
         run: |
           set -o pipefail

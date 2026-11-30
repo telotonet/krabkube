@@ -317,3 +317,26 @@ EOY
   kc rollout status deployment/rss --timeout=240s
   record_rss "$RSS_PODS pods" 15360
 fi
+
+if [[ "${SECURITY_CASES:-0}" == 1 ]]; then
+  kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: requires-seccomp}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-a}
+  securityContext:
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+  - name: c
+    image: $BB
+    command: [sleep, "3600"]
+EOY
+  rejected_seccomp() {
+    local status
+    status=$(kc get pod requires-seccomp -o jsonpath='{.status.containerStatuses[0].state.waiting.message}') || return 1
+    [[ "$status" == *'seccompProfile type "RuntimeDefault" is not supported'* ]]
+  }
+  wait_until rejected_seccomp
+  echo "Passed rejection of an unsupported seccomp profile"
+fi
