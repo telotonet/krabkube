@@ -19,9 +19,10 @@ jobs:
       - run: cargo build --release --target x86_64-unknown-linux-musl
       - name: RSS gate
         run: |
-          GIT_REV=${GITHUB_SHA::8} bench/rss.sh target/x86_64-unknown-linux-musl/release/krab 20 | tee rss.md
+          set -o pipefail
+          GIT_REV=${GITHUB_SHA::8} bash bench/rss.sh target/x86_64-unknown-linux-musl/release/krab 20 | tee rss.md
           IDLE=$(awk -F'|' 'NR==3{gsub(/ /,"",$4);print $4}' rss.md)
-          awk -v v="$IDLE" 'BEGIN{exit !(v<=24)}'
+          awk -v v="$IDLE" 'BEGIN{exit !(v ~ /^[0-9]+([.][0-9]+)?$/ && v>0 && v<=24)}'
       - uses: actions/upload-artifact@v4
         with:
           name: krab-musl

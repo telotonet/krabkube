@@ -1,0 +1,49 @@
+name: agent compatibility
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  k3s:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - v1.30.0-k3s1
+          - v1.31.0-k3s1
+          - v1.32.0-k3s1
+          - v1.33.0-k3s1
+          - v1.34.1-k3s1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
+      - name: Prepare native runtime
+        run: |
+          sudo modprobe wireguard
+          archive="$RUNNER_TEMP/youki.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/youki-dev/youki/releases/download/v0.8.0/youki-0.8.0-x86_64-musl.tar.gz \
+            --output "$archive"
+          echo "e3ec521c90b4885b8e9a32494d98cf95e742957a6f010bccac78090ed69186ca  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" youki
+      - name: Test two native agents
+        env:
+          K3S_IMAGE: rancher/k3s:${{ matrix.version }}
+          RSS_PODS: ${{ matrix.version == 'v1.34.1-k3s1' && '20' || '0' }}
+        run: |
+          set -o pipefail
+          KRAB="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/krab" \
+            YOUKI="$RUNNER_TEMP/youki" bash bench/cluster-net.sh 2>&1 | tee agent-compat.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: k3s-${{ matrix.version }}
+          path: agent-compat.log

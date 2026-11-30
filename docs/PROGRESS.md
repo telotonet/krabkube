@@ -1,7 +1,7 @@
 # Прогресс
 
 ## Стратегия 2026-11-30
-Вместо своего multi-node control plane развиваем `krab agent`: лёгкий kubelet для настоящего Kubernetes (ADR 0008, заменяет 0007). Кластер владельца: control plane на отдельной мощной машине, агенты на oracle-1 и MacBook (remote-work в кластер не входит, стенд Docker-бэкенда). Следующий шаг: базовая линия worker-части k3s, затем регистрация Node и запуск пода. Приоритет: память, замеры на каждом этапе.
+Вместо своего multi-node control plane развиваем `krab agent`: лёгкий kubelet для настоящего Kubernetes (ADR 0008, заменяет 0007). Кластер владельца: control plane на отдельной мощной машине, агенты на oracle-1 и MacBook (remote-work в кластер не входит, стенд Docker-бэкенда). Текущие результаты и открытые проверки приведены ниже. Приоритет: память, замеры на каждом этапе.
 
 
 ## Передача работы Codex (2026-11-30)
@@ -9,8 +9,13 @@
 - Этап 4 проверен на k3s 1.34.1. Локально прошли `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` и `cargo test --workspace` (285 passed, 1 ignored).
 - На Docker-стенде с private cgroup namespace youki получал EOPNOTSUPP при записи в `cgroup.procs`. Корень cgroup ноды становился `domain threaded`, потомки — `domain invalid`. В `bench/cluster-net.sh` процесс агента теперь стартует в отдельной дочерней cgroup. После этого 3 тестовых пода стали Running, межнодовый HTTP-запрос прошёл, ClusterIP распределил 20 запросов по двум репликам (11 и 9).
 - Qwen 3.8 Flash Next через OpenCode проверила скрипт стенда. Добавлены ограниченные ожидания, уникальные имена ресурсов и проверки результатов с ненулевым кодом при ошибке. Строгий прогон на свежей Linux release-сборке завершился с кодом 0. Проверены WireGuard между подами, обе реплики за ClusterIP, короткое и полное имя сервиса, headless DNS, исходящий HTTP и отказ в доступе к адресам Docker-шлюза и другой ноды.
-- Доступ к `kubernetes.default`: стенд передаёт агентам `--native-allow-cidr <IP control plane>/32`, поскольку после DNAT фильтр видит частный IP конечного адреса. С этим исключением запрос без токена получил HTTP 401 от apiserver, а запрос к `/api` с токеном ServiceAccount вернул `APIVersions`. Короткое имя сервиса проверяется HTTP-клиентом (`wget http://web/hostname`). RSS агентов 6,7 и 6,3 МиБ с тремя подами суммарно. Замеры idle и с 20 подами для этапа 4 открыты.
+- Доступ к `kubernetes.default`: стенд передаёт агентам `--native-allow-cidr <IP control plane>/32`, поскольку после DNAT фильтр видит частный IP конечного адреса. С этим исключением запрос без токена получил HTTP 401 от apiserver, а запрос к `/api` с токеном ServiceAccount вернул `APIVersions`. Короткое имя сервиса проверяется HTTP-клиентом (`wget http://web/hostname`). RSS агентов 6,7 и 6,3 МиБ с тремя подами суммарно. Дополнительный прогон на 1.34.1: 5,9 МиБ idle и 8,5 МиБ с 20 Ready-подами на одной ноде.
 - На remote-work остался исходный стенд Claude с контейнерами `krab-node-a`, `krab-node-b`, `krab-k3s-server` и сетью `krab-k3s-net`. Новые прогоны создают свои ресурсы и убирают их по завершении. На oracle-1 nginx и finance активны, тестовых netns и nft-таблиц krab нет, `ens3.forwarding` равен 1. Состояние сервера проверялось только на чтение.
+
+## Совместимость krab agent
+
+- Двухнодовый сценарий с native-рантаймом прошёл на k3s 1.30.0, 1.31.0, 1.32.0, 1.33.0 и 1.34.1 на Linux x86_64. В GitHub Actions добавлена такая же матрица. В варианте 1.34.1 проверяются RSS в простое и после rollout 20 подов.
+- Сетевая матрица использует админский kubeconfig из временного кластера. Проверка сети с учётными данными `system:node`, kubeadm и Node Conformance остаются открытыми.
 
 ## krab agent, этапы 1-2 (2026-11-30)
 - Этап 1 (базовая линия): docs/research/h-worker-baseline.md, bench/k3s-worker.sh. Worker k3s (kubelet+kube-proxy+flannel+containerd, без shim) 87 МиБ anon idle, 121 МиБ на 20 подах, memory.current 94 и 268 МиБ.

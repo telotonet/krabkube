@@ -6,6 +6,8 @@ YOUKI=${YOUKI:?path to youki binary}
 IMAGE=${K3S_IMAGE:-rancher/k3s:v1.34.1-k3s1}
 BB=${BENCH_IMAGE:-busybox:1.37}
 KEEP=${KEEP:-}
+RSS_PODS=${RSS_PODS:-0}
+[[ "$RSS_PODS" =~ ^(0|[1-9][0-9]?)$ ]]
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
 NODE=krab-net-node-$$
@@ -14,7 +16,17 @@ chmod 700 "$TMP"
 TOKEN=$(openssl rand -hex 16)
 kc() { docker exec $SERVER kubectl "$@"; }
 kci() { docker exec -i $SERVER kubectl "$@"; }
-rss() { local pid; pid=$(docker exec "$1" sh -c 'pgrep -x krab | head -1'); docker exec "$1" sh -c "grep -E 'VmRSS|VmHWM' /proc/$pid/status | tr -s ' \n' ' '"; echo; }
+rss() { docker exec "$1" awk '$1 == "VmRSS:" { print $2 }' /proc/1/status; }
+record_rss() {
+  local phase=$1 limit=$2 value
+  value=$(rss "${NODE}-a")
+  [[ "$value" =~ ^[1-9][0-9]*$ ]]
+  printf 'RSS node-a %s: %s KiB\n' "$phase" "$value"
+  if (( value > limit )); then
+    echo "RSS budget exceeded for $phase ($limit KiB)" >&2
+    return 1
+  fi
+}
 
 cleanup() {
   [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
@@ -75,6 +87,7 @@ for n in a b; do
   wait_until peer_ready "$n"
 done
 kc get nodes -o custom-columns=NAME:.metadata.name,CIDR:.spec.podCIDR,IP:.status.addresses[0].address
+record_rss idle 10240
 
 kci apply -f - >/dev/null <<EOY
 apiVersion: v1
@@ -167,7 +180,7 @@ for url in "http://$GW/" "http://$NB:51820/"; do
 done
 probe 'Example Domain' wget -qO- -T 5 http://example.com
 echo "Passed two-node application traffic and DNS checks"
-for n in a b; do echo "rss node-$n: $(rss ${NODE}-$n)"; done
+for n in a b; do echo "RSS node-$n during network checks: $(rss ${NODE}-$n) KiB"; done
 if ! reply=$(kc exec client -- wget -qO- -T 5 --no-check-certificate https://kubernetes.default.svc.cluster.local/healthz 2>&1); then
   if [[ "$reply" != *"HTTP/1.1 401 Unauthorized"* ]]; then
     echo "Kubernetes API Service probe failed: $reply" >&2
@@ -180,3 +193,27 @@ probe APIVersions sh -ec '
     https://kubernetes.default.svc.cluster.local/api
 '
 echo "Passed authenticated Kubernetes API Service check"
+
+if (( RSS_PODS > 0 )); then
+  kc delete pod web web2 client --timeout=120s
+  kci apply -f - >/dev/null <<EOY
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: rss}
+spec:
+  replicas: $RSS_PODS
+  selector:
+    matchLabels: {app: rss}
+  template:
+    metadata:
+      labels: {app: rss}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: node-a}
+      containers:
+      - name: c
+        image: $BB
+        command: [sleep, "3600"]
+EOY
+  kc rollout status deployment/rss --timeout=240s
+  record_rss "$RSS_PODS pods" 15360
+fi
