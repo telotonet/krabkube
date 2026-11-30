@@ -14,6 +14,7 @@ pub struct Ctx<'a> {
     pub node: &'a str,
     pub pod_ip: &'a str,
     pub host_ip: &'a str,
+    pub subpaths: Option<&'a Path>,
 }
 
 pub const SPEC_HASH: &str = "krab.io/spec-hash";
@@ -274,9 +275,33 @@ fn sub_path(base: &str, sub: &str) -> Result<String, String> {
     Ok(real.to_string_lossy().into_owned())
 }
 
+fn pinned(base: &str, sub: &str, pin: Option<&Path>, i: usize) -> Result<String, String> {
+    let checked = sub_path(base, sub)?;
+    let Some(dir) = pin.filter(|_| !sub.is_empty()) else {
+        return Ok(checked);
+    };
+    let target = dir.join(i.to_string());
+    let root = fs::canonicalize(base).map_err(|e| format!("volume {base}: {e}"))?;
+    krab_runtime::subpath::pin(&root, sub, &target).map_err(|e| format!("subPath {sub:?}: {e}"))?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
 pub fn mounts(c: &Value, vols: &HashMap<String, VolSrc>) -> Result<Vec<Mount>, String> {
+    mounts_in(c, vols, None)
+}
+
+pub fn mounts_in(
+    c: &Value,
+    vols: &HashMap<String, VolSrc>,
+    pin: Option<&Path>,
+) -> Result<Vec<Mount>, String> {
     let mut out = Vec::new();
-    for m in c["volumeMounts"].as_array().into_iter().flatten() {
+    for (i, m) in c["volumeMounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         let dst = s(m, "/mountPath").to_string();
         if !dst.starts_with('/') || dst.contains(':') {
             return Err(format!("invalid mountPath {dst:?}"));
@@ -288,12 +313,12 @@ pub fn mounts(c: &Value, vols: &HashMap<String, VolSrc>) -> Result<Vec<Mount>, S
         };
         out.push(match v {
             VolSrc::Bind(p) => Mount::Bind {
-                src: sub_path(p, sub)?,
+                src: pinned(p, sub, pin, i)?,
                 dst,
                 read_only: ro,
             },
             VolSrc::ReadOnly(p) => Mount::Bind {
-                src: sub_path(p, sub)?,
+                src: pinned(p, sub, pin, i)?,
                 dst,
                 read_only: true,
             },
@@ -577,7 +602,7 @@ pub fn container_spec(
         },
         memory_bytes: limit("memory").map(|m| m as i64),
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
-        mounts: mounts(c, vols)?,
+        mounts: mounts_in(c, vols, ctx.subpaths)?,
         hostname: Some(hostname.chars().take(63).collect()),
         dns_search: vec![
             format!("{namespace}.svc.cluster.local"),
@@ -639,6 +664,7 @@ mod tests {
             node: "n1",
             pod_ip: "10.1.1.1",
             host_ip: "",
+            subpaths: None,
         };
         let env: BTreeMap<String, String> = build_env(&ctx, &c).unwrap().into_iter().collect();
         assert_eq!(env["CFG_MODE"], "prod");

@@ -3,6 +3,7 @@ pub mod docker;
 pub mod host;
 pub mod native;
 pub mod policy;
+pub mod subpath;
 
 use bytes::Bytes;
 use std::collections::BTreeMap;

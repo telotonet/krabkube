@@ -109,7 +109,7 @@ fn sweep_volume_dirs(root: &Path, live: &HashSet<String>) {
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if uid_like(&name) && !live.contains(&name) && e.file_type().is_ok_and(|t| t.is_dir()) {
-            let _ = std::fs::remove_dir_all(e.path());
+            let _ = krab_runtime::subpath::remove_dir_safely(&e.path());
         }
     }
 }
@@ -342,6 +342,10 @@ mod tests {
         wait(|| rt.running().len() == 1).await;
         let first = rt.by_name("krab_default_p_c").unwrap().id;
         drop(t);
+        util::update(&st, "pods/default/p", |p| {
+            p["status"]["containerStatuses"][0]["restartCount"] = json!(3);
+            true
+        });
         let mut c = cfg("ad");
         c.volume_root = root.clone();
         let t = start(&st, &rt, c);
@@ -349,6 +353,10 @@ mod tests {
         assert_eq!(rt.by_name("krab_default_p_c").unwrap().id, first);
         assert_eq!(rt.count("create"), 1);
         assert_eq!(rt.count("stop"), 0);
+        assert_eq!(
+            status(&st, "pods/default/p")["containerStatuses"][0]["restartCount"],
+            3
+        );
         drop(t);
         util::update(&st, "pods/default/p", |p| {
             p["spec"]["containers"][0]["image"] = json!("app:2");
@@ -364,6 +372,7 @@ mod tests {
         .await;
         assert_eq!(rt.count("create"), 2);
         assert!(rt.by_name("krab_default_p_c").unwrap().id != first);
+        wait(|| status(&st, "pods/default/p")["containerStatuses"][0]["restartCount"] == 4).await;
     }
 
     #[tokio::test(start_paused = true)]

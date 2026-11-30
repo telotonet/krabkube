@@ -233,10 +233,26 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
-    async fn adopt(&mut self) {
-        let Ok(list) = self.sh.rt.list().await else {
-            return;
+    fn prev_restarts(&self, init: bool, cname: &str) -> u64 {
+        let f = if init {
+            "initContainerStatuses"
+        } else {
+            "containerStatuses"
         };
+        self.pod["status"][f]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|x| x["name"] == cname)
+            .and_then(|x| x["restartCount"].as_u64())
+            .unwrap_or(0)
+    }
+
+    async fn adopt(&mut self) -> bool {
+        let Ok(list) = self.sh.rt.list().await else {
+            return false;
+        };
+        let mut ok = true;
         for c in list.into_iter().filter(is_managed) {
             if c.labels.get("krab.io/uid") != Some(&self.uid) {
                 continue;
@@ -247,13 +263,14 @@ impl<R: Runtime> Worker<R> {
                 .cloned()
                 .unwrap_or_default();
             let init = c.labels.contains_key("krab.io/init");
-            let slots = if init { &mut self.init } else { &mut self.main };
-            let Some(slot) = slots.iter_mut().find(|x| x.name() == cname) else {
+            let prev = self.prev_restarts(init, &cname);
+            let slots = if init { &self.init } else { &self.main };
+            let Some(i) = slots.iter().position(|x| x.name() == cname) else {
                 continue;
             };
             if c.labels
                 .get(SPEC_HASH)
-                .is_some_and(|h| *h != spec_hash(&slot.spec))
+                .is_some_and(|h| *h != spec_hash(&slots[i].spec))
             {
                 let id = c.id.clone();
                 self.event(
@@ -261,13 +278,27 @@ impl<R: Runtime> Worker<R> {
                     &format!("Container {cname} definition changed, will be restarted"),
                     false,
                 );
-                let _ = self.sh.rt.stop(&id, 10).await;
-                let _ = self.sh.rt.remove(&id, true).await;
+                let rt = self.sh.rt.clone();
+                let _ = rt.stop(&id, 10).await;
+                if let Err(e) = rt.remove(&id, true).await {
+                    self.event(
+                        "FailedKillPod",
+                        &format!("error killing container {cname}: {e}"),
+                        true,
+                    );
+                    ok = false;
+                    continue;
+                }
+                self.slot(init, i).restarts = prev + 1;
                 continue;
             }
+            let slot = self.slot(init, i);
+            slot.restarts = prev.saturating_sub(c.restart_count);
+            slot.docker_restarts = c.restart_count;
             slot.id = Some(c.id.clone());
             slot.info = Some(c);
         }
+        ok
     }
 
     async fn sync(&mut self) {
@@ -275,7 +306,9 @@ impl<R: Runtime> Worker<R> {
             return;
         }
         if !self.adopted {
-            self.adopt().await;
+            if !self.adopt().await {
+                return;
+            }
             self.adopted = true;
         }
         let sh = self.sh.clone();
@@ -412,12 +445,19 @@ impl<R: Runtime> Worker<R> {
             self.desired_aliases()
         };
         let (pod_ip, host_ip) = (self.pod_ip(), self.host_ip());
+        let pins = sh
+            .cfg
+            .volume_root
+            .join(&self.uid)
+            .join("subpaths")
+            .join(s(&cjson, "/name"));
         let ctx = Ctx {
             store: &sh.store,
             pod: &self.pod,
             node: &sh.cfg.node_name,
             pod_ip: &pod_ip,
             host_ip: &host_ip,
+            subpaths: Some(&pins),
         };
         let Some(vols) = self.vols.as_ref() else {
             return;
@@ -900,7 +940,7 @@ impl<R: Runtime> Worker<R> {
                 let _ = rt.remove_volume(&n).await;
             }
         }
-        let _ = std::fs::remove_dir_all(self.sh.cfg.volume_root.join(&self.uid));
+        let _ = krab_runtime::subpath::remove_dir_safely(&self.sh.cfg.volume_root.join(&self.uid));
         if finalize
             && util::get(&self.sh.store, &self.key)
                 .is_some_and(|p| uid(&p) == self.uid && terminating(&p))
