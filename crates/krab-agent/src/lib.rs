@@ -1,4 +1,5 @@
 pub mod client;
+pub mod join;
 pub mod kubelet_api;
 pub mod mirror;
 pub mod node;
@@ -44,6 +45,7 @@ pub struct Options {
     pub serving_dir: PathBuf,
     pub client_ca: Option<PathBuf>,
     pub cluster: Option<Cluster>,
+    pub rotate_dir: Option<PathBuf>,
 }
 
 fn detect_ip(server: &str) -> Option<String> {
@@ -138,6 +140,13 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         opts.node_name.clone(),
     ));
     tasks.spawn(kubelet::run(store.clone(), rt.clone(), rec, cfg));
+    if let Some(dir) = opts.rotate_dir.clone() {
+        tasks.spawn(join::rotate_loop(
+            opts.kubeconfig.clone(),
+            opts.node_name.clone(),
+            dir,
+        ));
+    }
     if let Some(cl) = &opts.cluster {
         if let Some(w) = &cl.wireguard {
             let o = wg::Opts {

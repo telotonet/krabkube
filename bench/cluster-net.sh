@@ -4,10 +4,13 @@ cd "$(dirname "$0")"
 KRAB=${KRAB:?path to krab binary}
 YOUKI=${YOUKI:?path to youki binary}
 IMAGE=${K3S_IMAGE:-rancher/k3s:v1.34.1-k3s1}
+JOIN_ARGS=""
+[[ "${JOIN:-0}" == 1 ]] && JOIN_ARGS="--kube-apiserver-arg=enable-bootstrap-token-auth=true"
 BB=${BENCH_IMAGE:-busybox:1.37}
 KEEP=${KEEP:-}
 RSS_PODS=${RSS_PODS:-0}
 NODEAUTH=${NODEAUTH:-0}
+JOIN=${JOIN:-0}
 [[ "$RSS_PODS" =~ ^(0|[1-9][0-9]?)$ ]]
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
@@ -56,7 +59,7 @@ FROM alpine:latest
 RUN apk add --no-cache nftables iproute2 wireguard-tools ca-certificates
 EOD
 docker network create $NETWORK >/dev/null
-docker run -d --name $SERVER --privileged --network $NETWORK --label krab.io/bench=1 -e K3S_TOKEN="$TOKEN" "$IMAGE" server --disable=traefik --disable=servicelb --disable=metrics-server --disable=local-storage --disable=coredns --disable-agent --egress-selector-mode=disabled --tls-san $SERVER --write-kubeconfig-mode=600 >/dev/null
+docker run -d --name $SERVER --privileged --network $NETWORK --label krab.io/bench=1 -e K3S_TOKEN="$TOKEN" "$IMAGE" server --disable=traefik --disable=servicelb --disable=metrics-server --disable=local-storage --disable=coredns --disable-agent --egress-selector-mode=disabled --tls-san $SERVER --write-kubeconfig-mode=600 ${JOIN_ARGS:+$JOIN_ARGS} ${K3S_EXTRA:-} >/dev/null
 wait_until() {
   local deadline=$((SECONDS + 120))
   until "$@"; do
@@ -90,6 +93,44 @@ chmod 600 "$TMP/kubeconfig"
 ) &
 APPROVER=$!
 
+if [[ "$JOIN" == 1 ]]; then
+  JOIN_ID=$(openssl rand -hex 3)
+  JOIN_SECRET=$(openssl rand -hex 8)
+  kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Secret
+type: bootstrap.kubernetes.io/token
+metadata: {name: bootstrap-token-$JOIN_ID, namespace: kube-system}
+stringData:
+  token-id: "$JOIN_ID"
+  token-secret: "$JOIN_SECRET"
+  usage-bootstrap-authentication: "true"
+  usage-bootstrap-signing: "true"
+  auth-extra-groups: system:bootstrappers:krab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: krab-bootstrap-create}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:node-bootstrapper}
+subjects: [{apiGroup: rbac.authorization.k8s.io, kind: Group, name: "system:bootstrappers:krab"}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: krab-bootstrap-approve}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:certificates.k8s.io:certificatesigningrequests:nodeclient"}
+subjects: [{apiGroup: rbac.authorization.k8s.io, kind: Group, name: "system:bootstrappers:krab"}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: krab-node-renew}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:certificates.k8s.io:certificatesigningrequests:selfnodeclient"}
+subjects: [{apiGroup: rbac.authorization.k8s.io, kind: Group, name: "system:nodes"}]
+EOY
+  docker cp "$SERVER:/var/lib/rancher/k3s/server/tls/server-ca.crt" "$TMP/server-ca.crt" >/dev/null
+  JOIN_HASH=$(openssl x509 -in "$TMP/server-ca.crt" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 | awk '{print $NF}')
+  [[ ${#JOIN_HASH} == 64 ]]
+fi
+
 certificate_ready() { [[ -n "$(kc get csr "$1" -o jsonpath='{.status.certificate}')" ]]; }
 node_credentials() {
   local node=$1 cfg=$2 request csr
@@ -120,7 +161,7 @@ EOY
   docker cp "$SERVER:/var/lib/rancher/k3s/server/tls/client-ca.crt" "$cfg/client-ca.crt" >/dev/null
 }
 
-if [[ "$NODEAUTH" == 1 ]]; then
+if [[ "$NODEAUTH" == 1 || "$JOIN" == 1 ]]; then
   kci apply -f - >/dev/null <<'EOY'
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -146,7 +187,16 @@ fi
 for n in a b; do
   cfg="$TMP"
   auth_args=()
-  if [[ "$NODEAUTH" == 1 ]]; then
+  mode_args=(--kubeconfig /cfg/kubeconfig)
+  if [[ "$JOIN" == 1 ]]; then
+    cfg="$TMP/node-$n"
+    mkdir -m 700 "$cfg"
+    printf '%s.%s' "$JOIN_ID" "$JOIN_SECRET" > "$cfg/token"
+    chmod 644 "$cfg/token"
+    docker cp "$SERVER:/var/lib/rancher/k3s/server/tls/client-ca.crt" "$cfg/client-ca.crt" >/dev/null
+    auth_args=(--client-ca /cfg/client-ca.crt)
+    mode_args=(join --server "https://$SERVER:6443" --token-file /cfg/token --ca-hash "sha256:$JOIN_HASH" --data-dir /data/agent)
+  elif [[ "$NODEAUTH" == 1 ]]; then
     cfg="$TMP/node-$n"
     node_credentials "node-$n" "$cfg"
     auth_args=(--client-ca /cfg/client-ca.crt)
@@ -154,7 +204,7 @@ for n in a b; do
   docker run -d --name ${NODE}-$n --privileged --cgroupns=private --network $NETWORK --hostname node-$n --label krab.io/bench=1 \
     -v "$cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data krab-node:dev \
     sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
-    krab agent --kubeconfig /cfg/kubeconfig --node-name node-$n --runtime native --youki /usr/local/bin/youki \
+    krab agent "${mode_args[@]}" --node-name node-$n --runtime native --youki /usr/local/bin/youki \
     --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving "${auth_args[@]}" \
     --native-allow-cidr "$API_IP/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
 done
@@ -163,10 +213,14 @@ for n in a b; do
   wait_until node_registered "node-$n"
   kc wait --for=condition=Ready "node/node-$n" --timeout=120s
 done
+csr_issued() { [[ -n "$(kc get csr --no-headers -o custom-columns=N:.metadata.name | grep "csr-krab-client-node-$1")" ]]; }
 peer_ready() { docker exec "${NODE}-$1" wg show wg-krab peers 2>/dev/null | grep -q .; }
 for n in a b; do
   wait_until peer_ready "$n"
-  if [[ "$NODEAUTH" == 1 ]]; then
+  if [[ "$JOIN" == 1 ]]; then
+    wait_until csr_issued "$n"
+    echo "node-$n joined with bootstrap token: $(kc get csr -o custom-columns=NAME:.metadata.name,REQ:.spec.username --no-headers | grep "csr-krab-client-node-$n" | head -1)"
+  elif [[ "$NODEAUTH" == 1 ]]; then
     if result=$(kci --kubeconfig=/dev/stdin get secrets -A -o name < "$TMP/node-$n/kubeconfig" 2>&1); then
       echo "node-$n could list Secrets across namespaces" >&2
       exit 1

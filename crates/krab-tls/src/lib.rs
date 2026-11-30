@@ -3,7 +3,7 @@ use std::io;
 
 pub mod b64;
 pub mod csr;
-mod der;
+pub mod der;
 mod fsutil;
 pub mod kubeconfig;
 pub mod pki;

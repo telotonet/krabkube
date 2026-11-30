@@ -29,6 +29,8 @@ fn usage() -> ! {
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy]\n\
          \x20            [--cluster-dns] [--cluster-domain NAME]   (--native-subnet auto uses Node.spec.podCIDR)\n\
+         \x20  krab agent join --server https://HOST:PORT --token-file FILE --ca-hash sha256:HEX [--data-dir DIR]\n\
+         \x20            [--node-name NAME] ...agent flags above\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
          \x20  krab kubeconfig [--server URL] [--data-dir DIR] [--out FILE]\n\
          \x20  krab token create USER [--data-dir DIR] [--groups G]\n\
@@ -136,8 +138,81 @@ fn load_tokens(dir: &Path) -> tokens::StaticTokens {
     }
 }
 
+fn take_flag(rest: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = rest.iter().position(|a| a == name)?;
+    rest.remove(i);
+    if i < rest.len() && !rest[i].starts_with("--") {
+        Some(rest.remove(i))
+    } else {
+        eprintln!("missing value for {name}");
+        std::process::exit(2);
+    }
+}
+
+fn join_step(rest: &mut Vec<String>) -> PathBuf {
+    let server = take_flag(rest, "--server").unwrap_or_else(|| {
+        eprintln!("krab agent join: --server is required");
+        std::process::exit(2);
+    });
+    let ca_hash = take_flag(rest, "--ca-hash").unwrap_or_else(|| {
+        eprintln!("krab agent join: --ca-hash is required");
+        std::process::exit(2);
+    });
+    let token = match (
+        take_flag(rest, "--token-file"),
+        take_flag(rest, "--token"),
+        std::env::var("KRAB_JOIN_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(f), _, _) => std::fs::read_to_string(&f)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|e| fail(&f, e)),
+        (None, Some(t), _) => t,
+        (None, None, Some(t)) => t,
+        _ => {
+            eprintln!("krab agent join: pass --token-file FILE (or KRAB_JOIN_TOKEN)");
+            std::process::exit(2);
+        }
+    };
+    let dir = take_flag(rest, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            PathBuf::from(home).join(".krab").join("agent")
+        });
+    let node_name = rest
+        .iter()
+        .position(|a| a == "--node-name")
+        .and_then(|i| rest.get(i + 1).cloned())
+        .or_else(|| std::env::var("KRAB_NODE_NAME").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| host_info().hostname);
+    let r = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let kubeconfig = r
+        .block_on(krab_agent::join::join(&krab_agent::join::JoinOpts {
+            server,
+            token,
+            ca_hash,
+            node_name,
+            dir: dir.clone(),
+        }))
+        .unwrap_or_else(|e| fail("join", e));
+    rest.push("--kubeconfig".into());
+    rest.push(kubeconfig.to_string_lossy().into_owned());
+    dir
+}
+
 fn agent(args: &[String]) {
     let mut rest = args.to_vec();
+    let mut rotate_dir = None;
+    if rest.first().map(String::as_str) == Some("join") {
+        rest.remove(0);
+        rotate_dir = Some(join_step(&mut rest));
+    }
     let mut kubeconfig: Option<String> = None;
     let mut node_name: Option<String> = None;
     let mut node_ip: Option<String> = None;
@@ -244,6 +319,7 @@ fn agent(args: &[String]) {
         }),
         client_ca: client_ca.map(PathBuf::from),
         cluster: None,
+        rotate_dir,
     };
     let wants_cluster = wireguard || service_proxy || cluster_dns || cluster_cidr.is_some();
     if wants_cluster && runtime != "native" {
