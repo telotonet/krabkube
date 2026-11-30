@@ -31,6 +31,7 @@ struct Conn {
     name: ServerName<'static>,
     token: Option<String>,
     token_file: Option<std::path::PathBuf>,
+    ca: Vec<u8>,
 }
 
 struct Loaded {
@@ -138,8 +139,10 @@ impl Conn {
         };
         let provider = Arc::new(default_provider());
         let mut roots = RootCertStore::empty();
-        if let Some(ca) = data_or_file(cluster, "certificate-authority", dir)? {
-            for c in CertificateDer::pem_slice_iter(&ca) {
+        let ca_pem = data_or_file(cluster, "certificate-authority", dir)?.unwrap_or_default();
+        if !ca_pem.is_empty() {
+            let ca = &ca_pem;
+            for c in CertificateDer::pem_slice_iter(ca) {
                 roots
                     .add(c.map_err(|e| e.to_string())?)
                     .map_err(|e| e.to_string())?;
@@ -183,6 +186,7 @@ impl Conn {
             name,
             token,
             token_file,
+            ca: ca_pem,
         })
     }
 
@@ -198,6 +202,10 @@ impl Conn {
 }
 
 impl Client {
+    pub fn ca_pem(&self) -> String {
+        String::from_utf8_lossy(&self.conn().ca).into_owned()
+    }
+
     pub fn authority(&self) -> String {
         let c = self.conn();
         format!("{}:{}", c.host, c.port)

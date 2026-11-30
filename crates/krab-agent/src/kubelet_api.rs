@@ -520,10 +520,15 @@ pub async fn run<R: Runtime + Clone>(
     let ca = match client_ca(&client, opts.client_ca.as_deref()).await {
         Some(c) => c,
         None => {
-            eprintln!(
-                "krab-agent: cluster client CA unavailable, client certificates are not accepted (bearer tokens only)"
-            );
-            pki.ca_cert_pem.clone()
+            let ca = client.ca_pem();
+            if ca.is_empty() {
+                eprintln!(
+                    "krab-agent: cluster client CA unavailable, client certificates are not accepted (bearer tokens only)"
+                );
+                pki.ca_cert_pem.clone()
+            } else {
+                ca
+            }
         }
     };
     let acceptor = Arc::new(Mutex::new(

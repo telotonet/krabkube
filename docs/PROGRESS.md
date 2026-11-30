@@ -28,6 +28,13 @@
 - Metrics-server читает kubelet API по IP ноды: для соседней ноды нужен `--native-allow-cidr <IP ноды>/32`, иначе фильтр изоляции режет трафик к адресам интерфейсов хоста.
 - Не проверено: CPU в `top` под настоящей нагрузкой (поды busybox дали 0m), HPA поверх metrics-server.
 
+## krab agent, этап 5, п.3: настоящий kubeadm (2026-12-01)
+- `bench/kubeadm-mixed.sh`: кластер kubeadm из образов `kindest/node` (control plane, containerd-воркер `w1`, нода `krab1` с `krab agent join`), podSubnet 10.42.0.0/16, на воркере CNI `ptp`+`host-local` по его podCIDR. Нода krab присоединяется командой из `kubeadm token create --print-join-command` (токен и `--discovery-token-ca-cert-hash`), то есть через `cluster-info` с проверкой JWS и закреплённым CA. Deployment с required anti-affinity и nodeAffinity (`w1`, `krab1`) садится по одному поду на containerd-ноду и на ноду krab, оба Ready, `kubectl logs` и `kubectl exec` работают на обеих.
+- Прошло на kubeadm 1.30.13 (API v1beta3), 1.33.1 и 1.34.0 (v1beta4), agent v1.34.0-krab. RSS агента на `krab1` 6,5-6,6 МиБ (VmRSS, один прогон, нода с одним подом).
+- Что нужно в kubeadm-кластере: DaemonSet `kube-proxy` исключить с нод krab (nodeAffinity `krab.io/agent DoesNotExist`, агент ставит эту метку при регистрации), потому что krab сам ведёт ClusterIP через nft; ClusterRole `list/watch` для Nodes и EndpointSlices на узел (`system:node:<name>`), иначе Node authorizer даёт 403; одобрение `kubelet-serving` CSR (у kubeadm нет авто-одобрения). Клиентский CA для kubelet API у kubeadm совпадает с CA кластера, поэтому агент по умолчанию берёт его из kubeconfig (в k3s два CA, нужен `--client-ca`).
+- CI: в `agent-compat.yml` добавлены job `kubeadm` (1.30.13, 1.33.1, 1.34.0) и `k3s-join-top` (режимы JOIN и TOP на k3s 1.34.1).
+- Не проверено: сетевой трафик между подом на containerd-ноде и подом на ноде krab (разные CNI, ходят только через ClusterIP/DNS ноды krab, что отдельно не настроено), kubeadm 1.31 и 1.32, HA control plane.
+
 ## Совместимость krab agent
 
 - Двухнодовый сценарий с native-рантаймом прошёл на k3s 1.30.0, 1.31.0, 1.32.0, 1.33.0 и 1.34.1 на Linux x86_64. В GitHub Actions добавлена такая же матрица. В варианте 1.34.1 проверяются RSS в простое и после rollout 20 подов.
