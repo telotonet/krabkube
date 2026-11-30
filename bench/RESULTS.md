@@ -63,6 +63,18 @@
 
 Бюджет ADR 0008: idle до 10, 20 подов до 15 МиБ. Рост от этапа 2 (4,8 и 6,2): TLS-сервер kubelet API, TokenRequest.
 
+## krab agent --runtime native на oracle-1 (1 ГБ, нет Docker), 2026-11-30
+
+Агент на oracle-1 под `systemd-run` (MemoryMax=300M), каталог `~/krab-test/agent`, мост krab1 (10.89.0.0/16), youki. k3s server (без kubelet) в контейнере на remote-work, связь через два SSH-туннеля (поэтому запросы к apiserver медленные, около секунды на запрос). kubelet API выключен (`--kubelet-listen off`), один замер (не медиана).
+
+| Сценарий | VmRSS, МиБ | VmHWM, МиБ |
+|---|---|---|
+| idle (нода Ready) | 5,1 | 5,1 |
+| 2 пода busybox | 5,7 | 6,2 |
+| 20 подов Running | 6,8 | 8,2 |
+
+Память самих контейнеров и youki не входит. Поды получили IP 10.89.0.x, Deployment на 20 реплик дошёл до 20 Running.
+
 ## Сравнение
 
 | | krab | k3s | во сколько раз |
