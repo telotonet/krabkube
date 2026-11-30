@@ -1,0 +1,433 @@
+use crate::client::Client;
+use crate::watcher::{self, Msg};
+use krab_controllers::util::{self, name, ns, s};
+use krab_dns::{Config as DnsConfig, Records};
+use krab_store::MemStore;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+pub const TABLE: &str = "krab_svc";
+
+#[derive(Clone)]
+pub struct Opts {
+    pub proxy: bool,
+    pub dns: Option<(Ipv4Addr, String)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct Rule {
+    pub ip: Ipv4Addr,
+    pub proto: &'static str,
+    pub port: u16,
+    pub eps: Vec<(Ipv4Addr, u16)>,
+}
+
+fn key(o: &Value) -> String {
+    format!("{}/{}", ns(o), name(o))
+}
+
+type SlicePort = (String, u16, String);
+
+fn ready_addrs(
+    slices: &BTreeMap<String, Value>,
+    namespace: &str,
+    svc: &str,
+) -> Vec<(Ipv4Addr, Vec<SlicePort>)> {
+    let mut out = Vec::new();
+    for sl in slices.values() {
+        if ns(sl) != namespace
+            || s(sl, "/metadata/labels/kubernetes.io~1service-name") != svc
+            || s(sl, "/addressType") != "IPv4"
+        {
+            continue;
+        }
+        let ports: Vec<SlicePort> = sl["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                Some((
+                    p["name"].as_str().unwrap_or("").to_string(),
+                    u16::try_from(p["port"].as_u64()?).ok()?,
+                    p["protocol"].as_str().unwrap_or("TCP").to_string(),
+                ))
+            })
+            .collect();
+        for e in sl["endpoints"].as_array().into_iter().flatten() {
+            if e["conditions"]["ready"] == false {
+                continue;
+            }
+            if let Some(ip) = e["addresses"][0]
+                .as_str()
+                .and_then(|a| a.parse::<Ipv4Addr>().ok())
+            {
+                out.push((ip, ports.clone()));
+            }
+        }
+    }
+    out.sort_by_key(|(ip, _)| *ip);
+    out
+}
+
+pub fn build_rules(
+    services: &BTreeMap<String, Value>,
+    slices: &BTreeMap<String, Value>,
+) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    for svc in services.values() {
+        let Ok(cip) = s(svc, "/spec/clusterIP").parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if s(svc, "/spec/type") == "ExternalName" {
+            continue;
+        }
+        let addrs = ready_addrs(slices, ns(svc), name(svc));
+        for sp in svc["spec"]["ports"].as_array().into_iter().flatten() {
+            let proto = match sp["protocol"].as_str().unwrap_or("TCP") {
+                "TCP" => "tcp",
+                "UDP" => "udp",
+                _ => continue,
+            };
+            let Some(port) = sp["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+                continue;
+            };
+            let pname = sp["name"].as_str().unwrap_or("");
+            let want_proto = proto.to_uppercase();
+            let mut eps: Vec<(Ipv4Addr, u16)> = addrs
+                .iter()
+                .filter_map(|(ip, ports)| {
+                    ports
+                        .iter()
+                        .find(|(n, _, p)| n == pname && *p == want_proto)
+                        .map(|(_, tp, _)| (*ip, *tp))
+                })
+                .collect();
+            eps.sort();
+            eps.dedup();
+            if !eps.is_empty() {
+                rules.push(Rule {
+                    ip: cip,
+                    proto,
+                    port,
+                    eps,
+                });
+            }
+        }
+    }
+    rules.sort_by_key(|r| (r.ip, r.proto, r.port));
+    rules
+}
+
+pub fn nft_script(rules: &[Rule]) -> String {
+    let mut body = String::new();
+    for r in rules {
+        let target = if r.eps.len() == 1 {
+            format!("dnat to {}:{}", r.eps[0].0, r.eps[0].1)
+        } else {
+            let map: Vec<String> = r
+                .eps
+                .iter()
+                .enumerate()
+                .map(|(i, (ip, p))| format!("{i} : {ip} . {p}"))
+                .collect();
+            format!(
+                "dnat to numgen random mod {} map {{ {} }}",
+                r.eps.len(),
+                map.join(", ")
+            )
+        };
+        body.push_str(&format!(
+            "\t\tip daddr {} {} dport {} {target}\n",
+            r.ip, r.proto, r.port
+        ));
+    }
+    format!(
+        "table ip {TABLE} {{}}\ndelete table ip {TABLE}\ntable ip {TABLE} {{\n\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{body}\t}}\n\tchain output {{\n\t\ttype nat hook output priority -100; policy accept;\n{body}\t}}\n}}\n"
+    )
+}
+
+pub fn dns_records(
+    services: &BTreeMap<String, Value>,
+    slices: &BTreeMap<String, Value>,
+    domain: &str,
+) -> BTreeMap<String, Vec<Ipv4Addr>> {
+    let mut out = BTreeMap::new();
+    for svc in services.values() {
+        if s(svc, "/spec/type") == "ExternalName" {
+            continue;
+        }
+        let fqdn = format!("{}.{}.svc.{domain}", name(svc), ns(svc));
+        match s(svc, "/spec/clusterIP") {
+            "None" => {
+                let ips: Vec<Ipv4Addr> = ready_addrs(slices, ns(svc), name(svc))
+                    .into_iter()
+                    .map(|(ip, _)| ip)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if !ips.is_empty() {
+                    out.insert(fqdn, ips);
+                }
+            }
+            cip => {
+                if let Ok(ip) = cip.parse::<Ipv4Addr>() {
+                    out.insert(fqdn, vec![ip]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn upstream() -> SocketAddr {
+    std::fs::read_to_string("/etc/resolv.conf")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .filter_map(|l| l.trim().strip_prefix("nameserver "))
+                .filter_map(|a| a.trim().parse::<Ipv4Addr>().ok())
+                .find(|a| !a.is_unspecified())
+        })
+        .map_or(([1, 1, 1, 1], 53).into(), |a| (a, 53).into())
+}
+
+async fn serve_dns(bind: Ipv4Addr, domain: String, records: Records) {
+    let sock = loop {
+        match UdpSocket::bind((bind, 53)).await {
+            Ok(s) => break s,
+            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    };
+    krab_dns::serve(
+        sock,
+        records,
+        DnsConfig {
+            zone_suffix: domain,
+            upstream: Some(upstream()),
+            upstream_timeout: Duration::from_secs(3),
+        },
+    )
+    .await;
+}
+
+fn apply_all(m: &mut BTreeMap<String, Value>, msg: Msg) {
+    match msg {
+        Msg::Reset(items) => *m = items.into_iter().map(|o| (key(&o), o)).collect(),
+        Msg::Upsert(o) => {
+            m.insert(key(&o), o);
+        }
+        Msg::Delete(o) => {
+            m.remove(&key(&o));
+        }
+    }
+}
+
+fn sync_store(store: &MemStore, services: &BTreeMap<String, Value>) {
+    let mut keep = BTreeSet::new();
+    for (k, svc) in services {
+        let skey = format!("services/{k}");
+        keep.insert(skey.clone());
+        let mut o = svc.clone();
+        if let Some(m) = o["metadata"].as_object_mut() {
+            m.remove("managedFields");
+        }
+        match util::get(store, &skey) {
+            Some(cur) if cur["spec"] == o["spec"] => {}
+            Some(_) => {
+                util::update(store, &skey, |c| {
+                    c["spec"] = o["spec"].clone();
+                    true
+                });
+            }
+            None => {
+                util::create(store, &skey, o);
+            }
+        }
+    }
+    for (k, _) in util::list(store, "services/") {
+        if !keep.contains(&k) {
+            util::delete(store, &k);
+        }
+    }
+}
+
+pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
+    let (stx, mut srx) = mpsc::channel(64);
+    let (etx, mut erx) = mpsc::channel(64);
+    tokio::spawn(watcher::run(c.clone(), "/api/v1/services".into(), stx));
+    if o.proxy || o.dns.is_some() {
+        tokio::spawn(watcher::run(
+            c.clone(),
+            "/apis/discovery.k8s.io/v1/endpointslices".into(),
+            etx,
+        ));
+    }
+    let records = Records::new();
+    let domain = o.dns.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
+    if let Some((bind, d)) = &o.dns {
+        tokio::spawn(serve_dns(*bind, d.clone(), records.clone()));
+    }
+    let mut services: BTreeMap<String, Value> = BTreeMap::new();
+    let mut slices: BTreeMap<String, Value> = BTreeMap::new();
+    let mut last_script = String::new();
+    let mut last_dns: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
+    loop {
+        tokio::select! {
+            m = srx.recv() => match m { Some(m) => apply_all(&mut services, m), None => return },
+            m = erx.recv(), if o.proxy || o.dns.is_some() => match m { Some(m) => apply_all(&mut slices, m), None => return },
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(m) = srx.try_recv() {
+            apply_all(&mut services, m);
+        }
+        while let Ok(m) = erx.try_recv() {
+            apply_all(&mut slices, m);
+        }
+        sync_store(&store, &services);
+        if o.proxy {
+            let script = nft_script(&build_rules(&services, &slices));
+            if script != last_script {
+                match crate::wg::run_cmd("nft", &["-f", "-"], Some(script.as_bytes())).await {
+                    Ok(_) => last_script = script,
+                    Err(e) => eprintln!("krab-agent: service proxy: {e}"),
+                }
+            }
+        }
+        if o.dns.is_some() {
+            let want = dns_records(&services, &slices, &domain);
+            for (n, ips) in &want {
+                if last_dns.get(n) != Some(ips) {
+                    records.set(n, ips.clone()).await;
+                }
+            }
+            for n in last_dns.keys().filter(|n| !want.contains_key(*n)) {
+                records.remove(n).await;
+            }
+            last_dns = want;
+        }
+    }
+}
+
+pub async fn teardown() {
+    let _ = crate::wg::run_cmd("nft", &["delete", "table", "ip", TABLE], None).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn svc(n: &str, ip: &str, ports: Value) -> Value {
+        json!({"metadata": {"name": n, "namespace": "d"}, "spec": {"clusterIP": ip, "ports": ports}})
+    }
+
+    fn slice(n: &str, svcname: &str, eps: Value, ports: Value) -> Value {
+        json!({"metadata": {"name": n, "namespace": "d", "labels": {"kubernetes.io/service-name": svcname}},
+            "addressType": "IPv4", "endpoints": eps, "ports": ports})
+    }
+
+    fn maps() -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {
+        let mut sv = BTreeMap::new();
+        sv.insert(
+            "d/web".into(),
+            svc(
+                "web",
+                "10.43.0.5",
+                json!([{"name": "http", "port": 80, "protocol": "TCP", "targetPort": "p"}]),
+            ),
+        );
+        sv.insert(
+            "d/none".into(),
+            svc("none", "10.43.0.6", json!([{"port": 80}])),
+        );
+        sv.insert("d/hl".into(), svc("hl", "None", json!([{"port": 80}])));
+        let mut sl = BTreeMap::new();
+        sl.insert(
+            "d/web-a".into(),
+            slice(
+                "web-a",
+                "web",
+                json!([
+                    {"addresses": ["10.42.1.3"], "conditions": {"ready": true}},
+                    {"addresses": ["10.42.2.4"]},
+                    {"addresses": ["10.42.2.9"], "conditions": {"ready": false}}
+                ]),
+                json!([{"name": "http", "port": 8080, "protocol": "TCP"}]),
+            ),
+        );
+        sl.insert(
+            "d/hl-a".into(),
+            slice(
+                "hl-a",
+                "hl",
+                json!([{"addresses": ["10.42.1.7"]}]),
+                json!([{"port": 80}]),
+            ),
+        );
+        (sv, sl)
+    }
+
+    #[test]
+    fn rules_use_ready_endpoints_and_target_ports() {
+        let (sv, sl) = maps();
+        let r = build_rules(&sv, &sl);
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            r[0].eps,
+            vec![
+                (Ipv4Addr::new(10, 42, 1, 3), 8080),
+                (Ipv4Addr::new(10, 42, 2, 4), 8080)
+            ]
+        );
+        let s = nft_script(&r);
+        assert!(s.contains("ip daddr 10.43.0.5 tcp dport 80 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }"));
+        assert!(s.starts_with("table ip krab_svc {}\ndelete table ip krab_svc\n"));
+        assert_eq!(s.matches("dnat to numgen").count(), 2);
+    }
+
+    #[test]
+    fn single_endpoint_is_plain_dnat() {
+        let s = nft_script(&[Rule {
+            ip: Ipv4Addr::new(10, 43, 0, 1),
+            proto: "udp",
+            port: 53,
+            eps: vec![(Ipv4Addr::new(10, 42, 0, 2), 53)],
+        }]);
+        assert!(s.contains("ip daddr 10.43.0.1 udp dport 53 dnat to 10.42.0.2:53\n"));
+    }
+
+    #[test]
+    fn dns_for_clusterip_and_headless() {
+        let (sv, sl) = maps();
+        let d = dns_records(&sv, &sl, "cluster.local");
+        assert_eq!(
+            d["web.d.svc.cluster.local"],
+            vec![Ipv4Addr::new(10, 43, 0, 5)]
+        );
+        assert_eq!(
+            d["hl.d.svc.cluster.local"],
+            vec![Ipv4Addr::new(10, 42, 1, 7)]
+        );
+        assert_eq!(
+            d["none.d.svc.cluster.local"],
+            vec![Ipv4Addr::new(10, 43, 0, 6)]
+        );
+    }
+
+    #[test]
+    fn mirrors_services_into_store() {
+        let st = MemStore::new(1 << 20, 16);
+        let (sv, _) = maps();
+        sync_store(&st, &sv);
+        assert_eq!(util::list(&st, "services/").len(), 3);
+        let mut less = sv.clone();
+        less.remove("d/none");
+        sync_store(&st, &less);
+        assert_eq!(util::list(&st, "services/").len(), 2);
+    }
+}

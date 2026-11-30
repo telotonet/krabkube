@@ -408,6 +408,7 @@ dependencies = [
  "hyper-util",
  "krab-api",
  "krab-controllers",
+ "krab-dns",
  "krab-runtime",
  "krab-store",
  "krab-tls",

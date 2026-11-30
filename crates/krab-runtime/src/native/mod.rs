@@ -1173,7 +1173,8 @@ impl Runtime for Native {
             let hostname = spec.hostname.clone().unwrap_or_default();
             fs::write(d.join("hostname"), format!("{hostname}\n"))?;
             let resolv = match (&attach, &self.inner.net) {
-                (Some(_), Some(n)) => net::pod_resolv(
+                (Some(_), Some(n)) => net::pod_resolv_with(
+                    n.dns(),
                     &host_resolv(),
                     &fs::read_to_string("/run/systemd/resolve/resolv.conf").unwrap_or_default(),
                     |ip| n.may_reach(ip),

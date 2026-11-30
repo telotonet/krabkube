@@ -26,7 +26,9 @@ fn usage() -> ! {
          \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path DIR]...\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-bridge NAME] [--native-subnet CIDR]\n\
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR]\n\
-         \x20            [--client-ca FILE]\n\
+         \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
+         \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy]\n\
+         \x20            [--cluster-dns] [--cluster-domain NAME]   (--native-subnet auto uses Node.spec.podCIDR)\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
          \x20  krab kubeconfig [--server URL] [--data-dir DIR] [--out FILE]\n\
          \x20  krab token create USER [--data-dir DIR] [--groups G]\n\
@@ -139,6 +141,14 @@ fn agent(args: &[String]) {
     let mut kubeconfig: Option<String> = None;
     let mut node_name: Option<String> = None;
     let mut node_ip: Option<String> = None;
+    let mut cluster_cidr: Option<String> = None;
+    let mut wireguard = false;
+    let mut wg_iface = "wg-krab".to_string();
+    let mut wg_port: u16 = 51820;
+    let mut wg_endpoint: Option<String> = None;
+    let mut service_proxy = false;
+    let mut cluster_dns = false;
+    let mut cluster_domain = "cluster.local".to_string();
     let mut kubelet_listen = "0.0.0.0:10250".to_string();
     let mut serving_dir: Option<String> = None;
     let mut client_ca: Option<String> = None;
@@ -158,6 +168,18 @@ fn agent(args: &[String]) {
             "--kubeconfig" => kubeconfig = Some(next_val(&mut rest, &name)),
             "--node-name" => node_name = Some(next_val(&mut rest, &name)),
             "--node-ip" => node_ip = Some(next_val(&mut rest, &name)),
+            "--cluster-cidr" => cluster_cidr = Some(next_val(&mut rest, &name)),
+            "--wireguard" => wireguard = true,
+            "--wireguard-iface" => wg_iface = next_val(&mut rest, &name),
+            "--wireguard-port" => {
+                wg_port = next_val(&mut rest, &name)
+                    .parse()
+                    .unwrap_or_else(|e| fail("--wireguard-port", e))
+            }
+            "--wireguard-endpoint" => wg_endpoint = Some(next_val(&mut rest, &name)),
+            "--service-proxy" => service_proxy = true,
+            "--cluster-dns" => cluster_dns = true,
+            "--cluster-domain" => cluster_domain = next_val(&mut rest, &name),
             "--kubelet-listen" => kubelet_listen = next_val(&mut rest, &name),
             "--serving-dir" => serving_dir = Some(next_val(&mut rest, &name)),
             "--client-ca" => client_ca = Some(next_val(&mut rest, &name)),
@@ -217,7 +239,14 @@ fn agent(args: &[String]) {
             PathBuf::from(home).join(".krab").join("agent")
         }),
         client_ca: client_ca.map(PathBuf::from),
+        cluster: None,
     };
+    let wants_cluster = wireguard || service_proxy || cluster_dns || cluster_cidr.is_some();
+    if wants_cluster && runtime != "native" {
+        eprintln!("krab agent: cluster networking flags require --runtime native");
+        std::process::exit(2);
+    }
+    let mut opts = opts;
     match runtime.as_str() {
         "docker" => run_agent(opts, Docker::new(sock)),
         "native" => {
@@ -225,15 +254,55 @@ fn agent(args: &[String]) {
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
                 PathBuf::from(home).join(".krab").join("native")
             });
-            let net = match NetConfig::new(&native_bridge, &native_subnet)
+            if native_subnet == "auto" {
+                let r = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                native_subnet = r
+                    .block_on(krab_agent::wait_pod_cidr(
+                        &opts.kubeconfig,
+                        &opts.node_name,
+                        opts.node_ip.clone(),
+                        "native",
+                    ))
+                    .unwrap_or_else(|e| fail("podCIDR", e));
+            }
+            let mut net = match NetConfig::new(&native_bridge, &native_subnet)
                 .and_then(|c| c.with_allow(&native_allow))
             {
-                Ok(c) => Some(c),
+                Ok(c) => c,
                 Err(e) => {
                     eprintln!("krab: {e}");
                     std::process::exit(2);
                 }
             };
+            if wants_cluster {
+                let Some(cidr) = cluster_cidr.as_deref() else {
+                    eprintln!(
+                        "krab agent: --cluster-cidr is required with cluster networking flags"
+                    );
+                    std::process::exit(2);
+                };
+                let ingress: Vec<String> = if wireguard {
+                    vec![wg_iface.clone()]
+                } else {
+                    Vec::new()
+                };
+                net = net
+                    .with_cluster(cidr, &ingress, cluster_dns)
+                    .unwrap_or_else(|e| fail("--cluster-cidr", e));
+                opts.cluster = Some(krab_agent::Cluster {
+                    wireguard: wireguard.then(|| krab_agent::WireGuard {
+                        iface: wg_iface.clone(),
+                        port: wg_port,
+                        endpoint: wg_endpoint.clone(),
+                    }),
+                    service_proxy,
+                    dns: net.dns_ip().map(|ip| (ip, cluster_domain.clone())),
+                });
+            }
+            let net = Some(net);
             match Native::new_with(root, youki, net) {
                 Ok(rt) => run_agent(opts, rt),
                 Err(e) => fail("native runtime", e),

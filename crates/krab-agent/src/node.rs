@@ -73,17 +73,20 @@ fn bad(what: &str, code: u16, body: &Value) -> io::Error {
     io::Error::other(format!("{what}: HTTP {code} {}", s(body, "/message")))
 }
 
-pub async fn register<R: Runtime>(
+pub fn runtime_version(name: &str) -> String {
+    format!("krab-{name}://{}", env!("CARGO_PKG_VERSION"))
+}
+
+pub async fn register(
     c: &Client,
     node: &str,
     ip: &str,
     kport: u16,
-    rt: &R,
+    runtime: &str,
 ) -> io::Result<Value> {
     let host = host_info();
-    let runtime = format!("krab-{}://{}", rt.name(), env!("CARGO_PKG_VERSION"));
     let now = now_rfc();
-    let st = status(&host, node, (ip, kport), &runtime, true, &now);
+    let st = status(&host, node, (ip, kport), runtime, true, &now);
     let (code, existing) = c.get(&node_path(node)).await?;
     if code == 404 {
         let body = json!({
@@ -162,7 +165,7 @@ pub async fn run<R: Runtime>(
     mut node_obj: Value,
 ) {
     let host = host_info();
-    let runtime = format!("krab-{}://{}", rt.name(), env!("CARGO_PKG_VERSION"));
+    let runtime = runtime_version(rt.name());
     let mut since = now_rfc();
     let mut last_ready = true;
     let mut tick = tokio::time::interval(HEARTBEAT);
@@ -197,7 +200,7 @@ pub async fn run<R: Runtime>(
                     n = 0;
                 }
                 Ok((404, _)) => {
-                    if let Ok(out) = register(c, node, ip, kport, rt).await {
+                    if let Ok(out) = register(c, node, ip, kport, &runtime).await {
                         node_obj = out;
                         last_ready = ready;
                         n = 0;

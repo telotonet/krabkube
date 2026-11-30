@@ -4,6 +4,9 @@ pub mod mirror;
 pub mod node;
 pub mod projected;
 pub mod push;
+pub mod services;
+pub mod watcher;
+pub mod wg;
 pub mod yaml;
 
 use client::Client;
@@ -16,6 +19,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub struct WireGuard {
+    pub iface: String,
+    pub port: u16,
+    pub endpoint: Option<String>,
+}
+
+pub struct Cluster {
+    pub wireguard: Option<WireGuard>,
+    pub service_proxy: bool,
+    pub dns: Option<(std::net::Ipv4Addr, String)>,
+}
+
 pub struct Options {
     pub kubeconfig: PathBuf,
     pub node_name: String,
@@ -26,6 +41,7 @@ pub struct Options {
     pub kubelet_bind: Option<SocketAddr>,
     pub serving_dir: PathBuf,
     pub client_ca: Option<PathBuf>,
+    pub cluster: Option<Cluster>,
 }
 
 fn detect_ip(server: &str) -> Option<String> {
@@ -40,6 +56,31 @@ fn detect_ip(server: &str) -> Option<String> {
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 
+pub async fn wait_pod_cidr(
+    kubeconfig: &std::path::Path,
+    node_name: &str,
+    node_ip: Option<String>,
+    runtime: &str,
+) -> Result<String, String> {
+    let client = Client::from_kubeconfig(kubeconfig)?;
+    let ip = node_ip
+        .or_else(|| detect_ip(&client.authority()))
+        .ok_or("cannot detect node ip, pass --node-ip")?;
+    for _ in 0..60 {
+        match node::register(&client, node_name, &ip, 0, &node::runtime_version(runtime)).await {
+            Ok(n) => {
+                let cidr = n["spec"]["podCIDR"].as_str().unwrap_or("");
+                if !cidr.is_empty() {
+                    return Ok(cidr.to_string());
+                }
+            }
+            Err(e) => eprintln!("krab-agent: register: {e}"),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    Err("node has no spec.podCIDR (kube-controller-manager needs --allocate-node-cidrs)".into())
+}
+
 pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), String> {
     let client = Arc::new(Client::from_kubeconfig(&opts.kubeconfig)?);
     let ip = opts
@@ -49,7 +90,15 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         .ok_or("cannot detect node ip, pass --node-ip")?;
     let kport = opts.kubelet_bind.map_or(0, |a| a.port());
     let node_obj = loop {
-        match node::register(&client, &opts.node_name, &ip, kport, &*rt).await {
+        match node::register(
+            &client,
+            &opts.node_name,
+            &ip,
+            kport,
+            &node::runtime_version(rt.name()),
+        )
+        .await
+        {
             Ok(n) => break n,
             Err(e) => {
                 eprintln!("krab-agent: register: {e}");
@@ -87,6 +136,32 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         opts.node_name.clone(),
     ));
     tasks.spawn(kubelet::run(store.clone(), rt.clone(), rec, cfg));
+    if let Some(cl) = &opts.cluster {
+        if let Some(w) = &cl.wireguard {
+            let o = wg::Opts {
+                iface: w.iface.clone(),
+                port: w.port,
+                endpoint: w.endpoint.clone(),
+                dir: opts.serving_dir.clone(),
+                node: opts.node_name.clone(),
+                node_ip: ip.clone(),
+            };
+            let c = client.clone();
+            tasks.spawn(async move {
+                if let Err(e) = wg::run(c, o).await {
+                    eprintln!("krab-agent: {e}");
+                }
+            });
+        }
+        tasks.spawn(services::run(
+            client.clone(),
+            store.clone(),
+            services::Opts {
+                proxy: cl.service_proxy,
+                dns: cl.dns.clone(),
+            },
+        ));
+    }
     if let Some(bind) = opts.kubelet_bind {
         let app = krab_api::App::new(krab_api::Config::default(), (*rt).clone(), store.clone());
         let kopts = kubelet_api::Opts {
@@ -118,6 +193,14 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         }),
     };
     tasks.abort_all();
+    if let Some(cl) = &opts.cluster {
+        if let Some(w) = &cl.wireguard {
+            wg::teardown(&w.iface).await;
+        }
+        if cl.service_proxy {
+            services::teardown().await;
+        }
+    }
     rt.shutdown().await;
     res
 }

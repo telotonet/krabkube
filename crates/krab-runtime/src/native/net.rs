@@ -96,6 +96,9 @@ pub struct NetConfig {
     pub bridge: String,
     pub subnet: Subnet,
     pub allow: Vec<Subnet>,
+    pub cluster: Vec<Subnet>,
+    pub ingress: Vec<String>,
+    pub dns: bool,
 }
 
 impl NetConfig {
@@ -116,7 +119,47 @@ impl NetConfig {
             bridge: bridge.into(),
             subnet: Subnet::parse_pod(subnet)?,
             allow: Vec::new(),
+            cluster: Vec::new(),
+            ingress: Vec::new(),
+            dns: false,
         })
+    }
+
+    pub fn with_cluster(mut self, cidr: &str, ingress: &[String], dns: bool) -> io::Result<Self> {
+        let n = Subnet::parse(cidr)?;
+        if n.to_string() != cidr
+            || n.prefix > self.subnet.prefix
+            || !n.contains(Ipv4Addr::from(self.subnet.base))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--cluster-cidr {cidr:?} must be a network address containing the pod subnet"
+                ),
+            ));
+        }
+        for i in ingress {
+            if i.is_empty()
+                || i.len() > 15
+                || !i
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("bad ingress interface name {i:?}"),
+                ));
+            }
+        }
+        self.allow.push(n);
+        self.cluster.push(n);
+        self.ingress = ingress.to_vec();
+        self.dns = dns;
+        Ok(self)
+    }
+
+    pub fn dns_ip(&self) -> Option<Ipv4Addr> {
+        self.dns.then(|| self.subnet.gateway())
     }
 
     pub fn with_allow(mut self, cidrs: &[String]) -> io::Result<Self> {
@@ -686,6 +729,28 @@ pub fn nft_script(
     for u in uplinks {
         up.push_str(&format!("\t\tiifname \"{u}\" drop\n"));
     }
+    let mut ingress = String::new();
+    for i in &cfg.ingress {
+        for c in &cfg.cluster {
+            ingress.push_str(&format!(
+                "\t\tiifname \"{i}\" oifname \"{br}\" ip saddr {c} accept\n"
+            ));
+        }
+    }
+    let mut dns = String::new();
+    if let Some(gw) = cfg.dns_ip() {
+        for proto in ["udp", "tcp"] {
+            dns.push_str(&format!(
+                "\t\tiifname \"{br}\" ip daddr {gw} {proto} dport 53 accept\n"
+            ));
+        }
+    }
+    let nomasq = if cfg.cluster.is_empty() {
+        String::new()
+    } else {
+        let set: Vec<String> = cfg.cluster.iter().map(|c| c.to_string()).collect();
+        format!(" ip daddr != {{ {} }}", set.join(", "))
+    };
     let guard = format!(
         "\t\tiifname \"{br}\" meta nfproto ipv6 drop\n\
 \t\tiifname \"{br}\" ip saddr != {net} drop\n\
@@ -706,19 +771,21 @@ table inet {table} {{\n\
 \t}}\n\
 \tchain postrouting {{\n\
 \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
-\t\tip saddr {net} oifname != \"{br}\" masquerade\n\
+\t\tip saddr {net} oifname != \"{br}\"{nomasq} masquerade\n\
 \t\toifname \"{br}\" ip saddr 127.0.0.0/8 masquerade\n\
 \t}}\n\
 \tchain input {{\n\
 \t\ttype filter hook input priority filter; policy accept;\n\
 {guard}\
 \t\tiifname \"{br}\" ct state established,related accept\n\
+{dns}\
 \t\tiifname \"{br}\" drop\n\
 \t}}\n\
 \tchain forward {{\n\
 \t\ttype filter hook forward priority filter; policy accept;\n\
 {guard}\
 \t\toifname \"{br}\" ct state invalid drop\n\
+{ingress}\
 \t\tiifname \"{br}\" oifname \"{br}\" accept\n\
 {filt}\
 \t\tiifname \"{br}\" accept\n\
@@ -730,6 +797,18 @@ table inet {table} {{\n\
 }}\n",
         net = cfg.subnet,
     )
+}
+
+pub fn pod_resolv_with(
+    dns: Option<Ipv4Addr>,
+    host: &str,
+    alt: &str,
+    reach: impl Fn(Ipv4Addr) -> bool,
+) -> String {
+    match dns {
+        Some(ip) => format!("nameserver {ip}\n"),
+        None => pod_resolv(host, alt, reach),
+    }
 }
 
 pub fn pod_resolv(host: &str, alt: &str, reach: impl Fn(Ipv4Addr) -> bool) -> String {
@@ -846,6 +925,10 @@ impl Net {
 
     pub fn pod_ip(&self, key: &str) -> Option<Ipv4Addr> {
         self.st().pods.get(key).and_then(|p| p.ip)
+    }
+
+    pub fn dns(&self) -> Option<Ipv4Addr> {
+        self.cfg.dns_ip()
     }
 
     pub fn may_reach(&self, ip: Ipv4Addr) -> bool {
@@ -1727,6 +1810,62 @@ table inet x {
         let bare = nft_script(&cfg(), &[], &[], &[]);
         assert!(!bare.contains("dnat ip to"));
         assert!(!bare.contains("ens3"));
+    }
+
+    #[test]
+    fn cluster_rules_allow_wireguard_ingress_dns_and_keep_pod_ips() {
+        let c = NetConfig::new("krab1", "10.42.1.0/24")
+            .unwrap()
+            .with_cluster("10.42.0.0/16", &["wg-krab".into()], true)
+            .unwrap();
+        assert_eq!(c.dns_ip(), Some(Ipv4Addr::new(10, 42, 1, 1)));
+        let s = nft_script(&c, &["ens3".into()], &[], &[]);
+        assert!(s.contains("iifname \"wg-krab\" oifname \"krab1\" ip saddr 10.42.0.0/16 accept\n"));
+        assert!(s.contains(
+            "ip saddr 10.42.1.0/24 oifname != \"krab1\" ip daddr != { 10.42.0.0/16 } masquerade"
+        ));
+        assert!(s.contains("iifname \"krab1\" ip daddr 10.42.1.1 udp dport 53 accept\n"));
+        assert!(s.contains("iifname \"krab1\" ip daddr 10.42.0.0/16 accept\n"));
+        let idx = |p: &str| s.find(p).unwrap();
+        assert!(idx("udp dport 53 accept") < idx("iifname \"krab1\" drop\n"));
+        assert!(idx("iifname \"wg-krab\" oifname") < idx("oifname \"krab1\" drop"));
+        assert!(
+            idx("iifname \"krab1\" ip daddr 10.42.0.0/16 accept")
+                < idx("iifname \"krab1\" ip daddr 10.0.0.0/8 drop")
+        );
+        assert!(
+            NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_cluster("10.43.0.0/16", &[], false)
+                .is_err()
+        );
+        assert!(
+            NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_cluster("10.42.0.0/16", &["bad name".into()], false)
+                .is_err()
+        );
+        let plain = nft_script(
+            &NetConfig::new("krab1", "10.42.1.0/24").unwrap(),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!plain.contains("dport 53"));
+        assert!(!plain.contains("daddr != {"));
+    }
+
+    #[test]
+    fn cluster_dns_overrides_host_resolver() {
+        let ns = pod_resolv_with(
+            Some(Ipv4Addr::new(10, 42, 1, 1)),
+            "nameserver 8.8.4.4\n",
+            "",
+            |_| true,
+        );
+        assert_eq!(ns, "nameserver 10.42.1.1\n");
+        let host = pod_resolv_with(None, "nameserver 8.8.4.4\n", "", |_| true);
+        assert_eq!(host, "nameserver 8.8.4.4\n");
     }
 
     #[test]

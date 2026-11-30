@@ -1,0 +1,182 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+KRAB=${KRAB:?path to krab binary}
+YOUKI=${YOUKI:?path to youki binary}
+IMAGE=${K3S_IMAGE:-rancher/k3s:v1.34.1-k3s1}
+BB=${BENCH_IMAGE:-busybox:1.37}
+KEEP=${KEEP:-}
+SERVER=krab-net-server-$$
+NETWORK=krab-net-test-$$
+NODE=krab-net-node-$$
+TMP=$(mktemp -d)
+chmod 700 "$TMP"
+TOKEN=$(openssl rand -hex 16)
+kc() { docker exec $SERVER kubectl "$@"; }
+kci() { docker exec -i $SERVER kubectl "$@"; }
+rss() { local pid; pid=$(docker exec "$1" sh -c 'pgrep -x krab | head -1'); docker exec "$1" sh -c "grep -E 'VmRSS|VmHWM' /proc/$pid/status | tr -s ' \n' ' '"; echo; }
+
+cleanup() {
+  [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
+  [ -n "$KEEP" ] && return 0
+  docker rm -f ${NODE}-a ${NODE}-b $SERVER >/dev/null 2>&1 || true
+  docker volume rm ${NODE}-a-data ${NODE}-b-data >/dev/null 2>&1 || true
+  docker network rm $NETWORK >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+mkdir -p "$TMP"
+chmod 700 "$TMP"
+
+docker build -q -t krab-node:dev - >/dev/null <<EOD
+FROM alpine:latest
+RUN apk add --no-cache nftables iproute2 wireguard-tools ca-certificates
+EOD
+docker network create $NETWORK >/dev/null
+docker run -d --name $SERVER --privileged --network $NETWORK --label krab.io/bench=1 -e K3S_TOKEN="$TOKEN" "$IMAGE" server --disable=traefik --disable=servicelb --disable=metrics-server --disable=local-storage --disable=coredns --disable-agent --egress-selector-mode=disabled --tls-san $SERVER --write-kubeconfig-mode=600 >/dev/null
+wait_until() {
+  local deadline=$((SECONDS + 120))
+  until "$@"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "Timed out waiting for $*" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
+server_ready() { kc get --raw /readyz >/dev/null 2>&1; }
+wait_until server_ready
+API_IP=$(docker inspect "$SERVER" -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")
+[ -n "$API_IP" ]
+docker cp $SERVER:/etc/rancher/k3s/k3s.yaml "$TMP/kubeconfig" >/dev/null
+sed "s#https://127.0.0.1:6443#https://$SERVER:6443#" "$TMP/kubeconfig" > "$TMP/config"
+mv "$TMP/config" "$TMP/kubeconfig"
+chmod 600 "$TMP/kubeconfig"
+
+(while true; do for csr in $(kc get csr -o name 2>/dev/null); do kc certificate approve "$csr" >/dev/null 2>&1 || true; done; sleep 2; done) &
+APPROVER=$!
+
+for n in a b; do
+  docker run -d --name ${NODE}-$n --privileged --network $NETWORK --hostname node-$n --label krab.io/bench=1 \
+    -v "$TMP":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data krab-node:dev \
+    sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
+    krab agent --kubeconfig /cfg/kubeconfig --node-name node-$n --runtime native --youki /usr/local/bin/youki \
+    --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving \
+    --native-allow-cidr "$API_IP/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
+done
+node_registered() { kc get node "$1" >/dev/null 2>&1; }
+for n in a b; do
+  wait_until node_registered "node-$n"
+  kc wait --for=condition=Ready "node/node-$n" --timeout=120s
+done
+peer_ready() { docker exec "${NODE}-$1" wg show wg-krab peers 2>/dev/null | grep -q .; }
+for n in a b; do
+  wait_until peer_ready "$n"
+done
+kc get nodes -o custom-columns=NAME:.metadata.name,CIDR:.spec.podCIDR,IP:.status.addresses[0].address
+
+kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: web, labels: {app: web}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-b}
+  containers:
+  - name: c
+    image: $BB
+    command: ["httpd", "-f", "-p", "8080", "-h", "/etc"]
+    ports: [{containerPort: 8080, name: http}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: web2, labels: {app: web}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-a}
+  containers:
+  - name: c
+    image: $BB
+    command: ["httpd", "-f", "-p", "8080", "-h", "/etc"]
+    ports: [{containerPort: 8080, name: http}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: client}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-a}
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+spec:
+  selector: {app: web}
+  ports: [{name: http, port: 80, targetPort: http}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web-hl}
+spec:
+  clusterIP: None
+  selector: {app: web}
+  ports: [{name: http, port: 80, targetPort: http}]
+EOY
+kc wait --for=condition=Ready pod/web pod/web2 pod/client --timeout=240s
+kc get pods -o wide
+sleep 5
+BIP=$(kc get pod web -o jsonpath='{.status.podIP}')
+probe() {
+  local expected=$1
+  shift
+  local output
+  if ! output=$(kc exec client -- "$@"); then
+    echo "Probe failed: $*" >&2
+    return 1
+  fi
+  if [[ "$output" != *"$expected"* ]]; then
+    echo "Unexpected result from $*: $output" >&2
+    return 1
+  fi
+}
+
+wait_until probe web wget -qO- -T 5 "http://$BIP:8080/hostname"
+VIP=$(kc get svc web -o jsonpath='{.spec.clusterIP}')
+wait_until probe "$VIP" nslookup web.default.svc.cluster.local
+probe web wget -qO- -T 5 http://web/hostname
+probe "$BIP" nslookup web-hl.default.svc.cluster.local
+probe example.com nslookup example.com
+seen=""
+for _ in $(seq 20); do
+  hostname=$(kc exec client -- wget -qO- -T 5 http://web.default.svc.cluster.local/hostname)
+  seen="$seen $hostname "
+done
+if [[ "$seen" != *" web "* || "$seen" != *" web2 "* ]]; then
+  echo "Expected responses from web and web2, got:$seen" >&2
+  exit 1
+fi
+GW=$(docker network inspect "$NETWORK" -f '{{(index .IPAM.Config 0).Gateway}}')
+NB=$(docker inspect "${NODE}-b" -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")
+for url in "http://$GW/" "http://$NB:51820/"; do
+  if kc exec client -- wget -qO- -T 3 "$url"; then
+    echo "Unexpected response from $url" >&2
+    exit 1
+  fi
+done
+probe 'Example Domain' wget -qO- -T 5 http://example.com
+echo "Passed two-node application traffic and DNS checks"
+for n in a b; do echo "rss node-$n: $(rss ${NODE}-$n)"; done
+if ! reply=$(kc exec client -- wget -qO- -T 5 --no-check-certificate https://kubernetes.default.svc.cluster.local/healthz 2>&1); then
+  if [[ "$reply" != *"HTTP/1.1 401 Unauthorized"* ]]; then
+    echo "Kubernetes API Service probe failed: $reply" >&2
+    exit 1
+  fi
+fi
+probe APIVersions sh -ec '
+  token=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+  wget -qO- -T 5 --no-check-certificate --header "Authorization: Bearer $token" \
+    https://kubernetes.default.svc.cluster.local/api
+'
+echo "Passed authenticated Kubernetes API Service check"

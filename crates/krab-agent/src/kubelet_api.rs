@@ -388,7 +388,7 @@ async fn client_ca(client: &Client, file: Option<&Path>) -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("tmp");
