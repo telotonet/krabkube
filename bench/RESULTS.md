@@ -52,6 +52,17 @@
 
 Бюджет ADR 0008: idle до 10, 20 подов до 15 МиБ. Для сравнения worker-часть k3s: 87 МиБ anon idle и 121 МиБ на 20 подах без shim (docs/research/h-worker-baseline.md), то есть в 18 и 20 раз больше.
 
+## krab agent с kubelet API (этап 3 ADR 0008), 2026-11-30
+
+Те же условия (`bench/agent-k3s.sh`, медиана из 3), но агент работает под сертификатом `system:node:krab-agent-bench` (Node authorizer), включены kubelet API на 10250 (serving-сертификат получен по CSR), ConfigMap/Secret, projected токен ServiceAccount. Бинарь musl 6,1 МиБ.
+
+| Сценарий | VmRSS, МиБ | VmHWM, МиБ |
+|---|---|---|
+| idle | 5,2 | 5,2–5,4 |
+| 20 подов busybox Running | 6,8 | 7,2–7,4 |
+
+Бюджет ADR 0008: idle до 10, 20 подов до 15 МиБ. Рост от этапа 2 (4,8 и 6,2): TLS-сервер kubelet API, TokenRequest.
+
 ## Сравнение
 
 | | krab | k3s | во сколько раз |

@@ -36,8 +36,34 @@ docker cp krab-k3s-server:/etc/rancher/k3s/k3s.yaml "$TMP/kubeconfig" >/dev/null
 chmod 600 "$TMP/kubeconfig"
 sed -i 's#https://127.0.0.1:6443#https://127.0.0.1:16401#' "$TMP/kubeconfig"
 
+AGENT_KUBECONFIG="$TMP/kubeconfig"
+AGENT_EXTRA=()
+if [ -n "${NODEAUTH:-}" ]; then
+  openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/node.key" 2>/dev/null
+  openssl req -new -key "$TMP/node.key" -subj "/O=system:nodes/CN=system:node:krab-agent-bench" -out "$TMP/node.csr"
+  kci apply -f - >/dev/null <<EOY
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata: {name: krab-node-client}
+spec:
+  request: $(base64 -w0 < "$TMP/node.csr")
+  signerName: kubernetes.io/kube-apiserver-client-kubelet
+  usages: [digital signature, key encipherment, client auth]
+EOY
+  kc certificate approve krab-node-client >/dev/null
+  until [ -n "$(kc get csr krab-node-client -o jsonpath='{.status.certificate}')" ]; do sleep 1; done
+  kc get csr krab-node-client -o jsonpath='{.status.certificate}' | base64 -d > "$TMP/node.crt"
+  docker cp krab-k3s-server:/var/lib/rancher/k3s/server/tls/client-ca.crt "$TMP/client-ca.crt" >/dev/null
+  sed -e "s#client-certificate-data: .*#client-certificate-data: $(base64 -w0 < "$TMP/node.crt")#" -e "s#client-key-data: .*#client-key-data: $(base64 -w0 < "$TMP/node.key")#" "$TMP/kubeconfig" > "$TMP/kubeconfig-node"
+  chmod 600 "$TMP/kubeconfig-node"
+  AGENT_KUBECONFIG="$TMP/kubeconfig-node"
+  AGENT_EXTRA=(--client-ca "$TMP/client-ca.crt")
+  echo "node cert: $(openssl x509 -in "$TMP/node.crt" -noout -subject)"
+  echo "node may list secrets: $(sed 's#:16401#:6443#' "$AGENT_KUBECONFIG" | docker exec -i krab-k3s-server kubectl --kubeconfig=/dev/stdin get secrets -A 2>&1 | head -c 120)"
+fi
+
 for run in $(seq 1 "$RUNS"); do
-  "$KRAB" agent --kubeconfig "$TMP/kubeconfig" --node-name krab-agent-bench --node-ip "$NODE_IP" --runtime docker --network krab-agent-bench-net --volume-root "$TMP/volumes" --serving-dir "$TMP/serving" > "$TMP/agent.log" 2>&1 &
+  "$KRAB" agent --kubeconfig "$AGENT_KUBECONFIG" "${AGENT_EXTRA[@]}" --node-name krab-agent-bench --node-ip "$NODE_IP" --runtime docker --network krab-agent-bench-net --volume-root "$TMP/volumes" --serving-dir "$TMP/serving" > "$TMP/agent.log" 2>&1 &
   APID=$!
   (for _ in $(seq 90); do kc get csr -o name 2>/dev/null | xargs -r -n1 docker exec krab-k3s-server kubectl certificate approve >/dev/null 2>&1; sleep 2; done) &
   APPROVER=$!
@@ -97,7 +123,38 @@ EOY
     echo "E2E sa files: $(kc exec refs -- ls $SA | tr '\n' ' ') token bytes: $(kc exec refs -- cat $SA/token | wc -c) ns: $(kc exec refs -- cat $SA/namespace)"
     tok=$(kc exec refs -- cat $SA/token)
     echo "E2E sa identity: $(docker exec krab-k3s-server kubectl --kubeconfig=/dev/null --server=https://127.0.0.1:6443 --insecure-skip-tls-verify --token="$tok" auth whoami -o jsonpath='{.status.userInfo.username}' 2>&1 | tail -1)"
-    kc delete pod refs logger --wait=false >/dev/null
+    kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe
+spec:
+  containers:
+  - name: c
+    image: $BB
+    command: ["sh", "-c", "touch /tmp/healthy; sleep 6; rm /tmp/healthy; sleep 3600"]
+    livenessProbe: {exec: {command: ["cat", "/tmp/healthy"]}, initialDelaySeconds: 1, periodSeconds: 2, failureThreshold: 1}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: notready
+spec:
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+    readinessProbe: {exec: {command: ["cat", "/tmp/never"]}, periodSeconds: 2}
+EOY
+    for _ in $(seq 60); do
+      r=$(kc get pod probe -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null)
+      [ "${r:-0}" -ge 1 ] && break
+      sleep 2
+    done
+    echo "E2E liveness restarts: ${r:-0}"
+    sleep 6
+    echo "E2E readiness: phase=$(kc get pod notready -o jsonpath='{.status.phase}') ready=$(kc get pod notready -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')"
+    kc delete pod refs logger probe notready --wait=false >/dev/null
     kc delete configmap cfg >/dev/null
     kc delete secret sec >/dev/null
 
