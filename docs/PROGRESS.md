@@ -17,6 +17,11 @@
 - Двухнодовый сценарий с native-рантаймом прошёл на k3s 1.30.0, 1.31.0, 1.32.0, 1.33.0 и 1.34.1 на Linux x86_64. В GitHub Actions добавлена такая же матрица. В варианте 1.34.1 проверяются RSS в простое и после rollout 20 подов.
 - На k3s 1.34.1 двухнодовый сценарий дополнительно прошёл с отдельными сертификатами `system:node` и привязанной к двум именам ролью `list/watch` для Nodes и EndpointSlices. Без этой роли Node authorizer возвращал 403. Запросы на список Secret по всем namespace с обоих kubeconfig получили Forbidden. Этот режим добавлен в CI для 1.34.1. Kubeadm и Node Conformance остаются открытыми.
 
+## Сквозные проверки безопасности
+
+- WireGuard принимает канонические подсети соседей только внутри pod-сети кластера и за пределами локальной подсети ноды. На CI ключ передаётся процессу `wg` через stdin, после этого проверка проходит этап настройки WireGuard.
+- Docker сохраняет профиль демона для `RuntimeDefault`. Native пока работает без фильтра, а явно запрошенные `RuntimeDefault` и `Localhost` отклоняет до запуска контейнера. Нужен реальный seccomp-профиль youki и проверка на Linux.
+
 ## krab agent, этапы 1-2 (2026-11-30)
 - Этап 1 (базовая линия): docs/research/h-worker-baseline.md, bench/k3s-worker.sh. Worker k3s (kubelet+kube-proxy+flannel+containerd, без shim) 87 МиБ anon idle, 121 МиБ на 20 подах, memory.current 94 и 268 МиБ.
 - Этап 2: крейт `crates/krab-agent`, подкоманда `krab agent --kubeconfig F --node-name N [--node-ip IP] [--runtime docker|native]`. Клиент apiserver: HTTP/1.1 через rustls (mTLS или bearer из kubeconfig, свой мини-парсер YAML), watch с `allowWatchBookmarks`, релист при обрыве. Регистрация Node (capacity, conditions, nodeInfo `v1.34.0-krab`), Lease раз в 10 с, статус узла раз в 5 мин или при смене Ready. Поды со своим `spec.nodeName` зеркалируются в локальный MemStore, их запускает существующий `krab_controllers::kubelet` (пробы, рестарты, бэкенды docker/native), статусы Pod пушатся strategic-merge PATCH в `/status`, события POST, удаление пода после остановки контейнеров отправляется DELETE с grace 0 и precondition uid.

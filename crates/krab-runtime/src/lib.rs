@@ -128,6 +128,7 @@ pub struct ContainerSpec {
     pub stdin: bool,
     pub allow_privilege_escalation: bool,
     pub read_only_root: bool,
+    pub seccomp: Option<String>,
 }
 
 pub const MANAGED_LABEL: &str = "krab.io/managed";
@@ -144,6 +145,20 @@ pub fn is_managed(info: &ContainerInfo) -> bool {
 
 fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "runtime operation unsupported")
+}
+
+pub(crate) fn seccomp_supported(
+    runtime: &str,
+    requested: Option<&str>,
+    supported: &[&str],
+) -> io::Result<()> {
+    if let Some(t) = requested.filter(|t| !supported.contains(t)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("seccompProfile type {t:?} is not supported by {runtime}"),
+        ));
+    }
+    Ok(())
 }
 
 pub trait Runtime: Send + Sync + 'static {
@@ -224,5 +239,26 @@ pub trait Runtime: Send + Sync + 'static {
     }
     fn shutdown(&self) -> impl Future<Output = ()> + Send {
         async {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NATIVE: &[&str] = &["Unconfined"];
+    const DOCKER: &[&str] = &["RuntimeDefault"];
+
+    #[test]
+    fn seccomp_rejects_unsupported_modes() {
+        assert!(seccomp_supported("the native runtime", None, NATIVE).is_ok());
+        assert!(seccomp_supported("the native runtime", Some("Unconfined"), NATIVE).is_ok());
+        for t in ["RuntimeDefault", "Localhost", "runtimeDefault", ""] {
+            let e = seccomp_supported("the native runtime", Some(t), NATIVE).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            assert!(e.to_string().contains(t));
+        }
+        assert!(seccomp_supported("docker", Some("RuntimeDefault"), DOCKER).is_ok());
+        assert!(seccomp_supported("docker", Some("Localhost"), DOCKER).is_err());
     }
 }

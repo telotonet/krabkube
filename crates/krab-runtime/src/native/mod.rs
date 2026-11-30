@@ -8,7 +8,7 @@ pub mod sys;
 
 use crate::{
     ContainerInfo, ContainerSpec, ExecHandle, ExecOpts, LogOpts, MANAGED_LABEL, Mount, NAME_PREFIX,
-    Runtime, is_managed,
+    Runtime, is_managed, seccomp_supported,
 };
 use bytes::Bytes;
 use logfile::Render;
@@ -955,6 +955,8 @@ fn host_resolv() -> String {
     fs::read_to_string("/etc/resolv.conf").unwrap_or_default()
 }
 
+const SUPPORTED_SECCOMP: &[&str] = &["Unconfined"];
+
 impl Runtime for Native {
     fn name(&self) -> &str {
         "native"
@@ -1114,6 +1116,11 @@ impl Runtime for Native {
                 "container spec is not krab-managed",
             ));
         }
+        seccomp_supported(
+            "the native runtime",
+            spec.seccomp.as_deref(),
+            SUPPORTED_SECCOMP,
+        )?;
         let id = spec.name.clone();
         if !id_ok(&id) {
             return Err(io::Error::new(
@@ -1476,6 +1483,38 @@ mod tests {
             crate::cgroup::native_cgroup_path("krab_default_web_nginx").as_deref(),
             Some("krab/default_web/nginx")
         );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_unsupported_seccomp() {
+        let r = root("seccomp");
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let mut labels = BTreeMap::new();
+        labels.insert(MANAGED_LABEL.to_string(), "true".to_string());
+        let base = ContainerSpec {
+            name: "krab_default_p_c".into(),
+            image: "busybox:1.37".into(),
+            labels,
+            ..Default::default()
+        };
+        for t in ["RuntimeDefault", "Localhost"] {
+            let mut spec = base.clone();
+            spec.seccomp = Some(t.into());
+            assert_eq!(
+                n.create_container(&spec).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{t}"
+            );
+        }
+        for t in [None, Some("Unconfined".to_string())] {
+            let mut spec = base.clone();
+            spec.seccomp = t;
+            assert_ne!(
+                n.create_container(&spec).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let _ = fs::remove_dir_all(&r);
     }
 
     #[test]

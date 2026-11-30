@@ -1,6 +1,6 @@
 use crate::{
     ContainerInfo, ContainerSpec, ExecHandle, ExecOpts, LogOpts, MANAGED_LABEL, Mount, NAME_PREFIX,
-    Runtime, is_managed,
+    Runtime, is_managed, seccomp_supported,
 };
 use bytes::{Buf, Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
@@ -274,6 +274,8 @@ fn enc(s: &str) -> String {
     }
     out
 }
+
+const SUPPORTED_SECCOMP: &[&str] = &["RuntimeDefault"];
 
 fn create_body(spec: &ContainerSpec) -> Value {
     let mut exposed = serde_json::Map::new();
@@ -559,6 +561,7 @@ impl Runtime for Docker {
                 "container spec is not krab-managed",
             ));
         }
+        seccomp_supported("docker", spec.seccomp.as_deref(), SUPPORTED_SECCOMP)?;
         let path = format!("/containers/create?name={}", enc(&spec.name));
         let body = self
             .call_bytes(Method::POST, &path, Some(create_body(spec)))
@@ -871,6 +874,37 @@ mod tests {
         assert_eq!(
             b["NetworkingConfig"]["EndpointsConfig"]["krab"]["Aliases"][0],
             "web"
+        );
+    }
+
+    #[test]
+    fn seccomp_modes_checked() {
+        for t in [None, Some("RuntimeDefault")] {
+            seccomp_supported("docker", t, SUPPORTED_SECCOMP).unwrap();
+        }
+        for t in [Some("Localhost"), Some("Unconfined"), Some("Weird")] {
+            assert_eq!(
+                seccomp_supported("docker", t, SUPPORTED_SECCOMP)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_default_keeps_docker_default_profile() {
+        let spec = ContainerSpec {
+            name: "krab_default_p_c".into(),
+            image: "nginx:alpine".into(),
+            seccomp: Some("RuntimeDefault".into()),
+            ..Default::default()
+        };
+        assert!(
+            !create_body(&spec)
+                .to_string()
+                .to_lowercase()
+                .contains("seccomp")
         );
     }
 }

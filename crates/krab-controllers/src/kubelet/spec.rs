@@ -531,6 +531,29 @@ pub fn default_pull_policy(image: &str) -> &'static str {
     }
 }
 
+fn seccomp_profile(pod: &Value, c: &Value) -> Result<Option<String>, String> {
+    let p = c
+        .pointer("/securityContext/seccompProfile")
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            pod.pointer("/spec/securityContext/seccompProfile")
+                .filter(|v| !v.is_null())
+        });
+    let Some(p) = p else {
+        return Ok(None);
+    };
+    match s(p, "/type") {
+        t @ ("Unconfined" | "RuntimeDefault") => Ok(Some(t.to_string())),
+        "Localhost" => {
+            if s(p, "/localhostProfile").is_empty() {
+                return Err("seccompProfile type Localhost requires localhostProfile".into());
+            }
+            Ok(Some("Localhost".to_string()))
+        }
+        t => Err(format!("unsupported seccompProfile type {t:?}")),
+    }
+}
+
 pub fn container_spec(
     ctx: &Ctx,
     c: &Value,
@@ -586,6 +609,7 @@ pub fn container_spec(
         .as_i64()
         .or_else(|| pod["spec"]["securityContext"]["runAsUser"].as_i64())
         .map(|u| u.to_string());
+    let seccomp = seccomp_profile(pod, c)?;
     Ok(ContainerSpec {
         name: container_name(namespace, name(pod), cname),
         image: s(c, "/image").to_string(),
@@ -618,6 +642,7 @@ pub fn container_spec(
         allow_privilege_escalation: c["securityContext"]["allowPrivilegeEscalation"].as_bool()
             == Some(true),
         read_only_root: c["securityContext"]["readOnlyRootFilesystem"].as_bool() == Some(true),
+        seccomp,
     })
 }
 
@@ -690,6 +715,59 @@ mod tests {
         let mut c2 = c.clone();
         c2["image"] = json!("other:1");
         assert_ne!(spec_hash(&c2), spec_hash(&c));
+    }
+
+    #[test]
+    fn seccomp_profile_resolution() {
+        let st = MemStore::new(1 << 20, 16);
+        let pod = |sc: Value| {
+            json!({"metadata": {"name": "p", "namespace": "default", "uid": "u1"},
+                   "spec": {"securityContext": sc}})
+        };
+        let c = |sc: Value| json!({"name": "c", "securityContext": sc});
+        let build = |pod: &Value, c: &Value| {
+            let ctx = Ctx {
+                store: &st,
+                pod,
+                node: "n1",
+                pod_ip: "",
+                host_ip: "",
+                subpaths: None,
+            };
+            container_spec(&ctx, c, false, &HashMap::new(), "krab", vec![])
+        };
+        assert_eq!(build(&pod(json!({})), &c(json!({}))).unwrap().seccomp, None);
+        let p = pod(json!({"seccompProfile": {"type": "RuntimeDefault"}}));
+        assert_eq!(
+            build(&p, &c(json!({}))).unwrap().seccomp.as_deref(),
+            Some("RuntimeDefault")
+        );
+        assert_eq!(
+            build(&p, &c(json!({"seccompProfile": null})))
+                .unwrap()
+                .seccomp
+                .as_deref(),
+            Some("RuntimeDefault")
+        );
+        let over = c(json!({"seccompProfile": {"type": "Unconfined"}}));
+        assert_eq!(
+            build(&p, &over).unwrap().seccomp.as_deref(),
+            Some("Unconfined")
+        );
+        for bad in [
+            c(json!({"seccompProfile": {"type": "runtimeDefault"}})),
+            c(json!({"seccompProfile": {"type": "DockerDefault"}})),
+            c(json!({"seccompProfile": {}})),
+            c(json!({"seccompProfile": {"type": "Localhost"}})),
+        ] {
+            assert!(build(&pod(json!({})), &bad).is_err(), "{bad}");
+        }
+        let local =
+            c(json!({"seccompProfile": {"type": "Localhost", "localhostProfile": "x.json"}}));
+        assert_eq!(
+            build(&pod(json!({})), &local).unwrap().seccomp.as_deref(),
+            Some("Localhost")
+        );
     }
 
     #[test]
