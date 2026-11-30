@@ -180,6 +180,12 @@ for n in a b; do
 done
 kc get nodes -o custom-columns=NAME:.metadata.name,CIDR:.spec.podCIDR,IP:.status.addresses[0].address
 record_rss idle 10240
+configz_ready() {
+  local output
+  output=$(kc get --raw /api/v1/nodes/node-a/proxy/configz 2>/dev/null) || return 1
+  [[ "$output" == *'"kind":"KubeletConfiguration"'* && "$output" == *'"mode":"Webhook"'* ]]
+}
+wait_until configz_ready
 
 kci apply -f - >/dev/null <<EOY
 apiVersion: v1

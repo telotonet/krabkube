@@ -38,6 +38,7 @@ struct Ctx<R> {
     store: Arc<MemStore>,
     client: Arc<Client>,
     node: String,
+    bind: SocketAddr,
     cache: Mutex<HashMap<String, (Instant, bool)>>,
     tokens: Mutex<HashMap<String, (Instant, Option<Identity>)>>,
 }
@@ -210,6 +211,19 @@ async fn handle<R: Runtime + Clone>(
         (Method::GET, ["metrics", "resource"]) => {
             reply("text/plain; version=0.0.4", resource_metrics(&cx).await)
         }
+        (Method::GET, ["configz"]) => reply(
+            "application/json",
+            json!({"kubeletconfig": {
+                "apiVersion": "kubelet.config.k8s.io/v1beta1",
+                "kind": "KubeletConfiguration",
+                "address": cx.bind.ip().to_string(),
+                "port": cx.bind.port(),
+                "readOnlyPort": 0,
+                "authentication": {"anonymous": {"enabled": false}, "webhook": {"enabled": true}},
+                "authorization": {"mode": "Webhook"}
+            }})
+            .to_string(),
+        ),
         (Method::GET, ["stats", "summary"]) => {
             reply("application/json", stats_summary(&cx).await.to_string())
         }
@@ -526,12 +540,14 @@ pub async fn run<R: Runtime + Clone>(
     let listener = TcpListener::bind(opts.bind)
         .await
         .map_err(|e| format!("bind {}: {e}", opts.bind))?;
+    let bind = listener.local_addr().map_err(|e| e.to_string())?;
     let cx = Arc::new(Ctx {
         app,
         rt,
         store,
         client,
         node: opts.node_name,
+        bind,
         cache: Mutex::new(HashMap::new()),
         tokens: Mutex::new(HashMap::new()),
     });
