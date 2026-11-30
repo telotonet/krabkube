@@ -22,6 +22,12 @@
 - Не проверено: `kubectl top` (нужен metrics-server как под в кластере; проверена только выдача метрик через apiserver proxy), kubeadm-кластер, версии apiserver кроме 1.34, `--runtime native` против k3s (oracle-1 и ~/krab-test), TLS bootstrap по bootstrap-токену (сейчас только готовый kubeconfig), podIP из docker-сети хоста не маршрутизируется кластером, Services и Endpoints не зеркалируются, обновление ConfigMap/Secret в уже запущенном поде, ротация serving-сертификата при истечении (удалить serving.crt/key для перевыпуска), перечитывание kubeconfig реализовано, но живьём не проверялось.
 - Следующее: native на oracle-1, затем local-path тома (в работе в другой сессии), WireGuard, ClusterIP, матрица версий.
 
+## native: усыновление контейнеров при рестарте krab (2026-11-30, ADR 0009)
+- Контейнер запускает `krab shim` (тот же бинарь): fork+setsid, subreaper, `youki create`+`start`, пайпы контейнера пишутся в CRI-лог с ротацией, exit code и finished_at атомарно в `<container>/exit`. krab ждёт shim через pidfd. `youki run` остался только для tty-контейнеров (внутри shim).
+- Старт krab: running-контейнер с живым shim (`shim.pid`, cmdline с `shim` и id) усыновляется без пересоздания, restart_count из meta; завершившийся за время простоя получает код из `exit`; без shim и `exit` поведение прежнее (kill, 137). Сеть: netns/veth/мост/таблица подов с живыми контейнерами сохраняются, hostPort снова занимаются, сироты удаляются, сохранённые sysctl не теряются.
+- kubelet: метка `krab.io/spec-hash` (FNV-1a от JSON контейнера); при усыновлении (docker и native) контейнер с другим хешем удаляется и создаётся заново, без метки (старые контейнеры) усыновляется. Docker-контейнеры с restart unless-stopped переживали рестарт krab и раньше, kubelet находил их по `krab.io/uid`.
+- SIGTERM krab по-прежнему останавливает все контейнеры и чистит сеть; для живучести под systemd нужен `KillMode=process` и без `net-clean` в ExecStopPost (docs/DEV.md).
+
 ## Состояние на 2026-11-30 (после handoff exec/port-forward)
 - Репозиторий опубликован: https://github.com/telotonet/krabkube, CI зелёный (fmt, clippy, 182 теста, musl-сборка, RSS-гейт).
 - exec и port-forward на SPDY работают с kubectl 1.33.4 (`tests/e2e/exec_pf.sh`, 10/10). Исправлены версия и флаги кадров SPDY, sync-flush маркер заголовков, приём 101 от Docker, защита exec чужих контейнеров.

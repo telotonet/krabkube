@@ -1,6 +1,8 @@
 use super::Shared;
 use super::probe::{self, Kind};
-use super::spec::{Ctx, VolSrc, container_spec, default_pull_policy, prepare_volumes};
+use super::spec::{
+    Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, prepare_volumes, spec_hash,
+};
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
 use krab_runtime::{ContainerInfo, Runtime, is_managed};
 use serde_json::{Value, json};
@@ -246,10 +248,25 @@ impl<R: Runtime> Worker<R> {
                 .unwrap_or_default();
             let init = c.labels.contains_key("krab.io/init");
             let slots = if init { &mut self.init } else { &mut self.main };
-            if let Some(slot) = slots.iter_mut().find(|x| x.name() == cname) {
-                slot.id = Some(c.id.clone());
-                slot.info = Some(c);
+            let Some(slot) = slots.iter_mut().find(|x| x.name() == cname) else {
+                continue;
+            };
+            if c.labels
+                .get(SPEC_HASH)
+                .is_some_and(|h| *h != spec_hash(&slot.spec))
+            {
+                let id = c.id.clone();
+                self.event(
+                    "Killing",
+                    &format!("Container {cname} definition changed, will be restarted"),
+                    false,
+                );
+                let _ = self.sh.rt.stop(&id, 10).await;
+                let _ = self.sh.rt.remove(&id, true).await;
+                continue;
             }
+            slot.id = Some(c.id.clone());
+            slot.info = Some(c);
         }
     }
 

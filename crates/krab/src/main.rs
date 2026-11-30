@@ -786,6 +786,7 @@ fn main() {
         "kubeconfig" => kubeconfig_cmd(&rest),
         "token" => token_cmd(&rest),
         "net-clean" => net_clean_cmd(&rest),
+        "shim" => std::process::exit(krab_runtime::native::shim::main(&rest)),
         "keygen" => keygen_cmd(&rest),
         "rekey" => rekey_cmd(&rest),
         _ => usage(),

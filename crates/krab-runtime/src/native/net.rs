@@ -391,6 +391,19 @@ pub fn default_devs(out: &str) -> Vec<String> {
     v
 }
 
+pub fn own_entry(what: &str, bridge: &str) -> bool {
+    let t: Vec<&str> = what.split_whitespace().collect();
+    t.windows(2)
+        .any(|w| (w[0] == "on" || w[0] == "dev") && w[1] == bridge)
+}
+
+fn kept_pods(pods: &BTreeMap<String, PodNet>, running: &BTreeSet<String>) -> BTreeSet<String> {
+    pods.iter()
+        .filter(|(_, p)| p.members.iter().any(|m| running.contains(m)))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 pub fn check_overlap(net: &Subnet, existing: &[(Subnet, String)]) -> io::Result<()> {
     match existing.iter().find(|(n, _)| n.overlaps(net)) {
         Some((_, what)) => Err(io::Error::new(
@@ -879,13 +892,16 @@ impl Net {
         let br = &self.cfg.bridge;
         fs::write(Self::sysctl(br, "forwarding"), "1")?;
         fs::write(Self::sysctl(br, "route_localnet"), "1")?;
-        let mut saved = BTreeMap::new();
+        let mut saved: BTreeMap<String, String> = fs::read(&self.sysctl_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         for d in default_devs(&self.ip(&["-4", "route", "show", "default"])?) {
             if d == *br {
                 continue;
             }
             let cur = fs::read_to_string(Self::sysctl(&d, "forwarding"))?;
-            if cur.trim() == "0" {
+            if cur.trim() == "0" && !saved.contains_key(&d) {
                 saved.insert(d, "0".to_string());
             }
         }
@@ -977,15 +993,40 @@ impl Net {
         self.clean_host()
     }
 
-    pub fn start(&self, live: &BTreeSet<String>) -> io::Result<()> {
+    pub fn start(&self, live: &BTreeSet<String>, running: &BTreeSet<String>) -> io::Result<()> {
         Self::need_root()?;
         let _op = self.op();
-        self.clean_host()?;
-        let addrs = parse_addrs(&self.ip(&["-4", "-o", "addr", "show"])?);
+        let keep = if self.bridge_owned()? {
+            kept_pods(&self.st().pods, running)
+        } else {
+            BTreeSet::new()
+        };
+        if keep.is_empty() {
+            self.clean_host()?;
+        } else {
+            self.holds().clear();
+            let gone: Vec<String> = self
+                .st()
+                .pods
+                .keys()
+                .filter(|k| !keep.contains(*k))
+                .cloned()
+                .collect();
+            for k in &gone {
+                self.delete_pod_links(k);
+            }
+        }
+        let br = self.cfg.bridge.clone();
+        let addrs: Vec<(Subnet, String)> = parse_addrs(&self.ip(&["-4", "-o", "addr", "show"])?)
+            .into_iter()
+            .filter(|(_, w)| !own_entry(w, &br))
+            .collect();
         let mut existing = addrs.clone();
-        existing.extend(parse_routes(
-            &self.ip(&["-4", "route", "show", "table", "all"])?,
-        ));
+        existing.extend(
+            parse_routes(&self.ip(&["-4", "route", "show", "table", "all"])?)
+                .into_iter()
+                .filter(|(_, w)| !own_entry(w, &br)),
+        );
         check_overlap(&self.cfg.subnet, &existing)?;
         *self
             .local_nets
@@ -999,19 +1040,26 @@ impl Net {
                 );
             }
         }
-        let res = self.start_inner(live);
+        let res = self.start_inner(live, running, &keep);
         if res.is_err() {
             let _ = self.clean_host();
         }
         res
     }
 
-    fn start_inner(&self, live: &BTreeSet<String>) -> io::Result<()> {
+    fn start_inner(
+        &self,
+        live: &BTreeSet<String>,
+        running: &BTreeSet<String>,
+        keep: &BTreeSet<String>,
+    ) -> io::Result<()> {
         let br = self.cfg.bridge.clone();
         let gw = format!("{}/{}", self.cfg.subnet.gateway(), self.cfg.subnet.prefix);
-        self.ip(&["link", "add", &br, "type", "bridge"])?;
+        if keep.is_empty() {
+            self.ip(&["link", "add", &br, "type", "bridge"])?;
+        }
         self.ip(&["link", "set", &br, "alias", &self.owner])?;
-        self.ip(&["addr", "add", &gw, "dev", &br])?;
+        self.ip(&["addr", "replace", &gw, "dev", &br])?;
         self.ip(&["link", "set", &br, "up"])?;
         self.enable_forwarding()?;
         let pods: Vec<(String, Ipv4Addr)> = {
@@ -1043,9 +1091,30 @@ impl Net {
             out
         };
         for (k, ip) in pods {
+            let v = veth_name(&k);
+            if keep.contains(&k)
+                && netns_path(&k).exists()
+                && Path::new("/sys/class/net").join(&v).exists()
+            {
+                self.ip(&["link", "set", &v, "master", &br, "up"])?;
+                continue;
+            }
             self.setup_pod(&k, ip)?;
         }
-        self.apply_rules()
+        self.apply_rules()?;
+        let parked: Vec<(String, Vec<HostPort>)> = self
+            .st()
+            .parked
+            .iter()
+            .filter(|(id, _)| running.contains(*id))
+            .map(|(id, r)| (id.clone(), r.clone()))
+            .collect();
+        for (id, rules) in parked {
+            if let Err(e) = self.activate(&id, rules) {
+                eprintln!("krab: warning: {id}: {e}");
+            }
+        }
+        Ok(())
     }
 
     pub fn shutdown(&self) {
@@ -1719,6 +1788,37 @@ table inet x {
         );
     }
 
+    #[test]
+    fn adopted_pods_keep_their_network() {
+        let addrs = parse_addrs(
+            "3: krab0    inet 10.88.0.1/16 brd 10.88.255.255 scope global krab0\n2: eth0    inet 10.0.0.30/24 scope global eth0\n",
+        );
+        let routes = parse_routes("10.88.0.0/16 dev krab0 proto kernel scope link src 10.88.0.1\n");
+        let mut existing: Vec<(Subnet, String)> = addrs
+            .into_iter()
+            .chain(routes)
+            .filter(|(_, w)| !own_entry(w, "krab0"))
+            .collect();
+        let net = Subnet::parse("10.88.0.0/16").unwrap();
+        check_overlap(&net, &existing).unwrap();
+        existing.extend(parse_routes("10.88.0.0/16 dev krab1 scope link\n"));
+        assert!(check_overlap(&net, &existing).is_err());
+        assert!(!own_entry("address 10.88.0.1/16 on krab00", "krab0"));
+        let mut pods = BTreeMap::new();
+        let pod = |m: &[&str]| PodNet {
+            ip: Some(Ipv4Addr::new(10, 88, 0, 2)),
+            members: m.iter().map(|x| x.to_string()).collect(),
+        };
+        pods.insert("ns/a".to_string(), pod(&["a1", "a2"]));
+        pods.insert("ns/b".to_string(), pod(&["b1"]));
+        let running: BTreeSet<String> = ["a2".to_string()].into();
+        assert_eq!(
+            kept_pods(&pods, &running),
+            BTreeSet::from(["ns/a".to_string()])
+        );
+        assert!(kept_pods(&pods, &BTreeSet::new()).is_empty());
+    }
+
     #[cfg(target_os = "linux")]
     fn in_netns<T: Send + 'static>(key: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
         use std::os::fd::AsRawFd;
@@ -1751,7 +1851,7 @@ table inet x {
             .and_then(|p| p.parse().ok())
             .unwrap_or(16590);
         let net = Net::open(&dir, NetConfig::new(&bridge, &subnet).unwrap()).unwrap();
-        net.start(&BTreeSet::new()).unwrap();
+        net.start(&BTreeSet::new(), &BTreeSet::new()).unwrap();
         let a = net
             .attach(
                 "t/a",

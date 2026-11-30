@@ -324,6 +324,49 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn restart_adopts_containers_and_recreates_changed_spec() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "app:2"]));
+        let c = cfg("ad");
+        let root = c.volume_root.clone();
+        let t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-ad",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| rt.running().len() == 1).await;
+        let first = rt.by_name("krab_default_p_c").unwrap().id;
+        drop(t);
+        let mut c = cfg("ad");
+        c.volume_root = root.clone();
+        let t = start(&st, &rt, c);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert_eq!(rt.by_name("krab_default_p_c").unwrap().id, first);
+        assert_eq!(rt.count("create"), 1);
+        assert_eq!(rt.count("stop"), 0);
+        drop(t);
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"]["containers"][0]["image"] = json!("app:2");
+            true
+        });
+        let mut c = cfg("ad");
+        c.volume_root = root;
+        let _t = start(&st, &rt, c);
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.image == "app:2" && c.state == "running")
+        })
+        .await;
+        assert_eq!(rt.count("create"), 2);
+        assert!(rt.by_name("krab_default_p_c").unwrap().id != first);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn probes_gate_readiness_and_restart() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

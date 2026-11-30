@@ -33,3 +33,11 @@ ExecStart=/usr/local/bin/krab serve --runtime native --native-root /var/lib/krab
 ExecStopPost=/usr/local/bin/krab net-clean --native-root /var/lib/krab/native --native-bridge krab0
 MemoryMax=300M
 ```
+
+Чтобы контейнеры переживали kill -9 и OOM krab (ADR 0009), `krab net-clean` в ExecStopPost не ставить: при старте krab сам удаляет только сетевых сирот и оставляет netns, veth и правила подов с живыми контейнерами. Каждый контейнер держит процесс `krab shim`; чтобы systemd не убивал шимы вместе с krab, нужен `KillMode=process` (SIGTERM krab по-прежнему останавливает все контейнеры):
+```
+[Service]
+ExecStart=/usr/local/bin/krab serve --runtime native --native-root /var/lib/krab/native
+KillMode=process
+MemoryMax=300M
+```

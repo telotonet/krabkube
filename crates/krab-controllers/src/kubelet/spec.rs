@@ -16,6 +16,16 @@ pub struct Ctx<'a> {
     pub host_ip: &'a str,
 }
 
+pub const SPEC_HASH: &str = "krab.io/spec-hash";
+
+pub fn spec_hash(c: &Value) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in c.to_string().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 pub fn volume_name(pod_uid: &str, vol: &str) -> String {
     let short: String = pod_uid.chars().filter(|c| *c != '-').take(12).collect();
     format!("krab_{short}_{vol}")
@@ -473,6 +483,7 @@ pub fn container_spec(
     labels.insert("krab.io/uid".into(), uid(pod).into());
     labels.insert("krab.io/container".into(), cname.into());
     labels.insert("krab.io/node".into(), ctx.node.into());
+    labels.insert(SPEC_HASH.into(), spec_hash(c));
     if init {
         labels.insert("krab.io/init".into(), "true".into());
     }
@@ -598,6 +609,10 @@ mod tests {
         assert_eq!(spec.memory_bytes, Some(64 << 20));
         assert_eq!(spec.nano_cpus, Some(500_000_000));
         assert_eq!(spec.labels["krab.io/uid"], "u1");
+        assert_eq!(spec.labels[SPEC_HASH], spec_hash(&c));
+        let mut c2 = c.clone();
+        c2["image"] = json!("other:1");
+        assert_ne!(spec_hash(&c2), spec_hash(&c));
     }
 
     #[test]

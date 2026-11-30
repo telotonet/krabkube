@@ -3,6 +3,7 @@ pub mod logfile;
 pub mod net;
 pub mod oci;
 pub mod registry;
+pub mod shim;
 pub mod sys;
 
 use crate::{
@@ -10,7 +11,7 @@ use crate::{
     Runtime, is_managed,
 };
 use bytes::Bytes;
-use logfile::{LogWriter, Render};
+use logfile::Render;
 use registry::{ImageRecord, Manifest, Session};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -25,9 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 const LOG_MAX: u64 = 8 << 20;
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -71,6 +71,8 @@ struct ExecState {
 struct Inner {
     root: PathBuf,
     youki: PathBuf,
+    shim: PathBuf,
+    adopt: Mutex<Vec<(String, u64, i32)>>,
     state: Mutex<HashMap<String, Entry>>,
     execs: Mutex<HashMap<String, ExecState>>,
     pull_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -191,21 +193,6 @@ fn unpack_layer(
     res
 }
 
-async fn pump<R: AsyncRead + Unpin>(mut r: R, log: Arc<Mutex<LogWriter>>, stream: usize) {
-    let mut buf = vec![0u8; 8192];
-    loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let _ = log
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .write(stream, &buf[..n]);
-            }
-        }
-    }
-}
-
 async fn pump_chan<R: AsyncRead + Unpin>(mut r: R, tx: mpsc::Sender<Bytes>) {
     let mut buf = vec![0u8; 8192];
     loop {
@@ -289,6 +276,11 @@ impl Native {
             inner: Arc::new(Inner {
                 root,
                 youki: youki.into(),
+                shim: std::env::var_os("KRAB_SHIM")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::current_exe().ok())
+                    .unwrap_or_else(|| PathBuf::from("krab")),
+                adopt: Mutex::new(Vec::new()),
                 state: Mutex::new(HashMap::new()),
                 execs: Mutex::new(HashMap::new()),
                 pull_locks: Mutex::new(HashMap::new()),
@@ -298,8 +290,17 @@ impl Native {
         };
         me.load();
         if let Some(n) = &me.inner.net {
-            let live: BTreeSet<String> = me.lock().keys().cloned().collect();
-            n.start(&live)?;
+            let (live, running): (BTreeSet<String>, BTreeSet<String>) = {
+                let g = me.lock();
+                (
+                    g.keys().cloned().collect(),
+                    g.values()
+                        .filter(|e| e.meta.state == "running")
+                        .map(|e| e.meta.id.clone())
+                        .collect(),
+                )
+            };
+            n.start(&live, &running)?;
             me.rewrite_hosts();
         }
         Ok(me)
@@ -329,7 +330,21 @@ impl Native {
         }
     }
 
+    fn adopt_pending(&self) {
+        let pending = std::mem::take(
+            &mut *self
+                .inner
+                .adopt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (id, epoch, pid) in pending {
+            tokio::spawn(self.clone().watch(id, epoch, pid));
+        }
+    }
+
     pub async fn shutdown_all(&self) {
+        self.adopt_pending();
         let ids: Vec<String> = {
             let mut g = self.lock();
             for e in g.values_mut() {
@@ -367,7 +382,23 @@ impl Native {
             if !id_ok(&m.id) || d.file_name().to_string_lossy() != m.id {
                 continue;
             }
-            if m.state == "running" {
+            if m.state == "running"
+                && let Some(x) = shim::read_exit(&d.path())
+            {
+                m.state = "exited".into();
+                m.exit_code = x.code;
+                m.finished_at = x.finished_at;
+                m.pid = 0;
+                let _ = self.persist(&m);
+            } else if m.state == "running"
+                && let Some(pid) = shim_alive(&d.path(), &m.id)
+            {
+                self.inner
+                    .adopt
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((m.id.clone(), 0, pid));
+            } else if m.state == "running" {
                 let youki = |args: &[&str]| {
                     std::process::Command::new(&self.inner.youki)
                         .arg("--root")
@@ -594,72 +625,71 @@ impl Native {
     async fn run_launch(&self, id: &str, meta: &Meta, epoch: u64) -> io::Result<()> {
         let id = id.to_string();
         let _ = self.youki_status(&["delete", "--force", &id]).await;
-        let log = Arc::new(Mutex::new(LogWriter::open(&self.log_path(&id), LOG_MAX)?));
-        let pidfile = self.dir(&id).join("pid");
-        let _ = fs::remove_file(&pidfile);
-        let mut cmd = self.youki();
-        cmd.arg("run")
-            .arg("--bundle")
-            .arg(self.dir(&id).join("bundle"))
-            .arg("--pid-file")
-            .arg(&pidfile);
-        cmd.arg(&id)
-            .stdin(if meta.stdin {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let mut readers: Vec<JoinHandle<()>> = Vec::new();
-        if let Some(o) = child.stdout.take() {
-            readers.push(tokio::spawn(pump(o, log.clone(), 0)));
+        let d = self.dir(&id);
+        for f in ["pid", "exit", "shim.pid"] {
+            let _ = fs::remove_file(d.join(f));
         }
-        if let Some(e) = child.stderr.take() {
-            readers.push(tokio::spawn(pump(e, log.clone(), 1)));
-        }
-        let mut hold: Vec<Box<dyn Send>> = Vec::new();
-        if let Some(i) = child.stdin.take() {
-            hold.push(Box::new(i));
-        }
+        let args = shim::Args {
+            youki: self.inner.youki.clone(),
+            root: self.inner.root.join("youki"),
+            bundle: d.join("bundle"),
+            dir: d.clone(),
+            log: self.log_path(&id),
+            log_max: LOG_MAX,
+            id: id.clone(),
+            stdin: meta.stdin,
+            tty: meta.tty,
+        };
+        let mut cmd = Command::new(&self.inner.shim);
+        cmd.arg("shim")
+            .args(args.to_args())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let st = tokio::time::timeout(Duration::from_secs(10), cmd.status())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "krab shim timed out"))??;
         let mut pid = 0i64;
-        let mut early = None;
+        let mut early = (!st.success()).then(|| shim::Exit {
+            code: -1,
+            finished_at: logfile::now_ts(),
+        });
         for _ in 0..300 {
-            if let Ok(s) = fs::read_to_string(&pidfile)
+            if early.is_some() {
+                break;
+            }
+            if let Some(x) = shim::read_exit(&d) {
+                early = Some(x);
+                break;
+            }
+            if let Ok(s) = fs::read_to_string(d.join("pid"))
                 && let Ok(p) = s.trim().parse::<i64>()
             {
                 pid = p;
                 break;
             }
-            if let Some(st) = child.try_wait()? {
-                early = Some(st);
-                break;
-            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if let Some(st) = early {
-            for r in readers {
-                let _ = tokio::time::timeout(Duration::from_secs(5), r).await;
-            }
-            let _ = log
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .flush_partial();
-            let code = exit_code(&st);
+        if let Some(x) = early {
             let mut g = self.lock();
             if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
                 e.meta.state = "exited".into();
-                e.meta.exit_code = code;
+                e.meta.exit_code = x.code;
                 e.meta.started_at = logfile::now_ts();
-                e.meta.finished_at = logfile::now_ts();
+                e.meta.finished_at = x.finished_at;
                 e.meta.pid = 0;
                 let _ = self.persist(&e.meta);
             }
             return Err(io::Error::other(format!(
-                "container {id} failed to start (exit code {code}), see its logs"
+                "container {id} failed to start (exit code {}), see its logs",
+                x.code
             )));
         }
+        let shim_pid = fs::read_to_string(d.join("shim.pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
         {
             let mut g = self.lock();
             if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
@@ -671,29 +701,18 @@ impl Native {
                 let _ = self.persist(&e.meta);
             }
         }
-        tokio::spawn(self.clone().watch(id, epoch, child, readers, log, hold));
+        tokio::spawn(self.clone().watch(id, epoch, shim_pid));
         Ok(())
     }
 
-    async fn watch(
-        self,
-        id: String,
-        epoch: u64,
-        mut child: Child,
-        readers: Vec<JoinHandle<()>>,
-        log: Arc<Mutex<LogWriter>>,
-        hold: Vec<Box<dyn Send>>,
-    ) {
-        let st = child.wait().await;
-        drop(hold);
-        for r in readers {
-            let _ = tokio::time::timeout(Duration::from_secs(5), r).await;
-        }
-        let _ = log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flush_partial();
-        let code = st.as_ref().map(exit_code).unwrap_or(-1);
+    async fn watch(self, id: String, epoch: u64, shim_pid: i32) {
+        let d = self.dir(&id);
+        wait_exit(shim_pid, &d).await;
+        let x = shim::read_exit(&d).unwrap_or_else(|| shim::Exit {
+            code: 137,
+            finished_at: logfile::now_ts(),
+        });
+        let code = x.code;
         let delay = {
             let mut g = self.lock();
             let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) else {
@@ -701,7 +720,7 @@ impl Native {
             };
             e.meta.state = "exited".into();
             e.meta.exit_code = code;
-            e.meta.finished_at = logfile::now_ts();
+            e.meta.finished_at = x.finished_at;
             e.meta.pid = 0;
             let _ = self.persist(&e.meta);
             let restart = !e.stopping
@@ -859,6 +878,58 @@ fn ensure_volume(v: &Path) -> io::Result<()> {
     }
 }
 
+fn shim_alive(dir: &Path, id: &str) -> Option<i32> {
+    let pid: i32 = fs::read_to_string(dir.join("shim.pid"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let cmd = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut parts = cmd.split(|b| *b == 0);
+    let ok = parts.clone().any(|p| p == b"shim") && parts.any(|p| p == id.as_bytes());
+    (pid > 0 && ok).then_some(pid)
+}
+
+fn pid_alive(pid: i32) -> bool {
+    pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_pidfd(pid: i32) -> bool {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    match unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
+    } {
+        Ok(a) => a.readable().await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn wait_pidfd(_pid: i32) -> bool {
+    false
+}
+
+async fn wait_exit(shim_pid: i32, dir: &Path) {
+    if shim_pid > 0 && wait_pidfd(shim_pid).await {
+        return;
+    }
+    loop {
+        if shim::read_exit(dir).is_some() || (shim_pid > 0 && !pid_alive(shim_pid)) {
+            return;
+        }
+        if shim_pid <= 0 && !dir.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 fn host_resolv() -> String {
     fs::read_to_string("/etc/resolv.conf").unwrap_or_default()
 }
@@ -869,10 +940,12 @@ impl Runtime for Native {
     }
 
     async fn list(&self) -> io::Result<Vec<ContainerInfo>> {
+        self.adopt_pending();
         Ok(self.lock().values().map(|e| self.info(&e.meta)).collect())
     }
 
     async fn inspect(&self, info: &mut ContainerInfo) -> io::Result<()> {
+        self.adopt_pending();
         let m = self
             .meta(&info.id)
             .or_else(|_| self.meta(info.name.trim_start_matches('/')))?;
@@ -1177,6 +1250,7 @@ impl Runtime for Native {
     }
 
     async fn stop(&self, id: &str, timeout_secs: u64) -> io::Result<()> {
+        self.adopt_pending();
         self.ensure_managed(id)?;
         {
             let mut g = self.lock();
@@ -1451,7 +1525,7 @@ mod tests {
                     .unwrap()
                     .contains("\tdb\n")
             );
-            let mut w = LogWriter::open(&n.log_path(id), 1 << 20).unwrap();
+            let mut w = logfile::LogWriter::open(&n.log_path(id), 1 << 20).unwrap();
             w.write(0, b"one\ntwo\nthree\n").unwrap();
             let mut rx = n
                 .logs(
@@ -1631,6 +1705,80 @@ mod tests {
                 layer::Limits::default().max_entries - 1
             )
         );
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_containers_are_adopted_after_restart() {
+        let r = root("adopt");
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let mut labels = BTreeMap::new();
+        labels.insert(MANAGED_LABEL.to_string(), "true".to_string());
+        let mk = |id: &str| {
+            let m = Meta {
+                id: id.into(),
+                labels: labels.clone(),
+                state: "running".into(),
+                restart_count: 4,
+                pid: 42,
+                ..Default::default()
+            };
+            fs::create_dir_all(n.dir(id)).unwrap();
+            n.persist(&m).unwrap();
+        };
+        let (live, done, lost) = ("krab_d_p_live", "krab_d_p_done", "krab_d_p_lost");
+        for id in [live, done, lost] {
+            mk(id);
+        }
+        let mut shim = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; true", "shim", "--id", live])
+            .spawn()
+            .unwrap();
+        fs::write(n.dir(live).join("shim.pid"), shim.id().to_string()).unwrap();
+        fs::write(n.dir(lost).join("shim.pid"), shim.id().to_string()).unwrap();
+        fs::write(
+            n.dir(done).join("exit"),
+            br#"{"code":3,"finished_at":"2026-11-30T00:00:00Z"}"#,
+        )
+        .unwrap();
+        drop(n);
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let get = |n: &Native, id: &str| n.meta(id).unwrap();
+        assert_eq!(get(&n, live).state, "running");
+        assert_eq!(get(&n, live).restart_count, 4);
+        assert_eq!(get(&n, live).pid, 42);
+        assert_eq!(
+            (get(&n, done).state.as_str(), get(&n, done).exit_code),
+            ("exited", 3)
+        );
+        assert_eq!(
+            (get(&n, lost).state.as_str(), get(&n, lost).exit_code),
+            ("exited", 137)
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            n.list().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(get(&n, live).state, "running");
+            n.lock().get_mut(live).unwrap().stopping = true;
+            fs::write(
+                n.dir(live).join("exit"),
+                br#"{"code":5,"finished_at":"2026-11-30T00:00:01Z"}"#,
+            )
+            .unwrap();
+            shim.kill().unwrap();
+            shim.wait().unwrap();
+            assert!(n.wait_not_running(live, Duration::from_secs(5)).await);
+            let m = get(&n, live);
+            assert_eq!(
+                (m.exit_code, m.restart_count, m.finished_at.as_str()),
+                (5, 4, "2026-11-30T00:00:01Z")
+            );
+        });
         fs::remove_dir_all(&r).unwrap();
     }
 
