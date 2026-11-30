@@ -155,18 +155,17 @@ pub async fn setup(o: &Opts) -> io::Result<String> {
         )
         .await?;
     }
-    let kf = keyfile.to_string_lossy().into_owned();
     run_cmd(
         "wg",
         &[
             "set",
             &o.iface,
             "private-key",
-            &kf,
+            "/dev/stdin",
             "listen-port",
             &o.port.to_string(),
         ],
-        None,
+        Some(key.as_bytes()),
     )
     .await?;
     run_cmd("ip", &["link", "set", &o.iface, "up"], None).await?;
