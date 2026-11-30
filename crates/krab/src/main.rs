@@ -294,6 +294,8 @@ fn agent(args: &[String]) {
                     .unwrap_or_else(|e| fail("--cluster-cidr", e));
                 opts.cluster = Some(krab_agent::Cluster {
                     wireguard: wireguard.then(|| krab_agent::WireGuard {
+                        cluster_subnet: net.cluster[0],
+                        local_subnet: net.subnet,
                         iface: wg_iface.clone(),
                         port: wg_port,
                         endpoint: wg_endpoint.clone(),

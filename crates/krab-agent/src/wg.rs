@@ -1,6 +1,7 @@
 use crate::client::Client;
 use crate::watcher::{self, Msg};
 use krab_controllers::util::{name, s};
+use krab_runtime::native::net::Subnet;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -17,6 +18,8 @@ pub const ENDPOINT: &str = "krab.io/wg-endpoint";
 
 #[derive(Clone)]
 pub struct Opts {
+    pub cluster_subnet: Subnet,
+    pub local_subnet: Subnet,
     pub iface: String,
     pub port: u16,
     pub endpoint: Option<String>,
@@ -115,6 +118,14 @@ fn endpoint_ok(e: &str) -> bool {
 fn cidr_ok(c: &str) -> bool {
     c.split_once('/').is_some_and(|(a, p)| {
         a.parse::<std::net::Ipv4Addr>().is_ok() && p.parse::<u8>().is_ok_and(|p| p <= 32)
+    })
+}
+
+fn peer_cidr_ok(cidr: &str, cluster: Subnet, local: Subnet) -> bool {
+    Subnet::parse_pod(cidr).is_ok_and(|peer| {
+        peer.prefix >= cluster.prefix
+            && cluster.contains(peer.base.into())
+            && !local.overlaps(&peer)
     })
 }
 
@@ -269,7 +280,8 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
             }
             _ = tick.tick() => {}
         }
-        let peers = peers_from_nodes(&nodes, &o.node, o.port);
+        let mut peers = peers_from_nodes(&nodes, &o.node, o.port);
+        peers.retain(|p| peer_cidr_ok(&p.cidr, o.cluster_subnet, o.local_subnet));
         if let Err(e) = reconcile(&o.iface, &peers).await {
             eprintln!("krab-agent: wireguard: {e}");
         }
@@ -312,6 +324,23 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].endpoint, "10.0.0.2:51820");
         assert_eq!(p[1].endpoint, "1.2.3.4:5000");
+    }
+
+    #[test]
+    fn peer_routes_stay_in_the_cluster_and_avoid_the_local_subnet() {
+        let cluster = Subnet::parse("10.42.0.0/16").unwrap();
+        let local = Subnet::parse_pod("10.42.0.0/24").unwrap();
+        assert!(peer_cidr_ok("10.42.1.0/24", cluster, local));
+        for prefix in [
+            "0.0.0.0/0",
+            "10.0.0.0/8",
+            "10.43.0.0/24",
+            "10.42.0.0/16",
+            "10.42.0.128/25",
+            "10.42.1.1/24",
+        ] {
+            assert!(!peer_cidr_ok(prefix, cluster, local), "{prefix}");
+        }
     }
 
     #[test]

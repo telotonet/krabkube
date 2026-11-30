@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub struct WireGuard {
+    pub cluster_subnet: krab_runtime::native::net::Subnet,
+    pub local_subnet: krab_runtime::native::net::Subnet,
     pub iface: String,
     pub port: u16,
     pub endpoint: Option<String>,
@@ -139,6 +141,8 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     if let Some(cl) = &opts.cluster {
         if let Some(w) = &cl.wireguard {
             let o = wg::Opts {
+                cluster_subnet: w.cluster_subnet,
+                local_subnet: w.local_subnet,
                 iface: w.iface.clone(),
                 port: w.port,
                 endpoint: w.endpoint.clone(),
