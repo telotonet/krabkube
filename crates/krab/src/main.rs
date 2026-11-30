@@ -20,11 +20,11 @@ fn usage() -> ! {
          \x20            [--node-name NAME] [--insecure-http] [--no-controllers]\n\
          \x20            [--encryption-key-file PATH]\n\
          \x20            [--allow-host-path DIR]... [--runtime docker|native]\n\
-         \x20            [--youki PATH] [--native-root DIR] [--native-hostnet]\n\
+         \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-hostnet]\n\
          \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-allow-cidr CIDR]...\n\
          \x20  krab agent --kubeconfig FILE --node-name NAME [--runtime docker|native] [--node-ip IP]\n\
          \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path DIR]...\n\
-         \x20            [--youki PATH] [--native-root DIR] [--native-bridge NAME] [--native-subnet CIDR]\n\
+         \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-bridge NAME] [--native-subnet CIDR]\n\
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy]\n\
@@ -159,6 +159,7 @@ fn agent(args: &[String]) {
     let mut runtime = "docker".to_string();
     let mut youki = "youki".to_string();
     let mut native_root: Option<String> = None;
+    let mut native_seccomp = None;
     let mut native_bridge = "krab0".to_string();
     let mut native_subnet = "10.88.0.0/16".to_string();
     let mut native_allow: Vec<String> = Vec::new();
@@ -189,6 +190,9 @@ fn agent(args: &[String]) {
             "--runtime" => runtime = next_val(&mut rest, &name),
             "--youki" => youki = next_val(&mut rest, &name),
             "--native-root" => native_root = Some(next_val(&mut rest, &name)),
+            "--native-seccomp-profile" => {
+                native_seccomp = Some(PathBuf::from(next_val(&mut rest, &name)))
+            }
             "--native-bridge" => native_bridge = next_val(&mut rest, &name),
             "--native-subnet" => native_subnet = next_val(&mut rest, &name),
             "--native-allow-cidr" => native_allow.push(next_val(&mut rest, &name)),
@@ -245,6 +249,9 @@ fn agent(args: &[String]) {
     if wants_cluster && runtime != "native" {
         eprintln!("krab agent: cluster networking flags require --runtime native");
         std::process::exit(2);
+    }
+    if native_seccomp.is_some() && runtime != "native" {
+        fail("--native-seccomp-profile", "requires --runtime native");
     }
     let mut opts = opts;
     match runtime.as_str() {
@@ -305,7 +312,7 @@ fn agent(args: &[String]) {
                 });
             }
             let net = Some(net);
-            match Native::new_with(root, youki, net) {
+            match Native::new_with_profile(root, youki, net, native_seccomp) {
                 Ok(rt) => run_agent(opts, rt),
                 Err(e) => fail("native runtime", e),
             }
@@ -342,6 +349,7 @@ fn serve(args: &[String]) {
     let mut runtime = "docker".to_string();
     let mut youki = "youki".to_string();
     let mut native_root: Option<String> = None;
+    let mut native_seccomp = None;
     let mut native_hostnet = false;
     let mut native_bridge = "krab0".to_string();
     let mut native_subnet = "10.88.0.0/16".to_string();
@@ -373,6 +381,9 @@ fn serve(args: &[String]) {
             "--runtime" => runtime = next_val(&mut rest, &name),
             "--youki" => youki = next_val(&mut rest, &name),
             "--native-root" => native_root = Some(next_val(&mut rest, &name)),
+            "--native-seccomp-profile" => {
+                native_seccomp = Some(PathBuf::from(next_val(&mut rest, &name)))
+            }
             "--native-hostnet" => native_hostnet = true,
             "--native-bridge" => native_bridge = next_val(&mut rest, &name),
             "--native-subnet" => native_subnet = next_val(&mut rest, &name),
@@ -393,6 +404,9 @@ fn serve(args: &[String]) {
                 std::process::exit(2);
             }
         }
+    }
+    if native_seccomp.is_some() && runtime != "native" {
+        fail("--native-seccomp-profile", "requires --runtime native");
     }
     if cfg.token.is_none() {
         cfg.token = std::env::var("KRAB_TOKEN").ok();
@@ -462,7 +476,7 @@ fn serve(args: &[String]) {
                     }
                 }
             };
-            match Native::new_with(root, youki, net) {
+            match Native::new_with_profile(root, youki, net, native_seccomp) {
                 Ok(rt) => launch(rt, opts),
                 Err(e) => fail("native runtime", e),
             }

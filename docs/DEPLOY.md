@@ -28,6 +28,19 @@ krab kubeconfig --server https://127.0.0.1:16443 --data-dir /var/lib/krab --out 
 kubectl --kubeconfig krab.kubeconfig get pods
 ```
 
+## Seccomp для native
+
+`krab serve` и `krab agent` принимают `--native-seccomp-profile /etc/krab/seccomp.json`
+в режиме `--runtime native`. Укажите доверенный OCI Linux seccomp JSON с запрещающим
+`defaultAction`. Krab загружает файл при старте и передаёт профиль youki для новых
+контейнеров без явного профиля и для `RuntimeDefault`. При включённом профиле Pod
+не может отключить фильтр через `Unconfined` или подставить файл через `Localhost`.
+
+Перед включением или изменением политики освободите ноду и пересоздайте контейнеры.
+Уже запущенный контейнер сохраняет свой фильтр при усыновлении. Профиль выбирает и
+проверяет оператор. Без флага native отклоняет явный `RuntimeDefault`, а контейнеры
+без этого требования запускаются без секкомп-фильтра krab.
+
 ## Шифрование Secret
 Ключ создаётся один раз и хранится вне `/var/lib/krab` и его бэкапов, права 0600:
 ```

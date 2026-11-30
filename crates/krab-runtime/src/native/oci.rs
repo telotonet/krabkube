@@ -1,7 +1,7 @@
 use crate::{ContainerSpec, Mount};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path};
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -225,6 +225,104 @@ pub struct Bundle<'a> {
     pub hostname_file: &'a Path,
     pub volume_root: &'a Path,
     pub netns: Option<&'a Path>,
+    pub seccomp: Option<&'a Value>,
+}
+
+const MAX_PROFILE: u64 = 1 << 20;
+const RESTRICTIVE_ACTIONS: [&str; 3] = [
+    "SCMP_ACT_ERRNO",
+    "SCMP_ACT_KILL_PROCESS",
+    "SCMP_ACT_KILL_THREAD",
+];
+
+#[derive(Clone, Debug)]
+pub struct Profile {
+    value: Value,
+}
+
+fn has_notify(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| matches!(k.as_str(), "notify" | "notifyOpts") || has_notify(v)),
+        Value::Array(items) => items.iter().any(has_notify),
+        Value::String(s) => matches!(
+            s.as_str(),
+            "SCMP_ACT_NOTIFY" | "SECCOMP_FILTER_FLAG_NEW_LISTENER"
+        ),
+        _ => false,
+    }
+}
+
+fn validate(ctx: &str, value: &Value) -> io::Result<()> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid(format!("{ctx}: must be a JSON object")))?;
+    if object.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "defaultAction" | "defaultErrnoRet" | "architectures" | "flags" | "syscalls"
+        )
+    }) {
+        return Err(invalid(format!("{ctx}: unsupported OCI seccomp field")));
+    }
+    if let Some(syscalls) = object.get("syscalls") {
+        let syscalls = syscalls
+            .as_array()
+            .ok_or_else(|| invalid(format!("{ctx}: syscalls must be an array")))?;
+        for syscall in syscalls {
+            if !syscall.as_object().is_some_and(|s| {
+                s.keys()
+                    .all(|k| matches!(k.as_str(), "names" | "action" | "errnoRet" | "args"))
+                    && s.get("action").and_then(Value::as_str).is_some()
+                    && s.get("names")
+                        .and_then(Value::as_array)
+                        .is_some_and(|names| {
+                            !names.is_empty()
+                                && names
+                                    .iter()
+                                    .all(|n| n.as_str().is_some_and(|n| !n.is_empty()))
+                        })
+            }) {
+                return Err(invalid(format!("{ctx}: invalid OCI seccomp syscall rule")));
+            }
+        }
+    }
+    let action = value.get("defaultAction").and_then(Value::as_str);
+    if !RESTRICTIVE_ACTIONS.contains(&action.unwrap_or("")) {
+        return Err(invalid(format!(
+            "{ctx}: defaultAction {action:?} must be SCMP_ACT_ERRNO, SCMP_ACT_KILL_PROCESS or SCMP_ACT_KILL_THREAD"
+        )));
+    }
+    if has_notify(value) {
+        return Err(invalid(format!(
+            "{ctx}: user notification is not supported"
+        )));
+    }
+    Ok(())
+}
+
+impl Profile {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let ctx = format!("seccomp profile {}", path.display());
+        let f = std::fs::File::open(path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{ctx}: {e}")))?;
+        let mut buf = Vec::new();
+        f.take(MAX_PROFILE + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| io::Error::new(e.kind(), format!("{ctx}: {e}")))?;
+        if buf.len() as u64 > MAX_PROFILE {
+            return Err(invalid(format!("{ctx}: larger than {MAX_PROFILE} bytes")));
+        }
+        let value: Value =
+            serde_json::from_slice(&buf).map_err(|e| invalid(format!("{ctx}: {e}")))?;
+        validate(&ctx, &value)?;
+        Ok(Self { value })
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
 }
 
 fn mnt(dst: &str, ty: &str, src: &str, opts: &[&str]) -> Value {
@@ -389,6 +487,17 @@ pub fn config_json(
     if let Some(p) = b.netns {
         namespaces.push(json!({"type": "network", "path": p}));
     }
+    let mut linux = json!({
+        "cgroupsPath": b.cgroups_path,
+        "resources": resources,
+        "namespaces": namespaces,
+        "devices": [dev("/dev/null", 1, 3), dev("/dev/zero", 1, 5), dev("/dev/full", 1, 7), dev("/dev/random", 1, 8), dev("/dev/urandom", 1, 9), dev("/dev/tty", 5, 0)],
+        "maskedPaths": MASKED,
+        "readonlyPaths": READONLY,
+    });
+    if let Some(p) = b.seccomp {
+        linux["seccomp"] = p.clone();
+    }
     Ok(json!({
         "ociVersion": "1.0.2",
         "process": {
@@ -404,14 +513,7 @@ pub fn config_json(
         "root": {"path": "rootfs", "readonly": spec.read_only_root},
         "hostname": spec.hostname.clone().unwrap_or_default(),
         "mounts": spec_mounts(spec, b)?,
-        "linux": {
-            "cgroupsPath": b.cgroups_path,
-            "resources": resources,
-            "namespaces": namespaces,
-            "devices": [dev("/dev/null", 1, 3), dev("/dev/zero", 1, 5), dev("/dev/full", 1, 7), dev("/dev/random", 1, 8), dev("/dev/urandom", 1, 9), dev("/dev/tty", 5, 0)],
-            "maskedPaths": MASKED,
-            "readonlyPaths": READONLY,
-        },
+        "linux": linux,
     }))
 }
 
@@ -479,7 +581,15 @@ pub fn pod_hosts(hostname: &str, ip: &str, pairs: &[(String, String)]) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("krab-oci-seccomp-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
 
     fn img() -> ImageConfig {
         serde_json::from_value(json!({
@@ -623,6 +733,7 @@ mod tests {
             hostname_file: &root.join("hostname"),
             volume_root: &root.join("volumes"),
             netns: None,
+            seccomp: None,
         };
         let c = config_json(&spec, &p, &User::default(), &b).unwrap();
         assert_eq!(c["process"]["noNewPrivileges"], true);
@@ -737,5 +848,128 @@ mod tests {
             p,
             "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.88.0.2\tweb-1\n10.88.0.2\tweb\n10.88.0.3\tweb\n"
         );
+    }
+
+    #[test]
+    fn seccomp_profile_lands_in_linux() {
+        let d = tmpdir("assign");
+        let body = json!({
+            "defaultAction": "SCMP_ACT_ERRNO",
+            "architectures": ["SCMP_ARCH_X86_64"],
+            "syscalls": [{"names": ["read", "write"], "action": "SCMP_ACT_ALLOW"}]
+        });
+        let file = d.join("profile.json");
+        fs::write(&file, body.to_string()).unwrap();
+        let p = Profile::load(&file).unwrap();
+        let root = PathBuf::from("/r");
+        let spec = ContainerSpec {
+            name: "krab_default_p_c".into(),
+            ..Default::default()
+        };
+        let proc = Process {
+            args: vec!["sh".into()],
+            env: vec![DEFAULT_PATH.into()],
+            cwd: "/".into(),
+            user: String::new(),
+        };
+        let b = Bundle {
+            cgroups_path: "/krab/default_p/c",
+            hosts: &root.join("hosts"),
+            resolv: &root.join("resolv.conf"),
+            hostname_file: &root.join("hostname"),
+            volume_root: &root.join("volumes"),
+            netns: None,
+            seccomp: Some(p.value()),
+        };
+        let c = config_json(&spec, &proc, &User::default(), &b).unwrap();
+        assert_eq!(c["linux"]["seccomp"], body);
+        assert_eq!(c["linux"]["cgroupsPath"], "/krab/default_p/c");
+        let plain = Bundle { seccomp: None, ..b };
+        let c = config_json(&spec, &proc, &User::default(), &plain).unwrap();
+        assert!(c["linux"].get("seccomp").is_none());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn seccomp_profile_loads_restrictive_defaults() {
+        let d = tmpdir("ok");
+        for a in RESTRICTIVE_ACTIONS {
+            let f = d.join(format!("ok-{a}.json"));
+            fs::write(
+                &f,
+                format!(
+                    r#"{{"defaultAction":"{a}","syscalls":[{{"names":["read"],"action":"SCMP_ACT_ALLOW"}}]}}"#
+                ),
+            )
+            .unwrap();
+            assert!(Profile::load(&f).is_ok(), "{a}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn seccomp_profile_rejects_bad_input() {
+        let d = tmpdir("bad");
+        let load = |name: &str, body: &str| {
+            let f = d.join(name);
+            fs::write(&f, body).unwrap();
+            Profile::load(&f).unwrap_err()
+        };
+        let cases = [
+            ("arr.json", "[]"),
+            ("str.json", "\"x\""),
+            ("num.json", "123"),
+            ("nul.json", "null"),
+            ("empty.json", "{}"),
+            (
+                "missing-syscall-action.json",
+                r#"{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read"]}]}"#,
+            ),
+            (
+                "non-oci-conditions.json",
+                r#"{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read"],"action":"SCMP_ACT_ALLOW","includes":{}}]}"#,
+            ),
+            ("broken.json", r#"{"defaultAction":"#),
+            ("allow.json", r#"{"defaultAction":"SCMP_ACT_ALLOW"}"#),
+            ("log.json", r#"{"defaultAction":"SCMP_ACT_LOG"}"#),
+            ("kill.json", r#"{"defaultAction":"SCMP_ACT_KILL"}"#),
+            ("dflnotify.json", r#"{"defaultAction":"SCMP_ACT_NOTIFY"}"#),
+            ("dnum.json", r#"{"defaultAction":1}"#),
+            (
+                "notify.json",
+                r#"{"defaultAction":"SCMP_ACT_ERRNO","notify":{"timeout":1000}}"#,
+            ),
+            (
+                "notifyopts.json",
+                r#"{"defaultAction":"SCMP_ACT_ERRNO","notifyOpts":{}}"#,
+            ),
+            (
+                "notifysys.json",
+                r#"{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read"],"action":"SCMP_ACT_NOTIFY"}]}"#,
+            ),
+            (
+                "listener.json",
+                r#"{"defaultAction":"SCMP_ACT_ERRNO","flags":["SECCOMP_FILTER_FLAG_NEW_LISTENER"]}"#,
+            ),
+        ];
+        for (name, body) in cases {
+            let e = load(name, body);
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{name}: {e}");
+            assert!(
+                e.to_string().contains("seccomp profile") && e.to_string().contains(name),
+                "{name}: {e}"
+            );
+        }
+        let big = format!(
+            r#"{{"defaultAction":"SCMP_ACT_ERRNO","pad":"{}"}}"#,
+            "x".repeat(MAX_PROFILE as usize)
+        );
+        let e = load("big.json", &big);
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("larger than"), "{e}");
+        let e = Profile::load(&d.join("missing.json")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(e.to_string().contains("seccomp profile"), "{e}");
+        fs::remove_dir_all(&d).unwrap();
     }
 }

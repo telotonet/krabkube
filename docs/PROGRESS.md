@@ -20,7 +20,7 @@
 ## Сквозные проверки безопасности
 
 - WireGuard принимает канонические подсети соседей только внутри pod-сети кластера и за пределами локальной подсети ноды. На CI ключ передаётся процессу `wg` через stdin, после этого проверка проходит этап настройки WireGuard.
-- Docker сохраняет профиль демона для `RuntimeDefault`. Native пока работает без фильтра, а явно запрошенные `RuntimeDefault` и `Localhost` отклоняет до запуска контейнера. Нужен реальный seccomp-профиль youki и проверка на Linux.
+- Docker сохраняет профиль демона для `RuntimeDefault`. Для native добавлен `--native-seccomp-profile` с OCI JSON оператора. На Linux обычный под без этой политики запустился, профиль с запретом всех вызовов дошёл до OCI и остановил запуск второго пода, а явный `Unconfined` получил отказ. Без настроенного профиля native отклоняет явные `RuntimeDefault` и `Localhost`. Проверка прикладного профиля с рабочей нагрузкой остаётся открытой.
 
 ## krab agent, этапы 1-2 (2026-11-30)
 - Этап 1 (базовая линия): docs/research/h-worker-baseline.md, bench/k3s-worker.sh. Worker k3s (kubelet+kube-proxy+flannel+containerd, без shim) 87 МиБ anon idle, 121 МиБ на 20 подах, memory.current 94 и 268 МиБ.

@@ -14,6 +14,7 @@ use bytes::Bytes;
 use logfile::Render;
 use registry::{ImageRecord, Manifest, Session};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
@@ -82,6 +83,7 @@ struct Inner {
     pull_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     seq: AtomicU64,
     net: Option<Arc<net::Net>>,
+    seccomp: Option<oci::Profile>,
 }
 
 #[derive(Clone)]
@@ -252,11 +254,21 @@ impl Native {
         youki: impl Into<PathBuf>,
         net_cfg: Option<net::NetConfig>,
     ) -> io::Result<Self> {
+        Self::new_with_profile(root, youki, net_cfg, None)
+    }
+
+    pub fn new_with_profile(
+        root: impl Into<PathBuf>,
+        youki: impl Into<PathBuf>,
+        net_cfg: Option<net::NetConfig>,
+        profile: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let profile = profile.as_deref().map(oci::Profile::load).transpose()?;
         let shim = std::env::var_os("KRAB_SHIM")
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok())
             .unwrap_or_else(|| PathBuf::from("krab"));
-        Self::open(root.into(), youki.into(), net_cfg, shim)
+        Self::open(root.into(), youki.into(), net_cfg, shim, profile)
     }
 
     fn open(
@@ -264,6 +276,7 @@ impl Native {
         youki: PathBuf,
         net_cfg: Option<net::NetConfig>,
         shim: PathBuf,
+        profile: Option<oci::Profile>,
     ) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
         let root = fs::canonicalize(&root)?;
@@ -299,6 +312,7 @@ impl Native {
                 pull_locks: Mutex::new(HashMap::new()),
                 seq: AtomicU64::new(0),
                 net,
+                seccomp: profile,
             }),
         };
         me.load();
@@ -881,6 +895,24 @@ impl Native {
         c.arg(&m.id).arg("--").args(cmd);
         Ok(c)
     }
+
+    fn seccomp_profile(&self, spec: &ContainerSpec) -> io::Result<Option<&Value>> {
+        match (&self.inner.seccomp, spec.seccomp.as_deref()) {
+            (Some(p), None | Some("RuntimeDefault")) => Ok(Some(p.value())),
+            (Some(_), Some(t @ ("Unconfined" | "Localhost"))) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("seccompProfile type {t:?} cannot opt out of the operator seccomp profile"),
+            )),
+            (Some(_), Some(t)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("seccompProfile type {t:?} is not supported by the native runtime"),
+            )),
+            (None, t) => {
+                seccomp_supported("the native runtime", t, SUPPORTED_SECCOMP)?;
+                Ok(None)
+            }
+        }
+    }
 }
 
 fn to_info(m: &Meta) -> ContainerInfo {
@@ -1116,11 +1148,7 @@ impl Runtime for Native {
                 "container spec is not krab-managed",
             ));
         }
-        seccomp_supported(
-            "the native runtime",
-            spec.seccomp.as_deref(),
-            SUPPORTED_SECCOMP,
-        )?;
+        let seccomp = self.seccomp_profile(spec)?;
         let id = spec.name.clone();
         if !id_ok(&id) {
             return Err(io::Error::new(
@@ -1204,6 +1232,7 @@ impl Runtime for Native {
                 hostname_file: &d.join("hostname"),
                 volume_root: &self.inner.root.join("volumes"),
                 netns: attach.as_ref().map(|a| a.netns.as_path()),
+                seccomp,
             };
             let cfg = oci::config_json(spec, &process, &user, &b)?;
             fs::write(
@@ -1517,6 +1546,79 @@ mod tests {
         let _ = fs::remove_dir_all(&r);
     }
 
+    fn profile_file(tag: &str, body: &str) -> PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("krab-seccomp-{tag}-{}.json", std::process::id()));
+        fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[tokio::test]
+    async fn operator_profile_locks_seccomp_modes() {
+        let r = root("seccomp-profile");
+        let pf = profile_file(
+            "ok",
+            r#"{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read","write","exit","exit_group"],"action":"SCMP_ACT_ALLOW"}]}"#,
+        );
+        let n = Native::new_with_profile(&r, "/nonexistent/youki", None, Some(pf.clone())).unwrap();
+        let mut labels = BTreeMap::new();
+        labels.insert(MANAGED_LABEL.to_string(), "true".to_string());
+        let base = ContainerSpec {
+            name: "krab_default_p_c".into(),
+            image: "busybox:1.37".into(),
+            labels,
+            ..Default::default()
+        };
+        for t in [None, Some("RuntimeDefault".to_string())] {
+            let mut spec = base.clone();
+            spec.seccomp = t;
+            assert_ne!(
+                n.create_container(&spec).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        for t in ["Unconfined", "Localhost"] {
+            let mut spec = base.clone();
+            spec.seccomp = Some(t.into());
+            let e = n.create_container(&spec).await.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{t}");
+            assert!(e.to_string().contains("cannot opt out"), "{e}");
+        }
+        for t in ["DockerDefault", "runtimeDefault", ""] {
+            let mut spec = base.clone();
+            spec.seccomp = Some(t.into());
+            let e = n.create_container(&spec).await.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{t}");
+            assert!(e.to_string().contains("is not supported"), "{e}");
+        }
+        let _ = fs::remove_dir_all(&r);
+        let _ = fs::remove_file(&pf);
+    }
+
+    #[tokio::test]
+    async fn bad_profile_fails_startup_before_root() {
+        let r = root("seccomp-bad");
+        let pf = profile_file("bad", r#"{"defaultAction":"SCMP_ACT_ALLOW"}"#);
+        let e = match Native::new_with_profile(&r, "/nonexistent/youki", None, Some(pf.clone())) {
+            Ok(_) => panic!("default-allow profile accepted"),
+            Err(e) => e,
+        };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("defaultAction"), "{e}");
+        assert!(!r.exists());
+        let e = match Native::new_with_profile(
+            &r,
+            "/nonexistent/youki",
+            None,
+            Some(pf.with_extension("missing")),
+        ) {
+            Ok(_) => panic!("missing profile accepted"),
+            Err(e) => e,
+        };
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let _ = fs::remove_file(&pf);
+    }
+
     #[test]
     fn loads_state_and_lists_managed() {
         let r = root("load");
@@ -1812,6 +1914,7 @@ mod tests {
             "/nonexistent/youki".into(),
             None,
             fs::canonicalize(&sleep).unwrap(),
+            None,
         )
         .unwrap();
         assert_eq!(n.shim_alive(&n.dir(live)), Some(sp));
@@ -1866,6 +1969,7 @@ mod tests {
             "/nonexistent/youki".into(),
             None,
             net::which("true").unwrap(),
+            None,
         )
         .unwrap();
         let id = "krab_default_p_c";
