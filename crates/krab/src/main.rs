@@ -1,6 +1,9 @@
 use krab_api::{App, Authn, Config, MemStore, SyncMode};
+use krab_runtime::Runtime;
 use krab_runtime::docker::Docker;
 use krab_runtime::host::host_info;
+use krab_runtime::native::Native;
+use krab_runtime::native::net::{Net, NetConfig};
 use krab_tls::{kubeconfig, pki, sa::Signer, tokens};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -14,7 +17,10 @@ fn usage() -> ! {
          \x20            [--cgroup-root PATH] [--poll-secs N] [--watch-log-kib N]\n\
          \x20            [--store-sync immediate|eventual] [--volume-root PATH] [--network NAME]\n\
          \x20            [--node-name NAME] [--insecure-http] [--no-controllers]\n\
-         \x20            [--allow-host-path DIR]...\n\
+         \x20            [--allow-host-path DIR]... [--runtime docker|native]\n\
+         \x20            [--youki PATH] [--native-root DIR] [--native-hostnet]\n\
+         \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-allow-cidr CIDR]...\n\
+         \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
          \x20  krab kubeconfig [--server URL] [--data-dir DIR] [--out FILE]\n\
          \x20  krab token create USER [--data-dir DIR] [--groups G]"
     );
@@ -131,6 +137,13 @@ fn serve(args: &[String]) {
     let mut insecure = false;
     let mut no_controllers = false;
     let mut allow_host: Vec<PathBuf> = Vec::new();
+    let mut runtime = "docker".to_string();
+    let mut youki = "youki".to_string();
+    let mut native_root: Option<String> = None;
+    let mut native_hostnet = false;
+    let mut native_bridge = "krab0".to_string();
+    let mut native_subnet = "10.88.0.0/16".to_string();
+    let mut native_allow: Vec<String> = Vec::new();
     while !rest.is_empty() {
         let name = rest.remove(0);
         match name.as_str() {
@@ -153,6 +166,13 @@ fn serve(args: &[String]) {
             "--store-sync" => store_sync = next_val(&mut rest, &name),
             "--insecure-http" => insecure = true,
             "--no-controllers" => no_controllers = true,
+            "--runtime" => runtime = next_val(&mut rest, &name),
+            "--youki" => youki = next_val(&mut rest, &name),
+            "--native-root" => native_root = Some(next_val(&mut rest, &name)),
+            "--native-hostnet" => native_hostnet = true,
+            "--native-bridge" => native_bridge = next_val(&mut rest, &name),
+            "--native-subnet" => native_subnet = next_val(&mut rest, &name),
+            "--native-allow-cidr" => native_allow.push(next_val(&mut rest, &name)),
             "--allow-host-path" => {
                 let d = next_val(&mut rest, &name);
                 match std::fs::canonicalize(&d) {
@@ -172,6 +192,10 @@ fn serve(args: &[String]) {
     }
     if cfg.token.is_none() {
         cfg.token = std::env::var("KRAB_TOKEN").ok();
+    }
+    if let Err(e) = check_native_auth(&runtime, insecure, cfg.token.as_deref()) {
+        eprintln!("krab: {e}");
+        std::process::exit(2);
     }
     cfg.allow_host_paths = Arc::new(allow_host.clone());
     let dir = data_dir(data);
@@ -199,7 +223,75 @@ fn serve(args: &[String]) {
         .or_else(|| std::env::var("KRAB_NODE_NAME").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| host_info().hostname);
-    let docker = Docker::new(sock);
+    let opts = ServeOpts {
+        cfg,
+        insecure,
+        dir,
+        node_name,
+        node_ip,
+        store,
+        vol_root,
+        network,
+        no_controllers,
+        allow_host,
+    };
+    match runtime.as_str() {
+        "docker" => launch(Docker::new(sock), opts),
+        "native" => {
+            let root = native_root
+                .map(PathBuf::from)
+                .unwrap_or_else(|| opts.dir.join("native"));
+            let net = if native_hostnet {
+                None
+            } else {
+                match NetConfig::new(&native_bridge, &native_subnet)
+                    .and_then(|c| c.with_allow(&native_allow))
+                {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("krab: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            };
+            match Native::new_with(root, youki, net) {
+                Ok(rt) => launch(rt, opts),
+                Err(e) => fail("native runtime", e),
+            }
+        }
+        other => {
+            eprintln!("krab: unknown runtime {other}, expected docker or native");
+            std::process::exit(2);
+        }
+    }
+}
+
+struct ServeOpts {
+    cfg: Config,
+    insecure: bool,
+    dir: PathBuf,
+    node_name: String,
+    node_ip: Option<String>,
+    store: Arc<MemStore>,
+    vol_root: Option<String>,
+    network: Option<String>,
+    no_controllers: bool,
+    allow_host: Vec<PathBuf>,
+}
+
+fn launch<R: Runtime + Clone>(docker: R, o: ServeOpts) {
+    let ServeOpts {
+        cfg,
+        insecure,
+        dir,
+        node_name,
+        node_ip,
+        store,
+        vol_root,
+        network,
+        no_controllers,
+        allow_host,
+    } = o;
     let bind_addr = cfg.listen.clone();
     let tls_pki = if insecure {
         if !is_loopback(&cfg.listen) && cfg.token.is_none() {
@@ -223,7 +315,8 @@ fn serve(args: &[String]) {
     match &tls_pki {
         None => {
             let app = App::new(cfg, docker.clone(), store.clone());
-            run_serve(async move {
+            let stopper = docker.clone();
+            run_serve(stopper, async move {
                 start_controllers(
                     &dir,
                     store,
@@ -253,7 +346,8 @@ fn serve(args: &[String]) {
                 Err(e) => fail("kubeconfig", e),
             }
             let app = App::with_auth(cfg, docker.clone(), store.clone(), Some(auth));
-            run_serve(async move {
+            let stopper = docker.clone();
+            run_serve(stopper, async move {
                 start_controllers(
                     &dir,
                     store,
@@ -271,10 +365,10 @@ fn serve(args: &[String]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_controllers(
+fn start_controllers<R: Runtime>(
     dir: &Path,
     store: Arc<MemStore>,
-    docker: Docker,
+    docker: R,
     node_name: String,
     vol_root: Option<String>,
     network: Option<String>,
@@ -296,15 +390,42 @@ fn start_controllers(
     tokio::spawn(krab_controllers::run_with(store, Arc::new(docker), kcfg));
 }
 
-fn run_serve<R>(future: R)
+async fn term_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(mut t), Ok(mut i)) => {
+            tokio::select! {
+                _ = t.recv() => {}
+                _ = i.recv() => {}
+            }
+        }
+        _ => std::future::pending().await,
+    }
+}
+
+fn run_serve<R, T>(stopper: T, future: R)
 where
     R: std::future::Future<Output = std::io::Result<()>>,
+    T: Runtime,
 {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    if let Err(e) = rt.block_on(future) {
+    let res = rt.block_on(async move {
+        tokio::select! {
+            r = future => r,
+            _ = term_signal() => {
+                eprintln!("krab: shutting down");
+                stopper.shutdown().await;
+                Ok(())
+            }
+        }
+    });
+    if let Err(e) = res {
         eprintln!("krab: {e}");
         std::process::exit(1);
     }
@@ -408,6 +529,42 @@ fn token_cmd(args: &[String]) {
     );
 }
 
+fn check_native_auth(runtime: &str, insecure: bool, token: Option<&str>) -> Result<(), String> {
+    if runtime == "native" && insecure && token.is_none_or(str::is_empty) {
+        return Err(
+            "--runtime native with --insecure-http requires --token: pods share the host network and would reach the API without authentication"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn net_clean_cmd(args: &[String]) {
+    let mut rest = args.to_vec();
+    let mut data: Option<String> = None;
+    let mut root: Option<String> = None;
+    let mut bridge = "krab0".to_string();
+    while !rest.is_empty() {
+        let name = rest.remove(0);
+        let mut next = || next_val(&mut rest, &name);
+        match name.as_str() {
+            "--data-dir" => data = Some(next()),
+            "--native-root" => root = Some(next()),
+            "--native-bridge" => bridge = next(),
+            _ => usage(),
+        }
+    }
+    let root = root
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir(data).join("native"));
+    let res = NetConfig::new(&bridge, "10.88.0.0/16")
+        .and_then(|c| Net::open(&root.join("net"), c))
+        .and_then(|n| n.clean());
+    if let Err(e) = res {
+        fail("net-clean", e);
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
@@ -416,6 +573,21 @@ fn main() {
         "serve" => serve(&rest),
         "kubeconfig" => kubeconfig_cmd(&rest),
         "token" => token_cmd(&rest),
+        "net-clean" => net_clean_cmd(&rest),
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_insecure_requires_token() {
+        assert!(check_native_auth("native", true, None).is_err());
+        assert!(check_native_auth("native", true, Some("")).is_err());
+        assert!(check_native_auth("native", true, Some("t")).is_ok());
+        assert!(check_native_auth("native", false, None).is_ok());
+        assert!(check_native_auth("docker", true, None).is_ok());
     }
 }

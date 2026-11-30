@@ -7,12 +7,28 @@ pub struct Usage {
 }
 
 pub fn container_usage(root: &str, id: &str) -> Option<Usage> {
-    let candidates = [
+    let mut candidates = vec![
         format!("{root}/system.slice/docker-{id}.scope"),
         format!("{root}/docker/{id}"),
         format!("{root}/kubepods.slice/docker-{id}.scope"),
     ];
+    if let Some(p) = native_cgroup_path(id) {
+        candidates.push(format!("{root}/{p}"));
+    }
     candidates.iter().find_map(|dir| read_dir(dir))
+}
+
+pub fn native_cgroup_path(id: &str) -> Option<String> {
+    let mut it = id.strip_prefix(crate::NAME_PREFIX)?.splitn(3, '_');
+    let (ns, pod, c) = (it.next()?, it.next()?, it.next()?);
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+    };
+    (ok(ns) && ok(pod) && ok(c)).then(|| format!("krab/{ns}_{pod}/{c}"))
 }
 
 fn read_dir(dir: &str) -> Option<Usage> {

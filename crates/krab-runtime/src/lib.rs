@@ -1,6 +1,7 @@
 pub mod cgroup;
 pub mod docker;
 pub mod host;
+pub mod native;
 pub mod policy;
 
 use bytes::Bytes;
@@ -219,5 +220,8 @@ pub trait Runtime: Send + Sync + 'static {
     }
     fn exec_exit_code(&self, _exec_id: &str) -> impl Future<Output = io::Result<i64>> + Send {
         async { Err(unsupported()) }
+    }
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        async {}
     }
 }

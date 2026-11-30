@@ -24,3 +24,12 @@ ssh remote-work 'cd krabkube-dev && docker run --rm -v $PWD:/src -v krab-cargo:/
 - Порты брать из диапазона 16400–16499, только на 127.0.0.1.
 - На oracle-1 эксперименты только в `~/krab-test` и с лимитом памяти, остальное не трогать.
 - Секреты и приватные ключи не печатать и не коммитить.
+
+## native: systemd-юнит и уборка сети
+SIGTERM/SIGINT krab сам удаляет netns, veth, мост и `table inet krab_<bridge>`. После kill -9 или OOM их убирает `krab net-clean` (берёт flock на `<native-root>/net/lock`, поэтому при работающем krab откажет):
+```
+[Service]
+ExecStart=/usr/local/bin/krab serve --runtime native --native-root /var/lib/krab/native
+ExecStopPost=/usr/local/bin/krab net-clean --native-root /var/lib/krab/native --native-bridge krab0
+MemoryMax=300M
+```

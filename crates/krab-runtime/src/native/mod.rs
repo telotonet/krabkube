@@ -1,0 +1,1673 @@
+pub mod layer;
+pub mod logfile;
+pub mod net;
+pub mod oci;
+pub mod registry;
+pub mod sys;
+
+use crate::{
+    ContainerInfo, ContainerSpec, ExecHandle, ExecOpts, LogOpts, MANAGED_LABEL, Mount, NAME_PREFIX,
+    Runtime, is_managed,
+};
+use bytes::Bytes;
+use logfile::{LogWriter, Render};
+use registry::{ImageRecord, Manifest, Session};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::future::Future;
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+const LOG_MAX: u64 = 8 << 20;
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const POD_IP: &str = "127.0.0.1";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Meta {
+    id: String,
+    image: String,
+    image_id: String,
+    labels: BTreeMap<String, String>,
+    created: i64,
+    state: String,
+    started_at: String,
+    finished_at: String,
+    exit_code: i64,
+    restart_count: u64,
+    tty: bool,
+    stdin: bool,
+    pid: i64,
+    restart: String,
+    aliases: Vec<String>,
+    hostname: String,
+    no_new_privs: bool,
+    layers: Vec<String>,
+}
+
+struct Entry {
+    meta: Meta,
+    stopping: bool,
+    epoch: u64,
+    backoff_ms: u64,
+    launched: Option<Instant>,
+    starting: bool,
+}
+
+struct ExecState {
+    code: Option<i64>,
+}
+
+struct Inner {
+    root: PathBuf,
+    youki: PathBuf,
+    state: Mutex<HashMap<String, Entry>>,
+    execs: Mutex<HashMap<String, ExecState>>,
+    pull_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    seq: AtomicU64,
+    net: Option<Arc<net::Net>>,
+}
+
+#[derive(Clone)]
+pub struct Native {
+    inner: Arc<Inner>,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn not_found(id: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("no such container: {id}"))
+}
+
+fn id_ok(id: &str) -> bool {
+    id.len() <= 200
+        && id.starts_with(NAME_PREFIX)
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+        })
+        && crate::cgroup::native_cgroup_path(id).is_some()
+}
+
+fn exit_code(st: &std::process::ExitStatus) -> i64 {
+    use std::os::unix::process::ExitStatusExt;
+    match (st.code(), st.signal()) {
+        (Some(c), _) => c as i64,
+        (None, Some(s)) => 128 + s as i64,
+        _ => -1,
+    }
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)
+}
+
+fn overlay_whiteout(p: &Path, w: layer::Whiteout) -> io::Result<()> {
+    match w {
+        layer::Whiteout::File => sys::whiteout(p),
+        layer::Whiteout::Opaque => sys::opaque(p),
+    }
+}
+
+struct Deadline<R> {
+    r: R,
+    until: Instant,
+}
+
+impl<R: Read> Read for Deadline<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.until {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "image pull deadline exceeded",
+            ));
+        }
+        self.r.read(buf)
+    }
+}
+
+fn install_layer(
+    blob: &Path,
+    dst: &Path,
+    budget: layer::Limits,
+    lowers: &[PathBuf],
+    until: Instant,
+) -> io::Result<layer::Limits> {
+    let mut budget = budget;
+    unpack_layer(blob, dst, &mut budget, lowers, until)?;
+    let _ = fs::remove_file(blob);
+    Ok(budget)
+}
+
+fn unpack_layer(
+    blob: &Path,
+    dst: &Path,
+    budget: &mut layer::Limits,
+    lowers: &[PathBuf],
+    until: Instant,
+) -> io::Result<()> {
+    let tmp = dst.with_file_name(format!(
+        ".tmp-{}",
+        dst.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    if tmp.exists() {
+        fs::remove_dir_all(&tmp)?;
+    }
+    let mut f = fs::File::open(blob)?;
+    let mut magic = [0u8; 4];
+    let n = f.read(&mut magic)?;
+    let f = Deadline {
+        r: fs::File::open(blob)?,
+        until,
+    };
+    let r: Box<dyn Read> = if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+        Box::new(flate2::read::GzDecoder::new(io::BufReader::new(f)))
+    } else if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        return Err(io::Error::other("zstd layers are not supported"));
+    } else {
+        Box::new(io::BufReader::new(f))
+    };
+    let res = layer::unpack_in(r, &tmp, budget, lowers, &overlay_whiteout)
+        .and_then(|_| fs::rename(&tmp, dst));
+    if res.is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    res
+}
+
+async fn pump<R: AsyncRead + Unpin>(mut r: R, log: Arc<Mutex<LogWriter>>, stream: usize) {
+    let mut buf = vec![0u8; 8192];
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let _ = log
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .write(stream, &buf[..n]);
+            }
+        }
+    }
+}
+
+async fn pump_chan<R: AsyncRead + Unpin>(mut r: R, tx: mpsc::Sender<Bytes>) {
+    let mut buf = vec![0u8; 8192];
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct Starting<'a> {
+    n: &'a Native,
+    id: &'a str,
+    epoch: u64,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        if let Some(e) = self
+            .n
+            .lock()
+            .get_mut(self.id)
+            .filter(|e| e.epoch == self.epoch)
+        {
+            e.starting = false;
+        }
+    }
+}
+
+fn pod_key(labels: &BTreeMap<String, String>) -> io::Result<String> {
+    let get = |k: &str| labels.get(k).map(String::as_str).unwrap_or("");
+    let (ns, pod) = (get("krab.io/namespace"), get("krab.io/pod"));
+    if ns.is_empty() || pod.is_empty() || ns.contains('/') || pod.contains('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "container needs krab.io/namespace and krab.io/pod labels for its pod network",
+        ));
+    }
+    Ok(format!("{ns}/{pod}"))
+}
+
+impl Native {
+    pub fn new(root: impl Into<PathBuf>, youki: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::new_with(root, youki, None)
+    }
+
+    pub fn new_with(
+        root: impl Into<PathBuf>,
+        youki: impl Into<PathBuf>,
+        net_cfg: Option<net::NetConfig>,
+    ) -> io::Result<Self> {
+        let root: PathBuf = root.into();
+        fs::create_dir_all(&root)?;
+        let root = fs::canonicalize(&root)?;
+        if !sys::option_safe(&root) {
+            return Err(io::Error::other(
+                "native root must not contain spaces, ',' or ':'",
+            ));
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        for d in [
+            "blobs",
+            "layers",
+            "images",
+            "containers",
+            "logs",
+            "volumes",
+            "youki",
+        ] {
+            fs::create_dir_all(root.join(d))?;
+        }
+        let net = match net_cfg {
+            Some(c) => Some(Arc::new(net::Net::open(&root.join("net"), c)?)),
+            None => None,
+        };
+        let me = Self {
+            inner: Arc::new(Inner {
+                root,
+                youki: youki.into(),
+                state: Mutex::new(HashMap::new()),
+                execs: Mutex::new(HashMap::new()),
+                pull_locks: Mutex::new(HashMap::new()),
+                seq: AtomicU64::new(0),
+                net,
+            }),
+        };
+        me.load();
+        if let Some(n) = &me.inner.net {
+            let live: BTreeSet<String> = me.lock().keys().cloned().collect();
+            n.start(&live)?;
+            me.rewrite_hosts();
+        }
+        Ok(me)
+    }
+
+    fn ip_of(&self, m: &Meta) -> String {
+        match &self.inner.net {
+            Some(n) => pod_key(&m.labels)
+                .ok()
+                .and_then(|k| n.pod_ip(&k))
+                .map(|i| i.to_string())
+                .unwrap_or_default(),
+            None => POD_IP.into(),
+        }
+    }
+
+    fn info(&self, m: &Meta) -> ContainerInfo {
+        let mut i = to_info(m);
+        i.ip = self.ip_of(m);
+        i
+    }
+
+    async fn net_release(&self, id: &str) {
+        if let Some(n) = self.inner.net.clone() {
+            let id = id.to_string();
+            let _ = tokio::task::spawn_blocking(move || n.release(&id)).await;
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let ids: Vec<String> = {
+            let mut g = self.lock();
+            for e in g.values_mut() {
+                e.stopping = true;
+            }
+            g.values()
+                .filter(|e| e.meta.state == "running")
+                .map(|e| e.meta.id.clone())
+                .collect()
+        };
+        for id in &ids {
+            let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
+        }
+        for id in &ids {
+            self.wait_not_running(id, Duration::from_secs(5)).await;
+            let _ = self.youki_status(&["delete", "--force", id]).await;
+        }
+        if let Some(n) = self.inner.net.clone() {
+            let _ = tokio::task::spawn_blocking(move || n.shutdown()).await;
+        }
+    }
+
+    fn load(&self) {
+        let Ok(rd) = fs::read_dir(self.inner.root.join("containers")) else {
+            return;
+        };
+        let mut map = HashMap::new();
+        for d in rd.flatten() {
+            let Ok(b) = fs::read(d.path().join("meta.json")) else {
+                continue;
+            };
+            let Ok(mut m) = serde_json::from_slice::<Meta>(&b) else {
+                continue;
+            };
+            if !id_ok(&m.id) || d.file_name().to_string_lossy() != m.id {
+                continue;
+            }
+            if m.state == "running" {
+                let youki = |args: &[&str]| {
+                    std::process::Command::new(&self.inner.youki)
+                        .arg("--root")
+                        .arg(self.inner.root.join("youki"))
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                };
+                let _ = youki(&["kill", &m.id, "SIGKILL"]);
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = youki(&["delete", "--force", &m.id]);
+                m.state = "exited".into();
+                m.exit_code = 137;
+                m.finished_at = logfile::now_ts();
+                m.pid = 0;
+                let _ = self.persist(&m);
+            }
+            map.insert(
+                m.id.clone(),
+                Entry {
+                    meta: m,
+                    stopping: false,
+                    epoch: 0,
+                    backoff_ms: 0,
+                    launched: None,
+                    starting: false,
+                },
+            );
+        }
+        *self.lock() = map;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn execs(&self) -> std::sync::MutexGuard<'_, HashMap<String, ExecState>> {
+        self.inner
+            .execs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn dir(&self, id: &str) -> PathBuf {
+        self.inner.root.join("containers").join(id)
+    }
+
+    fn rootfs(&self, id: &str) -> PathBuf {
+        self.dir(id).join("bundle/rootfs")
+    }
+
+    fn log_path(&self, id: &str) -> PathBuf {
+        self.inner.root.join("logs").join(format!("{id}.log"))
+    }
+
+    fn persist(&self, m: &Meta) -> io::Result<()> {
+        write_atomic(
+            &self.dir(&m.id).join("meta.json"),
+            &serde_json::to_vec(m).map_err(io::Error::other)?,
+        )
+    }
+
+    fn youki(&self) -> Command {
+        let mut c = Command::new(&self.inner.youki);
+        c.arg("--root").arg(self.inner.root.join("youki"));
+        c.stdin(Stdio::null());
+        c
+    }
+
+    async fn youki_status(&self, args: &[&str]) -> io::Result<std::process::Output> {
+        let mut c = self.youki();
+        c.args(args).kill_on_drop(true);
+        tokio::time::timeout(Duration::from_secs(30), c.output())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "youki timed out"))?
+    }
+
+    fn meta(&self, id: &str) -> io::Result<Meta> {
+        let g = self.lock();
+        g.get(id)
+            .map(|e| e.meta.clone())
+            .ok_or_else(|| not_found(id))
+    }
+
+    fn ensure_managed(&self, id: &str) -> io::Result<Meta> {
+        let m = self.meta(id)?;
+        if is_managed(&to_info(&m)) {
+            Ok(m)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("container {id} is not managed by krab"),
+            ))
+        }
+    }
+
+    fn is_running(&self, id: &str) -> bool {
+        self.lock()
+            .get(id)
+            .is_some_and(|e| e.meta.state == "running")
+    }
+
+    fn image_path(&self, image: &str) -> PathBuf {
+        self.inner
+            .root
+            .join("images")
+            .join(format!("{}.json", registry::sha256_hex(image.as_bytes())))
+    }
+
+    fn load_image(&self, image: &str) -> io::Result<ImageRecord> {
+        let b = fs::read(self.image_path(image))
+            .map_err(|e| io::Error::new(e.kind(), format!("image {image} is not present: {e}")))?;
+        let rec: ImageRecord = serde_json::from_slice(&b).map_err(io::Error::other)?;
+        for l in &rec.layers {
+            registry::digest_hex(&format!("sha256:{l}"))?;
+            if !self.inner.root.join("layers").join(l).is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("image {image}: layer {l} is missing"),
+                ));
+            }
+        }
+        Ok(rec)
+    }
+
+    fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut m = self
+            .inner
+            .pull_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(l) = m.get(key).and_then(std::sync::Weak::upgrade) {
+            return l;
+        }
+        m.retain(|_, w| w.strong_count() > 0);
+        let l = Arc::new(tokio::sync::Mutex::new(()));
+        m.insert(key.to_string(), Arc::downgrade(&l));
+        l
+    }
+
+    fn mount_rootfs(&self, id: &str, layers: &[String]) -> io::Result<()> {
+        let rootfs = self.rootfs(id);
+        if sys::is_mounted(&rootfs) {
+            return Ok(());
+        }
+        let lower: Vec<PathBuf> = layers
+            .iter()
+            .map(|l| self.inner.root.join("layers").join(l))
+            .collect();
+        let d = self.dir(id);
+        sys::mount_overlay(&lower, &d.join("upper"), &d.join("work"), &rootfs)
+    }
+
+    fn rewrite_hosts(&self) {
+        let g = self.lock();
+        let ips: HashMap<&str, String> = g
+            .values()
+            .map(|e| (e.meta.id.as_str(), self.ip_of(&e.meta)))
+            .collect();
+        let mut all: Vec<(String, String)> = g
+            .values()
+            .flat_map(|e| {
+                let ip = ips[e.meta.id.as_str()].clone();
+                e.meta.aliases.iter().map(move |a| (ip.clone(), a.clone()))
+            })
+            .collect();
+        all.sort();
+        all.dedup();
+        for e in g.values() {
+            let _ = fs::write(
+                self.dir(&e.meta.id).join("hosts"),
+                oci::pod_hosts(&e.meta.hostname, &ips[e.meta.id.as_str()], &all),
+            );
+        }
+    }
+
+    fn cleanup_dir(&self, id: &str) {
+        let _ = sys::umount(&self.rootfs(id));
+        let _ = fs::remove_dir_all(self.dir(id));
+    }
+
+    fn launch(
+        &self,
+        id: &str,
+        expect: Option<u64>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'static>> {
+        let me = self.clone();
+        let id = id.to_string();
+        Box::pin(async move { me.launch_inner(id, expect).await })
+    }
+
+    async fn launch_inner(&self, id: String, expect: Option<u64>) -> io::Result<()> {
+        let (meta, epoch) = {
+            let mut g = self.lock();
+            let e = g.get_mut(&id).ok_or_else(|| not_found(&id))?;
+            if e.starting
+                || e.meta.state == "running"
+                || expect.is_some_and(|ep| ep != e.epoch || e.stopping)
+            {
+                return Ok(());
+            }
+            self.mount_rootfs(&id, &e.meta.layers)?;
+            e.starting = true;
+            if expect.is_some() {
+                e.meta.restart_count += 1;
+            }
+            e.epoch += 1;
+            e.launched = Some(Instant::now());
+            (e.meta.clone(), e.epoch)
+        };
+        let _guard = Starting {
+            n: self,
+            id: &id,
+            epoch,
+        };
+        self.run_launch(&id, &meta, epoch).await
+    }
+
+    async fn run_launch(&self, id: &str, meta: &Meta, epoch: u64) -> io::Result<()> {
+        let id = id.to_string();
+        let _ = self.youki_status(&["delete", "--force", &id]).await;
+        let log = Arc::new(Mutex::new(LogWriter::open(&self.log_path(&id), LOG_MAX)?));
+        let pidfile = self.dir(&id).join("pid");
+        let _ = fs::remove_file(&pidfile);
+        let mut cmd = self.youki();
+        cmd.arg("run")
+            .arg("--bundle")
+            .arg(self.dir(&id).join("bundle"))
+            .arg("--pid-file")
+            .arg(&pidfile);
+        cmd.arg(&id)
+            .stdin(if meta.stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let mut readers: Vec<JoinHandle<()>> = Vec::new();
+        if let Some(o) = child.stdout.take() {
+            readers.push(tokio::spawn(pump(o, log.clone(), 0)));
+        }
+        if let Some(e) = child.stderr.take() {
+            readers.push(tokio::spawn(pump(e, log.clone(), 1)));
+        }
+        let mut hold: Vec<Box<dyn Send>> = Vec::new();
+        if let Some(i) = child.stdin.take() {
+            hold.push(Box::new(i));
+        }
+        let mut pid = 0i64;
+        let mut early = None;
+        for _ in 0..300 {
+            if let Ok(s) = fs::read_to_string(&pidfile)
+                && let Ok(p) = s.trim().parse::<i64>()
+            {
+                pid = p;
+                break;
+            }
+            if let Some(st) = child.try_wait()? {
+                early = Some(st);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Some(st) = early {
+            for r in readers {
+                let _ = tokio::time::timeout(Duration::from_secs(5), r).await;
+            }
+            let _ = log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .flush_partial();
+            let code = exit_code(&st);
+            let mut g = self.lock();
+            if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
+                e.meta.state = "exited".into();
+                e.meta.exit_code = code;
+                e.meta.started_at = logfile::now_ts();
+                e.meta.finished_at = logfile::now_ts();
+                e.meta.pid = 0;
+                let _ = self.persist(&e.meta);
+            }
+            return Err(io::Error::other(format!(
+                "container {id} failed to start (exit code {code}), see its logs"
+            )));
+        }
+        {
+            let mut g = self.lock();
+            if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
+                e.meta.state = "running".into();
+                e.meta.started_at = logfile::now_ts();
+                e.meta.finished_at = String::new();
+                e.meta.exit_code = 0;
+                e.meta.pid = pid;
+                let _ = self.persist(&e.meta);
+            }
+        }
+        tokio::spawn(self.clone().watch(id, epoch, child, readers, log, hold));
+        Ok(())
+    }
+
+    async fn watch(
+        self,
+        id: String,
+        epoch: u64,
+        mut child: Child,
+        readers: Vec<JoinHandle<()>>,
+        log: Arc<Mutex<LogWriter>>,
+        hold: Vec<Box<dyn Send>>,
+    ) {
+        let st = child.wait().await;
+        drop(hold);
+        for r in readers {
+            let _ = tokio::time::timeout(Duration::from_secs(5), r).await;
+        }
+        let _ = log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flush_partial();
+        let code = st.as_ref().map(exit_code).unwrap_or(-1);
+        let delay = {
+            let mut g = self.lock();
+            let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) else {
+                return;
+            };
+            e.meta.state = "exited".into();
+            e.meta.exit_code = code;
+            e.meta.finished_at = logfile::now_ts();
+            e.meta.pid = 0;
+            let _ = self.persist(&e.meta);
+            let restart = !e.stopping
+                && match e.meta.restart.as_str() {
+                    "Never" => false,
+                    "OnFailure" => code != 0,
+                    _ => true,
+                };
+            if !restart {
+                None
+            } else {
+                if e.launched
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+                {
+                    e.backoff_ms = 0;
+                }
+                e.backoff_ms = (e.backoff_ms * 2).clamp(100, 60_000);
+                Some(e.backoff_ms)
+            }
+        };
+        let Some(delay) = delay else {
+            if let Some(n) = self.inner.net.clone() {
+                let _ = tokio::task::spawn_blocking(move || n.suspend(&id)).await;
+            }
+            return;
+        };
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let _ = self.launch(&id, Some(epoch)).await;
+    }
+
+    async fn wait_not_running(&self, id: &str, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            if !self.is_running(id) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn pull_inner(&self, image: &str, until: Instant) -> io::Result<()> {
+        let r = registry::parse_reference(image)?;
+        let reference = r.reference.clone();
+        let mut s = Session::new(r);
+        let (mut digest, mut m) = s.manifest(&reference).await?;
+        if let Manifest::Index(list) = &m {
+            let d = registry::pick_platform(list, registry::host_arch())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("{image}: no linux/{} image", registry::host_arch()),
+                    )
+                })?
+                .digest
+                .clone();
+            registry::digest_hex(&d)?;
+            (digest, m) = s.manifest(&d).await?;
+        }
+        let Manifest::Image { config, layers } = m else {
+            return Err(io::Error::other(format!("{image}: nested image index")));
+        };
+        let cfg =
+            registry::image_config(&s.blob_bytes(&config.digest, registry::MAX_CONFIG).await?)?;
+        let mut hexes = Vec::new();
+        let mut budget = layer::Limits::default();
+        for l in &layers {
+            let hex = registry::digest_hex(&l.digest)?.to_string();
+            let dst = self.inner.root.join("layers").join(&hex);
+            let lowers: Vec<PathBuf> = hexes
+                .iter()
+                .rev()
+                .map(|h: &String| self.inner.root.join("layers").join(h))
+                .collect();
+            let ll = self.key_lock(&format!("layer:{hex}"));
+            let _lg = ll.lock().await;
+            if !dst.is_dir() {
+                let blob = self.inner.root.join("blobs").join(&hex);
+                s.blob_to_file(&l.digest, &blob, registry::MAX_LAYER)
+                    .await?;
+                budget = tokio::task::spawn_blocking(move || {
+                    install_layer(&blob, &dst, budget, &lowers, until)
+                })
+                .await
+                .map_err(io::Error::other)??;
+            }
+            hexes.push(hex);
+        }
+        let rec = ImageRecord {
+            image: image.to_string(),
+            digest,
+            config_digest: config.digest,
+            layers: hexes,
+            config: cfg,
+        };
+        write_atomic(
+            &self.image_path(image),
+            &serde_json::to_vec(&rec).map_err(io::Error::other)?,
+        )
+    }
+
+    fn exec_cmd(&self, m: &Meta, cmd: &[String], tty: bool) -> io::Result<Command> {
+        if cmd.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "exec: empty command",
+            ));
+        }
+        if m.state != "running" {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("container {} is not running", m.id),
+            ));
+        }
+        let mut c = self.youki();
+        c.arg("exec");
+        if m.no_new_privs {
+            c.arg("--no-new-privs");
+        }
+        if tty {
+            c.arg("--tty");
+        }
+        c.arg(&m.id).arg("--").args(cmd);
+        Ok(c)
+    }
+}
+
+fn to_info(m: &Meta) -> ContainerInfo {
+    ContainerInfo {
+        id: m.id.clone(),
+        name: m.id.clone(),
+        image: m.image.clone(),
+        image_id: m.image_id.clone(),
+        state: m.state.clone(),
+        created: m.created,
+        labels: m.labels.clone(),
+        ports: Vec::new(),
+        ip: POD_IP.into(),
+        started_at: m.started_at.clone(),
+        finished_at: m.finished_at.clone(),
+        exit_code: m.exit_code,
+        restart_count: m.restart_count,
+        tty: m.tty,
+        pid: m.pid,
+    }
+}
+
+fn ensure_volume(v: &Path) -> io::Result<()> {
+    match fs::create_dir(v) {
+        Ok(()) => fs::set_permissions(v, fs::Permissions::from_mode(0o777)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && v.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn host_resolv() -> String {
+    fs::read_to_string("/etc/resolv.conf").unwrap_or_default()
+}
+
+impl Runtime for Native {
+    fn name(&self) -> &str {
+        "native"
+    }
+
+    async fn list(&self) -> io::Result<Vec<ContainerInfo>> {
+        Ok(self.lock().values().map(|e| self.info(&e.meta)).collect())
+    }
+
+    async fn inspect(&self, info: &mut ContainerInfo) -> io::Result<()> {
+        let m = self
+            .meta(&info.id)
+            .or_else(|_| self.meta(info.name.trim_start_matches('/')))?;
+        *info = self.info(&m);
+        Ok(())
+    }
+
+    async fn logs(
+        &self,
+        info: &ContainerInfo,
+        opts: &LogOpts,
+    ) -> io::Result<mpsc::Receiver<Bytes>> {
+        let m = self.meta(&info.id)?;
+        let path = self.log_path(&m.id);
+        let opts = opts.clone();
+        let me = self.clone();
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            let mut render =
+                Render::new(opts.timestamps, opts.since_seconds.map(logfile::since_ts));
+            let cur = tokio::fs::read(&path).await.unwrap_or_default();
+            let mut ino = tokio::fs::metadata(&path).await.map(|m| m.ino()).ok();
+            let initial: Vec<u8> = match opts.tail {
+                Some(n) => {
+                    let t = logfile::tail_lines(&cur, n);
+                    if t.len() == cur.len() {
+                        let mut all = tokio::fs::read(logfile::rotated(&path))
+                            .await
+                            .unwrap_or_default();
+                        all.extend_from_slice(&cur);
+                        logfile::tail_lines(&all, n).to_vec()
+                    } else {
+                        t.to_vec()
+                    }
+                }
+                None => {
+                    let mut all = tokio::fs::read(logfile::rotated(&path))
+                        .await
+                        .unwrap_or_default();
+                    all.extend_from_slice(&cur);
+                    all
+                }
+            };
+            let send_lines = |data: &[u8], render: &mut Render| -> Vec<Bytes> {
+                let mut chunks = Vec::new();
+                let mut out = Vec::new();
+                for line in data.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                    if let Some(r) = logfile::parse(line)
+                        && render.accept(&r)
+                    {
+                        render.render(&r, &mut out);
+                        if out.len() >= 32 * 1024 {
+                            chunks.push(Bytes::from(std::mem::take(&mut out)));
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    chunks.push(Bytes::from(out));
+                }
+                chunks
+            };
+            for c in send_lines(&initial, &mut render) {
+                if tx.send(c).await.is_err() {
+                    return;
+                }
+            }
+            drop(initial);
+            if !opts.follow {
+                return;
+            }
+            let mut pos = cur.len() as u64;
+            drop(cur);
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if tx.is_closed() {
+                    return;
+                }
+                let running = me.is_running(&m.id);
+                let Ok(md) = tokio::fs::metadata(&path).await else {
+                    if !running {
+                        return;
+                    }
+                    continue;
+                };
+                if Some(md.ino()) != ino || md.len() < pos {
+                    ino = Some(md.ino());
+                    pos = 0;
+                }
+                if md.len() > pos {
+                    let Ok(mut f) = tokio::fs::File::open(&path).await else {
+                        continue;
+                    };
+                    use tokio::io::AsyncSeekExt;
+                    if f.seek(io::SeekFrom::Start(pos)).await.is_err() {
+                        continue;
+                    }
+                    let want = (md.len() - pos).min(1 << 20) as usize;
+                    let mut buf = vec![0u8; want];
+                    let Ok(n) = f.read(&mut buf).await else {
+                        continue;
+                    };
+                    buf.truncate(n);
+                    let Some(last) = buf.iter().rposition(|b| *b == b'\n') else {
+                        continue;
+                    };
+                    pos += last as u64 + 1;
+                    for c in send_lines(&buf[..=last], &mut render) {
+                        if tx.send(c).await.is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                if !running {
+                    return;
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    async fn pull_image(&self, image: &str) -> io::Result<()> {
+        let lock = self.key_lock(&format!("image:{image}"));
+        let _g = lock.lock().await;
+        let until = Instant::now() + registry::PULL_DEADLINE;
+        tokio::time::timeout(registry::PULL_DEADLINE, self.pull_inner(image, until))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "{image}: pull exceeded {}s",
+                        registry::PULL_DEADLINE.as_secs()
+                    ),
+                )
+            })?
+    }
+
+    async fn create_container(&self, spec: &ContainerSpec) -> io::Result<String> {
+        if !spec.name.starts_with(NAME_PREFIX)
+            || spec.labels.get(MANAGED_LABEL).map(String::as_str) != Some("true")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "container spec is not krab-managed",
+            ));
+        }
+        let id = spec.name.clone();
+        if !id_ok(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad container name {id:?}"),
+            ));
+        }
+        if self.lock().contains_key(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("container {id} already exists"),
+            ));
+        }
+        let rec = self.load_image(&spec.image)?;
+        let cg = format!(
+            "/{}",
+            crate::cgroup::native_cgroup_path(&id).unwrap_or_default()
+        );
+        self.cleanup_dir(&id);
+        let attach = match self.inner.net.clone() {
+            Some(n) => {
+                let key = pod_key(&spec.labels)?;
+                let (aid, ports) = (id.clone(), spec.ports.clone());
+                Some(
+                    tokio::task::spawn_blocking(move || n.attach(&key, &aid, &ports))
+                        .await
+                        .map_err(io::Error::other)??,
+                )
+            }
+            None => None,
+        };
+        let d = self.dir(&id);
+        let res = (|| -> io::Result<Meta> {
+            for sub in ["bundle/rootfs", "upper", "work"] {
+                fs::create_dir_all(d.join(sub))?;
+            }
+            fs::set_permissions(d.join("bundle"), fs::Permissions::from_mode(0o700))?;
+            self.mount_rootfs(&id, &rec.layers)?;
+            let rootfs = self.rootfs(&id);
+            let mut process = oci::merge(spec, &rec.config)?;
+            let rd = |p| {
+                layer::read_in_root(&rootfs, p, 1 << 20)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            };
+            let passwd = rd("etc/passwd");
+            let user = oci::resolve_user(&process.user, &passwd, &rd("etc/group"))?;
+            oci::set_home(&mut process.env, user.uid, &passwd);
+            for m in &spec.mounts {
+                if let Mount::Volume { name, .. } = m
+                    && crate::policy::data_key_ok(name)
+                    && !name.starts_with('.')
+                {
+                    ensure_volume(&self.inner.root.join("volumes").join(name))?;
+                }
+            }
+            let hostname = spec.hostname.clone().unwrap_or_default();
+            fs::write(d.join("hostname"), format!("{hostname}\n"))?;
+            let resolv = match (&attach, &self.inner.net) {
+                (Some(_), Some(n)) => net::pod_resolv(
+                    &host_resolv(),
+                    &fs::read_to_string("/run/systemd/resolve/resolv.conf").unwrap_or_default(),
+                    |ip| n.may_reach(ip),
+                ),
+                _ => host_resolv(),
+            };
+            fs::write(
+                d.join("resolv.conf"),
+                oci::resolv_conf(&resolv, &spec.dns_search, &spec.dns_options),
+            )?;
+            let own_ip = attach
+                .as_ref()
+                .map(|a| a.ip.to_string())
+                .unwrap_or_else(|| POD_IP.into());
+            fs::write(d.join("hosts"), oci::pod_hosts(&hostname, &own_ip, &[]))?;
+            let b = oci::Bundle {
+                cgroups_path: &cg,
+                hosts: &d.join("hosts"),
+                resolv: &d.join("resolv.conf"),
+                hostname_file: &d.join("hostname"),
+                volume_root: &self.inner.root.join("volumes"),
+                netns: attach.as_ref().map(|a| a.netns.as_path()),
+            };
+            let cfg = oci::config_json(spec, &process, &user, &b)?;
+            fs::write(
+                d.join("bundle/config.json"),
+                serde_json::to_vec_pretty(&cfg).map_err(io::Error::other)?,
+            )?;
+            let m = Meta {
+                id: id.clone(),
+                image: spec.image.clone(),
+                image_id: rec.config_digest.clone(),
+                labels: spec.labels.clone(),
+                created: now_secs(),
+                state: "created".into(),
+                started_at: "0001-01-01T00:00:00Z".into(),
+                finished_at: "0001-01-01T00:00:00Z".into(),
+                tty: spec.tty,
+                stdin: spec.stdin,
+                restart: match spec.restart {
+                    crate::RestartPolicy::Always => "Always",
+                    crate::RestartPolicy::OnFailure => "OnFailure",
+                    crate::RestartPolicy::Never => "Never",
+                }
+                .into(),
+                aliases: spec.aliases.clone(),
+                hostname,
+                no_new_privs: !spec.allow_privilege_escalation,
+                layers: rec.layers.clone(),
+                ..Default::default()
+            };
+            self.persist(&m)?;
+            Ok(m)
+        })();
+        let m = match res {
+            Ok(m) => m,
+            Err(e) => {
+                self.cleanup_dir(&id);
+                self.net_release(&id).await;
+                return Err(e);
+            }
+        };
+        self.lock().insert(
+            id.clone(),
+            Entry {
+                meta: m,
+                stopping: false,
+                epoch: 0,
+                backoff_ms: 0,
+                launched: None,
+                starting: false,
+            },
+        );
+        self.rewrite_hosts();
+        Ok(id)
+    }
+
+    async fn start(&self, id: &str) -> io::Result<()> {
+        self.ensure_managed(id)?;
+        {
+            let mut g = self.lock();
+            let e = g.get_mut(id).ok_or_else(|| not_found(id))?;
+            if e.meta.state == "running" || e.starting {
+                return Ok(());
+            }
+            e.stopping = false;
+        }
+        if let Some(n) = self.inner.net.clone() {
+            let nid = id.to_string();
+            tokio::task::spawn_blocking(move || n.resume(&nid))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        self.launch(id, None).await
+    }
+
+    async fn stop(&self, id: &str, timeout_secs: u64) -> io::Result<()> {
+        self.ensure_managed(id)?;
+        {
+            let mut g = self.lock();
+            if let Some(e) = g.get_mut(id) {
+                e.stopping = true;
+            }
+        }
+        if !self.is_running(id) {
+            return Ok(());
+        }
+        let _ = self.youki_status(&["kill", id, "SIGTERM"]).await;
+        if self
+            .wait_not_running(id, Duration::from_secs(timeout_secs))
+            .await
+        {
+            return Ok(());
+        }
+        let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
+        if self.wait_not_running(id, Duration::from_secs(10)).await {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("container {id} did not stop")))
+        }
+    }
+
+    async fn remove(&self, id: &str, force: bool) -> io::Result<()> {
+        self.ensure_managed(id)?;
+        if self.is_running(id) {
+            if !force {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("container {id} is running"),
+                ));
+            }
+            self.stop(id, 0).await?;
+        }
+        let _ = self.youki_status(&["delete", "--force", id]).await;
+        self.lock().remove(id);
+        self.cleanup_dir(id);
+        self.net_release(id).await;
+        let log = self.log_path(id);
+        let _ = fs::remove_file(logfile::rotated(&log));
+        let _ = fs::remove_file(&log);
+        if let Some(cg) = crate::cgroup::native_cgroup_path(id) {
+            let p = Path::new(CGROUP_ROOT).join(cg);
+            let _ = fs::remove_dir(&p);
+            if let Some(parent) = p.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        self.rewrite_hosts();
+        Ok(())
+    }
+
+    async fn ensure_network(&self, _name: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn remove_network(&self, _name: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn connect_network(
+        &self,
+        container: &str,
+        _network: &str,
+        aliases: &[String],
+    ) -> io::Result<()> {
+        self.ensure_managed(container)?;
+        {
+            let mut g = self.lock();
+            if let Some(e) = g.get_mut(container) {
+                e.meta.aliases = aliases.to_vec();
+                let _ = self.persist(&e.meta);
+            }
+        }
+        self.rewrite_hosts();
+        Ok(())
+    }
+
+    async fn disconnect_network(&self, container: &str, _network: &str) -> io::Result<()> {
+        self.ensure_managed(container).map(|_| ())
+    }
+
+    async fn remove_volume(&self, name: &str) -> io::Result<()> {
+        if !name.starts_with("krab") || !crate::policy::data_key_ok(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{name} is not managed by krab"),
+            ));
+        }
+        match fs::remove_dir_all(self.inner.root.join("volumes").join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    async fn exec_run(&self, id: &str, cmd: &[String]) -> io::Result<(i64, Vec<u8>)> {
+        let m = self.ensure_managed(id)?;
+        let mut c = self.exec_cmd(&m, cmd, false)?;
+        c.kill_on_drop(true);
+        let out = c.output().await?;
+        let mut buf = out.stdout;
+        buf.extend_from_slice(&out.stderr);
+        buf.truncate(64 * 1024);
+        Ok((exit_code(&out.status), buf))
+    }
+
+    async fn exec_stream(&self, id: &str, opts: &ExecOpts) -> io::Result<ExecHandle> {
+        let m = self.ensure_managed(id)?;
+        let mut c = self.exec_cmd(&m, &opts.cmd, opts.tty)?;
+        c.stdin(if opts.stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = c.spawn()?;
+        let exec_id = format!(
+            "exec-{}-{}",
+            std::process::id(),
+            self.inner.seq.fetch_add(1, Ordering::Relaxed)
+        );
+        let (otx, orx) = mpsc::channel::<Bytes>(16);
+        let (etx, erx) = mpsc::channel::<Bytes>(16);
+        type Sink = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+        let stdin = child.stdin.take().map(|i| Box::new(i) as Sink);
+        if let Some(o) = child.stdout.take() {
+            tokio::spawn(pump_chan(o, otx));
+        }
+        if let Some(e) = child.stderr.take() {
+            tokio::spawn(pump_chan(e, etx));
+        }
+        {
+            let mut ex = self.execs();
+            if ex.len() > 256 {
+                ex.retain(|_, s| s.code.is_none());
+            }
+            ex.insert(exec_id.clone(), ExecState { code: None });
+        }
+        let me = self.clone();
+        let eid = exec_id.clone();
+        tokio::spawn(async move {
+            let code = child.wait().await.map(|s| exit_code(&s)).unwrap_or(-1);
+            if let Some(s) = me.execs().get_mut(&eid) {
+                s.code = Some(code);
+            }
+        });
+        Ok(ExecHandle {
+            exec_id,
+            stdout: orx,
+            stderr: erx,
+            stdin,
+            hold: None,
+        })
+    }
+
+    async fn exec_resize(&self, exec_id: &str, _width: u32, _height: u32) -> io::Result<()> {
+        if self.execs().contains_key(exec_id) {
+            Ok(())
+        } else {
+            Err(not_found(exec_id))
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.shutdown_all().await
+    }
+
+    async fn exec_exit_code(&self, exec_id: &str) -> io::Result<i64> {
+        let mut ex = self.execs();
+        match ex.get(exec_id).map(|s| s.code) {
+            Some(Some(c)) => {
+                ex.remove(exec_id);
+                Ok(c)
+            }
+            Some(None) => Err(io::Error::other("exec is still running")),
+            None => Err(not_found(exec_id)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("krab-native-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn ids_and_cgroups() {
+        assert!(id_ok("krab_default_web_nginx"));
+        assert!(!id_ok("krab_default_web"));
+        assert!(!id_ok("other_default_web_nginx"));
+        assert!(!id_ok("krab_default_we/b_nginx"));
+        assert_eq!(
+            crate::cgroup::native_cgroup_path("krab_default_web_nginx").as_deref(),
+            Some("krab/default_web/nginx")
+        );
+    }
+
+    #[test]
+    fn loads_state_and_lists_managed() {
+        let r = root("load");
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let id = "krab_default_p_c";
+        let mut labels = BTreeMap::new();
+        labels.insert(MANAGED_LABEL.to_string(), "true".to_string());
+        let m = Meta {
+            id: id.into(),
+            labels,
+            state: "exited".into(),
+            exit_code: 3,
+            restart_count: 2,
+            ..Default::default()
+        };
+        fs::create_dir_all(n.dir(id)).unwrap();
+        n.persist(&m).unwrap();
+        fs::create_dir_all(n.dir("bogus")).unwrap();
+        fs::write(n.dir("bogus").join("meta.json"), br#"{"id":"../x"}"#).unwrap();
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let list = n.list().await.unwrap();
+            assert_eq!(list.len(), 1);
+            assert!(is_managed(&list[0]));
+            assert_eq!(list[0].exit_code, 3);
+            assert_eq!(list[0].ip, POD_IP);
+            let mut info = ContainerInfo {
+                id: id.into(),
+                ..Default::default()
+            };
+            n.inspect(&mut info).await.unwrap();
+            assert_eq!(info.restart_count, 2);
+            let mut missing = ContainerInfo {
+                id: "krab_x_y_z".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                n.inspect(&mut missing).await.unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            let spec = ContainerSpec {
+                name: "krab_default_q_c".into(),
+                image: "busybox:1.37".into(),
+                labels: list[0].labels.clone(),
+                ..Default::default()
+            };
+            assert_eq!(
+                n.create_container(&spec).await.unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            let foreign = ContainerSpec {
+                name: "other".into(),
+                ..spec.clone()
+            };
+            assert_eq!(
+                n.create_container(&foreign).await.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(n.remove_volume("../etc").await.is_err());
+            n.connect_network(id, "krab", &["db".into()]).await.unwrap();
+            assert!(
+                fs::read_to_string(n.dir(id).join("hosts"))
+                    .unwrap()
+                    .contains("\tdb\n")
+            );
+            let mut w = LogWriter::open(&n.log_path(id), 1 << 20).unwrap();
+            w.write(0, b"one\ntwo\nthree\n").unwrap();
+            let mut rx = n
+                .logs(
+                    &info,
+                    &LogOpts {
+                        tail: Some(2),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            while let Some(b) = rx.recv().await {
+                got.extend_from_slice(&b);
+            }
+            assert_eq!(got, b"two\nthree\n");
+            assert!(n.exec_run(id, &["true".into()]).await.is_err());
+        });
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    fn managed(n: &Native, id: &str, state: &str) {
+        let mut labels = BTreeMap::new();
+        labels.insert(MANAGED_LABEL.to_string(), "true".to_string());
+        n.lock().insert(
+            id.into(),
+            Entry {
+                meta: Meta {
+                    id: id.into(),
+                    labels,
+                    state: state.into(),
+                    layers: vec!["a".repeat(64)],
+                    no_new_privs: true,
+                    ..Default::default()
+                },
+                stopping: false,
+                epoch: 5,
+                backoff_ms: 0,
+                launched: None,
+                starting: false,
+            },
+        );
+    }
+
+    #[test]
+    fn exec_separates_user_command() {
+        let r = root("exec");
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "running");
+        let m = n.meta(id).unwrap();
+        let c = n
+            .exec_cmd(&m, &["--root".into(), "/tmp".into()], true)
+            .unwrap();
+        let args: Vec<String> = c
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[2..],
+            [
+                "exec",
+                "--no-new-privs",
+                "--tty",
+                id,
+                "--",
+                "--root",
+                "/tmp"
+            ]
+        );
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
+    fn concurrent_start_does_not_relaunch() {
+        let r = root("race");
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "exited");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            n.lock().get_mut(id).unwrap().starting = true;
+            n.start(id).await.unwrap();
+            n.launch(id, None).await.unwrap();
+            assert_eq!(n.lock()[id].epoch, 5);
+            n.lock().get_mut(id).unwrap().starting = false;
+            n.launch(id, Some(4)).await.unwrap();
+            n.lock().get_mut(id).unwrap().stopping = true;
+            n.launch(id, Some(5)).await.unwrap();
+            let got = {
+                let g = n.lock();
+                (g[id].epoch, g[id].meta.restart_count)
+            };
+            assert_eq!(got, (5, 0));
+            n.lock().get_mut(id).unwrap().meta.state = "running".into();
+            n.start(id).await.unwrap();
+            n.launch(id, None).await.unwrap();
+            assert_eq!(n.lock()[id].epoch, 5);
+            n.lock().get_mut(id).unwrap().meta.state = "exited".into();
+            assert!(n.start(id).await.is_err());
+            let e = &n.lock()[id];
+            assert_eq!((e.epoch, e.starting), (5, false));
+        });
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
+    fn empty_dir_is_world_writable() {
+        let r = root("vol");
+        fs::create_dir_all(&r).unwrap();
+        let v = r.join("krab_u_e");
+        ensure_volume(&v).unwrap();
+        assert_eq!(fs::metadata(&v).unwrap().mode() & 0o7777, 0o777);
+        fs::set_permissions(&v, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_volume(&v).unwrap();
+        assert_eq!(fs::metadata(&v).unwrap().mode() & 0o7777, 0o700);
+        fs::write(r.join("file"), b"").unwrap();
+        assert!(ensure_volume(&r.join("file")).is_err());
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
+    fn pull_locks_are_per_key() {
+        let r = root("locks");
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let a = n.key_lock("image:a");
+        assert!(Arc::ptr_eq(&a, &n.key_lock("image:a")));
+        let b = n.key_lock("image:b");
+        assert!(!Arc::ptr_eq(&a, &b));
+        let _ga = a.try_lock().unwrap();
+        assert!(b.try_lock().is_ok());
+        assert!(n.key_lock("image:a").try_lock().is_err());
+        drop(b);
+        n.key_lock("image:c");
+        assert!(!n.inner.pull_locks.lock().unwrap().contains_key("image:b"));
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
+    fn install_layer_budget_deadline_and_blob_cleanup() {
+        let r = root("install");
+        fs::create_dir_all(&r).unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_path("f").unwrap();
+        h.set_size(3);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append(&h, &b"abc"[..]).unwrap();
+        let data = b.into_inner().unwrap();
+        let blob = r.join("blob");
+        fs::write(&blob, &data).unwrap();
+        let late = Instant::now() - Duration::from_secs(1);
+        let err =
+            install_layer(&blob, &r.join("l0"), layer::Limits::default(), &[], late).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(blob.exists() && !r.join("l0").exists());
+        let small = layer::Limits {
+            max_bytes: 2,
+            max_entries: 10,
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        assert!(install_layer(&blob, &r.join("l0"), small, &[], until).is_err());
+        assert!(blob.exists());
+        let left =
+            install_layer(&blob, &r.join("l1"), layer::Limits::default(), &[], until).unwrap();
+        assert_eq!(fs::read(r.join("l1/f")).unwrap(), b"abc");
+        assert!(!blob.exists());
+        assert_eq!(
+            (left.max_bytes, left.max_entries),
+            (
+                layer::Limits::default().max_bytes - 3,
+                layer::Limits::default().max_entries - 1
+            )
+        );
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn youki_end_to_end() {
+        let youki = std::env::var("KRAB_YOUKI").unwrap_or_else(|_| "youki".into());
+        let r = root("e2e");
+        let n = Native::new(&r, youki).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            n.pull_image("busybox:1.37").await.unwrap();
+            let mut labels = BTreeMap::new();
+            labels.insert(MANAGED_LABEL.to_string(), "true".to_string());
+            let spec = ContainerSpec {
+                name: "krab_default_e2e_c".into(),
+                image: "busybox:1.37".into(),
+                command: vec!["sh".into(), "-c".into(), "echo hello; sleep 30".into()],
+                labels,
+                hostname: Some("e2e".into()),
+                memory_bytes: Some(32 << 20),
+                ..Default::default()
+            };
+            let id = n.create_container(&spec).await.unwrap();
+            n.start(&id).await.unwrap();
+            let (code, out) = n.exec_run(&id, &["hostname".into()]).await.unwrap();
+            assert_eq!((code, String::from_utf8_lossy(&out).trim()), (0, "e2e"));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let info = to_info(&n.meta(&id).unwrap());
+            let mut rx = n.logs(&info, &LogOpts::default()).await.unwrap();
+            assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"hello\n"));
+            n.stop(&id, 1).await.unwrap();
+            n.remove(&id, true).await.unwrap();
+        });
+        fs::remove_dir_all(&r).unwrap();
+    }
+}
