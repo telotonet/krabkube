@@ -63,7 +63,7 @@ pub(crate) async fn run_cmd(prog: &str, args: &[&str], stdin: Option<&[u8]>) -> 
 }
 
 pub fn peers_from_nodes(nodes: &BTreeMap<String, Value>, me: &str, port: u16) -> Vec<Peer> {
-    let mut out = Vec::new();
+    let mut out: Vec<Peer> = Vec::new();
     for (n, node) in nodes {
         if n == me {
             continue;
@@ -95,6 +95,12 @@ pub fn peers_from_nodes(nodes: &BTreeMap<String, Value>, me: &str, port: u16) ->
             }
             e => e.to_string(),
         };
+        if out.iter().any(|p| p.key == key || p.cidr == cidr) {
+            eprintln!(
+                "krab-agent: wireguard: node {n} repeats the key or pod CIDR of another node, ignoring it"
+            );
+            continue;
+        }
         out.push(Peer {
             key: key.to_string(),
             endpoint,
@@ -102,6 +108,45 @@ pub fn peers_from_nodes(nodes: &BTreeMap<String, Value>, me: &str, port: u16) ->
         });
     }
     out
+}
+
+pub fn apply_pins(
+    nodes: &mut BTreeMap<String, Value>,
+    pins: &mut BTreeMap<String, String>,
+    me: &str,
+) -> bool {
+    let ptr = format!("/metadata/annotations/{}", PUBKEY.replace('/', "~1"));
+    let mut changed = false;
+    for (n, node) in nodes.iter_mut() {
+        if n == me {
+            continue;
+        }
+        let key = s(node, &ptr).to_string();
+        if key.is_empty() {
+            continue;
+        }
+        match pins.get(n) {
+            None => {
+                pins.insert(n.clone(), key);
+                changed = true;
+            }
+            Some(pinned) if *pinned != key => {
+                eprintln!(
+                    "krab-agent: wireguard: node {n} announced a different public key, keeping the pinned one (remove its entry from wg-pins.json to accept the new key)"
+                );
+                node["metadata"]["annotations"][PUBKEY] = json!(pinned);
+            }
+            Some(_) => {}
+        }
+    }
+    changed
+}
+
+fn load_pins(path: &std::path::Path) -> BTreeMap<String, String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 fn key_ok(k: &str) -> bool {
@@ -255,6 +300,8 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
     let (tx, mut rx) = mpsc::channel(64);
     tokio::spawn(watcher::run(c.clone(), "/api/v1/nodes".into(), tx));
     let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
+    let pins_path = o.dir.join("wg-pins.json");
+    let mut pins = load_pins(&pins_path);
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -265,7 +312,7 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
                         nodes = items.into_iter().map(|n| (name(&n).to_string(), n)).collect();
                     }
                     Some(Msg::Upsert(n)) => { nodes.insert(name(&n).to_string(), n); }
-                    Some(Msg::Delete(n)) => { nodes.remove(name(&n)); }
+                    Some(Msg::Delete(n)) => { nodes.remove(name(&n)); pins.remove(name(&n)); }
                     None => return Ok(()),
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -278,6 +325,11 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
                 }
             }
             _ = tick.tick() => {}
+        }
+        if apply_pins(&mut nodes, &mut pins, &o.node)
+            && let Ok(text) = serde_json::to_vec(&pins)
+        {
+            let _ = crate::kubelet_api::write_private(&pins_path, &text);
         }
         let mut peers = peers_from_nodes(&nodes, &o.node, o.port);
         peers.retain(|p| peer_cidr_ok(&p.cidr, o.cluster_subnet, o.local_subnet));
@@ -309,7 +361,13 @@ mod tests {
         m.insert("b".into(), node("b", K, "10.42.1.0/24", "10.0.0.2", None));
         m.insert(
             "c".into(),
-            node("c", K, "10.42.2.0/24", "10.0.0.3", Some("1.2.3.4:5000")),
+            node(
+                "c",
+                "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                "10.42.2.0/24",
+                "10.0.0.3",
+                Some("1.2.3.4:5000"),
+            ),
         );
         m.insert(
             "k3s".into(),
@@ -340,6 +398,34 @@ mod tests {
         ] {
             assert!(!peer_cidr_ok(prefix, cluster, local), "{prefix}");
         }
+    }
+
+    #[test]
+    fn duplicate_keys_and_cidrs_are_dropped() {
+        let mut m = BTreeMap::new();
+        m.insert("a".into(), node("a", K, "10.42.1.0/24", "10.0.0.2", None));
+        m.insert("b".into(), node("b", K, "10.42.2.0/24", "10.0.0.3", None));
+        let k2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        m.insert("c".into(), node("c", k2, "10.42.1.0/24", "10.0.0.4", None));
+        m.insert("d".into(), node("d", k2, "10.42.3.0/24", "10.0.0.5", None));
+        let p = peers_from_nodes(&m, "me", 51820);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].cidr, "10.42.1.0/24");
+        assert_eq!(p[1].cidr, "10.42.3.0/24");
+    }
+
+    #[test]
+    fn first_seen_key_is_pinned() {
+        let k2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let mut m = BTreeMap::new();
+        m.insert("a".into(), node("a", K, "10.42.1.0/24", "10.0.0.2", None));
+        let mut pins = BTreeMap::new();
+        assert!(apply_pins(&mut m, &mut pins, "me"));
+        assert_eq!(pins["a"], K);
+        m.insert("a".into(), node("a", k2, "10.42.1.0/24", "10.0.0.2", None));
+        assert!(!apply_pins(&mut m, &mut pins, "me"));
+        assert_eq!(peers_from_nodes(&m, "me", 51820)[0].key, K);
+        assert!(!apply_pins(&mut m, &mut pins, "a"));
     }
 
     #[test]

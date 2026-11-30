@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -89,16 +89,12 @@ async fn list_and_watch(
         "/api/v1/pods?fieldSelector=spec.nodeName%3D{}",
         encode(node)
     );
-    let (code, list) = c.get(&base).await.map_err(|e| e.to_string())?;
-    if code != 200 {
-        return Err(format!("list pods: HTTP {code}"));
-    }
-    if s(&list, "/kind") != "PodList" {
+    let (items, mut rv) = crate::watcher::list_all(c, &base).await?;
+    if rv.is_empty() {
         return Err("list pods: unexpected response".into());
     }
-    let mut rv = s(&list, "/metadata/resourceVersion").to_string();
     let mut seen = HashSet::new();
-    for item in list["items"].as_array().cloned().unwrap_or_default() {
+    for item in items {
         seen.insert(key(&item));
         admit(store, proj, item).await;
     }

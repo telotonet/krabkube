@@ -760,6 +760,12 @@ pub fn nft_script(
             ));
         }
     }
+    let mut ingress_in = String::new();
+    for i in &cfg.ingress {
+        ingress_in.push_str(&format!(
+            "\t\tiifname \"{i}\" ct state established,related accept\n\t\tiifname \"{i}\" drop\n"
+        ));
+    }
     for n in &cfg.trust {
         ingress.push_str(&format!("\t\tip saddr {n} oifname \"{br}\" accept\n"));
     }
@@ -818,6 +824,7 @@ table inet {table} {{\n\
 \t\tiifname \"{br}\" ct state established,related accept\n\
 {dns}\
 \t\tiifname \"{br}\" drop\n\
+{ingress_in}\
 \t}}\n\
 \tchain forward {{\n\
 \t\ttype filter hook forward priority filter; policy accept;\n\
@@ -1859,6 +1866,9 @@ table inet x {
         assert_eq!(c.dns_ip(), Some(Ipv4Addr::new(10, 42, 1, 1)));
         let s = nft_script(&c, &["ens3".into()], &[], &[]);
         assert!(s.contains("iifname \"wg-krab\" oifname \"krab1\" ip saddr 10.42.0.0/16 accept\n"));
+        let input = &s[s.find("chain input {").unwrap()..s.find("chain forward {").unwrap()];
+        assert!(input.contains("iifname \"wg-krab\" ct state established,related accept\n"));
+        assert!(input.contains("iifname \"wg-krab\" drop\n"));
         assert!(s.contains(
             "ip saddr 10.42.1.0/24 oifname != \"krab1\" ip daddr != { 10.42.0.0/16 } masquerade"
         ));

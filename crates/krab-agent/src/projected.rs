@@ -1,14 +1,17 @@
 use crate::client::Client;
 use krab_controllers::util::{self, name, ns, s, uid};
+use krab_runtime::policy::rel_path_ok;
 use krab_store::MemStore;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEFAULT_SECONDS: u64 = 3607;
 const MIN_SECONDS: u64 = 600;
+
+type RefKey = (&'static str, String, String);
 
 struct Token {
     sa: String,
@@ -19,6 +22,7 @@ struct Token {
     path: String,
     audiences: Vec<String>,
     seconds: u64,
+    mode: u32,
     issued: Instant,
 }
 
@@ -26,6 +30,19 @@ pub struct Projector {
     client: Arc<Client>,
     root: PathBuf,
     tokens: Mutex<HashMap<String, Token>>,
+    mirrored: Mutex<BTreeMap<RefKey, BTreeSet<String>>>,
+}
+
+fn release(m: &mut BTreeMap<RefKey, BTreeSet<String>>, pod_uid: &str) -> Vec<String> {
+    let mut orphaned = Vec::new();
+    m.retain(|(kind, namespace, n), uids| {
+        uids.remove(pod_uid);
+        if uids.is_empty() {
+            orphaned.push(format!("{kind}/{namespace}/{n}"));
+        }
+        !uids.is_empty()
+    });
+    orphaned
 }
 
 fn encode_b64(data: &[u8]) -> String {
@@ -137,6 +154,7 @@ impl Projector {
             client,
             root,
             tokens: Mutex::new(HashMap::new()),
+            mirrored: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -189,6 +207,12 @@ impl Projector {
             if let Some(o) = self.fetch(kind, &namespace, &n).await {
                 mirror_object(store, kind, o);
             }
+            self.mirrored
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry((kind, namespace.clone(), n))
+                .or_default()
+                .insert(uid(pod).to_string());
         }
         let sa = match s(pod, "/spec/serviceAccountName") {
             "" => "default".to_string(),
@@ -238,6 +262,8 @@ impl Projector {
                             .as_u64()
                             .unwrap_or(DEFAULT_SECONDS)
                             .max(MIN_SECONDS),
+                        mode: v["projected"]["defaultMode"].as_u64().unwrap_or(0o644) as u32
+                            & 0o777,
                         issued: Instant::now(),
                     };
                     if let Some((token, _)) = self.token(&tok).await {
@@ -308,17 +334,40 @@ impl Projector {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k, _| !k.starts_with(&format!("{pod_uid}/")));
+        let orphaned = release(
+            &mut self.mirrored.lock().unwrap_or_else(|e| e.into_inner()),
+            pod_uid,
+        );
+        for k in orphaned {
+            util::delete(store, &k);
+        }
         let prefix = format!("configmaps/{}/krab-proj-{pod_uid}-", ns(pod));
         for (k, _) in store.list(&prefix).items {
             util::delete(store, &k);
         }
     }
 
-    pub async fn refresh_loop(self: Arc<Self>) {
+    pub async fn refresh_loop(self: Arc<Self>, store: Arc<MemStore>) {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut round = 0u32;
         loop {
             tick.tick().await;
+            round = round.wrapping_add(1);
+            if round.is_multiple_of(5) {
+                let keys: Vec<RefKey> = self
+                    .mirrored
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .cloned()
+                    .collect();
+                for (kind, namespace, n) in keys {
+                    if let Some(o) = self.fetch(kind, &namespace, &n).await {
+                        mirror_object(&store, kind, o);
+                    }
+                }
+            }
             let due: Vec<String> = self
                 .tokens
                 .lock()
@@ -339,6 +388,7 @@ impl Projector {
                         path: t.path.clone(),
                         audiences: t.audiences.clone(),
                         seconds: t.seconds,
+                        mode: t.mode,
                         issued: t.issued,
                     })
                 };
@@ -346,16 +396,26 @@ impl Projector {
                 let Some((token, _)) = self.token(&t).await else {
                     continue;
                 };
+                if !rel_path_ok(&t.path) {
+                    continue;
+                }
                 let dir = self.root.join(&t.uid).join(&t.vol);
                 let target = dir.join(&t.path);
                 let tmp = dir.join(format!(".{}.tmp", t.path.replace('/', "_")));
                 let ok = std::fs::write(&tmp, token.as_bytes())
                     .and_then(|_| {
                         use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+                        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(t.mode))
                     })
                     .and_then(|_| std::fs::rename(&tmp, &target))
                     .is_ok();
+                if ok {
+                    let cm = format!("configmaps/{}/krab-proj-{}-{}", t.namespace, t.uid, t.vol);
+                    util::update(&store, &cm, |c| {
+                        c["data"][&t.path] = json!(token);
+                        true
+                    });
+                }
                 if ok
                     && let Some(e) = self
                         .tokens
@@ -373,6 +433,20 @@ impl Projector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirrored_objects_are_released_with_their_last_pod() {
+        let mut m: BTreeMap<RefKey, BTreeSet<String>> = BTreeMap::new();
+        let key = |n: &str| ("secrets", "d".to_string(), n.to_string());
+        m.entry(key("shared"))
+            .or_default()
+            .extend(["u1".into(), "u2".into()]);
+        m.entry(key("only1")).or_default().insert("u1".into());
+        assert_eq!(release(&mut m, "u1"), vec!["secrets/d/only1".to_string()]);
+        assert!(m.contains_key(&key("shared")));
+        assert_eq!(release(&mut m, "u2"), vec!["secrets/d/shared".to_string()]);
+        assert!(m.is_empty());
+    }
 
     #[test]
     fn collects_references() {

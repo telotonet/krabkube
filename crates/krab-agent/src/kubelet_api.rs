@@ -9,7 +9,9 @@ use krab_runtime::cgroup::container_usage;
 use krab_runtime::host::{cpu_busy_ticks, meminfo};
 use krab_runtime::{Runtime, is_managed};
 use krab_store::MemStore;
-use krab_tls::{Identity, b64, csr, identity_from_peer, pki, tls};
+use krab_tls::{Identity, b64, csr, der, identity_from_peer, tls};
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -22,6 +24,8 @@ use tokio_rustls::TlsAcceptor;
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const CACHE_MAX: usize = 256;
+const REVIEWS: usize = 8;
+const REVIEW_WAIT: Duration = Duration::from_secs(5);
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 pub struct Opts {
@@ -41,6 +45,7 @@ struct Ctx<R> {
     bind: SocketAddr,
     cache: Mutex<HashMap<String, (Instant, bool)>>,
     tokens: Mutex<HashMap<String, (Instant, Option<Identity>)>>,
+    reviews: tokio::sync::Semaphore,
 }
 
 fn status(code: u16, reason: &str, msg: &str) -> Response<Body> {
@@ -83,6 +88,13 @@ fn verb(m: &Method) -> &'static str {
     }
 }
 
+fn required_verb(path: &str, m: &Method) -> &'static str {
+    match path.trim_start_matches('/').split('/').next().unwrap_or("") {
+        "exec" | "attach" | "portForward" | "run" => "create",
+        _ => verb(m),
+    }
+}
+
 fn bearer(req: &Request<Incoming>) -> Option<String> {
     req.headers()
         .get("authorization")?
@@ -99,6 +111,13 @@ fn bounded<V>(m: &mut HashMap<String, V>) {
 }
 
 impl<R: Runtime + Clone> Ctx<R> {
+    async fn review_permit(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        tokio::time::timeout(REVIEW_WAIT, self.reviews.acquire())
+            .await
+            .ok()?
+            .ok()
+    }
+
     async fn token_identity(&self, token: &str) -> Option<Identity> {
         if let Some((t, v)) = self
             .tokens
@@ -109,6 +128,7 @@ impl<R: Runtime + Clone> Ctx<R> {
         {
             return v.clone();
         }
+        let _permit = self.review_permit().await?;
         let body = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": token}});
         let (code, out) = self
             .client
@@ -147,6 +167,9 @@ impl<R: Runtime + Clone> Ctx<R> {
         {
             return *v;
         }
+        let Some(_permit) = self.review_permit().await else {
+            return false;
+        };
         let body = json!({"apiVersion": "authorization.k8s.io/v1", "kind": "SubjectAccessReview", "spec": {
             "user": id.user,
             "groups": id.groups,
@@ -186,7 +209,8 @@ async fn handle<R: Runtime + Clone>(
             None => return status(401, "Unauthorized", "Unauthorized"),
         },
     };
-    let (v, sub) = (verb(req.method()), subresource(&path));
+    let sub = subresource(&path);
+    let v = required_verb(&path, req.method());
     if !cx.allowed(&id, v, sub).await {
         return status(
             403,
@@ -436,75 +460,83 @@ async fn serving_cert(
             false
         }
     };
-    if let (Ok(c), Ok(k)) = (std::fs::read_to_string(&crt), std::fs::read_to_string(&key))
-        && install(&c, &k)
-    {
-        return;
-    }
-    loop {
-        let Ok(req) = csr::serving_request(&node, &sans) else {
-            return;
-        };
-        let name = format!("csr-krab-{node}-{:08x}", util::rand_u64() as u32);
-        let body = json!({
-            "apiVersion": "certificates.k8s.io/v1",
-            "kind": "CertificateSigningRequest",
-            "metadata": {"name": name},
-            "spec": {
-                "request": b64::encode_std(req.csr_pem.as_bytes()),
-                "signerName": "kubernetes.io/kubelet-serving",
-                "usages": ["digital signature", "key encipherment", "server auth"]
-            }
-        });
-        match client
-            .post(
-                "/apis/certificates.k8s.io/v1/certificatesigningrequests",
-                &body,
-            )
-            .await
+    'renew: loop {
+        if let (Ok(c), Ok(k)) = (std::fs::read_to_string(&crt), std::fs::read_to_string(&key))
+            && let Some(wait) = CertificateDer::pem_slice_iter(c.as_bytes())
+                .next()
+                .and_then(Result::ok)
+                .and_then(|d| der::validity(d.as_ref()))
+                .and_then(|(nb, na)| crate::join::rotation_wait(nb, na, util::now_secs()))
+            && install(&c, &k)
         {
-            Ok((200 | 201, _)) => eprintln!(
-                "krab-agent: waiting for approval of kubelet-serving certificate request {name}"
-            ),
-            other => {
-                eprintln!("krab-agent: create certificate request: {other:?}");
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                continue;
-            }
+            tokio::time::sleep(wait).await;
+            continue 'renew;
         }
-        let path = format!("/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}");
-        let mut waited = 0u32;
         loop {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            waited += 3;
-            let Ok((200, csr)) = client.get(&path).await else {
-                continue;
+            let Ok(req) = csr::serving_request(&node, &sans) else {
+                return;
             };
-            let cert = s(&csr, "/status/certificate");
-            if !cert.is_empty() {
-                if let Some(pem) = util::base64_decode(cert)
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .filter(|p| install(p, &req.key_pem))
-                {
-                    let _ = write_private(&key, req.key_pem.as_bytes());
-                    let _ = write_private(&crt, pem.as_bytes());
-                    eprintln!("krab-agent: kubelet-serving certificate installed");
-                    let _ = client.delete(&path, &json!({})).await;
-                    return;
+            let name = format!("csr-krab-{node}-{:08x}", util::rand_u64() as u32);
+            let body = json!({
+                "apiVersion": "certificates.k8s.io/v1",
+                "kind": "CertificateSigningRequest",
+                "metadata": {"name": name},
+                "spec": {
+                    "request": b64::encode_std(req.csr_pem.as_bytes()),
+                    "signerName": "kubernetes.io/kubelet-serving",
+                    "usages": ["digital signature", "key encipherment", "server auth"]
                 }
-                break;
+            });
+            match client
+                .post(
+                    "/apis/certificates.k8s.io/v1/certificatesigningrequests",
+                    &body,
+                )
+                .await
+            {
+                Ok((200 | 201, _)) => eprintln!(
+                    "krab-agent: waiting for approval of kubelet-serving certificate request {name}"
+                ),
+                other => {
+                    eprintln!("krab-agent: create certificate request: {other:?}");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
             }
-            let failed = csr["status"]["conditions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|c| matches!(s(c, "/type"), "Denied" | "Failed"));
-            if failed || waited >= 3600 {
-                break;
+            let path = format!("/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}");
+            let mut waited = 0u32;
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                waited += 3;
+                let Ok((200, csr)) = client.get(&path).await else {
+                    continue;
+                };
+                let cert = s(&csr, "/status/certificate");
+                if !cert.is_empty() {
+                    if let Some(pem) = util::base64_decode(cert)
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .filter(|p| install(p, &req.key_pem))
+                    {
+                        let _ = write_private(&key, req.key_pem.as_bytes());
+                        let _ = write_private(&crt, pem.as_bytes());
+                        eprintln!("krab-agent: kubelet-serving certificate installed");
+                        let _ = client.delete(&path, &json!({})).await;
+                        continue 'renew;
+                    }
+                    break;
+                }
+                let failed = csr["status"]["conditions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| matches!(s(c, "/type"), "Denied" | "Failed"));
+                if failed || waited >= 3600 {
+                    break;
+                }
             }
+            let _ = client.delete(&path, &json!({})).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
-        let _ = client.delete(&path, &json!({})).await;
-        tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
 
@@ -516,23 +548,19 @@ pub async fn run<R: Runtime + Clone>(
     opts: Opts,
 ) -> Result<(), String> {
     let sans = vec![opts.node_ip.clone(), opts.node_name.clone()];
-    let pki = pki::ensure(&opts.serving_dir, &opts.node_name, &sans).map_err(|e| e.to_string())?;
+    let (cert, key) =
+        csr::self_signed_serving(&opts.node_name, &sans).map_err(|e| e.to_string())?;
     let ca = match client_ca(&client, opts.client_ca.as_deref()).await {
         Some(c) => c,
-        None => {
-            let ca = client.ca_pem();
-            if ca.is_empty() {
-                eprintln!(
-                    "krab-agent: cluster client CA unavailable, client certificates are not accepted (bearer tokens only)"
-                );
-                pki.ca_cert_pem.clone()
-            } else {
-                ca
-            }
-        }
+        None => client.ca_pem(),
     };
+    if ca.is_empty() {
+        eprintln!(
+            "krab-agent: cluster client CA unavailable, client certificates are not accepted (bearer tokens only)"
+        );
+    }
     let acceptor = Arc::new(Mutex::new(
-        tls::acceptor_with_client_ca(&pki, &ca).map_err(|e| e.to_string())?,
+        tls::acceptor_for(&cert, &key, &ca).map_err(|e| e.to_string())?,
     ));
     tokio::spawn(serving_cert(
         client.clone(),
@@ -555,6 +583,7 @@ pub async fn run<R: Runtime + Clone>(
         bind,
         cache: Mutex::new(HashMap::new()),
         tokens: Mutex::new(HashMap::new()),
+        reviews: tokio::sync::Semaphore::new(REVIEWS),
     });
     let permits = Arc::new(tokio::sync::Semaphore::new(64));
     loop {
@@ -584,5 +613,26 @@ pub async fn run<R: Runtime + Clone>(
                 .serve_connection_with_upgrades(TokioIo::new(tls), svc)
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_endpoints_always_need_create() {
+        for p in [
+            "/exec/d/p/c",
+            "/attach/d/p/c",
+            "/portForward/d/p",
+            "/run/d/p/c",
+        ] {
+            assert_eq!(required_verb(p, &Method::GET), "create", "{p}");
+            assert_eq!(required_verb(p, &Method::POST), "create", "{p}");
+        }
+        assert_eq!(required_verb("/containerLogs/d/p/c", &Method::GET), "get");
+        assert_eq!(required_verb("/metrics/resource", &Method::GET), "get");
+        assert_eq!(required_verb("/pods", &Method::DELETE), "delete");
     }
 }

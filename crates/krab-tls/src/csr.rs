@@ -35,9 +35,28 @@ pub fn client_request(node: &str) -> Result<ServingRequest, Error> {
     })
 }
 
+pub fn self_signed_serving(node: &str, sans: &[String]) -> Result<(String, String), Error> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let mut p = CertificateParams::new(sans.to_vec())?;
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, node);
+    p.distinguished_name = dn;
+    let cert = p.self_signed(&key)?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_signed_serving_has_no_admin_material() {
+        let (cert, key) = self_signed_serving("n1", &["10.0.0.5".into(), "n1".into()]).unwrap();
+        assert!(cert.contains("BEGIN CERTIFICATE"));
+        assert!(key.contains("PRIVATE KEY"));
+        let acceptor = crate::tls::acceptor_for(&cert, &key, "").unwrap();
+        drop(acceptor);
+    }
 
     #[test]
     fn builds_client_csr() {

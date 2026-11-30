@@ -28,7 +28,12 @@ pub fn server_config_with_client_ca(
     pki: &Pki,
     client_ca_pem: &str,
 ) -> Result<Arc<ServerConfig>, Error> {
-    server_config_for(&pki.server_cert_pem, &pki.server_key_pem, client_ca_pem)
+    server_config_for(
+        &pki.server_cert_pem,
+        &pki.server_key_pem,
+        client_ca_pem,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    )
 }
 
 pub fn acceptor_for(
@@ -40,6 +45,7 @@ pub fn acceptor_for(
         cert_pem,
         key_pem,
         client_ca_pem,
+        vec![b"http/1.1".to_vec()],
     )?))
 }
 
@@ -47,30 +53,33 @@ fn server_config_for(
     cert_pem: &str,
     key_pem: &str,
     client_ca_pem: &str,
+    alpn: Vec<Vec<u8>>,
 ) -> Result<Arc<ServerConfig>, Error> {
     let provider = Arc::new(default_provider());
-    let mut roots = RootCertStore::empty();
-    for c in certs(client_ca_pem)? {
-        roots.add(c)?;
-    }
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .allow_unauthenticated()
-        .build()
-        .map_err(|e| Error::Cert(e.to_string()))?;
-    let mut cfg = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&TLS13, &TLS12])?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(certs(cert_pem)?, key(key_pem)?)?;
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&TLS13, &TLS12])?;
+    let chain = certs(cert_pem)?;
+    let mut cfg = if client_ca_pem.trim().is_empty() {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(chain, key(key_pem)?)?
+    } else {
+        let mut roots = RootCertStore::empty();
+        for c in certs(client_ca_pem)? {
+            roots.add(c)?;
+        }
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .allow_unauthenticated()
+                .build()
+                .map_err(|e| Error::Cert(e.to_string()))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(chain, key(key_pem)?)?
+    };
+    cfg.alpn_protocols = alpn;
     cfg.session_storage = ServerSessionMemoryCache::new(32);
     Ok(Arc::new(cfg))
-}
-
-pub fn acceptor_with_client_ca(pki: &Pki, client_ca_pem: &str) -> Result<TlsAcceptor, Error> {
-    Ok(TlsAcceptor::from(server_config_with_client_ca(
-        pki,
-        client_ca_pem,
-    )?))
 }
 
 pub fn acceptor(pki: &Pki) -> Result<TlsAcceptor, Error> {

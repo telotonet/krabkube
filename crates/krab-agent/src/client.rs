@@ -24,6 +24,11 @@ fn err(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
+type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+const MAX_IDLE: usize = 2;
+const MAX_CALLS: usize = 4;
+
 struct Conn {
     host: String,
     port: u16,
@@ -32,6 +37,7 @@ struct Conn {
     token: Option<String>,
     token_file: Option<std::path::PathBuf>,
     ca: Vec<u8>,
+    idle: std::sync::Mutex<Vec<Sender>>,
 }
 
 struct Loaded {
@@ -43,6 +49,7 @@ struct Loaded {
 pub struct Client {
     path: std::path::PathBuf,
     cur: std::sync::Mutex<Loaded>,
+    calls: tokio::sync::Semaphore,
 }
 
 const RELOAD_CHECK: Duration = Duration::from_secs(30);
@@ -89,6 +96,7 @@ impl Client {
                 mtime: mtime(path),
                 checked: std::time::Instant::now(),
             }),
+            calls: tokio::sync::Semaphore::new(MAX_CALLS),
         })
     }
 
@@ -187,6 +195,7 @@ impl Conn {
             token,
             token_file,
             ca: ca_pem,
+            idle: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -211,25 +220,28 @@ impl Client {
         format!("{}:{}", c.host, c.port)
     }
 
-    async fn send(
-        &self,
-        method: Method,
-        path: &str,
-        ctype: Option<&str>,
-        body: Option<Vec<u8>>,
-    ) -> io::Result<hyper::Response<Incoming>> {
-        let c = self.conn();
+    async fn connect(c: &Conn) -> io::Result<Sender> {
         let tcp = TcpStream::connect((c.host.as_str(), c.port)).await?;
         tcp.set_nodelay(true)?;
         let tls = c.tls.connect(c.name.clone(), tcp).await?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(|e| err(e.to_string()))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        Ok(sender)
+    }
+
+    fn request(
+        c: &Conn,
+        method: &Method,
+        path: &str,
+        ctype: Option<&str>,
+        body: &Option<Vec<u8>>,
+    ) -> io::Result<Request<Full<Bytes>>> {
         let mut req = Request::builder()
-            .method(method)
+            .method(method.clone())
             .uri(path)
             .header("host", format!("{}:{}", c.host, c.port))
             .header("accept", "application/json")
@@ -240,13 +252,45 @@ impl Client {
         if let Some(c) = ctype {
             req = req.header("content-type", c);
         }
-        let req = req
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(|e| err(e.to_string()))?;
-        sender
+        req.body(Full::new(Bytes::from(body.clone().unwrap_or_default())))
+            .map_err(|e| err(e.to_string()))
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        ctype: Option<&str>,
+        body: Option<Vec<u8>>,
+        reuse: bool,
+    ) -> io::Result<(hyper::Response<Incoming>, Option<(Arc<Conn>, Sender)>)> {
+        let c = self.conn();
+        let pooled = if reuse {
+            let mut idle = c.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut found = None;
+            while let Some(s) = idle.pop() {
+                if !s.is_closed() {
+                    found = Some(s);
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        };
+        if let Some(mut sender) = pooled {
+            let req = Self::request(&c, &method, path, ctype, &body)?;
+            if let Ok(resp) = sender.send_request(req).await {
+                return Ok((resp, Some((c, sender))));
+            }
+        }
+        let mut sender = Self::connect(&c).await?;
+        let req = Self::request(&c, &method, path, ctype, &body)?;
+        let resp = sender
             .send_request(req)
             .await
-            .map_err(|e| err(e.to_string()))
+            .map_err(|e| err(e.to_string()))?;
+        Ok((resp, reuse.then_some((c, sender))))
     }
 
     pub async fn call(
@@ -256,8 +300,9 @@ impl Client {
         ctype: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> io::Result<(u16, Value)> {
+        let _permit = self.calls.acquire().await.map_err(|e| err(e.to_string()))?;
         let fut = async {
-            let resp = self.send(method, path, ctype, body).await?;
+            let (resp, pooled) = self.send(method, path, ctype, body, true).await?;
             let status = resp.status().as_u16();
             let mut body = resp.into_body();
             let mut buf = BytesMut::new();
@@ -268,6 +313,14 @@ impl Client {
                         return Err(err("response too large"));
                     }
                     buf.extend_from_slice(d);
+                }
+            }
+            if let Some((c, sender)) = pooled
+                && !sender.is_closed()
+            {
+                let mut idle = c.idle.lock().unwrap_or_else(|e| e.into_inner());
+                if idle.len() < MAX_IDLE {
+                    idle.push(sender);
                 }
             }
             Ok((status, serde_json::from_slice(&buf).unwrap_or(Value::Null)))
@@ -299,9 +352,12 @@ impl Client {
     }
 
     pub async fn watch(&self, path: &str) -> io::Result<Watch> {
-        let resp = tokio::time::timeout(CALL_TIMEOUT, self.send(Method::GET, path, None, None))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "watch connect timed out"))??;
+        let (resp, _) = tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.send(Method::GET, path, None, None, false),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "watch connect timed out"))??;
         if !resp.status().is_success() {
             return Err(err(format!("watch: HTTP {}", resp.status())));
         }

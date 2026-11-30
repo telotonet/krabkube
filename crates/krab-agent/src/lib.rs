@@ -127,7 +127,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     let rec = Arc::new(Recorder::new("kubelet"));
     let mut tasks = tokio::task::JoinSet::new();
     let proj = projected::Projector::new(client.clone(), cfg.volume_root.clone());
-    tasks.spawn(proj.clone().refresh_loop());
+    tasks.spawn(proj.clone().refresh_loop(store.clone()));
     tasks.spawn(mirror::run(
         client.clone(),
         store.clone(),

@@ -11,14 +11,53 @@ pub enum Msg {
     Delete(Value),
 }
 
+const PAGE: usize = 500;
+const MAX_ITEMS: usize = 20000;
+
+pub fn strip(o: &mut Value) {
+    if let Some(m) = o["metadata"].as_object_mut() {
+        m.remove("managedFields");
+    }
+}
+
+pub async fn list_all(c: &Client, path: &str) -> Result<(Vec<Value>, String), String> {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let mut items: Vec<Value> = Vec::new();
+    let mut cont = String::new();
+    let mut rv = String::new();
+    loop {
+        let url = if cont.is_empty() {
+            format!("{path}{sep}limit={PAGE}")
+        } else {
+            format!(
+                "{path}{sep}limit={PAGE}&continue={}",
+                crate::mirror::encode(&cont)
+            )
+        };
+        let (code, list) = c.get(&url).await.map_err(|e| e.to_string())?;
+        if code != 200 {
+            return Err(format!("list {path}: HTTP {code}"));
+        }
+        if rv.is_empty() {
+            rv = s(&list, "/metadata/resourceVersion").to_string();
+        }
+        for mut o in list["items"].as_array().cloned().unwrap_or_default() {
+            strip(&mut o);
+            items.push(o);
+        }
+        if items.len() > MAX_ITEMS {
+            return Err(format!("list {path}: more than {MAX_ITEMS} objects"));
+        }
+        cont = s(&list, "/metadata/continue").to_string();
+        if cont.is_empty() {
+            return Ok((items, rv));
+        }
+    }
+}
+
 async fn once(c: &Client, path: &str, tx: &mpsc::Sender<Msg>) -> Result<(), String> {
     let sep = if path.contains('?') { '&' } else { '?' };
-    let (code, list) = c.get(path).await.map_err(|e| e.to_string())?;
-    if code != 200 {
-        return Err(format!("list {path}: HTTP {code}"));
-    }
-    let items = list["items"].as_array().cloned().unwrap_or_default();
-    let mut rv = s(&list, "/metadata/resourceVersion").to_string();
+    let (items, mut rv) = list_all(c, path).await?;
     tx.send(Msg::Reset(items))
         .await
         .map_err(|e| e.to_string())?;
@@ -35,7 +74,8 @@ async fn once(c: &Client, path: &str, tx: &mpsc::Sender<Msg>) -> Result<(), Stri
                 }
                 break;
             };
-            let obj = ev["object"].clone();
+            let mut obj = ev["object"].clone();
+            strip(&mut obj);
             let msg = match s(&ev, "/type") {
                 "ADDED" | "MODIFIED" => Some(Msg::Upsert(obj.clone())),
                 "DELETED" => Some(Msg::Delete(obj.clone())),

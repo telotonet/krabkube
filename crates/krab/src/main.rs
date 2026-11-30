@@ -138,6 +138,16 @@ fn load_tokens(dir: &Path) -> tokens::StaticTokens {
     }
 }
 
+fn agent_home() -> String {
+    match std::env::var("HOME") {
+        Ok(h) if h.starts_with('/') => h,
+        _ => fail(
+            "HOME",
+            "not set; pass --data-dir, --serving-dir and --native-root explicitly",
+        ),
+    }
+}
+
 fn take_flag(rest: &mut Vec<String>, name: &str) -> Option<String> {
     let i = rest.iter().position(|a| a == name)?;
     rest.remove(i);
@@ -157,7 +167,7 @@ fn join_step(rest: &mut Vec<String>) -> PathBuf {
     let dir = take_flag(rest, "--data-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            let home = agent_home();
             PathBuf::from(home).join(".krab").join("agent")
         });
     let node_name = rest
@@ -331,7 +341,7 @@ fn agent(args: &[String]) {
         allow_host_paths: allow_host,
         kubelet_bind,
         serving_dir: serving_dir.map(PathBuf::from).unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            let home = agent_home();
             PathBuf::from(home).join(".krab").join("agent")
         }),
         client_ca: client_ca.map(PathBuf::from),
@@ -351,7 +361,7 @@ fn agent(args: &[String]) {
         "docker" => run_agent(opts, Docker::new(sock)),
         "native" => {
             let root = native_root.map(PathBuf::from).unwrap_or_else(|| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                let home = agent_home();
                 PathBuf::from(home).join(".krab").join("native")
             });
             if native_subnet == "auto" {
