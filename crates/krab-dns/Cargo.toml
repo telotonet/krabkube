@@ -1,0 +1,17 @@
+[package]
+name = "krab-dns"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+description = "Minimal DNS responder for krabkube cluster service names"
+
+[dependencies]
+tokio.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
