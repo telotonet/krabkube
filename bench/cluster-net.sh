@@ -6,11 +6,13 @@ YOUKI=${YOUKI:?path to youki binary}
 IMAGE=${K3S_IMAGE:-rancher/k3s:v1.34.1-k3s1}
 JOIN_ARGS=""
 [[ "${JOIN:-0}" == 1 ]] && JOIN_ARGS="--kube-apiserver-arg=enable-bootstrap-token-auth=true"
+[[ "${TOP:-0}" == 1 ]] && JOIN_ARGS="$JOIN_ARGS --kube-apiserver-arg=enable-aggregator-routing=true"
 BB=${BENCH_IMAGE:-busybox:1.37}
 KEEP=${KEEP:-}
 RSS_PODS=${RSS_PODS:-0}
 NODEAUTH=${NODEAUTH:-0}
 JOIN=${JOIN:-0}
+TOP=${TOP:-0}
 [[ "$RSS_PODS" =~ ^(0|[1-9][0-9]?)$ ]]
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
@@ -58,7 +60,9 @@ docker build -q -t krab-node:dev - >/dev/null <<EOD
 FROM alpine:latest
 RUN apk add --no-cache nftables iproute2 wireguard-tools ca-certificates
 EOD
-docker network create $NETWORK >/dev/null
+net_args=()
+[[ "$TOP" == 1 ]] && net_args=(--subnet 172.31.77.0/24)
+docker network create "${net_args[@]}" $NETWORK >/dev/null
 docker run -d --name $SERVER --privileged --network $NETWORK --label krab.io/bench=1 -e K3S_TOKEN="$TOKEN" "$IMAGE" server --disable=traefik --disable=servicelb --disable=metrics-server --disable=local-storage --disable=coredns --disable-agent --egress-selector-mode=disabled --tls-san $SERVER --write-kubeconfig-mode=600 ${JOIN_ARGS:+$JOIN_ARGS} ${K3S_EXTRA:-} >/dev/null
 wait_until() {
   local deadline=$((SECONDS + 120))
@@ -201,12 +205,16 @@ for n in a b; do
     node_credentials "node-$n" "$cfg"
     auth_args=(--client-ca /cfg/client-ca.crt)
   fi
+  top_args=()
+  if [[ "$TOP" == 1 ]]; then
+    top_args=(--native-trust-cidr "$API_IP/32" --native-pod-host-port 10250 --native-allow-cidr 172.31.77.3/32 --native-allow-cidr 172.31.77.4/32)
+  fi
   docker run -d --name ${NODE}-$n --privileged --cgroupns=private --network $NETWORK --hostname node-$n --label krab.io/bench=1 \
     -v "$cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data krab-node:dev \
     sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
     krab agent "${mode_args[@]}" --node-name node-$n --runtime native --youki /usr/local/bin/youki \
     --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving "${auth_args[@]}" \
-    --native-allow-cidr "$API_IP/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
+    --native-allow-cidr "$API_IP/32" "${top_args[@]}" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
 done
 node_registered() { kc get node "$1" >/dev/null 2>&1; }
 for n in a b; do
@@ -353,6 +361,103 @@ probe APIVersions sh -ec '
     https://kubernetes.default.svc.cluster.local/api
 '
 echo "Passed authenticated Kubernetes API Service check"
+
+if [[ "$TOP" == 1 ]]; then
+  for n in a b; do
+    cidr=$(kc get node "node-$n" -o jsonpath='{.spec.podCIDR}')
+    nip=$(docker inspect "${NODE}-$n" -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")
+    docker exec "$SERVER" ip route replace "$cidr" via "$nip"
+  done
+  kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: metrics-server, namespace: kube-system}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: system:metrics-server}
+rules:
+- apiGroups: [""]
+  resources: [nodes/metrics]
+  verbs: [get]
+- apiGroups: [""]
+  resources: [pods, nodes, namespaces, configmaps]
+  verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: system:metrics-server}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:metrics-server}
+subjects: [{kind: ServiceAccount, name: metrics-server, namespace: kube-system}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: metrics-server:system:auth-delegator}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:auth-delegator}
+subjects: [{kind: ServiceAccount, name: metrics-server, namespace: kube-system}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: metrics-server-auth-reader, namespace: kube-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: extension-apiserver-authentication-reader}
+subjects: [{kind: ServiceAccount, name: metrics-server, namespace: kube-system}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: metrics-server, namespace: kube-system}
+spec:
+  selector: {k8s-app: metrics-server}
+  ports: [{name: https, port: 443, targetPort: https}]
+---
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata: {name: v1beta1.metrics.k8s.io}
+spec:
+  service: {name: metrics-server, namespace: kube-system}
+  group: metrics.k8s.io
+  version: v1beta1
+  insecureSkipTLSVerify: true
+  groupPriorityMinimum: 100
+  versionPriority: 100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: metrics-server, namespace: kube-system}
+spec:
+  replicas: 1
+  selector: {matchLabels: {k8s-app: metrics-server}}
+  template:
+    metadata: {labels: {k8s-app: metrics-server}}
+    spec:
+      serviceAccountName: metrics-server
+      nodeSelector: {kubernetes.io/hostname: node-a}
+      containers:
+      - name: metrics-server
+        image: ${METRICS_SERVER_IMAGE:-registry.k8s.io/metrics-server/metrics-server:v0.8.0}
+        args:
+        - --cert-dir=/tmp
+        - --secure-port=10250
+        - --kubelet-preferred-address-types=InternalIP
+        - --kubelet-use-node-status-port
+        - --metric-resolution=15s
+        ports: [{name: https, containerPort: 10250, protocol: TCP}]
+        readinessProbe: {httpGet: {path: /readyz, port: https, scheme: HTTPS}, periodSeconds: 10}
+        securityContext: {readOnlyRootFilesystem: true, runAsNonRoot: true, runAsUser: 1000, allowPrivilegeEscalation: false}
+        volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {}}]
+EOY
+  kc -n kube-system rollout status deployment/metrics-server --timeout=240s
+  api_available() { [[ "$(kc get apiservice v1beta1.metrics.k8s.io -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')" == True ]]; }
+  wait_until api_available
+  top_nodes_ready() { local out; out=$(kc top nodes --no-headers 2>/dev/null) && [[ "$out" == *node-a* && "$out" == *node-b* && "$out" != *"<unknown>"* ]]; }
+  wait_until top_nodes_ready
+  kc top nodes
+  top_pods_ready() { local out; out=$(kc top pods -A --no-headers 2>/dev/null) && [[ "$out" == *client* && "$out" == *metrics-server* ]]; }
+  wait_until top_pods_ready
+  kc top pods -A
+  echo "Passed kubectl top nodes and pods with metrics-server"
+  for n in a b; do echo "RSS node-$n after top: $(rss ${NODE}-$n) KiB"; done
+fi
 
 if (( RSS_PODS > 0 )); then
   kc delete pod web web2 client --timeout=120s

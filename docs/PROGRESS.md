@@ -21,6 +21,13 @@
 - RSS node-a (native, два агента, JOIN=1): idle 5,9 МиБ, во время сетевых проверок 6,8 МиБ; node-b 6,5 МиБ.
 - Не проверено: путь через `cluster-info` с JWS на настоящем kubeadm-кластере (будет в п.3), IPv6 в `--server`, просроченный сертификат до ротации (нужен повторный join с новым токеном).
 
+## krab agent, этап 5, п.2: kubectl top (2026-12-01)
+- Проверено с настоящим metrics-server v0.8.0 (образ тянется native-клиентом с registry.k8s.io) на ноде krab: `kubectl top nodes` показывает обе ноды, `kubectl top pods -A` показывает поды всех namespace. Данные идут из `/metrics/resource` kubelet API агента, никаких правок формата не потребовалось. Сценарий: `TOP=1 bench/cluster-net.sh`.
+- Что пришлось исправить в агенте: (1) сервис `kubernetes` из namespace default теперь попадает в окружение подов всех namespace, а `*_SERVICE_HOST` равен ClusterIP, если сервис помечен локально как маршрутизируемый (агент метит зеркалируемые Service аннотацией `krab.io/routed-clusterip`; в `krab serve` без прокси остаётся DNS-имя). Без `KUBERNETES_SERVICE_HOST` metrics-server падал при старте. (2) Новые флаги нативной сети: `--native-trust-cidr` (источники, которым разрешено открывать соединения к подам, нужно для агрегированных API, то есть apiserver -> metrics-server) и `--native-pod-host-port` (порты хоста, доступные подам, нужно для `10250` kubelet API на своей ноде). Изоляция подов остальным не меняется.
+- В кластере, где у control plane нет маршрута к pod-сети (например, k3s `--disable-agent` без kube-proxy), нужен `enable-aggregator-routing=true` на apiserver, маршрут к podCIDR каждой ноды и `--native-trust-cidr <IP apiserver>/32`. На обычном kubeadm с CNI на control plane это не нужно, но узлы krab будут недоступны для трафика извне pod-сети без `--native-trust-cidr`.
+- Metrics-server читает kubelet API по IP ноды: для соседней ноды нужен `--native-allow-cidr <IP ноды>/32`, иначе фильтр изоляции режет трафик к адресам интерфейсов хоста.
+- Не проверено: CPU в `top` под настоящей нагрузкой (поды busybox дали 0m), HPA поверх metrics-server.
+
 ## Совместимость krab agent
 
 - Двухнодовый сценарий с native-рантаймом прошёл на k3s 1.30.0, 1.31.0, 1.32.0, 1.33.0 и 1.34.1 на Linux x86_64. В GitHub Actions добавлена такая же матрица. В варианте 1.34.1 проверяются RSS в простое и после rollout 20 подов.

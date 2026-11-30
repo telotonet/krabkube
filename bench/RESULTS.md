@@ -75,6 +75,17 @@
 
 Память самих контейнеров и youki не входит. Поды получили IP 10.89.0.x, Deployment на 20 реплик дошёл до 20 Running.
 
+## krab agent: join и kubectl top (этап 5, п.1-2), 2026-12-01
+
+`bench/cluster-net.sh` на Linux x86_64, k3s 1.34.1, два агента native, RSS процесса агента (VmRSS, один прогон):
+
+| Режим | idle | в сетевых проверках, node-a / node-b | после kubectl top, node-a / node-b |
+|---|---|---|---|
+| `JOIN=1` (bootstrap-токен, без admin-kubeconfig) | 5,9 МиБ | 6,8 / 6,5 МиБ | не измерялось |
+| `TOP=1` (metrics-server v0.8.0 в кластере) | 5,9 МиБ | 6,7 / 6,3 МиБ | 7,0 / 6,4 МиБ |
+
+Бюджет ADR 0008 (idle до 10, до 15 с 20 подами) выполнен. На ноде с metrics-server RSS агента растёт примерно на 0,3 МиБ (TLS-соединения kubelet API и /metrics/resource).
+
 ## Сравнение
 
 | | krab | k3s | во сколько раз |

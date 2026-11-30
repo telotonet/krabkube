@@ -339,11 +339,27 @@ fn env_name(svc: &str) -> String {
 
 pub fn service_env(store: &MemStore, namespace: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for (_, svc) in util::list(store, &format!("services/{namespace}/")) {
+    let mut services = util::list(store, &format!("services/{namespace}/"));
+    if namespace != "default"
+        && let Some(master) = util::get(store, "services/default/kubernetes")
+    {
+        services.push(("services/default/kubernetes".into(), master));
+    }
+    for (_, svc) in services {
         let ports = svc["spec"]["ports"].as_array().cloned().unwrap_or_default();
         let Some(first) = ports.first() else { continue };
         let n = env_name(name(&svc));
-        let host = format!("{}.{namespace}.svc.cluster.local", name(&svc));
+        let routed = s(&svc, "/metadata/annotations/krab.io~1routed-clusterip") == "true";
+        let host = match s(&svc, "/spec/clusterIP").parse::<std::net::Ipv4Addr>() {
+            Ok(ip) if routed => ip.to_string(),
+            _ => format!(
+                "{}.{}.svc.cluster.local",
+                name(&svc),
+                Some(ns(&svc))
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(namespace)
+            ),
+        };
         let port = first["port"].as_i64().unwrap_or(0);
         let proto = first["protocol"].as_str().unwrap_or("TCP").to_lowercase();
         out.push((format!("{n}_SERVICE_HOST"), host.clone()));
@@ -940,5 +956,40 @@ mod tests {
             }
         ));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn service_env_uses_cluster_ip_and_master_service() {
+        let st = MemStore::new(1 << 20, 16);
+        util::create(
+            &st,
+            "services/default/kubernetes",
+            json!({"metadata": {"name": "kubernetes", "namespace": "default", "annotations": {"krab.io/routed-clusterip": "true"}}, "spec": {"clusterIP": "10.43.0.1", "ports": [{"name": "https", "port": 443}]}}),
+        );
+        util::create(
+            &st,
+            "services/work/db",
+            json!({"metadata": {"name": "db", "namespace": "work"}, "spec": {"clusterIP": "None", "ports": [{"port": 5432}]}}),
+        );
+        let env: BTreeMap<String, String> = service_env(&st, "work").into_iter().collect();
+        assert_eq!(env["KUBERNETES_SERVICE_HOST"], "10.43.0.1");
+        assert_eq!(env["KUBERNETES_SERVICE_PORT"], "443");
+        assert_eq!(env["KUBERNETES_SERVICE_PORT_HTTPS"], "443");
+        assert_eq!(env["DB_SERVICE_HOST"], "db.work.svc.cluster.local");
+        util::create(
+            &st,
+            "services/work/plain",
+            json!({"metadata": {"name": "plain", "namespace": "work"}, "spec": {"clusterIP": "10.96.0.9", "ports": [{"port": 80}]}}),
+        );
+        let env: BTreeMap<String, String> = service_env(&st, "work").into_iter().collect();
+        assert_eq!(env["PLAIN_SERVICE_HOST"], "plain.work.svc.cluster.local");
+        let default: BTreeMap<String, String> = service_env(&st, "default").into_iter().collect();
+        assert_eq!(
+            default
+                .keys()
+                .filter(|k| k.starts_with("KUBERNETES_SERVICE_HOST"))
+                .count(),
+            1
+        );
     }
 }

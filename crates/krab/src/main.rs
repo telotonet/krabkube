@@ -28,7 +28,7 @@ fn usage() -> ! {
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy]\n\
-         \x20            [--cluster-dns] [--cluster-domain NAME]   (--native-subnet auto uses Node.spec.podCIDR)\n\
+         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]...   (--native-subnet auto uses Node.spec.podCIDR)\n\
          \x20  krab agent join --server https://HOST:PORT --token-file FILE --ca-hash sha256:HEX [--data-dir DIR]\n\
          \x20            [--node-name NAME] ...agent flags above\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
@@ -238,6 +238,8 @@ fn agent(args: &[String]) {
     let mut native_bridge = "krab0".to_string();
     let mut native_subnet = "10.88.0.0/16".to_string();
     let mut native_allow: Vec<String> = Vec::new();
+    let mut native_trust: Vec<String> = Vec::new();
+    let mut native_host_ports: Vec<u16> = Vec::new();
     while !rest.is_empty() {
         let name = rest.remove(0);
         match name.as_str() {
@@ -271,6 +273,12 @@ fn agent(args: &[String]) {
             "--native-bridge" => native_bridge = next_val(&mut rest, &name),
             "--native-subnet" => native_subnet = next_val(&mut rest, &name),
             "--native-allow-cidr" => native_allow.push(next_val(&mut rest, &name)),
+            "--native-pod-host-port" => native_host_ports.push(
+                next_val(&mut rest, &name)
+                    .parse()
+                    .unwrap_or_else(|e| fail("--native-pod-host-port", e)),
+            ),
+            "--native-trust-cidr" => native_trust.push(next_val(&mut rest, &name)),
             "--allow-host-path" => {
                 let d = next_val(&mut rest, &name);
                 match std::fs::canonicalize(&d) {
@@ -353,6 +361,8 @@ fn agent(args: &[String]) {
             }
             let mut net = match NetConfig::new(&native_bridge, &native_subnet)
                 .and_then(|c| c.with_allow(&native_allow))
+                .and_then(|c| c.with_trust(&native_trust))
+                .map(|c| c.with_host_ports(&native_host_ports))
             {
                 Ok(c) => c,
                 Err(e) => {

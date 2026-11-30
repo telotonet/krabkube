@@ -99,6 +99,8 @@ pub struct NetConfig {
     pub cluster: Vec<Subnet>,
     pub ingress: Vec<String>,
     pub dns: bool,
+    pub trust: Vec<Subnet>,
+    pub host_ports: Vec<u16>,
 }
 
 impl NetConfig {
@@ -121,8 +123,29 @@ impl NetConfig {
             allow: Vec::new(),
             cluster: Vec::new(),
             ingress: Vec::new(),
+            trust: Vec::new(),
+            host_ports: Vec::new(),
             dns: false,
         })
+    }
+
+    pub fn with_host_ports(mut self, ports: &[u16]) -> Self {
+        self.host_ports = ports.to_vec();
+        self
+    }
+
+    pub fn with_trust(mut self, cidrs: &[String]) -> io::Result<Self> {
+        for c in cidrs {
+            let n = Subnet::parse(c)?;
+            if (c.contains('/') || n.prefix != 32) && n.to_string() != *c {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("--native-trust-cidr {c:?} must be a network address"),
+                ));
+            }
+            self.trust.push(n);
+        }
+        Ok(self)
     }
 
     pub fn with_cluster(mut self, cidr: &str, ingress: &[String], dns: bool) -> io::Result<Self> {
@@ -737,6 +760,9 @@ pub fn nft_script(
             ));
         }
     }
+    for n in &cfg.trust {
+        ingress.push_str(&format!("\t\tip saddr {n} oifname \"{br}\" accept\n"));
+    }
     let mut dns = String::new();
     if let Some(gw) = cfg.dns_ip() {
         for proto in ["udp", "tcp"] {
@@ -744,6 +770,9 @@ pub fn nft_script(
                 "\t\tiifname \"{br}\" ip daddr {gw} {proto} dport 53 accept\n"
             ));
         }
+    }
+    for p in &cfg.host_ports {
+        dns.push_str(&format!("\t\tiifname \"{br}\" tcp dport {p} accept\n"));
     }
     let nomasq = if cfg.cluster.is_empty() {
         String::new()
@@ -1863,6 +1892,53 @@ table inet x {
         );
         assert!(!plain.contains("dport 53"));
         assert!(!plain.contains("daddr != {"));
+    }
+
+    #[test]
+    fn trusted_sources_may_open_connections_to_pods() {
+        let c = NetConfig::new("krab1", "10.42.1.0/24")
+            .unwrap()
+            .with_trust(&["172.28.0.2".into(), "192.168.0.0/24".into()])
+            .unwrap();
+        let s = nft_script(&c, &["eth0".into()], &[], &[]);
+        assert!(s.contains("ip saddr 172.28.0.2/32 oifname \"krab1\" accept\n"));
+        assert!(s.contains("ip saddr 192.168.0.0/24 oifname \"krab1\" accept\n"));
+        let idx = |p: &str| s.find(p).unwrap();
+        assert!(
+            idx("oifname \"krab1\" ct state invalid drop") < idx("ip saddr 172.28.0.2/32 oifname")
+        );
+        assert!(idx("ip saddr 172.28.0.2/32 oifname") < idx("oifname \"krab1\" drop"));
+        assert!(
+            NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_trust(&["10.0.0.1/24".into()])
+                .is_err()
+        );
+        let plain = nft_script(
+            &NetConfig::new("krab1", "10.42.1.0/24").unwrap(),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!plain.contains("ip saddr 172"));
+    }
+
+    #[test]
+    fn pods_may_reach_selected_host_ports() {
+        let c = NetConfig::new("krab1", "10.42.1.0/24")
+            .unwrap()
+            .with_host_ports(&[10250]);
+        let s = nft_script(&c, &[], &[], &[]);
+        assert!(s.contains("iifname \"krab1\" tcp dport 10250 accept\n"));
+        let idx = |p: &str| s.find(p).unwrap();
+        assert!(idx("tcp dport 10250 accept") < idx("iifname \"krab1\" drop\n"));
+        let plain = nft_script(
+            &NetConfig::new("krab1", "10.42.1.0/24").unwrap(),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!plain.contains("tcp dport"));
     }
 
     #[test]

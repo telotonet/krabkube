@@ -3,7 +3,7 @@ use crate::watcher::{self, Msg};
 use krab_controllers::util::{self, name, ns, s};
 use krab_dns::{Config as DnsConfig, Records};
 use krab_store::MemStore;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -236,6 +236,7 @@ fn sync_store(store: &MemStore, services: &BTreeMap<String, Value>) {
         if let Some(m) = o["metadata"].as_object_mut() {
             m.remove("managedFields");
         }
+        o["metadata"]["annotations"] = json!({"krab.io/routed-clusterip": "true"});
         match util::get(store, &skey) {
             Some(cur) if cur["spec"] == o["spec"] => {}
             Some(_) => {
