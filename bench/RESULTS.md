@@ -37,6 +37,12 @@ Oracle Cloud x86_64, 2 vCPU, 952 MiB RAM, Ubuntu 24.04, kernel 7.0, `krab` 0.2.2
 
 5935 of 6000 requests returned 200; the other 65 timed out on the single-threaded demo API, not on the node.
 
+### Eviction and image GC on 0.2.3
+
+A second agent on the same host used a 256 MiB cgroup and private network and mount namespaces. The test allocated 168720 KiB in the cgroup and supplied its remaining memory to the agent through the private `/proc/meminfo` mount. The agent reported `MemoryPressure=True` and evicted the newer BestEffort pod, the older BestEffort pod, and then the Burstable pod. The Guaranteed pod stayed Running. `MemoryPressure` returned to False after releasing the allocation. The host retained at least 427352 KiB available. Both the host and fixture OOM kill counters stayed at zero.
+
+A separate 192 MiB ext4 image store reached 13% free. The next GC cycle removed the aged, unused Redis image, leaving 38% free. The aged BusyBox image used by the surviving pod and the fresh demo image were retained along with their layers. Across 55 samples, the agent's `VmRSS` ranged from 5884 to 6068 KiB.
+
 ## Agent process RSS (`VmRSS`, without youki and containers)
 
 | Scenario | idle | 20 pods | script |
