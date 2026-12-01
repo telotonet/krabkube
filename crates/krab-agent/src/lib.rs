@@ -60,6 +60,9 @@ fn detect_ip(server: &str) -> Option<String> {
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 
+const IMAGE_GC_LOW: u64 = 15;
+const IMAGE_GC_HIGH: u64 = 25;
+
 pub async fn wait_pod_cidr(
     kubeconfig: &std::path::Path,
     node_name: &str,
@@ -194,6 +197,20 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     {
         let (c, rt, name) = (client.clone(), rt.clone(), opts.node_name.clone());
         tasks.spawn(async move { node::run(&c, &name, &ip, kport, &*rt, node_obj).await });
+    }
+    {
+        let rt = rt.clone();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+            loop {
+                tick.tick().await;
+                match rt.gc_images(IMAGE_GC_LOW, IMAGE_GC_HIGH).await {
+                    Ok(0) => {}
+                    Ok(n) => eprintln!("krab-agent: removed {n} unused images"),
+                    Err(e) => eprintln!("krab-agent: image gc: {e}"),
+                }
+            }
+        });
     }
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;

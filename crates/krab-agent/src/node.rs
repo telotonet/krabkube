@@ -1,7 +1,7 @@
 use crate::client::Client;
 use krab_controllers::util::{now_micro, now_rfc, s};
 use krab_runtime::Runtime;
-use krab_runtime::host::{HostInfo, host_info};
+use krab_runtime::host::{HostInfo, disk_free_percent, host_info, meminfo, threads_used_percent};
 use serde_json::{Value, json};
 use std::io;
 use std::time::Duration;
@@ -11,8 +11,41 @@ pub const VERSION: &str = "v1.34.0-krab";
 const MERGE: &str = "application/strategic-merge-patch+json";
 const HEARTBEAT: Duration = Duration::from_secs(10);
 const STATUS_EVERY: u32 = 30;
+const MEM_AVAILABLE_MIN_KIB: u64 = 100 * 1024;
+const DISK_FREE_MIN_PERCENT: u64 = 10;
+const PID_USED_MAX_PERCENT: u64 = 90;
 
-fn conditions(ready: bool, since: &str) -> Value {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Pressure {
+    memory: bool,
+    disk: bool,
+    pid: bool,
+}
+
+fn pressure() -> Pressure {
+    Pressure {
+        memory: meminfo().1 < MEM_AVAILABLE_MIN_KIB,
+        disk: ["/var/lib", "/"]
+            .iter()
+            .find_map(|p| disk_free_percent(p))
+            .is_some_and(|f| f < DISK_FREE_MIN_PERCENT),
+        pid: threads_used_percent().is_some_and(|u| u > PID_USED_MAX_PERCENT),
+    }
+}
+
+fn pressure_cond(
+    kind: &str,
+    on: bool,
+    now: &str,
+    since: &str,
+    good: (&str, &str),
+    bad: (&str, &str),
+) -> Value {
+    let (reason, msg) = if on { bad } else { good };
+    json!({"type": kind, "status": if on { "True" } else { "False" }, "lastHeartbeatTime": now, "lastTransitionTime": since, "reason": reason, "message": msg})
+}
+
+fn conditions(ready: bool, since: &str, p: Pressure) -> Value {
     let now = now_rfc();
     let (st, reason, msg) = if ready {
         ("True", "KubeletReady", "krab agent is posting ready status")
@@ -25,9 +58,9 @@ fn conditions(ready: bool, since: &str) -> Value {
     };
     json!([
         {"type": "Ready", "status": st, "lastHeartbeatTime": now, "lastTransitionTime": since, "reason": reason, "message": msg},
-        {"type": "MemoryPressure", "status": "False", "lastHeartbeatTime": now, "lastTransitionTime": since, "reason": "KubeletHasSufficientMemory", "message": "kubelet has sufficient memory available"},
-        {"type": "DiskPressure", "status": "False", "lastHeartbeatTime": now, "lastTransitionTime": since, "reason": "KubeletHasNoDiskPressure", "message": "kubelet has no disk pressure"},
-        {"type": "PIDPressure", "status": "False", "lastHeartbeatTime": now, "lastTransitionTime": since, "reason": "KubeletHasSufficientPID", "message": "kubelet has sufficient PID available"}
+        pressure_cond("MemoryPressure", p.memory, &now, since, ("KubeletHasSufficientMemory", "kubelet has sufficient memory available"), ("KubeletHasInsufficientMemory", "kubelet has insufficient memory available")),
+        pressure_cond("DiskPressure", p.disk, &now, since, ("KubeletHasNoDiskPressure", "kubelet has no disk pressure"), ("KubeletHasDiskPressure", "kubelet has disk pressure")),
+        pressure_cond("PIDPressure", p.pid, &now, since, ("KubeletHasSufficientPID", "kubelet has sufficient PID available"), ("KubeletHasInsufficientPID", "kubelet has insufficient PID available"))
     ])
 }
 
@@ -38,12 +71,17 @@ fn status(
     runtime: &str,
     ready: bool,
     since: &str,
+    p: Pressure,
 ) -> Value {
     let mem = format!("{}Ki", host.mem_total_kib);
+    let alloc = format!(
+        "{}Ki",
+        host.mem_total_kib.saturating_sub(MEM_AVAILABLE_MIN_KIB)
+    );
     json!({
         "capacity": {"cpu": host.cpus.to_string(), "memory": mem, "pods": "110"},
-        "allocatable": {"cpu": host.cpus.to_string(), "memory": mem, "pods": "110"},
-        "conditions": conditions(ready, since),
+        "allocatable": {"cpu": host.cpus.to_string(), "memory": alloc, "pods": "110"},
+        "conditions": conditions(ready, since, p),
         "addresses": [{"type": "InternalIP", "address": ip}, {"type": "Hostname", "address": node}],
         "daemonEndpoints": {"kubeletEndpoint": {"Port": if kport == 0 { 10250 } else { kport }}},
         "nodeInfo": {
@@ -86,7 +124,7 @@ pub async fn register(
 ) -> io::Result<Value> {
     let host = host_info();
     let now = now_rfc();
-    let st = status(&host, node, (ip, kport), runtime, true, &now);
+    let st = status(&host, node, (ip, kport), runtime, true, &now, pressure());
     let (code, existing) = c.get(&node_path(node)).await?;
     if code == 404 {
         let body = json!({
@@ -168,6 +206,7 @@ pub async fn run<R: Runtime>(
     let runtime = runtime_version(rt.name());
     let mut since = now_rfc();
     let mut last_ready = true;
+    let mut last_pressure = Pressure::default();
     let mut tick = tokio::time::interval(HEARTBEAT);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n = 0u32;
@@ -181,11 +220,12 @@ pub async fn run<R: Runtime>(
             eprintln!("krab-agent: {e}");
         }
         n += 1;
-        if ready != last_ready || n >= STATUS_EVERY {
-            if ready != last_ready {
+        let pr = pressure();
+        if ready != last_ready || pr != last_pressure || n >= STATUS_EVERY {
+            if ready != last_ready || pr != last_pressure {
                 since = now_rfc();
             }
-            let st = status(&host, node, (ip, kport), &runtime, ready, &since);
+            let st = status(&host, node, (ip, kport), &runtime, ready, &since, pr);
             match c
                 .patch(
                     &format!("{}/status", node_path(node)),
@@ -197,12 +237,14 @@ pub async fn run<R: Runtime>(
                 Ok((200, out)) => {
                     node_obj = out;
                     last_ready = ready;
+                    last_pressure = pr;
                     n = 0;
                 }
                 Ok((404, _)) => {
                     if let Ok(out) = register(c, node, ip, kport, &runtime).await {
                         node_obj = out;
                         last_ready = ready;
+                        last_pressure = pr;
                         n = 0;
                     }
                 }

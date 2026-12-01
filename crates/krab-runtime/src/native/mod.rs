@@ -35,6 +35,7 @@ const LOG_MAX: u64 = 8 << 20;
 const START_TRIES: u32 = 300;
 #[cfg(test)]
 const START_TRIES: u32 = 4;
+const IMAGE_GC_MIN_AGE: u64 = 600;
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const POD_IP: &str = "127.0.0.1";
 
@@ -1012,7 +1013,76 @@ fn host_resolv() -> String {
 
 const SUPPORTED_SECCOMP: &[&str] = &["Unconfined"];
 
+impl Native {
+    fn gc_images_blocking(&self, low: u64, high: u64) -> io::Result<usize> {
+        let root = self.inner.root.clone();
+        let free = || crate::host::disk_free_percent(&root.to_string_lossy());
+        if free().is_none_or(|f| f >= low) {
+            return Ok(0);
+        }
+        let (used_imgs, mut used_layers): (BTreeSet<PathBuf>, BTreeSet<String>) = {
+            let g = self.lock();
+            (
+                g.values().map(|e| self.image_path(&e.meta.image)).collect(),
+                g.values()
+                    .flat_map(|e| e.meta.layers.iter().cloned())
+                    .collect(),
+            )
+        };
+        let mut recs: Vec<(SystemTime, PathBuf, ImageRecord)> = Vec::new();
+        for ent in fs::read_dir(root.join("images"))?.flatten() {
+            let path = ent.path();
+            let Ok(b) = fs::read(&path) else { continue };
+            let Ok(rec) = serde_json::from_slice::<ImageRecord>(&b) else {
+                continue;
+            };
+            let mtime = ent
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let fresh = mtime
+                .elapsed()
+                .is_ok_and(|a| a < Duration::from_secs(IMAGE_GC_MIN_AGE));
+            if used_imgs.contains(&path) || fresh {
+                used_layers.extend(rec.layers.iter().cloned());
+            } else {
+                recs.push((mtime, path, rec));
+            }
+        }
+        recs.sort_by_key(|r| r.0);
+        let mut removed = 0;
+        let mut remaining: Vec<_> = recs.iter().collect();
+        for (_, path, rec) in &recs {
+            if free().is_none_or(|f| f >= high) {
+                break;
+            }
+            if fs::remove_file(path).is_err() {
+                continue;
+            }
+            removed += 1;
+            remaining.retain(|r| r.1 != *path);
+            let keep: BTreeSet<&String> = used_layers
+                .iter()
+                .chain(remaining.iter().flat_map(|r| r.2.layers.iter()))
+                .collect();
+            for l in &rec.layers {
+                if !keep.contains(l) && registry::digest_hex(&format!("sha256:{l}")).is_ok() {
+                    let _ = fs::remove_dir_all(root.join("layers").join(l));
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
 impl Runtime for Native {
+    async fn gc_images(&self, low: u64, high: u64) -> io::Result<usize> {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.gc_images_blocking(low, high))
+            .await
+            .map_err(io::Error::other)?
+    }
+
     fn name(&self) -> &str {
         "native"
     }

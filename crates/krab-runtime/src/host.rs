@@ -90,6 +90,32 @@ pub fn meminfo() -> (u64, u64) {
     (get("MemTotal"), get("MemAvailable"))
 }
 
+pub fn disk_free_percent(path: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(path).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 || st.f_blocks == 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * 100 / st.f_blocks as u64)
+}
+
+pub fn threads_used_percent() -> Option<u64> {
+    let total: u64 = fs::read_to_string("/proc/loadavg")
+        .ok()?
+        .split_whitespace()
+        .nth(3)?
+        .split('/')
+        .nth(1)?
+        .parse()
+        .ok()?;
+    let max: u64 = fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    (max > 0).then(|| total * 100 / max)
+}
+
 pub fn cpu_busy_ticks() -> Option<u64> {
     crate::cgroup::parse_stat_cpu(&fs::read_to_string("/proc/stat").ok()?)
 }

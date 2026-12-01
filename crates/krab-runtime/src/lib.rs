@@ -191,6 +191,13 @@ pub trait Runtime: Send + Sync + 'static {
     fn remove(&self, _id: &str, _force: bool) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(unsupported()) }
     }
+    fn gc_images(
+        &self,
+        _low_free_percent: u64,
+        _high_free_percent: u64,
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        async { Ok(0) }
+    }
     fn ensure_network(&self, _name: &str) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(unsupported()) }
     }
