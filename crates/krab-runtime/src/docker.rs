@@ -351,6 +351,14 @@ fn create_body(spec: &ContainerSpec) -> Value {
         "OpenStdin": spec.stdin,
         "HostConfig": host,
     });
+    if !spec.extra_gids.is_empty() {
+        body["HostConfig"]["GroupAdd"] = json!(
+            spec.extra_gids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
     if !spec.sysctls.is_empty() {
         body["HostConfig"]["Sysctls"] = spec
             .sysctls

@@ -1295,7 +1295,8 @@ impl Runtime for Native {
                     .unwrap_or_default()
             };
             let passwd = rd("etc/passwd");
-            let user = oci::resolve_user(&process.user, &passwd, &rd("etc/group"))?;
+            let mut user = oci::resolve_user(&process.user, &passwd, &rd("etc/group"))?;
+            user.extra.extend(spec.extra_gids.iter().copied());
             oci::set_home(&mut process.env, user.uid, &passwd);
             for m in &spec.mounts {
                 if let Mount::Volume { name, .. } = m

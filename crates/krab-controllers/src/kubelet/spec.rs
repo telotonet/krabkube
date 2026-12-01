@@ -249,6 +249,9 @@ pub fn prepare_volumes(
                     for (k, rel, mode) in items {
                         if let Some(bytes) = data.get(&k) {
                             write_file(&dir, &rel, bytes, mode)?;
+                            if let Some(g) = fs_group(pod) {
+                                share_with_group(&dir.join(&rel), g, mode);
+                            }
                         }
                     }
                     VolSrc::ReadOnly(dir.to_string_lossy().into_owned())
@@ -606,6 +609,32 @@ fn seccomp_profile(pod: &Value, c: &Value) -> Result<Option<String>, String> {
     }
 }
 
+fn fs_group(pod: &Value) -> Option<u32> {
+    pod["spec"]["securityContext"]["fsGroup"]
+        .as_u64()
+        .and_then(|g| u32::try_from(g).ok())
+}
+
+fn share_with_group(path: &Path, gid: u32, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if std::os::unix::fs::chown(path, None, Some(gid)).is_ok() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o040));
+    }
+}
+
+fn extra_gids(pod: &Value) -> Vec<u32> {
+    let mut out: Vec<u32> = pod["spec"]["securityContext"]["supplementalGroups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g.as_u64().and_then(|g| u32::try_from(g).ok()))
+        .collect();
+    out.extend(fs_group(pod));
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 const SAFE_SYSCTLS: &[&str] = &[
     "kernel.shm_rmid_forced",
     "net.ipv4.ip_local_port_range",
@@ -687,10 +716,15 @@ pub fn container_spec(
             })
         })
         .collect();
-    let user = c["securityContext"]["runAsUser"]
-        .as_i64()
-        .or_else(|| pod["spec"]["securityContext"]["runAsUser"].as_i64())
-        .map(|u| u.to_string());
+    let run_as = |k: &str| {
+        c["securityContext"][k]
+            .as_i64()
+            .or_else(|| pod["spec"]["securityContext"][k].as_i64())
+    };
+    let user = run_as("runAsUser").map(|u| match run_as("runAsGroup") {
+        Some(g) => format!("{u}:{g}"),
+        None => u.to_string(),
+    });
     let seccomp = seccomp_profile(pod, c)?;
     Ok(ContainerSpec {
         name: container_name(namespace, name(pod), cname),
@@ -719,6 +753,7 @@ pub fn container_spec(
         network: Some(network.to_string()),
         aliases,
         sysctls: sysctls(pod)?,
+        extra_gids: extra_gids(pod),
         host_aliases: pod["spec"]["hostAliases"]
             .as_array()
             .into_iter()
@@ -1136,5 +1171,12 @@ mod tests {
         );
         let bad = json!({"spec": {"securityContext": {"sysctls": [{"name": "kernel.msgmax", "value": "1"}]}}});
         assert!(sysctls(&bad).is_err());
+    }
+
+    #[test]
+    fn supplemental_groups_include_fs_group_once() {
+        let pod = json!({"spec": {"securityContext": {"fsGroup": 2000, "supplementalGroups": [3000, 2000, 1000]}}});
+        assert_eq!(extra_gids(&pod), vec![1000, 2000, 3000]);
+        assert!(extra_gids(&json!({"spec": {}})).is_empty());
     }
 }

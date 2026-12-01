@@ -126,6 +126,7 @@ pub struct ContainerSpec {
     pub aliases: Vec<String>,
     pub host_aliases: Vec<(String, String)>,
     pub sysctls: Vec<(String, String)>,
+    pub extra_gids: Vec<u32>,
     pub user: Option<String>,
     pub tty: bool,
     pub stdin: bool,
