@@ -71,6 +71,12 @@ Budget: 10 MiB idle, 15 MiB with 20 pods. Any regression is a bug.
 
 krab static musl: about 6 MiB. k3s: about 200 MiB.
 
+## Full NodeConformance (0.2.3, commit 6ee0d91, 2026-12-02)
+
+kubeadm v1.34.0 control plane, krab worker `krab1`, `E2E_FOCUS='\[NodeConformance\]' bench/kubeadm-mixed.sh`. 166 specs, 4 parallel, 37m17s: 148 passed, 18 failed. Worker agent RSS at the end of the run: 10708 KiB.
+
+15 of the 18 failures are the intended policy gaps: lifecycle http/https hooks targeting the node host (SSRF guard, 4 specs), ephemeral containers (2), privileged pod and `allowPrivilegeEscalation` (2), hostPath volumes and the `KubeletManagedEtcHosts` spec, which mounts hostPath `/etc/hosts` (4), unsafe sysctls (1), the Slow back-off cap spec (krab caps at 2m5s, the test expects 5m0s, 1). Two failures are addressed by follow-up work: pod readiness gates (the first run without gate support) and the two websocket exec/logs specs (the kubelet now serves the legacy `channel.k8s.io` protocol). One failure is open: `should run with the expected status` waits up to 300s for `Ready=True` on a container that exits 0 every run under `RestartPolicy=Always` (restarts 2 to 5 were observed), and krab never exposed a ready window.
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
