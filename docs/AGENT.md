@@ -8,6 +8,7 @@ Agent RSS (without youki and containers): 5 to 6 MiB idle, about 7 MiB with 20 p
 - Linux x86_64 or arm64, cgroup v2, root.
 - `ip` (iproute2) and `nft` (nftables). With more than one krab node also `wg` (wireguard-tools) and the `wireguard` kernel module.
 - Static `youki` (tested with 0.8.0) and the `krab` binary (musl).
+- A host firewall that rejects INPUT (common on cloud images) must accept the pod bridge, otherwise pods cannot reach the agent's DNS and ClusterIP: `iptables -I INPUT -i krab0 -j ACCEPT`, and likewise `FORWARD` for pod egress.
 - Network access to the apiserver (usually 6443); UDP 51820 between krab nodes; TCP 10250 from the apiserver to the node for `kubectl logs/exec/top`.
 
 ## Cluster side

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-02
+
+### Changed
+
+- Stopping or restarting the agent (SIGTERM, Ctrl+C) no longer stops pods or
+  tears the network down, like kubelet; `--teardown-on-exit` restores the old
+  behaviour.
+
+### Fixed
+
+- Pod status updates failed with HTTP 422 when a pod's IP changed, because
+  `podIPs` was merged instead of replaced.
+
+### Added
+
+- `examples/site`: Postgres, Redis, Rust services and nginx as a full site on
+  one 1 GB node, and `examples/dash`, a small single-file node dashboard.
+- Measurements on a real 1 GB machine in `bench/RESULTS.md`.
+
 ## [0.2.2] - 2026-12-02
 
 ### Added

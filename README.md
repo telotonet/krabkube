@@ -23,7 +23,7 @@ brew install telotonet/tap/krab        # Linux; or: cargo install krabkube, or t
 ```
 ```sh
 # on the worker, token from `kubeadm token create --print-join-command`
-sudo KRAB_VERSION=v0.2.2 sh deploy/install.sh
+sudo KRAB_VERSION=v0.2.3 sh deploy/install.sh
 sudoedit /etc/krab/agent.env                         # server, ca hash, node name
 sudo sh -c 'umask 077; cat > /etc/krab/join-token'
 sudo systemctl enable --now krab-agent
