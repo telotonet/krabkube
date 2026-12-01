@@ -49,6 +49,8 @@ struct Meta {
     started_at: String,
     finished_at: String,
     exit_code: i64,
+    #[serde(default)]
+    oom_killed: bool,
     restart_count: u64,
     tty: bool,
     stdin: bool,
@@ -747,6 +749,7 @@ impl Native {
                 e.meta.started_at = logfile::now_ts();
                 e.meta.finished_at = String::new();
                 e.meta.exit_code = 0;
+                e.meta.oom_killed = false;
                 e.meta.pid = pid;
                 let _ = self.persist(&e.meta);
             }
@@ -763,6 +766,7 @@ impl Native {
             finished_at: logfile::now_ts(),
         });
         let code = x.code;
+        let oom = oom_killed(&id);
         let delay = {
             let mut g = self.lock();
             let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) else {
@@ -770,6 +774,7 @@ impl Native {
             };
             e.meta.state = "exited".into();
             e.meta.exit_code = code;
+            e.meta.oom_killed = oom && code == 137;
             e.meta.finished_at = x.finished_at;
             e.meta.pid = 0;
             let _ = self.persist(&e.meta);
@@ -918,6 +923,20 @@ impl Native {
     }
 }
 
+fn oom_killed(id: &str) -> bool {
+    let Some(cg) = crate::cgroup::native_cgroup_path(id) else {
+        return false;
+    };
+    fs::read_to_string(Path::new(CGROUP_ROOT).join(cg).join("memory.events"))
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("oom_kill "))
+                .and_then(|n| n.trim().parse::<u64>().ok())
+        })
+        .is_some_and(|n| n > 0)
+}
+
 fn to_info(m: &Meta) -> ContainerInfo {
     ContainerInfo {
         id: m.id.clone(),
@@ -932,6 +951,7 @@ fn to_info(m: &Meta) -> ContainerInfo {
         started_at: m.started_at.clone(),
         finished_at: m.finished_at.clone(),
         exit_code: m.exit_code,
+        oom_killed: m.oom_killed,
         restart_count: m.restart_count,
         tty: m.tty,
         pid: m.pid,
@@ -1227,6 +1247,11 @@ impl Runtime for Native {
                 .as_ref()
                 .map(|a| a.ip.to_string())
                 .unwrap_or_else(|| POD_IP.into());
+            for e in process.env.iter_mut() {
+                if e.contains(crate::POD_IP_TOKEN) {
+                    *e = e.replace(crate::POD_IP_TOKEN, &own_ip);
+                }
+            }
             fs::write(d.join("hosts"), oci::pod_hosts(&hostname, &own_ip, &[]))?;
             let b = oci::Bundle {
                 cgroups_path: &cg,

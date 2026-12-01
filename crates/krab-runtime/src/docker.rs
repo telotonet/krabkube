@@ -91,6 +91,8 @@ struct InspectState {
     pid: i64,
     #[serde(default)]
     exit_code: i64,
+    #[serde(default, rename = "OOMKilled")]
+    oom_killed: bool,
     #[serde(default)]
     started_at: String,
     #[serde(default)]
@@ -342,7 +344,7 @@ fn create_body(spec: &ContainerSpec) -> Value {
     }
     let mut body = json!({
         "Image": spec.image,
-        "Env": spec.env,
+        "Env": spec.env.iter().map(|e| e.replace(crate::POD_IP_TOKEN, "")).collect::<Vec<_>>(),
         "Labels": spec.labels,
         "ExposedPorts": exposed,
         "Tty": spec.tty,
@@ -438,6 +440,7 @@ impl Runtime for Docker {
         info.started_at = i.state.started_at;
         info.finished_at = i.state.finished_at;
         info.exit_code = i.state.exit_code;
+        info.oom_killed = i.state.oom_killed;
         info.pid = i.state.pid;
         info.restart_count = i.restart_count;
         info.tty = i.config.tty;

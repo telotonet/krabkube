@@ -433,6 +433,9 @@ fn field_ref(ctx: &Ctx, path: &str) -> Option<String> {
         "metadata.uid" => uid(p).to_string(),
         "spec.nodeName" => ctx.node.to_string(),
         "spec.serviceAccountName" => s(p, "/spec/serviceAccountName").to_string(),
+        "status.podIP" | "status.podIPs" if ctx.pod_ip.is_empty() => {
+            krab_runtime::POD_IP_TOKEN.to_string()
+        }
         "status.podIP" | "status.podIPs" => ctx.pod_ip.to_string(),
         "status.hostIP" | "status.hostIPs" => ctx.host_ip.to_string(),
         _ => {

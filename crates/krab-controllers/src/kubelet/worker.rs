@@ -8,6 +8,7 @@ use krab_runtime::{ContainerInfo, Runtime, is_managed};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -33,6 +34,7 @@ struct CState {
     waiting: Option<(String, String)>,
     done: bool,
     last_term: Option<Value>,
+    term_file: Option<PathBuf>,
 }
 
 impl CState {
@@ -54,6 +56,7 @@ impl CState {
             waiting: None,
             done: false,
             last_term: None,
+            term_file: None,
         }
     }
 
@@ -87,14 +90,45 @@ impl CState {
 
     fn terminated(&self) -> Option<Value> {
         let i = self.info.as_ref()?;
-        Some(json!({"terminated": {
+        let mut t = json!({
             "exitCode": i.exit_code,
-            "reason": if i.exit_code == 0 { "Completed" } else { "Error" },
+            "reason": if i.oom_killed { "OOMKilled" } else if i.exit_code == 0 { "Completed" } else { "Error" },
             "startedAt": real_time(&i.started_at),
             "finishedAt": real_time(&i.finished_at),
             "containerID": format!("docker://{}", i.id)
-        }}))
+        });
+        if let Some(m) = self.term_file.as_deref().and_then(read_term_message) {
+            t["message"] = json!(m);
+        }
+        Some(json!({"terminated": t}))
     }
+}
+
+const TERM_MESSAGE_MAX: u64 = 4096;
+
+fn read_term_message(p: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(p)
+        .ok()?
+        .take(TERM_MESSAGE_MAX)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let m = String::from_utf8_lossy(&buf).into_owned();
+    (!m.is_empty()).then_some(m)
+}
+
+fn prepare_term_file(f: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(f, b"")?;
+    std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o666))
+}
+
+fn term_path(root: &Path, uid: &str, cname: &str) -> PathBuf {
+    root.join(uid).join("termlog").join(cname)
 }
 
 fn real_time(s: &str) -> Value {
@@ -135,9 +169,15 @@ impl<R: Runtime> Worker<R> {
                 .collect()
         };
         let terminal = matches!(s(&pod, "/status/phase"), "Succeeded" | "Failed");
+        let with_term = |mut v: Vec<CState>| {
+            for c in &mut v {
+                c.term_file = Some(term_path(&sh.cfg.volume_root, uid(&pod), c.name()));
+            }
+            v
+        };
         Self {
-            init: list("initContainers"),
-            main: list("containers"),
+            init: with_term(list("initContainers")),
+            main: with_term(list("containers")),
             uid: uid(&pod).to_string(),
             sh,
             key,
@@ -495,11 +535,26 @@ impl<R: Runtime> Worker<R> {
         let Some(vols) = self.vols.as_ref() else {
             return;
         };
-        let spec = match container_spec(&ctx, &cjson, init, vols, &sh.cfg.network, aliases.clone())
-        {
-            Ok(s) => s,
-            Err(e) => return self.fail_create(init, i, "CreateContainerConfigError", e),
+        let mut spec =
+            match container_spec(&ctx, &cjson, init, vols, &sh.cfg.network, aliases.clone()) {
+                Ok(s) => s,
+                Err(e) => return self.fail_create(init, i, "CreateContainerConfigError", e),
+            };
+        let tpath = match s(&cjson, "/terminationMessagePath") {
+            "" => "/dev/termination-log",
+            p => p,
         };
+        if tpath.starts_with('/')
+            && !tpath.contains(':')
+            && let Some(f) = self.slot(init, i).term_file.clone()
+            && prepare_term_file(&f).is_ok()
+        {
+            spec.mounts.push(krab_runtime::Mount::Bind {
+                src: f.to_string_lossy().into_owned(),
+                dst: tpath.to_string(),
+                read_only: false,
+            });
+        }
         let image = spec.image.clone();
         let policy = cjson["imagePullPolicy"]
             .as_str()

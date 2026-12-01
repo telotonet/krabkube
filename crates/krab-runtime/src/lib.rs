@@ -25,6 +25,7 @@ pub struct ContainerInfo {
     pub started_at: String,
     pub finished_at: String,
     pub exit_code: i64,
+    pub oom_killed: bool,
     pub restart_count: u64,
     pub tty: bool,
     pub pid: i64,
@@ -133,6 +134,8 @@ pub struct ContainerSpec {
 
 pub const MANAGED_LABEL: &str = "krab.io/managed";
 pub const NAME_PREFIX: &str = "krab_";
+
+pub const POD_IP_TOKEN: &str = "\u{1}krab-pod-ip\u{1}";
 
 pub fn container_name(ns: &str, pod: &str, container: &str) -> String {
     format!("{NAME_PREFIX}{ns}_{pod}_{container}")
