@@ -4,7 +4,7 @@ use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, prepare_volumes, spec_hash,
 };
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
-use krab_runtime::{ContainerInfo, Runtime, is_managed};
+use krab_runtime::{ContainerInfo, LogOpts, Runtime, is_managed};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io;
@@ -36,6 +36,7 @@ struct CState {
     done: bool,
     last_term: Option<Value>,
     term_file: Option<PathBuf>,
+    log_message: Option<String>,
 }
 
 impl CState {
@@ -58,6 +59,7 @@ impl CState {
             done: false,
             last_term: None,
             term_file: None,
+            log_message: None,
         }
     }
 
@@ -98,7 +100,12 @@ impl CState {
             "finishedAt": real_time(&i.finished_at),
             "containerID": format!("docker://{}", i.id)
         });
-        if let Some(m) = self.term_file.as_deref().and_then(read_term_message) {
+        if let Some(m) = self
+            .term_file
+            .as_deref()
+            .and_then(read_term_message)
+            .or_else(|| self.log_message.clone())
+        {
             t["message"] = json!(m);
         }
         Some(json!({"terminated": t}))
@@ -106,6 +113,22 @@ impl CState {
 }
 
 const TERM_MESSAGE_MAX: u64 = 4096;
+const LOG_MESSAGE_MAX: usize = 2048;
+
+async fn tail_logs<R: Runtime>(rt: &R, info: &ContainerInfo) -> Option<String> {
+    let opts = LogOpts {
+        tail: Some(80),
+        ..Default::default()
+    };
+    let mut rx = rt.logs(info, &opts).await.ok()?;
+    let mut buf = Vec::new();
+    while let Some(b) = rx.recv().await {
+        buf.extend_from_slice(&b);
+    }
+    let from = buf.len().saturating_sub(LOG_MESSAGE_MAX);
+    let m = String::from_utf8_lossy(&buf[from..]).into_owned();
+    (!m.is_empty()).then_some(m)
+}
 
 fn read_term_message(p: &Path) -> Option<String> {
     use std::io::Read;
@@ -502,7 +525,20 @@ impl<R: Runtime> Worker<R> {
                     c.docker_restarts = info.restart_count;
                     c.reset_probes();
                 }
+                let failed =
+                    matches!(info.state.as_str(), "exited" | "dead") && info.exit_code != 0;
+                let fallback = failed
+                    && c.log_message.is_none()
+                    && s(&c.spec, "/terminationMessagePolicy") == "FallbackToLogsOnError"
+                    && c.term_file.as_deref().and_then(read_term_message).is_none();
+                if !failed {
+                    c.log_message = None;
+                }
+                let snapshot = info.clone();
                 c.info = Some(info);
+                if fallback {
+                    c.log_message = tail_logs(&*rt, &snapshot).await;
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 c.id = None;
