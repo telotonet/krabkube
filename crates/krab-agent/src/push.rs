@@ -1,5 +1,5 @@
 use crate::client::Client;
-use crate::mirror::delete_body;
+use crate::mirror::{delete_body, owns_condition};
 use krab_controllers::util::{self, name, ns, s, uid};
 use krab_store::{EventKind, MemStore};
 use serde_json::{Value, json};
@@ -11,6 +11,26 @@ use tokio::sync::broadcast::error::RecvError;
 const MERGE: &str = "application/strategic-merge-patch+json";
 const FLUSH: Duration = Duration::from_millis(300);
 
+fn owned_status(pod: &Value) -> Value {
+    let mut status = pod["status"].clone();
+    if let Some(conditions) = status.get_mut("conditions").and_then(Value::as_array_mut) {
+        conditions.retain(|c| c["type"].as_str().is_some_and(owns_condition));
+        if conditions.is_empty() {
+            status.as_object_mut().unwrap().remove("conditions");
+        } else {
+            for c in conditions
+                .iter_mut()
+                .filter(|c| matches!(c["type"].as_str(), Some("Ready" | "ContainersReady")))
+            {
+                let object = c.as_object_mut().unwrap();
+                object.entry("reason").or_insert(Value::Null);
+                object.entry("message").or_insert(Value::Null);
+            }
+        }
+    }
+    status
+}
+
 fn status_patch(pod: &Value, status: &Value) -> Value {
     let mut status = status.clone();
     if let Some(ips) = status["podIPs"].as_array_mut() {
@@ -20,7 +40,7 @@ fn status_patch(pod: &Value, status: &Value) -> Value {
 }
 
 async fn push_pod(c: &Client, pod: &Value, last: &mut HashMap<String, (Value, String)>) -> bool {
-    let status = pod["status"].clone();
+    let status = owned_status(pod);
     if s(&status, "/phase").is_empty() || last.get(uid(pod)).is_some_and(|l| l.0 == status) {
         return true;
     }
@@ -174,5 +194,28 @@ mod tests {
         );
         assert_eq!(body["status"]["podIPs"][0], json!({"$patch": "replace"}));
         assert_eq!(body["status"]["podIPs"][1]["ip"], "10.0.0.2");
+    }
+
+    #[test]
+    fn owned_status_keeps_ready_and_drops_external_gate() {
+        let pod = json!({"metadata": {"uid": "u"},
+            "spec": {"readinessGates": [{"conditionType": "gate.krab.io/ready"}]},
+            "status": {"phase": "Running", "conditions": [
+                {"type": "Ready", "status": "False", "lastTransitionTime": "t"},
+                {"type": "gate.krab.io/ready", "status": "True"}]}});
+        let original = pod.clone();
+        let out = owned_status(&pod);
+        assert_eq!(out["conditions"][0]["type"], "Ready");
+        assert_eq!(out["conditions"][0]["status"], "False");
+        assert_eq!(out["conditions"][0].get("reason"), Some(&Value::Null));
+        assert_eq!(out["conditions"][0].get("message"), Some(&Value::Null));
+        assert_eq!(out["conditions"].as_array().unwrap().len(), 1);
+        assert_eq!(pod, original);
+        let plain = json!({"metadata": {"uid": "u"}, "spec": {},
+            "status": {"phase": "Running", "conditions": [
+                {"type": "Ready", "status": "True", "lastTransitionTime": "t"}]}});
+        let out = owned_status(&plain);
+        assert_eq!(out["conditions"][0].get("reason"), Some(&Value::Null));
+        assert_eq!(out["conditions"][0].get("message"), Some(&Value::Null));
     }
 }

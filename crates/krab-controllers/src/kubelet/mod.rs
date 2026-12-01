@@ -412,6 +412,72 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn readiness_gates_hold_ready() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("rg"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-rg",
+                json!({"readinessGates": [{"conditionType": "example.com/ready"}, {"conditionType": "example.com/target"}],
+            "containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            let p = util::get(&st, "pods/default/p").unwrap();
+            p["status"]["phase"] == "Running"
+                && util::condition(&p, "ContainersReady").is_some_and(|c| c["status"] == "True")
+                && util::condition(&p, "Ready").is_some_and(|c| {
+                    c["status"] == "False" && c["reason"] == "ReadinessGatesNotReady"
+                })
+        })
+        .await;
+        assert!(!util::pod_ready(&util::get(&st, "pods/default/p").unwrap()));
+        let gate = |t: &'static str, v: &'static str| {
+            move |p: &mut Value| {
+                let cs = p["status"]["conditions"].as_array_mut().unwrap();
+                cs.retain(|c| c["type"] != t);
+                cs.push(json!({"type": t, "status": v}));
+                true
+            }
+        };
+        util::update(&st, "pods/default/p", gate("example.com/ready", "True"));
+        util::update(&st, "pods/default/p", gate("example.com/target", "Unknown"));
+        wait(|| {
+            let p = util::get(&st, "pods/default/p").unwrap();
+            util::condition(&p, "Ready").is_some_and(|c| {
+                c["status"] == "False"
+                    && util::s(c, "/message").contains("example.com/target")
+                    && !util::s(c, "/message").contains("example.com/ready")
+            })
+        })
+        .await;
+        util::update(&st, "pods/default/p", gate("example.com/target", "True"));
+        wait(|| {
+            util::condition(&util::get(&st, "pods/default/p").unwrap(), "Ready")
+                .is_some_and(|c| c["status"] == "True")
+        })
+        .await;
+        util::update(&st, "pods/default/p", |p| {
+            p["status"]["conditions"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|c| c["type"] != "example.com/ready");
+            true
+        });
+        wait(|| {
+            let p = util::get(&st, "pods/default/p").unwrap();
+            util::condition(&p, "Ready").is_some_and(|c| c["status"] == "False")
+                && util::condition(&p, "ContainersReady").is_some_and(|c| c["status"] == "True")
+                && p["status"]["phase"] == "Running"
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn restart_policy_and_backoff() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

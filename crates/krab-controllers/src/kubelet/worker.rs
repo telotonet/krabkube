@@ -1118,7 +1118,23 @@ impl<R: Runtime> Worker<R> {
             }
             let reason = if ready { "" } else { "ContainersNotReady" };
             set_condition(p, "ContainersReady", ready, reason, &msg);
-            set_condition(p, "Ready", ready, reason, &msg);
+            let unready_gates = p["spec"]["readinessGates"]
+                .as_array()
+                .filter(|_| ready)
+                .into_iter()
+                .flatten()
+                .filter_map(|gate| gate["conditionType"].as_str())
+                .filter(|ty| !util::condition(p, ty).is_some_and(|c| c["status"] == "True"))
+                .collect::<Vec<_>>();
+            if unready_gates.is_empty() {
+                set_condition(p, "Ready", ready, reason, &msg);
+            } else {
+                let message = format!(
+                    "pod readiness gates not ready: [{}]",
+                    unready_gates.join(" ")
+                );
+                set_condition(p, "Ready", false, "ReadinessGatesNotReady", &message);
+            }
             p["status"] != before
         });
         if updated.is_some() || matches!(phase, "Succeeded" | "Failed") {

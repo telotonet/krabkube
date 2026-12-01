@@ -29,6 +29,47 @@ pub fn sanitize(pod: &mut Value) {
     }
 }
 
+pub(crate) fn owns_condition(ty: &str) -> bool {
+    matches!(
+        ty,
+        "PodScheduled" | "Initialized" | "ContainersReady" | "Ready"
+    )
+}
+
+fn sync_gate_conditions(local: &mut Value, observed: &Value) -> bool {
+    let Some(gates) = observed["spec"]["readinessGates"].as_array() else {
+        return false;
+    };
+    let mut changed = false;
+    for ty in gates
+        .iter()
+        .filter_map(|gate| gate["conditionType"].as_str())
+        .filter(|ty| !owns_condition(ty))
+    {
+        let next = util::condition(observed, ty);
+        if util::condition(local, ty) == next {
+            continue;
+        }
+        let conditions = &mut local["status"]["conditions"];
+        if !conditions.is_array() {
+            *conditions = json!([]);
+        }
+        let conditions = conditions.as_array_mut().unwrap();
+        if let Some(index) = conditions.iter().position(|c| c["type"] == ty) {
+            match next {
+                Some(condition) => conditions[index] = condition.clone(),
+                None => {
+                    conditions.remove(index);
+                }
+            }
+        } else if let Some(condition) = next {
+            conditions.push(condition.clone());
+        }
+        changed = true;
+    }
+    changed
+}
+
 pub async fn admit(store: &MemStore, proj: &Projector, mut pod: Value) {
     let known = util::get(store, &key(&pod)).is_some_and(|c| uid(&c) == uid(&pod));
     if !known {
@@ -64,7 +105,8 @@ pub fn apply(store: &MemStore, mut pod: Value) {
                 p["metadata"]["annotations"] = annotations.clone();
                 p["metadata"]["deletionTimestamp"] = dts.clone();
                 p["metadata"]["deletionGracePeriodSeconds"] = dgs.clone();
-                (p["spec"].clone(), p["metadata"].clone()) != before
+                let gates_changed = sync_gate_conditions(p, &pod);
+                gates_changed || (p["spec"].clone(), p["metadata"].clone()) != before
             });
             return;
         }
@@ -193,5 +235,36 @@ mod tests {
         let p = util::get(&st, "pods/d/p").unwrap();
         assert_eq!(uid(&p), "u2");
         assert!(p["status"]["phase"].is_null());
+    }
+
+    #[test]
+    fn apply_syncs_external_gate_and_preserves_local_ready() {
+        let gate = "gate.krab.io/ready";
+        let st = MemStore::new(1 << 20, 16);
+        let mut local = pod("u1", "a");
+        local["spec"]["readinessGates"] = json!([{"conditionType": gate}]);
+        apply(&st, local);
+        util::update(&st, "pods/d/p", |p| {
+            p["status"] = json!({"phase": "Running", "conditions": [
+                {"type": "Ready", "status": "True"},
+                {"type": gate, "status": "True"}]});
+            true
+        });
+        let mut remote = pod("u1", "a");
+        remote["spec"]["readinessGates"] = json!([{"conditionType": gate}]);
+        remote["status"] = json!({"phase": "Failed", "conditions": [
+            {"type": "Ready", "status": "False"},
+            {"type": gate, "status": "Unknown"}]});
+        apply(&st, remote.clone());
+        let p = util::get(&st, "pods/d/p").unwrap();
+        assert_eq!(util::condition(&p, gate).unwrap()["status"], "Unknown");
+        assert_eq!(util::condition(&p, "Ready").unwrap()["status"], "True");
+        assert_eq!(p["status"]["phase"], "Running");
+        remote["status"]["conditions"] = json!([{"type": "Ready", "status": "False"}]);
+        apply(&st, remote);
+        let p = util::get(&st, "pods/d/p").unwrap();
+        assert!(util::condition(&p, gate).is_none());
+        assert_eq!(util::condition(&p, "Ready").unwrap()["status"], "True");
+        assert_eq!(p["status"]["phase"], "Running");
     }
 }
