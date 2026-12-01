@@ -47,7 +47,7 @@ containers directly, with the control plane measured at 4.3 MiB idle RSS.
 - Docker backend (default): talks to the Docker daemon over the unix socket,
   cgroup v2 for metrics.
 - Native backend without Docker (`krab serve --runtime native
-  [--youki PATH] [--native-root DIR]`, ADR 0006): own Registry v2 image client
+  [--youki PATH] [--native-root DIR]`): own Registry v2 image client
   (anonymous Bearer auth, OCI and Docker schema2, sha256 verification, blob
   and layer caches, whiteouts to overlayfs; zstd layers not supported),
   containers run through `youki` (run/stop/kill/delete/exec), cgroups under

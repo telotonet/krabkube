@@ -28,6 +28,7 @@ record_rss() {
   value=$(rss "${NODE}-a")
   [[ "$value" =~ ^[1-9][0-9]*$ ]]
   printf 'RSS node-a %s: %s KiB\n' "$phase" "$value"
+  printf 'NODE node-a %s: memory.current %s KiB, anon %s KiB\n' "$phase" "$(docker exec "${NODE}-a" awk '{print int($1/1024)}' /sys/fs/cgroup/memory.current)" "$(docker exec "${NODE}-a" awk '$1 == "anon" {print int($2/1024)}' /sys/fs/cgroup/memory.stat)"
   if (( value > limit )); then
     echo "RSS budget exceeded for $phase ($limit KiB)" >&2
     return 1

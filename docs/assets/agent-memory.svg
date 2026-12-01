@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 300" role="img" aria-label="Memory of a whole Kubernetes worker node: krab vs k3s">
+<style>text{font:14px -apple-system,Segoe UI,Helvetica,Arial,sans-serif;fill:#24292f}.t{font-size:18px;font-weight:600}.m{fill:#57606a;font-size:12px}.k{fill:#d9531e}.o{fill:#8c959f}@media(prefers-color-scheme:dark){text{fill:#e6edf3}.m{fill:#9da7b3}.o{fill:#6e7681}}</style>
+<text class="t" x="20" y="30">Memory of a whole worker node (MiB, lower is better)</text>
+<text x="20" y="82">Idle</text>
+<rect class="k" x="110" y="60" width="23.0" height="30" rx="3"/><text x="138.0" y="80">krab 12.2</text>
+<rect class="o" x="110" y="96" width="178.3" height="30" rx="3"/><text x="293.3" y="116">k3s 94.4</text>
+<text x="20" y="182">20 pods</text>
+<rect class="k" x="110" y="160" width="79.9" height="30" rx="3"/><text x="194.9" y="180">krab 42.3</text>
+<rect class="o" x="110" y="196" width="505.3" height="30" rx="3"/><text x="620.3" y="216">k3s 267.5</text>
+<text class="m" x="20" y="288">cgroup memory.current of the node (agent, youki shims, pods, page cache). Same method for both. busybox pods, remote-work, 2026-12-01.</text>
+</svg>

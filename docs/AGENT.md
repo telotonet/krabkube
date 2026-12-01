@@ -1,82 +1,80 @@
-# krab agent: лёгкий worker для настоящего Kubernetes
+# krab agent
 
-`krab agent` заменяет на слабой машине kubelet, kube-proxy, CNI и containerd. Контейнеры запускает youki (бэкенд `native`), поды получают адреса из `Node.spec.podCIDR`, между нодами krab поды ходят через ядерный WireGuard, ClusterIP и DNS обслуживает сам агент. Control plane остаётся обычным (kubeadm, k3s, любой conformant 1.30-1.34). Решение: [ADR 0008](adr/0008-krab-agent.md).
+`krab agent` replaces kubelet, kube-proxy, CNI and containerd on a small machine. Containers run through youki (`native` backend), pods get addresses from `Node.spec.podCIDR`, pods on different krab nodes talk over kernel WireGuard, and the agent serves ClusterIP and DNS itself. The control plane stays stock (kubeadm, k3s, any conformant 1.30 to 1.34).
 
-Память (RSS процесса агента, без youki и контейнеров, замеры в [bench/RESULTS.md](../bench/RESULTS.md)): idle 5-6 МиБ, около 7 МиБ с 20 подами. Для сравнения worker-часть k3s занимает 87 МиБ в простое и 121 МиБ с 20 подами ([базовая линия](research/h-worker-baseline.md)).
+Agent RSS (without youki and containers): 5 to 6 MiB idle, about 7 MiB with 20 pods. See [bench/RESULTS.md](../bench/RESULTS.md).
 
-## Что нужно на машине
-- Linux x86_64 или arm64 с cgroup v2, root.
-- `ip` (iproute2) и `nft` (nftables); для нескольких нод krab ещё `wg` (wireguard-tools) и модуль ядра `wireguard`.
-- Статический `youki` (проверено на 0.8.0) и бинарь `krab` (musl).
-- Сетевой доступ к apiserver (обычно 6443). Если нод krab больше одной: UDP 51820 между ними.
-- Для `kubectl logs`/`exec`/`top` apiserver должен достучаться до TCP 10250 на ноде.
+## Requirements
+- Linux x86_64 or arm64, cgroup v2, root.
+- `ip` (iproute2) and `nft` (nftables). With more than one krab node also `wg` (wireguard-tools) and the `wireguard` kernel module.
+- Static `youki` (tested with 0.8.0) and the `krab` binary (musl).
+- Network access to the apiserver (usually 6443); UDP 51820 between krab nodes; TCP 10250 from the apiserver to the node for `kubectl logs/exec/top`.
 
-## Что нужно в кластере
-1. `kube-controller-manager` с `--allocate-node-cidrs` и `--cluster-cidr` (kubeadm делает это при `podSubnet`, k3s по умолчанию): агент берёт podCIDR из `Node.spec`.
-2. Bootstrap-токен и RBAC для присоединения (на kubeadm всё это уже есть): токен `[a-z0-9]{6}.[a-z0-9]{16}`, `enable-bootstrap-token-auth` на apiserver, группа токена привязана к `system:node-bootstrapper` и `system:certificates.k8s.io:certificatesigningrequests:nodeclient`, группа `system:nodes` привязана к `...:selfnodeclient` (для ротации).
-3. ClusterRole с `list/watch` на `nodes` и `endpointslices.discovery.k8s.io` и привязка к `system:node:<имя ноды>`: без неё Node authorizer отвечает 403 на списки для WireGuard и ClusterIP.
-4. `kube-proxy` исключить с нод krab: nodeAffinity `krab.io/agent DoesNotExist` в DaemonSet (агент ставит метку `krab.io/agent=true` при регистрации).
-5. Админ одобряет CSR `kubernetes.io/kubelet-serving` ноды (`kubectl certificate approve csr-krab-<имя>-...`), как у kubelet с `serverTLSBootstrap`. Пока CSR не одобрен, kubelet API работает на самоподписанном сертификате и apiserver его не принимает (logs/exec/top не работают, поды запускаются).
-6. Только для k3s: `--kube-apiserver-arg enable-bootstrap-token-auth=true`, и два CA: клиентский CA (`server/tls/client-ca.crt`) нужно передать агенту флагом `--client-ca`. Apiserver k3s по умолчанию ходит к нодам через туннель своего агента, которого у krab нет: нужен `--egress-selector-mode=disabled`.
-7. Для агрегированных API (metrics-server, вебхуки в подах): `--native-trust-cidr <IP apiserver>/32` на агенте и маршрут от control plane к podCIDR нод, у apiserver без CNI ещё `enable-aggregator-routing=true`.
+## Cluster side
+1. `kube-controller-manager` with `--allocate-node-cidrs` and `--cluster-cidr` (kubeadm does it with `podSubnet`, k3s by default). The agent reads the pod CIDR from `Node.spec`.
+2. Bootstrap token and RBAC (kubeadm already has them): token `[a-z0-9]{6}.[a-z0-9]{16}`, `enable-bootstrap-token-auth` on the apiserver, the token group bound to `system:node-bootstrapper` and `system:certificates.k8s.io:certificatesigningrequests:nodeclient`, group `system:nodes` bound to `...:selfnodeclient` for rotation.
+3. A ClusterRole with `list/watch` on `nodes` and `endpointslices.discovery.k8s.io` bound to `system:node:<name>`; otherwise the Node authorizer answers 403 for WireGuard and ClusterIP lists.
+4. Keep `kube-proxy` off krab nodes: nodeAffinity `krab.io/agent DoesNotExist` (the agent labels the node `krab.io/agent=true`).
+5. Approve the node's `kubernetes.io/kubelet-serving` CSR (`kubectl certificate approve csr-krab-<name>-...`), as with kubelet `serverTLSBootstrap`. Until then the kubelet API uses a self-signed certificate the apiserver rejects: pods run, logs/exec/top do not work.
+6. k3s only: `--kube-apiserver-arg enable-bootstrap-token-auth=true`, pass the client CA (`server/tls/client-ca.crt`) with `--client-ca`, and `--egress-selector-mode=disabled` (k3s tunnels to nodes through its own agent otherwise).
+7. For aggregated APIs (metrics-server, webhooks in pods): `--native-trust-cidr <apiserver IP>/32` on the agent, a route from the control plane to the node pod CIDRs, and `enable-aggregator-routing=true` on an apiserver without CNI.
 
-## Установка на oracle-1 и присоединение к кластеру
-Пример для машины без Docker с 1 ГБ. Команды на кластере (kubeadm):
+## Install and join
+On the cluster:
 ```
 kubeadm token create --print-join-command
 ```
-Из вывода нужны адрес `--server`, токен и `--discovery-token-ca-cert-hash sha256:...` (это `--ca-hash`). Без kubeadm хеш считается так:
+Take `--server`, the token and `--discovery-token-ca-cert-hash sha256:...` (this is `--ca-hash`). Without kubeadm:
 ```
 openssl x509 -in ca.crt -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
 ```
-На машине (из релиза, с проверкой sha256 и закреплённого youki 0.8.0 для x86_64):
+On the machine, from a checkout (downloads the release, verifies sha256, pinned youki for x86_64):
 ```
-sudo KRAB_VERSION=v0.1.0 sh deploy/install.sh
+sudo KRAB_VERSION=v0.2.0 sh deploy/install.sh
 ```
-Либо вручную, если бинарники уже есть:
+or with binaries you already have: `sudo sh deploy/install-agent.sh ./krab ./youki`. Then:
 ```
-sudo sh deploy/install-agent.sh ./krab ./youki
 sudoedit /etc/krab/agent.env
 sudo sh -c 'umask 077; cat > /etc/krab/join-token'
 sudo systemctl enable --now krab-agent
 journalctl -u krab-agent -f
 ```
-`/etc/krab/agent.env` (файл 0600, владелец root):
+`/etc/krab/agent.env` (0600, root):
 ```
 KRAB_SERVER=https://CONTROL_PLANE_HOST:6443
 KRAB_CA_HASH=sha256:...
 KRAB_CLUSTER_CIDR=10.244.0.0/16
-KRAB_ARGS=--node-name oracle-1 --node-ip 10.0.0.30 --wireguard
+KRAB_ARGS=--node-name worker1 --node-ip 10.0.0.30 --wireguard
 ```
-`KRAB_ARGS` принимает любые флаги `krab agent`: `--wireguard` (если нод krab две и больше), `--native-allow-cidr <IP apiserver>/32` (доступ подов к `kubernetes.default`), `--native-trust-cidr`, `--client-ca`, `--kubelet-listen off`.
+`KRAB_ARGS` takes any `krab agent` flag: `--wireguard` (two or more krab nodes), `--native-allow-cidr <apiserver IP>/32` (pods reaching `kubernetes.default`), `--native-trust-cidr`, `--client-ca`, `--kubelet-listen off`.
 
-На oracle-1 мост называется `krab0`: именно ему владелец разрешил транзит в iptables FORWARD. Файрволы, nginx и finance агент не трогает. UDP 51820 для WireGuard между нодами в облачном файрволе открывает владелец.
+The unit runs with `KillMode=process` and no `net-clean`: restarting the agent does not kill containers, it adopts live ones and removes only network orphans. SIGTERM stops containers and tears the network down. After `kill -9` or an OOM kill run `krab net-clean --native-root /var/lib/krab-agent/native --native-bridge krab0`.
 
-Юнит `krab-agent.service` запускается с `KillMode=process` и без `krab net-clean` в `ExecStopPost`: перезапуск агента не убивает контейнеры, при старте он усыновляет живые и удаляет только сетевых сирот (ADR 0009). SIGTERM останавливает контейнеры и убирает сеть. После `kill -9` или OOM вручную: `krab net-clean --native-root /var/lib/krab-agent/native --native-bridge krab0`.
+### Tokens and certificates
+- Never pass the bootstrap token on the command line (visible in `ps`): use `--token-file` (0600) or `KRAB_JOIN_TOKEN`. The agent never prints the token and deletes its copy after the certificate is issued.
+- After joining, `/etc/krab/join-token` can be deleted: while the client certificate is valid the token is not read. You need a new token only if the certificate expired while the agent was down.
+- The `system:node:<name>` certificate and key live in `/var/lib/krab-agent/pki` (0600) next to `kubeconfig`. The agent renews it at 80% of its lifetime with a CSR signed by the current certificate; no restart needed.
+- Do not copy an admin kubeconfig to the node: `system:node` rights plus item 3 are enough.
 
-### Токены и сертификаты
-- Bootstrap-токен в аргумент командной строки не передавать (виден в `ps`): `--token-file` (0600) или переменная `KRAB_JOIN_TOKEN`. Агент не печатает токен и удаляет свою копию после выдачи сертификата.
-- После успешного присоединения `/etc/krab/join-token` можно удалить: пока клиентский сертификат действует, агент токен не читает. Токен вам понадобится снова только если сертификат просрочен, пока агент был остановлен (создайте новый токен, срок жизни kubeadm по умолчанию 24 часа).
-- Клиентский сертификат `system:node:<имя>` и ключ лежат в `/var/lib/krab-agent/pki` (0600), `kubeconfig` рядом. Агент перевыпускает сертификат на 80% срока жизни по CSR от собственного сертификата, перезапуск не нужен.
-- Не копируйте admin-kubeconfig на ноду: агенту хватает прав `system:node` и пунктов 3 выше.
-- Токены не коммитить и не писать в unit-файл и env других пользователей: права на `/etc/krab` 0700.
-
-## Проверка
+## Verify
 ```
-kubectl get nodes -o wide                      # нода Ready, runtime krab-native://
-kubectl run t --image=busybox:1.37 --overrides='{"spec":{"nodeName":"oracle-1"}}' -- sleep 3600
+kubectl get nodes -o wide                      # Ready, runtime krab-native://
+kubectl run t --image=busybox:1.37 --overrides='{"spec":{"nodeName":"worker1"}}' -- sleep 3600
 kubectl logs t; kubectl exec t -- echo ok
-kubectl top nodes                              # нужен metrics-server
+kubectl top nodes                              # needs metrics-server
 ```
-Память агента: `systemctl show krab-agent -p MemoryCurrent` (включает youki и контейнеры) или `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/status` (только агент).
+Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/status`; `systemctl show krab-agent -p MemoryCurrent` includes youki and containers.
 
-## Ограничения
-- Только Linux, только IPv4. Нет Windows, IPv6, NetworkPolicy, HostPort на внешних адресах без согласования с файрволом хоста.
-- Тома: emptyDir, hostPath (с `--allow-host-path`), ConfigMap, Secret, projected, local-path PVC. Нет CSI, in-tree облачных томов, NFS.
-- Подам запрещены `hostNetwork`, привилегированный режим и произвольные seccomp-профили (профиль оператора задаётся `--native-seccomp-profile`).
-- ConfigMap и Secret обновляются в запущенном поде примерно за 1-3 минуты (кроме `subPath` и переменных окружения, как у kubelet).
-- Условия MemoryPressure (меньше 100 МиБ доступной памяти), DiskPressure (меньше 10% свободного места) и PIDPressure (больше 90% потоков) выставляются честно, control plane перестаёт ставить новые поды; вытеснения (eviction) нет, перегруз разруливает OOM-killer.
-- Неиспользуемые образы native удаляются, когда на диске остаётся меньше 15% (до 25%), образы моложе 10 минут не трогаются.
-- Kubelet API принимает не более 16 соединений с одного IP и 64 всего.
-- Сертификат kubelet-serving агент продлевает сам на 80% срока жизни новым CSR, но каждый CSR `kubelet-serving` админ одобряет вручную (или автоодобрением на стороне кластера).
-- Подробный список проверенного и не проверенного: [docs/PROGRESS.md](PROGRESS.md).
+## Behaviour worth knowing
+- Node conditions MemoryPressure (under 100 MiB available), DiskPressure (under 10% free) and PIDPressure (over 90% of threads) are real; the control plane stops scheduling. Under memory pressure the agent evicts one pod per 30 s: BestEffort first, then Burstable, newest first; Guaranteed, `kube-system` and `system-*` priority are spared.
+- Unused native images are removed when free disk drops under 15% (down to 25% free); images younger than 10 minutes are kept.
+- ConfigMap and Secret updates reach running pods in 1 to 3 minutes (not `subPath`, not env vars, as in kubelet).
+- The kubelet API accepts at most 16 connections per IP and 64 in total.
+- The kubelet-serving certificate is renewed at 80% of its lifetime with a new CSR that an admin must approve again.
+
+## Limitations
+- Linux and IPv4 only. No Windows, IPv6, NetworkPolicy, CSI or in-tree cloud volumes.
+- Volumes: emptyDir, hostPath (with `--allow-host-path`), ConfigMap, Secret, projected, downwardAPI, local-path PVC.
+- No `hostNetwork`, privileged mode or per-pod seccomp profiles (the operator profile is set with `--native-seccomp-profile`); no `subPath` on emptyDir.
+- The `OOMKilled` termination reason is not reported yet.
+- The official `[Conformance]` suite has not been run; `bench/node-checks.sh` is a fast subset (35 checks) that passes 34.
