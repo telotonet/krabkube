@@ -217,3 +217,13 @@ Containerd CRI, nftables Services, hickory DNS, strategic merge patch, WebStream
 - node-checks на kubeadm 1.34.0 с нодой krab: 33 из 34, не проходит только OOMKilled (процесс получает ENOMEM вместо SIGKILL, причина не выяснена).
 - Исправлен `bench/kubeadm-mixed.sh`: `NODE_CHECKS` запускался до старта ноды krab.
 - `bench/agent-k3s.sh` получил режим `SOAK=секунды` (раз в минуту RSS в `$OUT.soak`, раз в 10 минут перезапуск подов). Двухчасовой прогон запущен на remote-work, результат ещё не получен.
+
+## krab agent: к production (2026-12-01)
+- Условия узла MemoryPressure (меньше 100 МиБ доступной памяти), DiskPressure (меньше 10% свободного места), PIDPressure (больше 90% потоков) считаются по факту, allocatable по памяти меньше capacity на 100 МиБ. Control plane сам ставит taint и перестаёт планировать поды.
+- Eviction при MemoryPressure (`evict.rs`): один под за 30 секунд, сначала BestEffort, потом Burstable, новейший первым; Guaranteed, kube-system и `system-*` priority не трогаются. Под получает `Failed/Evicted`. Проверено только юнит-тестами выбора, живой прогон не делался.
+- GC образов native: когда на диске меньше 15% свободного, удаляются неиспользуемые образы (старые первыми, моложе 10 минут не трогаются) и осиротевшие слои, до 25% свободного. Живой прогон не делался.
+- Kubelet API: не больше 16 соединений с одного IP.
+- ConfigMap и Secret обновляются в запущенных подах (опрос зеркал раз в 2 минуты, перезапись файлов раз в минуту, атомарная замена файла); проверка `configMap update reaches a running pod` добавлена в node-checks.
+- Установка: `deploy/install.sh` скачивает релиз krab (sha256) и закреплённый youki 0.8.0 (sha256), ставит юнит. Нужен опубликованный релиз (решение владельца).
+- CI: kubeadm-матрица расширена до 1.30, 1.31, 1.32, 1.33, 1.34.
+- Не проверено: eviction и GC в бою, 1.31 и 1.32 (CI покажет), HA control plane, soak (идёт на remote-work).
