@@ -24,6 +24,19 @@ Oracle Cloud x86_64, 2 vCPU, 952 MiB RAM, Ubuntu 24.04, kernel 7.0, `krab` 0.2.2
 | Unit `MemoryCurrent` (agent, youki, containers) | 23.5 MiB |
 | Host `used` before / after 10 pods | 269 / 275 MiB |
 
+### Full site on the same machine
+
+`examples/site`: Postgres 16 (shared_buffers 16 MB), Redis 7, two Rust API replicas, a Rust worker and nginx, 16 pods in total with the 10 busybox ones left running, DNS and ClusterIP served by the agent. 6000 requests through nginx, Redis and Postgres at 16 parallel clients.
+
+| Metric | Before load | After load |
+|---|---|---|
+| Agent `VmRSS` | 9.0 MiB | 8.8 MiB (HWM 11.0 MiB) |
+| Unit `MemoryCurrent` (agent, youki, all containers) | 72 MiB | 71.6 MiB |
+| Host `used` | 340 MiB | 341 MiB |
+| Pod restarts, OOM kills | 0 | 0 |
+
+5935 of 6000 requests returned 200; the other 65 timed out on the single-threaded demo API, not on the node.
+
 ## Agent process RSS (`VmRSS`, without youki and containers)
 
 | Scenario | idle | 20 pods | script |
