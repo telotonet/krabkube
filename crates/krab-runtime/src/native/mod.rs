@@ -616,11 +616,14 @@ impl Native {
         all.sort();
         all.dedup();
         for e in g.values() {
-            let mut pairs = all.clone();
-            pairs.extend(e.meta.host_aliases.iter().cloned());
             let _ = fs::write(
                 self.dir(&e.meta.id).join("hosts"),
-                oci::pod_hosts(&e.meta.hostname, &ips[e.meta.id.as_str()], &pairs),
+                oci::pod_hosts_with(
+                    &e.meta.hostname,
+                    &ips[e.meta.id.as_str()],
+                    &all,
+                    &e.meta.host_aliases,
+                ),
             );
         }
     }
@@ -1328,7 +1331,7 @@ impl Runtime for Native {
             }
             fs::write(
                 d.join("hosts"),
-                oci::pod_hosts(&hostname, &own_ip, &spec.host_aliases),
+                oci::pod_hosts_with(&hostname, &own_ip, &[], &spec.host_aliases),
             )?;
             let b = oci::Bundle {
                 cgroups_path: &cg,

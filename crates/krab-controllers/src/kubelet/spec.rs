@@ -89,6 +89,23 @@ fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Strin
             Err(_) => {}
         }
     }
+    if let Ok(m) = fs::symlink_metadata(&cur)
+        && m.is_file()
+        && {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o777 == mode
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+        && fs::read(&cur).is_ok_and(|b| b == data)
+    {
+        return Ok(());
+    }
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]

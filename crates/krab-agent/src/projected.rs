@@ -31,6 +31,7 @@ pub struct Projector {
     root: PathBuf,
     tokens: Mutex<HashMap<String, Token>>,
     mirrored: Mutex<BTreeMap<RefKey, BTreeSet<String>>>,
+    specs: Mutex<HashMap<String, Value>>,
 }
 
 fn release(m: &mut BTreeMap<RefKey, BTreeSet<String>>, pod_uid: &str) -> Vec<String> {
@@ -64,9 +65,10 @@ fn put_cm(
     });
     if util::get(store, &key).is_some() {
         util::update(store, &key, |c| {
+            let changed = c["data"] != obj["data"] || c["binaryData"] != obj["binaryData"];
             c["data"] = obj["data"].clone();
             c["binaryData"] = obj["binaryData"].clone();
-            true
+            changed
         });
     } else {
         util::create(store, &key, obj);
@@ -155,6 +157,7 @@ impl Projector {
             root,
             tokens: Mutex::new(HashMap::new()),
             mirrored: Mutex::new(BTreeMap::new()),
+            specs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -214,6 +217,21 @@ impl Projector {
                 .or_default()
                 .insert(uid(pod).to_string());
         }
+        self.convert(store, pod, false).await;
+    }
+
+    async fn convert(&self, store: &MemStore, pod: &mut Value, refresh: bool) {
+        let namespace = ns(pod).to_string();
+        let has_proj = pod["spec"]["volumes"].as_array().is_some_and(|v| {
+            v.iter()
+                .any(|x| x["projected"].is_object() || x["downwardAPI"].is_object())
+        });
+        if has_proj && !refresh {
+            self.specs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(uid(pod).to_string(), pod.clone());
+        }
         let sa = match s(pod, "/spec/serviceAccountName") {
             "" => "default".to_string(),
             n => n.to_string(),
@@ -248,6 +266,7 @@ impl Projector {
             };
             let mut token_state = None;
             let mut modes: BTreeMap<String, u64> = BTreeMap::new();
+            let mut token_paths: Vec<String> = Vec::new();
             for src in v["projected"]["sources"]
                 .as_array()
                 .cloned()
@@ -255,6 +274,10 @@ impl Projector {
             {
                 if src["serviceAccountToken"].is_object() {
                     let t = &src["serviceAccountToken"];
+                    token_paths.push(s(t, "/path").to_string());
+                    if refresh {
+                        continue;
+                    }
                     let tok = Token {
                         sa: sa.clone(),
                         pod: name(&snapshot).to_string(),
@@ -351,9 +374,20 @@ impl Projector {
                 }
             }
             let cm = format!("krab-proj-{pod_uid}-{vname}");
+            if refresh && let Some(cur) = util::get(store, &format!("configmaps/{namespace}/{cm}"))
+            {
+                for p in &token_paths {
+                    if let Some(tok) = cur["data"].get(p) {
+                        data.insert(p.clone(), tok.clone());
+                    }
+                }
+            }
             let data_keys: Vec<String> = data.keys().cloned().collect();
             let bin_keys: Vec<String> = bin.keys().cloned().collect();
             put_cm(store, &namespace, &cm, data, bin);
+            if refresh {
+                continue;
+            }
             let mode = v["projected"]["defaultMode"].clone();
             let mut src =
                 json!({"name": cm, "defaultMode": if mode.is_null() { json!(420) } else { mode }});
@@ -378,6 +412,10 @@ impl Projector {
 
     pub fn forget(&self, store: &MemStore, pod: &Value) {
         let pod_uid = uid(pod);
+        self.specs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(pod_uid);
         self.tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -396,7 +434,7 @@ impl Projector {
     }
 
     pub async fn refresh_loop(self: Arc<Self>, store: Arc<MemStore>) {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut round = 0u32;
         loop {
@@ -414,6 +452,23 @@ impl Projector {
                     if let Some(o) = self.fetch(kind, &namespace, &n).await {
                         mirror_object(&store, kind, o);
                     }
+                }
+                let specs: Vec<Value> = self
+                    .specs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .cloned()
+                    .collect();
+                for mut scratch in specs {
+                    let key = format!("pods/{}/{}", ns(&scratch), name(&scratch));
+                    let Some(cur) = util::get(&store, &key).filter(|p| uid(p) == uid(&scratch))
+                    else {
+                        continue;
+                    };
+                    scratch["metadata"]["labels"] = cur["metadata"]["labels"].clone();
+                    scratch["metadata"]["annotations"] = cur["metadata"]["annotations"].clone();
+                    self.convert(&store, &mut scratch, true).await;
                 }
             }
             let due: Vec<String> = self

@@ -563,6 +563,15 @@ pub fn hosts_file(hostname: &str, aliases: &[String]) -> String {
 }
 
 pub fn pod_hosts(hostname: &str, ip: &str, pairs: &[(String, String)]) -> String {
+    pod_hosts_with(hostname, ip, pairs, &[])
+}
+
+pub fn pod_hosts_with(
+    hostname: &str,
+    ip: &str,
+    pairs: &[(String, String)],
+    host_aliases: &[(String, String)],
+) -> String {
     let ok = |s: &str| {
         !s.is_empty()
             && s.len() <= 253
@@ -584,6 +593,26 @@ pub fn pod_hosts(hostname: &str, ip: &str, pairs: &[(String, String)]) -> String
     }
     for (a, n) in seen {
         out.push_str(&format!("{a}\t{n}\n"));
+    }
+    let mut grouped: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (a, n) in host_aliases {
+        if !ok(n) || !ip_ok(a) {
+            continue;
+        }
+        match grouped.iter_mut().find(|(x, _)| *x == a.as_str()) {
+            Some((_, names)) => {
+                if !names.contains(&n.as_str()) {
+                    names.push(n);
+                }
+            }
+            None => grouped.push((a, vec![n])),
+        }
+    }
+    if !grouped.is_empty() {
+        out.push_str("\n# Entries added by HostAliases.\n");
+        for (a, names) in grouped {
+            out.push_str(&format!("{a}\t{}\n", names.join("\t")));
+        }
     }
     out
 }
@@ -982,5 +1011,21 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(e.to_string().contains("seccomp profile"), "{e}");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn host_aliases_are_grouped_by_ip() {
+        let h = pod_hosts_with(
+            "web",
+            "10.0.0.2",
+            &[],
+            &[
+                ("123.45.67.89".into(), "foo".into()),
+                ("123.45.67.89".into(), "bar".into()),
+                ("bad".into(), "x".into()),
+            ],
+        );
+        assert!(h.contains("\n# Entries added by HostAliases.\n123.45.67.89\tfoo\tbar\n"));
+        assert!(!h.contains("bad"));
     }
 }

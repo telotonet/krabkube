@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 const MAX_BACKOFF: u64 = 300;
 const HOOK_TIMEOUT: u64 = 30;
-const VOLUME_SYNC: u64 = 60;
+const VOLUME_SYNC: u64 = 15;
 
 struct CState {
     spec: Value,
@@ -997,7 +997,20 @@ impl<R: Runtime> Worker<R> {
         } else {
             format!("containers with unready status: [{}]", unready.join(" "))
         };
-        let statuses: Vec<Value> = self.main.iter().map(Self::container_status).collect();
+        let statuses: Vec<Value> = self
+            .main
+            .iter()
+            .map(|c| {
+                let mut v = Self::container_status(c);
+                if !init_done
+                    && c.id.is_none()
+                    && v["state"]["waiting"]["reason"] == "ContainerCreating"
+                {
+                    v["state"]["waiting"]["reason"] = json!("PodInitializing");
+                }
+                v
+            })
+            .collect();
         let init_statuses: Vec<Value> = self
             .init
             .iter()
