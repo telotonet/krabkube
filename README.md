@@ -23,7 +23,7 @@ brew install telotonet/tap/krab        # Linux; or: cargo install krabkube, or t
 ```
 ```sh
 # on the worker, token from `kubeadm token create --print-join-command`
-sudo KRAB_VERSION=v0.2.0 sh deploy/install.sh
+sudo KRAB_VERSION=v0.2.1 sh deploy/install.sh
 sudoedit /etc/krab/agent.env                         # server, ca hash, node name
 sudo sh -c 'umask 077; cat > /etc/krab/join-token'
 sudo systemctl enable --now krab-agent
@@ -47,7 +47,7 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 | k3s 1.34 | agent suite, join with rotation, `kubectl top`, two-node networking |
 | kubeadm 1.30 to 1.34 | containerd node next to a krab node: join, Deployment on both, logs, exec |
 
-[bench/node-checks.sh](bench/node-checks.sh): 35 sig-node behaviour checks, 34 pass (the failure is the `OOMKilled` reason). CI runs the full matrix nightly and on tags.
+[bench/node-checks.sh](bench/node-checks.sh): 35 sig-node behaviour checks, all pass. CI runs the full matrix nightly and on tags.
 
 ## Limitations
 

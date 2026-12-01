@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
+### Fixed
+
+- Native runtime: a container over its memory limit now gets OOM-killed
+  (reported as `OOMKilled`) instead of thrashing in swap; swap is limited to
+  the memory limit, like kubelet without swap.
+- `status.podIP` in env, `terminationMessagePath`, and the `OOMKilled`
+  termination reason.
+
+### Added
+
+- Eviction under memory pressure, honest Memory/Disk/PID pressure conditions,
+  unused image garbage collection, live ConfigMap and Secret updates, a
+  per-IP connection limit on the kubelet API.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

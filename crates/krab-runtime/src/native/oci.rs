@@ -471,7 +471,7 @@ pub fn config_json(
         ],
     });
     if let Some(m) = spec.memory_bytes.filter(|m| *m > 0) {
-        resources["memory"] = json!({"limit": m});
+        resources["memory"] = json!({"limit": m, "swap": m});
     }
     if let Some(n) = spec.nano_cpus.filter(|n| *n > 0) {
         let period: i64 = 100_000;
@@ -746,6 +746,7 @@ mod tests {
         assert_eq!(caps.len(), 13);
         assert_eq!(c["linux"]["cgroupsPath"], "/krab/default_p/c");
         assert_eq!(c["linux"]["resources"]["memory"]["limit"], 64 << 20);
+        assert_eq!(c["linux"]["resources"]["memory"]["swap"], 64 << 20);
         assert_eq!(c["linux"]["resources"]["cpu"]["quota"], 25_000);
         assert!(
             !c["linux"]["namespaces"]

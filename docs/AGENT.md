@@ -30,7 +30,7 @@ openssl x509 -in ca.crt -pubkey -noout | openssl pkey -pubin -outform der | open
 ```
 On the machine, from a checkout (downloads the release, verifies sha256, pinned youki for x86_64):
 ```
-sudo KRAB_VERSION=v0.2.0 sh deploy/install.sh
+sudo KRAB_VERSION=v0.2.1 sh deploy/install.sh
 ```
 or with binaries you already have: `sudo sh deploy/install-agent.sh ./krab ./youki`. Then:
 ```
@@ -76,5 +76,4 @@ Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/
 - Linux and IPv4 only. No Windows, IPv6, NetworkPolicy, CSI or in-tree cloud volumes.
 - Volumes: emptyDir, hostPath (with `--allow-host-path`), ConfigMap, Secret, projected, downwardAPI, local-path PVC.
 - No `hostNetwork`, privileged mode or per-pod seccomp profiles (the operator profile is set with `--native-seccomp-profile`); no `subPath` on emptyDir.
-- The `OOMKilled` termination reason is not reported yet.
-- The official `[Conformance]` suite has not been run; `bench/node-checks.sh` is a fast subset (35 checks) that passes 34.
+- The official `[Conformance]` suite has not been run; `bench/node-checks.sh` is a fast subset (35 checks), all pass.
