@@ -13,9 +13,9 @@ Agent RSS (without youki and containers): 5 to 6 MiB idle, about 7 MiB with 20 p
 ## Cluster side
 1. `kube-controller-manager` with `--allocate-node-cidrs` and `--cluster-cidr` (kubeadm does it with `podSubnet`, k3s by default). The agent reads the pod CIDR from `Node.spec`.
 2. Bootstrap token and RBAC (kubeadm already has them): token `[a-z0-9]{6}.[a-z0-9]{16}`, `enable-bootstrap-token-auth` on the apiserver, the token group bound to `system:node-bootstrapper` and `system:certificates.k8s.io:certificatesigningrequests:nodeclient`, group `system:nodes` bound to `...:selfnodeclient` for rotation.
-3. A ClusterRole with `list/watch` on `nodes` and `endpointslices.discovery.k8s.io` bound to `system:node:<name>`; otherwise the Node authorizer answers 403 for WireGuard and ClusterIP lists.
-4. Keep `kube-proxy` off krab nodes: nodeAffinity `krab.io/agent DoesNotExist` (the agent labels the node `krab.io/agent=true`).
-5. Approve the node's `kubernetes.io/kubelet-serving` CSR (`kubectl certificate approve csr-krab-<name>-...`), as with kubelet `serverTLSBootstrap`. Until then the kubelet API uses a self-signed certificate the apiserver rejects: pods run, logs/exec/top do not work.
+3. A ClusterRole with `list/watch` on `nodes` and `endpointslices.discovery.k8s.io` for the nodes group, otherwise the Node authorizer answers 403 for WireGuard and ClusterIP lists: `kubectl apply -f deploy/cluster/krab-agent-rbac.yaml`.
+4. Keep `kube-proxy` off krab nodes (the agent labels the node `krab.io/agent=true`): `sh deploy/cluster/exclude-kube-proxy.sh`.
+5. Approve the node's `kubernetes.io/kubelet-serving` CSR, as with kubelet `serverTLSBootstrap`: `sh deploy/cluster/approve-serving-csr.sh <node>` approves only a pending CSR requested by that node whose subject and SANs (node name and InternalIP) match the node. Until then the kubelet API uses a self-signed certificate the apiserver rejects: pods run, logs/exec/top do not work.
 6. k3s only: `--kube-apiserver-arg enable-bootstrap-token-auth=true`, pass the client CA (`server/tls/client-ca.crt`) with `--client-ca`, and `--egress-selector-mode=disabled` (k3s tunnels to nodes through its own agent otherwise).
 7. For aggregated APIs (metrics-server, webhooks in pods): `--native-trust-cidr <apiserver IP>/32` on the agent, a route from the control plane to the node pod CIDRs, and `enable-aggregator-routing=true` on an apiserver without CNI.
 
