@@ -7,7 +7,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Lightweight Kubernetes-compatible runtime for 1 GB machines (krab binary)"
+description = "Lightweight kubelet and Kubernetes-compatible runtime for 1 GB machines (krab binary)"
 
 readme = "../../README.md"
 

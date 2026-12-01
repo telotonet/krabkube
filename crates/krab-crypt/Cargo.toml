@@ -1,6 +1,5 @@
 [package]
 name = "krab-crypt"
-publish = false
 edition.workspace = true
 version.workspace = true
 license.workspace = true

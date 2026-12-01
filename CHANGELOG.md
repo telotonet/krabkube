@@ -7,11 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 
-- `krab agent`: lightweight kubelet that registers with a real Kubernetes
-  control plane (ADR 0008, replaces ADR 0007). Direction agreed and first code
-  landed; node registration and pod launch are not done yet.
+- `krab agent`: a lightweight kubelet for a real Kubernetes control plane
+  (k3s, kubeadm 1.30 to 1.34), 5 to 8 MiB of RAM. Node registration and Lease,
+  pods through youki or Docker, probes, hooks, volumes (ConfigMap, Secret,
+  projected, downwardAPI, local-path) with live updates, projected
+  ServiceAccount tokens, kubelet API (logs, exec, attach, port-forward,
+  metrics, stats), WireGuard pod network, ClusterIP and DNS.
+- `krab agent join`: TLS bootstrap with a bootstrap token and CA hash, node
+  client certificate and automatic rotation.
+- Honest node pressure conditions, eviction under memory pressure, image
+  garbage collection, per-IP connection limit on the kubelet API.
+- `deploy/install.sh` and a systemd unit, `docs/AGENT.md`.
+- `krab-crypt` and `krab-dns` are published as crates.
+
+### Changed
+
+- Unreleased notes about the agent in 0.1.0 are replaced by the list above.
 
 ## [0.1.0] - 2026-11-30
 

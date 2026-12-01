@@ -7,7 +7,6 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-publish = false
 description = "Minimal DNS responder for krabkube cluster service names"
 
 [dependencies]

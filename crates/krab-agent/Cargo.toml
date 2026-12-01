@@ -13,7 +13,7 @@ description = "Lightweight kubelet for a real Kubernetes control plane (krab age
 krab-runtime.workspace = true
 krab-api.workspace = true
 krab-tls.workspace = true
-krab-dns = { path = "../krab-dns" }
+krab-dns.workspace = true
 krab-controllers.workspace = true
 krab-store.workspace = true
 bytes.workspace = true

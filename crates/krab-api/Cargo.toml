@@ -13,7 +13,7 @@ description = "Kubernetes-compatible API server for krabkube"
 krab-store.workspace = true
 krab-runtime.workspace = true
 krab-tls.workspace = true
-krab-crypt = { path = "../krab-crypt" }
+krab-crypt.workspace = true
 bytes.workspace = true
 tokio.workspace = true
 hyper.workspace = true
