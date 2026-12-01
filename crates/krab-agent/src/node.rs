@@ -22,15 +22,20 @@ struct Pressure {
     pid: bool,
 }
 
-fn pressure() -> Pressure {
+fn pressure_from(mem_avail_kib: u64, disk_free: Option<u64>, pid_used: Option<u64>) -> Pressure {
     Pressure {
-        memory: meminfo().1 < MEM_AVAILABLE_MIN_KIB,
-        disk: ["/var/lib", "/"]
-            .iter()
-            .find_map(|p| disk_free_percent(p))
-            .is_some_and(|f| f < DISK_FREE_MIN_PERCENT),
-        pid: threads_used_percent().is_some_and(|u| u > PID_USED_MAX_PERCENT),
+        memory: mem_avail_kib < MEM_AVAILABLE_MIN_KIB,
+        disk: disk_free.is_some_and(|f| f < DISK_FREE_MIN_PERCENT),
+        pid: pid_used.is_some_and(|u| u > PID_USED_MAX_PERCENT),
     }
+}
+
+fn pressure() -> Pressure {
+    pressure_from(
+        meminfo().1,
+        ["/var/lib", "/"].iter().find_map(|p| disk_free_percent(p)),
+        threads_used_percent(),
+    )
 }
 
 fn pressure_cond(
@@ -252,5 +257,62 @@ pub async fn run<R: Runtime>(
                 Err(e) => eprintln!("krab-agent: node status: {e}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    #[test]
+    fn thresholds_flip_exactly_at_the_limits() {
+        let ok = pressure_from(
+            MEM_AVAILABLE_MIN_KIB,
+            Some(DISK_FREE_MIN_PERCENT),
+            Some(PID_USED_MAX_PERCENT),
+        );
+        assert!(ok == Pressure::default());
+        let p = pressure_from(
+            MEM_AVAILABLE_MIN_KIB - 1,
+            Some(DISK_FREE_MIN_PERCENT - 1),
+            Some(PID_USED_MAX_PERCENT + 1),
+        );
+        assert!(p.memory && p.disk && p.pid);
+        assert!(
+            pressure_from(0, None, None)
+                == Pressure {
+                    memory: true,
+                    disk: false,
+                    pid: false
+                }
+        );
+    }
+
+    #[test]
+    fn conditions_report_pressure_with_reasons() {
+        let c = conditions(
+            true,
+            "t",
+            Pressure {
+                memory: true,
+                disk: false,
+                pid: false,
+            },
+        );
+        let mem = c
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "MemoryPressure")
+            .unwrap();
+        assert_eq!(mem["status"], "True");
+        assert_eq!(mem["reason"], "KubeletHasInsufficientMemory");
+        let disk = c
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "DiskPressure")
+            .unwrap();
+        assert_eq!(disk["status"], "False");
     }
 }
