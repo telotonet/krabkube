@@ -29,7 +29,11 @@ kubeadm token create --print-join-command
 ```
 openssl x509 -in ca.crt -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
 ```
-На машине:
+На машине (из релиза, с проверкой sha256 и закреплённого youki 0.8.0 для x86_64):
+```
+sudo KRAB_VERSION=v0.1.0 sh deploy/install.sh
+```
+Либо вручную, если бинарники уже есть:
 ```
 sudo sh deploy/install-agent.sh ./krab ./youki
 sudoedit /etc/krab/agent.env
@@ -70,6 +74,9 @@ kubectl top nodes                              # нужен metrics-server
 - Только Linux, только IPv4. Нет Windows, IPv6, NetworkPolicy, HostPort на внешних адресах без согласования с файрволом хоста.
 - Тома: emptyDir, hostPath (с `--allow-host-path`), ConfigMap, Secret, projected, local-path PVC. Нет CSI, in-tree облачных томов, NFS.
 - Подам запрещены `hostNetwork`, привилегированный режим и произвольные seccomp-профили (профиль оператора задаётся `--native-seccomp-profile`).
-- Обновление ConfigMap и Secret в уже запущенном поде не поддержано.
-- Сертификат kubelet-serving не ротируется автоматически: для перевыпуска удалите `serving.crt` и `serving.key` в `/var/lib/krab-agent/serving` и перезапустите агент.
+- ConfigMap и Secret обновляются в запущенном поде примерно за 1-3 минуты (кроме `subPath` и переменных окружения, как у kubelet).
+- Условия MemoryPressure (меньше 100 МиБ доступной памяти), DiskPressure (меньше 10% свободного места) и PIDPressure (больше 90% потоков) выставляются честно, control plane перестаёт ставить новые поды; вытеснения (eviction) нет, перегруз разруливает OOM-killer.
+- Неиспользуемые образы native удаляются, когда на диске остаётся меньше 15% (до 25%), образы моложе 10 минут не трогаются.
+- Kubelet API принимает не более 16 соединений с одного IP и 64 всего.
+- Сертификат kubelet-serving агент продлевает сам на 80% срока жизни новым CSR, но каждый CSR `kubelet-serving` админ одобряет вручную (или автоодобрением на стороне кластера).
 - Подробный список проверенного и не проверенного: [docs/PROGRESS.md](PROGRESS.md).
