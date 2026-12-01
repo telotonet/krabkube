@@ -158,10 +158,6 @@ mkdir -m 700 "$TMP/cfg"
 printf '%s' "$TOKEN" > "$TMP/cfg/token"
 chmod 644 "$TMP/cfg/token"
 seccomp_args=()
-if [[ -n "${NODE_CHECKS:-}" ]]; then
-  KC="docker exec -i $CP kubectl --kubeconfig=/etc/kubernetes/admin.conf" NODE=krab1 BENCH_IMAGE="$BB" \
-    RESULTS="${NODE_CHECKS_LOG:-$PWD/node-checks.txt}" bash "$PWD/node-checks.sh" || true
-fi
 if [[ -n "${E2E_FOCUS:-}" ]]; then
   python3 - "$TMP/cfg/seccomp.json" <<'EOPY'
 import json, re, sys
@@ -183,6 +179,10 @@ docker run -d --name "$KN" --privileged --cgroupns=private --network "$NET" --ip
 node_ready() { [[ "$(kc get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == True ]]; }
 wait_until node_ready w1
 wait_until node_ready krab1
+if [[ -n "${NODE_CHECKS:-}" ]]; then
+  KC="docker exec -i $CP kubectl --kubeconfig=/etc/kubernetes/admin.conf" NODE=krab1 BENCH_IMAGE="$BB" \
+    RESULTS="${NODE_CHECKS_LOG:-$PWD/node-checks.txt}" bash "$PWD/node-checks.sh" || true
+fi
 kc get nodes -o wide
 csr_req=$(kc get csr --no-headers -o custom-columns=N:.metadata.name,R:.spec.username | grep 'csr-krab-client-krab1' | head -1)
 echo "krab1 joined via: $csr_req"

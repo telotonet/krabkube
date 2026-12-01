@@ -20,7 +20,7 @@
 | | exit 1: Failed, Error, код 1 | прошло |
 | | OnFailure перезапускает; Always: CrashLoopBackOff, restartCount, lastState | прошло |
 | Env | литералы, `$(VAR)`, fieldRef name/nodeName/label, configMapKeyRef, secretKeyRef, envFrom с prefix | прошло |
-| | fieldRef `status.podIP` | **не прошло**: значение пустое (IP известен только после создания первого контейнера, env вычисляется раньше) |
+| | fieldRef `status.podIP` | прошло (IP подставляется при создании контейнера) |
 | | resourceFieldRef `limits.memory` | прошло (после исправления нулевого divisor) |
 | Тома | emptyDir, configMap с items и режимом 0400, secret, downwardAPI том, projected (configMap+secret), readOnly, tmpfs (`medium: Memory`), subPath файла из configMap | прошло (downwardAPI том реализован в этом шаге) |
 | | subPath на emptyDir | теперь явная ошибка «not supported for emptyDir» (раньше молча монтировался весь том) |
@@ -29,7 +29,7 @@
 | Lifecycle | postStart exec; падающий postStart убивает и перезапускает контейнер; preStop exec при удалении | прошло (хуки реализованы в этом шаге; httpGet-хук работает только на IP пода, поле `host` игнорируется намеренно, как у проб) |
 | Остановка | SIGTERM-обработчик успевает, SIGKILL после `terminationGracePeriodSeconds` | прошло |
 | Прочее | `activeDeadlineSeconds` (Failed, DeadlineExceeded), runAsUser, readOnlyRootFilesystem, hostname, `/etc/hosts`, search в resolv.conf | прошло (deadline реализован в этом шаге) |
-| | `terminationMessagePath`: содержимое в статусе | **не прошло**: не реализовано |
+| | `terminationMessagePath`: содержимое в статусе | прошло |
 | | лимит памяти: OOMKilled | **не прошло**: процесс получает ENOMEM (`tail: out of memory`, код 1) вместо SIGKILL от cgroup, причина не выяснена |
 
 ## Что исправлено в этом шаге

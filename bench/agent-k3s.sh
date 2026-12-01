@@ -72,6 +72,17 @@ for run in $(seq 1 "$RUNS"); do
   idle=$(rss VmRSS "$APID"); idle_hwm=$(rss VmHWM "$APID")
   kc create deployment bb --image="$BB" --replicas=2 -- sleep 3600 >/dev/null
   kc rollout status deployment/bb --timeout=180s >/dev/null
+  if [ -n "${SOAK:-}" ]; then
+    end=$((SECONDS + SOAK)); n=0
+    while [ "$SECONDS" -lt "$end" ]; do
+      sleep 60; n=$((n + 1))
+      if [ $((n % 10)) -eq 0 ]; then
+        kc rollout restart deployment/bb >/dev/null || true
+        kc rollout status deployment/bb --timeout=180s >/dev/null || true
+      fi
+      echo "soak $n rss=$(rss VmRSS "$APID") hwm=$(rss VmHWM "$APID")" >> "$OUT.soak"
+    done
+  fi
   if [ "$run" = 1 ]; then
     kc get pods -o wide
     kc get node krab-agent-bench -o wide

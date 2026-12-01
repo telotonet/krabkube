@@ -211,3 +211,9 @@ Containerd CRI, nftables Services, hickory DNS, strategic merge patch, WebStream
 
 ## Находка
 На oracle-1 нет Docker, поэтому этап 1 там нельзя показать на подах. Нужен бэкенд Runtime для systemd-юнитов или containerd. Приоритет следующей итерации.
+
+## krab agent: три красные проверки (2026-12-01)
+- `status.podIP` в env, `terminationMessagePath` (файл монтируется в контейнер, до 4 КиБ в `state.terminated.message`) и причина `OOMKilled` (docker: `State.OOMKilled`, native: `oom_kill` в `memory.events` при коде 137) исправлены.
+- node-checks на kubeadm 1.34.0 с нодой krab: 33 из 34, не проходит только OOMKilled (процесс получает ENOMEM вместо SIGKILL, причина не выяснена).
+- Исправлен `bench/kubeadm-mixed.sh`: `NODE_CHECKS` запускался до старта ноды krab.
+- `bench/agent-k3s.sh` получил режим `SOAK=секунды` (раз в минуту RSS в `$OUT.soak`, раз в 10 минут перезапуск подов). Двухчасовой прогон запущен на remote-work, результат ещё не получен.
