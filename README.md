@@ -14,7 +14,7 @@
 | agent process RSS, idle / 20 pods | **5 to 6 / 7 to 9 MiB** | kubelet + kube-proxy + flannel: 61 / 73 MiB |
 | binary | **6 MiB** | 200 MiB |
 
-krab node = agent + WireGuard + ClusterIP + DNS + youki shims + pods. k3s node = kubelet + kube-proxy + flannel + containerd + shims + pods, same method, same host, [bench/RESULTS.md](bench/RESULTS.md). The same agent measured 4.9 / 6.5 MiB on arm64 and 5.1 / 6.8 MiB on a real 1 GB VM; a 100-minute soak with pod churn stayed at 5 MiB with no growth.
+krab node = agent + WireGuard + ClusterIP + DNS + youki shims + pods. k3s node = kubelet + kube-proxy + flannel + containerd + shims + pods, same method, same host, [bench/RESULTS.md](bench/RESULTS.md). The same agent measured 4.9 / 6.5 MiB on arm64 and 5.1 / 6.8 MiB on a real 1 GB VM; a 30-minute soak with a rollout every minute stays at 3.7 to 4.0 MiB after the allocator trims (growth under churn is about 13 KiB per rollout, being tracked).
 
 ## Install
 

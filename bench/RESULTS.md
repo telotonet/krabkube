@@ -24,7 +24,8 @@ krab: `krab agent --runtime native` (agent, WireGuard, ClusterIP, DNS, youki shi
 | native backend, two nodes, WireGuard + ClusterIP | 6.1 MiB | 8.7 MiB | `bench/cluster-net.sh` |
 | arm64 (Colima VM on a Mac), median of 3 | 4.9 MiB | 6.5 MiB | `bench/agent-k3s.sh` |
 | about 24 pods at once, full node-checks run | | 10.2 MiB | `bench/node-checks.sh` |
-| 100 minutes, pod churn every 10 minutes | 5.1 MiB at the end, peak 6.9 MiB | | `SOAK=7200 bench/agent-k3s.sh` |
+| 30 minutes, a rollout every minute (after shrinking the store watch log) | 3.7 to 4.0 MiB (peak 7.7) | | `SOAK=2700 SOAK_CHURN=1 bench/agent-k3s.sh` |
+| 281 minutes, a rollout every 10 minutes, before the fix | 6.1 growing to 8.9 MiB (the 4 MiB store watch log was filling) | | `SOAK=86400 bench/agent-k3s.sh` |
 
 Budget: 10 MiB idle, 15 MiB with 20 pods. Any regression is a bug.
 
