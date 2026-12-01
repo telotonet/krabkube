@@ -362,7 +362,7 @@ impl Projector {
         loop {
             tick.tick().await;
             round = round.wrapping_add(1);
-            if round.is_multiple_of(5) {
+            if round.is_multiple_of(2) {
                 let keys: Vec<RefKey> = self
                     .mirrored
                     .lock()

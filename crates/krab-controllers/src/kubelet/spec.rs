@@ -80,7 +80,10 @@ fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Strin
             Ok(m) if !last && !m.is_dir() => {
                 return Err(format!("{} is not a directory", cur.display()));
             }
-            Ok(_) if last => fs::remove_file(&cur).map_err(|e| e.to_string())?,
+            Ok(m) if last && m.is_dir() => {
+                return Err(format!("{} is a directory", cur.display()));
+            }
+            Ok(_) if last => {}
             Ok(_) => {}
             Err(_) if !last => fs::create_dir(&cur).map_err(|e| e.to_string())?,
             Err(_) => {}
@@ -93,7 +96,12 @@ fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Strin
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(mode);
     }
-    let mut f = o.open(&cur).map_err(|e| e.to_string())?;
+    let tmp = cur.with_file_name(format!(
+        ".{}.krab-tmp",
+        cur.file_name().and_then(|n| n.to_str()).unwrap_or("f")
+    ));
+    let _ = fs::remove_file(&tmp);
+    let mut f = o.open(&tmp).map_err(|e| e.to_string())?;
     f.write_all(data).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -101,7 +109,7 @@ fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Strin
         f.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| e.to_string())?;
     }
-    Ok(())
+    fs::rename(&tmp, &cur).map_err(|e| e.to_string())
 }
 
 fn real_dir(dir: &Path) -> Result<(), String> {

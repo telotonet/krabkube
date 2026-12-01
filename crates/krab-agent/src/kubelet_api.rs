@@ -586,15 +586,19 @@ pub async fn run<R: Runtime + Clone>(
         reviews: tokio::sync::Semaphore::new(REVIEWS),
     });
     let permits = Arc::new(tokio::sync::Semaphore::new(64));
+    let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     loop {
-        let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let (stream, addr) = listener.accept().await.map_err(|e| e.to_string())?;
         let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let Some(_slot) = IpSlot::take(&per_ip, addr.ip()) else {
             continue;
         };
         let acceptor = acceptor.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let cx = cx.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            let (_permit, _slot) = (permit, _slot);
             let Ok(Ok(tls)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
             else {
@@ -616,9 +620,59 @@ pub async fn run<R: Runtime + Clone>(
     }
 }
 
+const PER_IP: usize = 16;
+
+struct IpSlot {
+    map: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+    ip: std::net::IpAddr,
+}
+
+impl IpSlot {
+    fn take(
+        map: &Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+        ip: std::net::IpAddr,
+    ) -> Option<Self> {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g.entry(ip).or_insert(0);
+        if *n >= PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            map: map.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = g.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                g.remove(&self.ip);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_ip_slots_are_limited_and_released() {
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let held: Vec<_> = (0..PER_IP)
+            .map(|_| IpSlot::take(&map, ip).unwrap())
+            .collect();
+        assert!(IpSlot::take(&map, ip).is_none());
+        assert!(IpSlot::take(&map, "10.0.0.2".parse().unwrap()).is_some());
+        drop(held);
+        assert!(IpSlot::take(&map, ip).is_some());
+    }
 
     #[test]
     fn streaming_endpoints_always_need_create() {

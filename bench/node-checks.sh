@@ -209,6 +209,26 @@ T1=$SECONDS
 kc -n $NS delete pod p-ignore --timeout=60s >/dev/null 2>&1
 check "SIGKILL after terminationGracePeriodSeconds when SIGTERM is ignored" bash -c "[ $((SECONDS - T1)) -lt 25 ]"
 
+kc -n $NS create configmap cm-live --from-literal=k=v1 >/dev/null
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: p-cmlive}
+spec:
+  nodeName: $NODE
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+    volumeMounts: [{name: v, mountPath: /cfg}]
+  volumes:
+  - {name: v, configMap: {name: cm-live}}
+EOY
+until_true 60 phase_is p-cmlive Running
+kc -n $NS patch configmap cm-live -p '{"data":{"k":"v2"}}' >/dev/null
+check "configMap update reaches a running pod" bash -c "
+  for _ in \$(seq 80); do [[ \"\$($KC -n $NS exec p-cmlive -- cat /cfg/k 2>/dev/null)\" == v2 ]] && exit 0; sleep 3; done; exit 1"
+
 pass=$(grep -c '^PASS' "$RESULTS")
 fail=$(grep -c '^FAIL' "$RESULTS")
 echo "node checks: $pass passed, $fail failed"

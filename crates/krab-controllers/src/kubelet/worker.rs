@@ -16,6 +16,7 @@ use tokio::time::Instant;
 
 const MAX_BACKOFF: u64 = 300;
 const HOOK_TIMEOUT: u64 = 30;
+const VOLUME_SYNC: u64 = 60;
 
 struct CState {
     spec: Value,
@@ -156,6 +157,7 @@ pub struct Worker<R> {
     adopted: bool,
     terminal: bool,
     init_failed: bool,
+    vols_synced: Instant,
 }
 
 impl<R: Runtime> Worker<R> {
@@ -187,6 +189,7 @@ impl<R: Runtime> Worker<R> {
             adopted: false,
             terminal,
             init_failed: false,
+            vols_synced: Instant::now(),
         }
     }
 
@@ -371,10 +374,31 @@ impl<R: Runtime> Worker<R> {
         true
     }
 
+    fn refresh_volumes(&mut self) {
+        if self.vols.is_none() || self.vols_synced.elapsed() < Duration::from_secs(VOLUME_SYNC) {
+            return;
+        }
+        self.vols_synced = Instant::now();
+        let has = self.pod["spec"]["volumes"].as_array().is_some_and(|v| {
+            v.iter()
+                .any(|x| x["configMap"].is_object() || x["secret"].is_object())
+        });
+        if has {
+            let sh = &self.sh;
+            let _ = prepare_volumes(
+                &sh.store,
+                &self.pod,
+                &sh.cfg.volume_root,
+                &sh.cfg.allow_host_paths,
+            );
+        }
+    }
+
     async fn sync(&mut self) {
         if self.terminal {
             return;
         }
+        self.refresh_volumes();
         if self.deadline_exceeded().await {
             return;
         }
