@@ -449,8 +449,13 @@ impl Projector {
                     .cloned()
                     .collect();
                 for (kind, namespace, n) in keys {
-                    if let Some(o) = self.fetch(kind, &namespace, &n).await {
-                        mirror_object(&store, kind, o);
+                    let path = format!("/api/v1/namespaces/{namespace}/{kind}/{n}");
+                    match self.client.get(&path).await {
+                        Ok((200, o)) => mirror_object(&store, kind, o),
+                        Ok((404, _)) => {
+                            util::delete(&store, &format!("{kind}/{namespace}/{n}"));
+                        }
+                        _ => {}
                     }
                 }
                 let specs: Vec<Value> = self

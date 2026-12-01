@@ -187,6 +187,22 @@ fn claim_volume(
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+fn prune(dir: &Path, keep: &std::collections::HashSet<String>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if keep.contains(&name) {
+            continue;
+        }
+        let p = e.path();
+        let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
+            fs::remove_dir_all(&p)
+        } else {
+            fs::remove_file(&p)
+        };
+    }
+}
+
 pub fn prepare_volumes(
     store: &MemStore,
     pod: &Value,
@@ -246,14 +262,17 @@ pub fn prepare_volumes(
                             .collect(),
                         None => data.keys().map(|k| (k.clone(), k.clone(), mode)).collect(),
                     };
+                    let mut keep = std::collections::HashSet::new();
                     for (k, rel, mode) in items {
                         if let Some(bytes) = data.get(&k) {
+                            keep.insert(rel.split('/').next().unwrap_or_default().to_string());
                             write_file(&dir, &rel, bytes, mode)?;
                             if let Some(g) = fs_group(pod) {
                                 share_with_group(&dir.join(&rel), g, mode);
                             }
                         }
                     }
+                    prune(&dir, &keep);
                     VolSrc::ReadOnly(dir.to_string_lossy().into_owned())
                 }
             }
@@ -900,6 +919,32 @@ mod tests {
             build(&pod(json!({})), &local).unwrap().seccomp.as_deref(),
             Some("Localhost")
         );
+    }
+
+    #[test]
+    fn removed_keys_and_deleted_optional_objects_leave_the_volume() {
+        let st = MemStore::new(1 << 20, 16);
+        util::create(
+            &st,
+            "configmaps/default/cfg",
+            json!({"metadata": {"name": "cfg"}, "data": {"a": "1", "b": "2"}}),
+        );
+        let root = std::env::temp_dir().join(format!("krab-test-{}", util::rand_suffix(8)));
+        let pod = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u3"}, "spec": {"volumes": [
+            {"name": "c", "configMap": {"name": "cfg", "optional": true}}
+        ]}});
+        prepare_volumes(&st, &pod, &root, &[]).unwrap();
+        assert!(root.join("u3/c/b").exists());
+        util::update(&st, "configmaps/default/cfg", |c| {
+            c["data"] = json!({"a": "1"});
+            true
+        });
+        prepare_volumes(&st, &pod, &root, &[]).unwrap();
+        assert!(root.join("u3/c/a").exists() && !root.join("u3/c/b").exists());
+        util::delete(&st, "configmaps/default/cfg");
+        prepare_volumes(&st, &pod, &root, &[]).unwrap();
+        assert!(!root.join("u3/c/a").exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

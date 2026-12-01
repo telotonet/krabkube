@@ -1050,12 +1050,27 @@ impl<R: Runtime> Worker<R> {
         let init_statuses: Vec<Value> = self
             .init
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
                 let mut v = Self::container_status(c);
                 v["ready"] = json!(c.done);
+                if c.id.is_none()
+                    && v["state"]["waiting"]["reason"] == "ContainerCreating"
+                    && self.init[..i].iter().any(|p| !p.done)
+                {
+                    v["state"]["waiting"]["reason"] = json!("PodInitializing");
+                }
                 v
             })
             .collect();
+        let incomplete = self
+            .init
+            .iter()
+            .filter(|c| !c.done)
+            .map(|c| c.name())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let incomplete_msg = format!("containers with incomplete status: [{incomplete}]");
         let pod_ip = self.pod_ip();
         let host_ip = self.host_ip();
         let uid = self.uid.clone();
@@ -1098,7 +1113,7 @@ impl<R: Runtime> Worker<R> {
                     "Initialized",
                     false,
                     "ContainersNotInitialized",
-                    "containers with incomplete status",
+                    &incomplete_msg,
                 );
             }
             let reason = if ready { "" } else { "ContainersNotReady" };
