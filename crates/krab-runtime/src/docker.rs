@@ -351,6 +351,14 @@ fn create_body(spec: &ContainerSpec) -> Value {
         "OpenStdin": spec.stdin,
         "HostConfig": host,
     });
+    if !spec.sysctls.is_empty() {
+        body["HostConfig"]["Sysctls"] = spec
+            .sysctls
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(v)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
     if !spec.host_aliases.is_empty() {
         body["HostConfig"]["ExtraHosts"] = json!(
             spec.host_aliases

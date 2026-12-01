@@ -589,6 +589,36 @@ fn seccomp_profile(pod: &Value, c: &Value) -> Result<Option<String>, String> {
     }
 }
 
+const SAFE_SYSCTLS: &[&str] = &[
+    "kernel.shm_rmid_forced",
+    "net.ipv4.ip_local_port_range",
+    "net.ipv4.tcp_syncookies",
+    "net.ipv4.ping_group_range",
+    "net.ipv4.ip_unprivileged_port_start",
+    "net.ipv4.ip_local_reserved_ports",
+    "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_fin_timeout",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
+];
+
+fn sysctls(pod: &Value) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for x in pod["spec"]["securityContext"]["sysctls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let name = s(x, "/name");
+        let canon = name.replace('/', ".");
+        if !SAFE_SYSCTLS.contains(&canon.as_str()) {
+            return Err(format!("sysctl {name:?} is not in the safe list"));
+        }
+        out.push((canon, s(x, "/value").to_string()));
+    }
+    Ok(out)
+}
+
 pub fn container_spec(
     ctx: &Ctx,
     c: &Value,
@@ -671,6 +701,7 @@ pub fn container_spec(
         dns_options: vec!["ndots:5".into()],
         network: Some(network.to_string()),
         aliases,
+        sysctls: sysctls(pod)?,
         host_aliases: pod["spec"]["hostAliases"]
             .as_array()
             .into_iter()
@@ -1068,5 +1099,25 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn sysctls_allow_only_the_safe_list() {
+        let ok = json!({"spec": {"securityContext": {"sysctls": [
+            {"name": "kernel.shm_rmid_forced", "value": "1"},
+            {"name": "net/ipv4/ip_local_port_range", "value": "32768 61000"}
+        ]}}});
+        assert_eq!(
+            sysctls(&ok).unwrap(),
+            vec![
+                ("kernel.shm_rmid_forced".to_string(), "1".to_string()),
+                (
+                    "net.ipv4.ip_local_port_range".to_string(),
+                    "32768 61000".to_string()
+                )
+            ]
+        );
+        let bad = json!({"spec": {"securityContext": {"sysctls": [{"name": "kernel.msgmax", "value": "1"}]}}});
+        assert!(sysctls(&bad).is_err());
     }
 }

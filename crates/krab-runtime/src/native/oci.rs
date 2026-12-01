@@ -498,6 +498,14 @@ pub fn config_json(
     if let Some(p) = b.seccomp {
         linux["seccomp"] = p.clone();
     }
+    if !spec.sysctls.is_empty() {
+        linux["sysctl"] = spec
+            .sysctls
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(v)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
     Ok(json!({
         "ociVersion": "1.0.2",
         "process": {
