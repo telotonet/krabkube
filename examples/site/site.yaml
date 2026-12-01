@@ -1,0 +1,156 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: site}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: db, namespace: site}
+stringData: {password: demo}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: web, namespace: site}
+data:
+  nginx.conf: |
+    worker_processes 1;
+    events { worker_connections 128; }
+    http {
+      access_log off;
+      server {
+        listen 80;
+        location /api/ { proxy_pass http://api:8080; }
+        location / { root /usr/share/nginx/html; }
+      }
+    }
+  index.html: |
+    <!doctype html><meta charset=utf-8><title>krab demo site</title>
+    <style>body{font:16px system-ui;max-width:560px;margin:40px auto;padding:0 16px}b{font-size:28px}</style>
+    <h1>krab demo site</h1>
+    <p>Hits (redis): <b id=h>…</b></p>
+    <p>Rows (postgres, counted by the worker): <b id=r>…</b></p>
+    <p>Served by pod <code id=p></code>, worker heartbeat <code id=w></code> s ago</p>
+    <button onclick=hit()>Add a visit</button>
+    <script>
+    async function s(){const j=await (await fetch('/api/stats')).json();h.textContent=j.hits;r.textContent=j.rows;p.textContent=j.host;w.textContent=j.worker_age_s}
+    async function hit(){await fetch('/api/hit');s()}
+    hit();setInterval(s,3000)
+    </script>
+---
+apiVersion: v1
+kind: Service
+metadata: {name: postgres, namespace: site}
+spec: {selector: {app: postgres}, ports: [{port: 5432}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: site}
+spec: {selector: {app: redis}, ports: [{port: 6379}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: api, namespace: site}
+spec: {selector: {app: api}, ports: [{port: 8080}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: postgres, namespace: site}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: postgres}}
+  template:
+    metadata: {labels: {app: postgres}}
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:16-alpine
+        args: ["-c", "shared_buffers=16MB", "-c", "max_connections=20", "-c", "work_mem=2MB", "-c", "maintenance_work_mem=8MB"]
+        env:
+        - {name: POSTGRES_USER, value: demo}
+        - {name: POSTGRES_DB, value: demo}
+        - name: POSTGRES_PASSWORD
+          valueFrom: {secretKeyRef: {name: db, key: password}}
+        - {name: PGDATA, value: /var/lib/postgresql/data/pg}
+        ports: [{containerPort: 5432}]
+        volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+        readinessProbe: {exec: {command: ["pg_isready", "-U", "demo"]}, periodSeconds: 5}
+        livenessProbe: {exec: {command: ["pg_isready", "-U", "demo"]}, periodSeconds: 20, failureThreshold: 6, initialDelaySeconds: 30}
+        resources: {requests: {memory: 48Mi}, limits: {memory: 160Mi}}
+      volumes: [{name: data, emptyDir: {}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis, namespace: site}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec:
+      containers:
+      - name: redis
+        image: redis:7-alpine
+        args: ["--maxmemory", "32mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+        ports: [{containerPort: 6379}]
+        readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 5}
+        resources: {requests: {memory: 8Mi}, limits: {memory: 64Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api, namespace: site}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      containers:
+      - name: api
+        image: ghcr.io/telotonet/krab-demo:latest
+        args: ["api"]
+        env:
+        - {name: REDIS_URL, value: "redis://redis/"}
+        - name: DATABASE_URL
+          value: postgres://demo:demo@postgres/demo
+        ports: [{containerPort: 8080}]
+        readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 5}
+        livenessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 20, initialDelaySeconds: 20}
+        resources: {requests: {memory: 4Mi}, limits: {memory: 32Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: worker, namespace: site}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: worker}}
+  template:
+    metadata: {labels: {app: worker}}
+    spec:
+      containers:
+      - name: worker
+        image: ghcr.io/telotonet/krab-demo:latest
+        args: ["worker"]
+        env:
+        - {name: REDIS_URL, value: "redis://redis/"}
+        - name: DATABASE_URL
+          value: postgres://demo:demo@postgres/demo
+        resources: {requests: {memory: 4Mi}, limits: {memory: 32Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: site}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.27-alpine
+        ports: [{containerPort: 80, hostPort: 18081}]
+        volumeMounts:
+        - {name: cfg, mountPath: /etc/nginx/nginx.conf, subPath: nginx.conf}
+        - {name: cfg, mountPath: /usr/share/nginx/html/index.html, subPath: index.html}
+        readinessProbe: {httpGet: {path: /, port: 80}, periodSeconds: 5}
+        resources: {requests: {memory: 4Mi}, limits: {memory: 32Mi}}
+      volumes: [{name: cfg, configMap: {name: web}}]

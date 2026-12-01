@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>krab node</title>
+<style>
+:root{--bg:#0f1318;--card:#171d25;--line:#242c37;--fg:#e6edf3;--mut:#8b98a8;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--acc:#58a6ff;--acc2:#bc8cff}
+@media (prefers-color-scheme:light){:root{--bg:#f4f6f8;--card:#fff;--line:#dde3ea;--fg:#17202a;--mut:#667385;--acc:#0969da;--acc2:#8250df}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line)}
+h1{font-size:16px;margin:0;font-weight:650}.pill{padding:2px 10px;border-radius:99px;font-size:12px;font-weight:600}
+.ok{background:#3fb95022;color:var(--ok)}.warn{background:#d2992222;color:var(--warn)}.bad{background:#f8514922;color:var(--bad)}
+main{padding:16px 20px;display:grid;gap:14px;max-width:1280px;margin:auto}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.k{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.04em}.v{font-size:24px;font-weight:650;margin-top:2px}.s{color:var(--mut);font-size:12px}
+.bar{height:6px;background:var(--line);border-radius:4px;overflow:hidden;margin-top:8px}.bar i{display:block;height:100%;background:var(--acc)}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:12px}
+svg{width:100%;height:110px;display:block}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--mut);font-size:12px;font-weight:600}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.wrap{overflow-x:auto}.mb{display:inline-block;width:90px;height:6px;background:var(--line);border-radius:4px;vertical-align:middle;margin-right:6px;overflow:hidden}.mb i{display:block;height:100%;background:var(--acc2)}
+h2{font-size:13px;margin:0 0 8px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
+@media(max-width:600px){main{padding:12px}.charts{grid-template-columns:1fr}}
+</style></head><body>
+<header><h1>krab node</h1><span id="state" class="pill ok">loading</span><span class="s" id="meta"></span></header>
+<main>
+<div id="alerts"></div>
+<div class="tiles" id="tiles"></div>
+<div class="charts">
+<div class="card"><h2>CPU %</h2><svg id="c1" viewBox="0 0 400 110" preserveAspectRatio="none"></svg></div>
+<div class="card"><h2>Memory: host used vs pods</h2><svg id="c2" viewBox="0 0 400 110" preserveAspectRatio="none"></svg></div>
+<div class="card"><h2>Network in / out</h2><svg id="c3" viewBox="0 0 400 110" preserveAspectRatio="none"></svg></div>
+</div>
+<div class="card wrap"><h2>Pods</h2><table id="pods"></table></div>
+<div class="charts">
+<div class="card wrap"><h2>krab agent</h2><table id="agent"></table></div>
+<div class="card wrap"><h2>Top processes by RSS</h2><table id="top"></table></div>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const mib=b=>b>=1073741824?(b/1073741824).toFixed(2)+' GiB':(b/1048576).toFixed(1)+' MiB';
+const rate=b=>b>=1048576?(b/1048576).toFixed(1)+' MB/s':(b/1024).toFixed(1)+' KB/s';
+const dur=s=>{const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+h+'h '+m+'m'};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function line(el,series,max){const w=400,h=110;let out='';
+ series.forEach(s=>{const n=s.d.length;if(n<2)return;const m=max||Math.max(...s.d,1)*1.1;
+  const pts=s.d.map((v,i)=>(i/(n-1)*w).toFixed(1)+','+(h-2-(v/m)*(h-6)).toFixed(1)).join(' ');
+  out+=`<polyline fill="none" stroke="${s.c}" stroke-width="1.8" vector-effect="non-scaling-stroke" points="${pts}"/>`});
+ el.innerHTML=out}
+function tile(k,v,s,p,cls){return `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s||''}</div>${p!=null?`<div class="bar"><i style="width:${Math.min(100,p)}%;${cls?'background:var(--'+cls+')':''}"></i></div>`:''}</div>`}
+async function tick(){
+ let r;try{r=await (await fetch('/api/state')).json()}catch(e){$('state').className='pill bad';$('state').textContent='dashboard offline';return}
+ const n=r.now;if(!n){$('state').textContent='collecting…';return}
+ const used=n.mem_total-n.mem_avail,up=used/n.mem_total*100,dp=n.disk_used/n.disk_total*100;
+ const al=[];
+ if(n.mem_avail<100*1048576)al.push(['bad','Available memory under 100 MiB: eviction is near']);
+ if(dp>85)al.push(['bad','Disk is '+dp.toFixed(0)+'% full']);
+ if(!n.agent.active)al.push(['bad','krab agent is not running']);
+ if(!n.api_ok)al.push(['warn','No link to the cluster API: pod status unknown (resource numbers are live)']);
+ n.pods.forEach(p=>{if(p.oom)al.push(['bad',`${p.name}: OOM killed ${p.oom}x`]);if(p.phase&&p.phase!=='Running'&&p.phase!=='Succeeded')al.push(['warn',`${p.name}: ${p.phase} ${p.reason}`]);else if(p.phase==='Running'&&p.ready&&p.ready.split('/')[0]!==p.ready.split('/')[1])al.push(['warn',`${p.name}: not ready ${p.reason}`])});
+ const worst=al.some(a=>a[0]==='bad')?'bad':al.length?'warn':'ok';
+ $('state').className='pill '+worst;$('state').textContent=worst==='ok'?'healthy':worst==='warn'?'attention':'problem';
+ $('alerts').innerHTML=al.map(a=>`<div class="card" style="margin-bottom:8px;border-color:var(--${a[0]})"><span class="pill ${a[0]}">${a[0]==='bad'?'problem':'check'}</span> ${esc(a[1])}</div>`).join('');
+ $('meta').textContent='uptime '+dur(n.uptime)+' · updated '+new Date(n.t*1000).toLocaleTimeString();
+ $('tiles').innerHTML=tile('CPU',n.cpu.toFixed(0)+'%','load '+n.load.join(' / '),n.cpu)+
+  tile('Memory used',mib(used),'available '+mib(n.mem_avail)+' of '+mib(n.mem_total),up,up>85?'bad':up>70?'warn':'')+
+  tile('Pods memory',mib(n.pods_mem),n.pods.length+' pods')+
+  tile('krab agent',mib(n.agent.rss),'whole unit '+mib(n.agent.unit))+
+  tile('Disk',dp.toFixed(0)+'%',mib(n.disk_used)+' of '+mib(n.disk_total),dp,dp>85?'bad':'')+
+  tile('Swap',mib(n.swap_used),'of '+mib(n.swap_total))+
+  tile('Network',rate(n.rx)+' in',rate(n.tx)+' out');
+ const S=r.series;
+ line($('c1'),[{d:S.map(s=>s.cpu),c:'var(--acc)'}],100);
+ line($('c2'),[{d:S.map(s=>s.mem),c:'var(--acc)'},{d:S.map(s=>s.pods),c:'var(--acc2)'},{d:S.map(s=>s.agent),c:'var(--ok)'}],n.mem_total);
+ const m=Math.max(...S.map(s=>Math.max(s.rx,s.tx)),1024);
+ line($('c3'),[{d:S.map(s=>s.rx),c:'var(--acc)'},{d:S.map(s=>s.tx),c:'var(--warn)'}],m*1.1);
+ $('pods').innerHTML='<tr><th>Pod</th><th>Namespace</th><th>Status</th><th>Ready</th><th class="n">Restarts</th><th>IP</th><th>Memory</th><th class="n">CPU</th><th class="n">PIDs</th></tr>'+
+  n.pods.map(p=>{const pct=p.limit?p.mem/p.limit*100:0;const st=p.phase||'?';const c=st==='Running'?'ok':st==='?'?'warn':'warn';
+  return `<tr><td>${esc(p.name)}</td><td>${esc(p.ns)}</td><td><span class="pill ${c}">${esc(st)}</span></td><td>${p.ready||''}</td><td class="n">${p.restarts}</td><td>${esc(p.ip)}</td><td><span class="mb"><i style="width:${p.limit?Math.min(100,pct):Math.min(100,p.mem/n.mem_total*400)}%;${pct>90?'background:var(--bad)':''}"></i></span>${mib(p.mem)}${p.limit?' / '+mib(p.limit):''}</td><td class="n">${p.cpu}%</td><td class="n">${p.pids}</td></tr>`}).join('')||'<tr><td>no pods</td></tr>';
+ $('agent').innerHTML=`<tr><td>Process RSS</td><td class="n">${mib(n.agent.rss)}</td></tr><tr><td>Unit memory (agent, youki, containers)</td><td class="n">${mib(n.agent.unit)}</td></tr><tr><td>Unit limit</td><td class="n">${n.agent.limit==='max'?'none':mib(+n.agent.limit)}</td></tr><tr><td>Cluster API link</td><td class="n">${n.api_ok?'up':'down'}</td></tr>`;
+ $('top').innerHTML='<tr><th>PID</th><th>Name</th><th class="n">RSS</th></tr>'+n.top.map(p=>`<tr><td>${p.pid}</td><td>${esc(p.name)}</td><td class="n">${mib(p.rss)}</td></tr>`).join('');
+}
+tick();setInterval(tick,5000);
+</script></body></html>
