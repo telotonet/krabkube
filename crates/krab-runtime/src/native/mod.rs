@@ -58,6 +58,8 @@ struct Meta {
     pid: i64,
     restart: String,
     aliases: Vec<String>,
+    #[serde(default)]
+    host_aliases: Vec<(String, String)>,
     hostname: String,
     no_new_privs: bool,
     layers: Vec<String>,
@@ -614,9 +616,11 @@ impl Native {
         all.sort();
         all.dedup();
         for e in g.values() {
+            let mut pairs = all.clone();
+            pairs.extend(e.meta.host_aliases.iter().cloned());
             let _ = fs::write(
                 self.dir(&e.meta.id).join("hosts"),
-                oci::pod_hosts(&e.meta.hostname, &ips[e.meta.id.as_str()], &all),
+                oci::pod_hosts(&e.meta.hostname, &ips[e.meta.id.as_str()], &pairs),
             );
         }
     }
@@ -1322,7 +1326,10 @@ impl Runtime for Native {
                     *e = e.replace(crate::POD_IP_TOKEN, &own_ip);
                 }
             }
-            fs::write(d.join("hosts"), oci::pod_hosts(&hostname, &own_ip, &[]))?;
+            fs::write(
+                d.join("hosts"),
+                oci::pod_hosts(&hostname, &own_ip, &spec.host_aliases),
+            )?;
             let b = oci::Bundle {
                 cgroups_path: &cg,
                 hosts: &d.join("hosts"),
@@ -1355,6 +1362,7 @@ impl Runtime for Native {
                 }
                 .into(),
                 aliases: spec.aliases.clone(),
+                host_aliases: spec.host_aliases.clone(),
                 hostname,
                 no_new_privs: !spec.allow_privilege_escalation,
                 layers: rec.layers.clone(),

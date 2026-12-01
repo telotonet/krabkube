@@ -114,7 +114,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             }
         }
     };
-    let store = MemStore::new(4 << 20, 1024);
+    let store = MemStore::new(64 << 10, 1024);
     util::create(
         &store,
         &format!("nodes/{}", opts.node_name),

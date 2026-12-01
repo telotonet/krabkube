@@ -562,7 +562,9 @@ pub fn pod_hosts(hostname: &str, ip: &str, pairs: &[(String, String)]) -> String
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     };
     let ip_ok = |s: &str| s.parse::<std::net::Ipv4Addr>().is_ok();
-    let mut out = String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    let mut out = String::from(
+        "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n",
+    );
     let mut seen: Vec<(&str, &str)> = Vec::new();
     if ok(hostname) && ip_ok(ip) {
         seen.push((ip, hostname));
@@ -847,7 +849,7 @@ mod tests {
         );
         assert_eq!(
             p,
-            "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.88.0.2\tweb-1\n10.88.0.2\tweb\n10.88.0.3\tweb\n"
+            "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.88.0.2\tweb-1\n10.88.0.2\tweb\n10.88.0.3\tweb\n"
         );
     }
 

@@ -247,6 +247,7 @@ impl Projector {
                 }
             };
             let mut token_state = None;
+            let mut modes: BTreeMap<String, u64> = BTreeMap::new();
             for src in v["projected"]["sources"]
                 .as_array()
                 .cloned()
@@ -312,6 +313,13 @@ impl Projector {
                     for (k, p) in items {
                         if let Some((_, b)) = all.iter().find(|(n, _)| *n == k) {
                             put(&p, b.clone());
+                            if let Some(m) = body["items"]
+                                .as_array()
+                                .and_then(|a| a.iter().find(|i| s(i, "/key") == k))
+                                .and_then(|i| i["mode"].as_u64())
+                            {
+                                modes.insert(p.clone(), m);
+                            }
                         }
                     }
                 } else if src["downwardAPI"].is_object() {
@@ -319,14 +327,46 @@ impl Projector {
                         let field = s(i, "/fieldRef/fieldPath");
                         if !field.is_empty() {
                             put(s(i, "/path"), downward(&snapshot, field).into_bytes());
+                        } else if i["resourceFieldRef"].is_object() {
+                            let want = s(i, "/resourceFieldRef/containerName");
+                            let found = ["containers", "initContainers"]
+                                .iter()
+                                .filter_map(|f| snapshot["spec"][*f].as_array())
+                                .flatten()
+                                .find(|c| want.is_empty() || s(c, "/name") == want);
+                            if let Some(c) = found {
+                                let val = krab_controllers::kubelet::spec::resource_ref(
+                                    c,
+                                    &i["resourceFieldRef"],
+                                );
+                                put(s(i, "/path"), val.into_bytes());
+                            }
+                        } else {
+                            continue;
+                        }
+                        if let Some(m) = i["mode"].as_u64() {
+                            modes.insert(s(i, "/path").to_string(), m);
                         }
                     }
                 }
             }
             let cm = format!("krab-proj-{pod_uid}-{vname}");
+            let data_keys: Vec<String> = data.keys().cloned().collect();
+            let bin_keys: Vec<String> = bin.keys().cloned().collect();
             put_cm(store, &namespace, &cm, data, bin);
             let mode = v["projected"]["defaultMode"].clone();
-            *v = json!({"name": vname, "configMap": {"name": cm, "defaultMode": if mode.is_null() { json!(420) } else { mode }}});
+            let mut src =
+                json!({"name": cm, "defaultMode": if mode.is_null() { json!(420) } else { mode }});
+            if !modes.is_empty() {
+                let keys = data_keys.iter().chain(bin_keys.iter());
+                src["items"] = keys
+                    .map(|k| match modes.get(k) {
+                        Some(m) => json!({"key": k, "path": k, "mode": m}),
+                        None => json!({"key": k, "path": k}),
+                    })
+                    .collect();
+            }
+            *v = json!({"name": vname, "configMap": src});
             if let Some(t) = token_state {
                 self.tokens
                     .lock()

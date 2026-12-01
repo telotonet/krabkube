@@ -351,6 +351,14 @@ fn create_body(spec: &ContainerSpec) -> Value {
         "OpenStdin": spec.stdin,
         "HostConfig": host,
     });
+    if !spec.host_aliases.is_empty() {
+        body["HostConfig"]["ExtraHosts"] = json!(
+            spec.host_aliases
+                .iter()
+                .map(|(ip, n)| format!("{n}:{ip}"))
+                .collect::<Vec<_>>()
+        );
+    }
     if !spec.command.is_empty() {
         body["Entrypoint"] = json!(spec.command);
     }

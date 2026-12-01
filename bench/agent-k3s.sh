@@ -76,7 +76,7 @@ for run in $(seq 1 "$RUNS"); do
     end=$((SECONDS + SOAK)); n=0
     while [ "$SECONDS" -lt "$end" ]; do
       sleep 60; n=$((n + 1))
-      if [ $((n % 10)) -eq 0 ]; then
+      if [ $((n % ${SOAK_CHURN:-10})) -eq 0 ]; then
         kc rollout restart deployment/bb >/dev/null || true
         kc rollout status deployment/bb --timeout=180s >/dev/null || true
       fi

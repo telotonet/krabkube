@@ -124,6 +124,7 @@ pub struct ContainerSpec {
     pub dns_options: Vec<String>,
     pub network: Option<String>,
     pub aliases: Vec<String>,
+    pub host_aliases: Vec<(String, String)>,
     pub user: Option<String>,
     pub tty: bool,
     pub stdin: bool,

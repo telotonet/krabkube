@@ -215,19 +215,21 @@ pub fn prepare_volumes(
                 found => {
                     real_dir(&dir)?;
                     let data = found.unwrap_or_default();
-                    let mode = if secret {
-                        0o400
-                    } else {
-                        src["defaultMode"].as_u64().unwrap_or(0o644) as u32 & 0o777
-                    };
-                    let items: Vec<(String, String)> = match src["items"].as_array() {
+                    let mode = src["defaultMode"].as_u64().unwrap_or(0o644) as u32 & 0o777;
+                    let items: Vec<(String, String, u32)> = match src["items"].as_array() {
                         Some(items) => items
                             .iter()
-                            .map(|i| (s(i, "/key").to_string(), s(i, "/path").to_string()))
+                            .map(|i| {
+                                (
+                                    s(i, "/key").to_string(),
+                                    s(i, "/path").to_string(),
+                                    i["mode"].as_u64().map_or(mode, |m| m as u32 & 0o777),
+                                )
+                            })
                             .collect(),
-                        None => data.keys().map(|k| (k.clone(), k.clone())).collect(),
+                        None => data.keys().map(|k| (k.clone(), k.clone(), mode)).collect(),
                     };
-                    for (k, rel) in items {
+                    for (k, rel, mode) in items {
                         if let Some(bytes) = data.get(&k) {
                             write_file(&dir, &rel, bytes, mode)?;
                         }
@@ -453,7 +455,7 @@ fn field_ref(ctx: &Ctx, path: &str) -> Option<String> {
     })
 }
 
-fn resource_ref(c: &Value, r: &Value) -> String {
+pub fn resource_ref(c: &Value, r: &Value) -> String {
     let res = s(r, "/resource");
     let (kind, what) = res.split_once('.').unwrap_or(("limits", res));
     let mut val = c["resources"][kind][what]
@@ -669,6 +671,20 @@ pub fn container_spec(
         dns_options: vec!["ndots:5".into()],
         network: Some(network.to_string()),
         aliases,
+        host_aliases: pod["spec"]["hostAliases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|h| {
+                let ip = s(h, "/ip").to_string();
+                h["hostnames"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(|n| (ip.clone(), n.to_string())))
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
         user,
         tty: c["tty"].as_bool() == Some(true),
         stdin: c["stdin"].as_bool() == Some(true),
@@ -819,7 +835,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("krab-test-{}", util::rand_suffix(8)));
         let pod = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u2"}, "spec": {"volumes": [
             {"name": "s", "secret": {"secretName": "sec"}},
-            {"name": "c", "configMap": {"name": "cfg", "items": [{"key": "a.conf", "path": "sub/app.conf"}]}},
+            {"name": "c", "configMap": {"name": "cfg", "items": [{"key": "a.conf", "path": "sub/app.conf", "mode": 256}]}},
             {"name": "e", "emptyDir": {}},
             {"name": "m", "emptyDir": {"medium": "Memory"}}
         ]}});
@@ -831,13 +847,25 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 fs::metadata(&f).unwrap().permissions().mode() & 0o777,
-                0o400
+                0o644
             );
         }
         assert_eq!(
             fs::read_to_string(root.join("u2/c/sub/app.conf")).unwrap(),
             "x=1"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(root.join("u2/c/sub/app.conf"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o400
+            );
+        }
         let c = json!({"volumeMounts": [{"name": "s", "mountPath": "/s"}, {"name": "e", "mountPath": "/e"}, {"name": "m", "mountPath": "/m"}]});
         let m = mounts(&c, &vols).unwrap();
         assert!(matches!(&m[1], Mount::Volume { name, .. } if name == "krab_u2_e"));
