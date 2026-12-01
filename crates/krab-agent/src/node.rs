@@ -11,7 +11,7 @@ pub const VERSION: &str = "v1.34.0-krab";
 const MERGE: &str = "application/strategic-merge-patch+json";
 const HEARTBEAT: Duration = Duration::from_secs(10);
 const STATUS_EVERY: u32 = 30;
-const MEM_AVAILABLE_MIN_KIB: u64 = 100 * 1024;
+pub(crate) const MEM_AVAILABLE_MIN_KIB: u64 = 100 * 1024;
 const DISK_FREE_MIN_PERCENT: u64 = 10;
 const PID_USED_MAX_PERCENT: u64 = 90;
 

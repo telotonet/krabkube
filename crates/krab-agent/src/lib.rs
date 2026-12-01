@@ -1,4 +1,5 @@
 pub mod client;
+pub mod evict;
 pub mod join;
 pub mod kubelet_api;
 pub mod mirror;
@@ -143,6 +144,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         opts.node_name.clone(),
     ));
     tasks.spawn(kubelet::run(store.clone(), rt.clone(), rec, cfg));
+    tasks.spawn(evict::run(store.clone(), opts.node_name.clone()));
     if let Some(dir) = opts.rotate_dir.clone() {
         tasks.spawn(join::rotate_loop(
             opts.kubeconfig.clone(),

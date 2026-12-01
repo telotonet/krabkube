@@ -374,6 +374,27 @@ impl<R: Runtime> Worker<R> {
         true
     }
 
+    async fn evicted(&mut self) -> bool {
+        let msg = s(&self.pod, "/metadata/annotations/krab.io~1evict").to_string();
+        if msg.is_empty() {
+            return false;
+        }
+        self.event("Evicted", &msg, true);
+        self.teardown(false).await;
+        let uid = self.uid.clone();
+        util::update(&self.sh.store, &self.key, |p| {
+            if util::uid(p) != uid {
+                return false;
+            }
+            p["status"]["phase"] = json!("Failed");
+            p["status"]["reason"] = json!("Evicted");
+            p["status"]["message"] = json!(msg);
+            true
+        });
+        self.terminal = true;
+        true
+    }
+
     fn refresh_volumes(&mut self) {
         if self.vols.is_none() || self.vols_synced.elapsed() < Duration::from_secs(VOLUME_SYNC) {
             return;
@@ -399,6 +420,9 @@ impl<R: Runtime> Worker<R> {
             return;
         }
         self.refresh_volumes();
+        if self.evicted().await {
+            return;
+        }
         if self.deadline_exceeded().await {
             return;
         }
