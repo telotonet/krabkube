@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-02
+
+### Added
+
+- `fsGroup`, `supplementalGroups`, `runAsGroup` and safe sysctls.
+- `terminationMessagePolicy: FallbackToLogsOnError`.
+- Live updates for projected and downwardAPI volumes; `hostAliases` in
+  `/etc/hosts`; `PodInitializing` reason and accurate `Initialized` message.
+
+### Fixed
+
+- Keys removed from a ConfigMap or Secret, and deleted optional objects,
+  now disappear from the mounted volume.
+- Watch log reduced from 4 MiB to 64 KiB, removing steady RSS growth.
+
 ## [0.2.1] - 2026-12-01
 
 ### Fixed
