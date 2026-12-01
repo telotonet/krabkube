@@ -14,6 +14,16 @@ Memory of the node container cgroup (`memory.current`, `memory.stat anon`), the 
 
 krab: `krab agent --runtime native` (agent, WireGuard, ClusterIP, DNS, youki shims, pods), run with `RSS_PODS=20 bench/cluster-net.sh`. k3s: `k3s agent` in its own container (kubelet, kube-proxy, flannel, containerd, shims, pods), median of 3, `docs` baseline run on 2026-11-30.
 
+## Real 1 GB machine (2026-12-02)
+
+Oracle Cloud x86_64, 2 vCPU, 952 MiB RAM, Ubuntu 24.04, kernel 7.0, `krab` 0.2.2 joined a k3s 1.34 control plane with a bootstrap token (`bench/oracle-cp.sh`), unit limited to `MemoryMax=300M`, 10 busybox pods with 32 MiB limits, neighbours (nginx, other services) running on the same host.
+
+| Metric | Value |
+|---|---|
+| Agent `VmRSS` | 7.1 MiB (HWM 7.3 MiB) |
+| Unit `MemoryCurrent` (agent, youki, containers) | 23.5 MiB |
+| Host `used` before / after 10 pods | 269 / 275 MiB |
+
 ## Agent process RSS (`VmRSS`, without youki and containers)
 
 | Scenario | idle | 20 pods | script |
