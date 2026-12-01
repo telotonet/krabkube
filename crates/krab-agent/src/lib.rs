@@ -47,6 +47,7 @@ pub struct Options {
     pub client_ca: Option<PathBuf>,
     pub cluster: Option<Cluster>,
     pub rotate_dir: Option<PathBuf>,
+    pub teardown_on_exit: bool,
 }
 
 fn detect_ip(server: &str) -> Option<String> {
@@ -225,6 +226,9 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         }),
     };
     tasks.abort_all();
+    if !opts.teardown_on_exit {
+        return res;
+    }
     if let Some(cl) = &opts.cluster {
         if let Some(w) = &cl.wireguard {
             wg::teardown(&w.iface).await;

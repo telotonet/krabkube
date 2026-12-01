@@ -11,20 +11,21 @@ use tokio::sync::broadcast::error::RecvError;
 const MERGE: &str = "application/strategic-merge-patch+json";
 const FLUSH: Duration = Duration::from_millis(300);
 
+fn status_patch(pod: &Value, status: &Value) -> Value {
+    let mut status = status.clone();
+    if let Some(ips) = status["podIPs"].as_array_mut() {
+        ips.insert(0, json!({"$patch": "replace"}));
+    }
+    json!({"metadata": {"uid": uid(pod)}, "status": status})
+}
+
 async fn push_pod(c: &Client, pod: &Value, last: &mut HashMap<String, (Value, String)>) -> bool {
     let status = pod["status"].clone();
     if s(&status, "/phase").is_empty() || last.get(uid(pod)).is_some_and(|l| l.0 == status) {
         return true;
     }
     let path = format!("/api/v1/namespaces/{}/pods/{}/status", ns(pod), name(pod));
-    match c
-        .patch(
-            &path,
-            MERGE,
-            &json!({"metadata": {"uid": uid(pod)}, "status": status}),
-        )
-        .await
-    {
+    match c.patch(&path, MERGE, &status_patch(pod, &status)).await {
         Ok((200, _)) | Ok((404, _)) => {
             last.insert(
                 uid(pod).to_string(),
@@ -157,5 +158,21 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pod_ips_are_replaced_not_merged() {
+        let pod = json!({"metadata": {"uid": "u"}});
+        let body = status_patch(
+            &pod,
+            &json!({"phase": "Running", "podIPs": [{"ip": "10.0.0.2"}]}),
+        );
+        assert_eq!(body["status"]["podIPs"][0], json!({"$patch": "replace"}));
+        assert_eq!(body["status"]["podIPs"][1]["ip"], "10.0.0.2");
     }
 }
