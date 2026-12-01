@@ -1,14 +1,16 @@
 name: agent compatibility
 on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * *'
   push:
-    branches: [main]
-  pull_request:
+    tags: ['v*']
 permissions:
   contents: read
 jobs:
   k3s:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -52,7 +54,7 @@ jobs:
           path: agent-compat.log
   k3s-join-top:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -90,7 +92,7 @@ jobs:
           path: agent-${{ matrix.mode }}.log
   kubeadm:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
