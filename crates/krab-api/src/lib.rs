@@ -92,6 +92,7 @@ pub struct App<R> {
     metrics: Mutex<sync::Metrics>,
     auth: Option<Authn>,
     conns: Mutex<HashMap<IpAddr, u32>>,
+    seats: Arc<tokio::sync::Semaphore>,
 }
 
 impl<R: Runtime> App<R> {
@@ -111,11 +112,16 @@ impl<R: Runtime> App<R> {
             metrics: Mutex::new(sync::Metrics::default()),
             auth,
             conns: Mutex::new(HashMap::new()),
+            seats: Arc::new(tokio::sync::Semaphore::new(64)),
         })
     }
 
     pub fn store(&self) -> Arc<MemStore> {
         self.store.clone()
+    }
+
+    pub(crate) fn try_seat(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.seats.clone().try_acquire_owned().ok()
     }
 }
 

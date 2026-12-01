@@ -23,6 +23,11 @@ http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["stream"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+sha1 = "0.10"
+base64 = "0.22"
 
 [dev-dependencies]
 tokio = { workspace = true }
+tokio-tungstenite = { version = "0.30", features = ["connect"] }
