@@ -5,6 +5,10 @@
 Status: **beta**. It works against real clusters in CI, but it is not a certified Kubernetes distribution and has not been through the CNCF conformance suite. Read [Limitations](#limitations) before putting it anywhere important.
 
 ```sh
+brew install telotonet/tap/krab      # or: cargo install krabkube, or the release tarball
+```
+
+```sh
 # on the worker (1 GB VM), after `kubeadm token create --print-join-command` on the cluster
 sudo KRAB_VERSION=v0.2.0 sh deploy/install.sh
 sudoedit /etc/krab/agent.env        # server, ca hash, node name
