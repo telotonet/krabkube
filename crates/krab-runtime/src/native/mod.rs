@@ -106,6 +106,13 @@ struct Inner {
     seccomp: Option<oci::Profile>,
 }
 
+fn shim_identity(exe: &str, want: &str, comm: &str, argv: &[u8]) -> bool {
+    if exe.trim_end_matches(" (deleted)") == want {
+        return true;
+    }
+    comm == "krab" && argv.split(|b| *b == 0).nth(1) == Some(&b"shim"[..])
+}
+
 #[derive(Clone)]
 pub struct Native {
     inner: Arc<Inner>,
@@ -610,9 +617,18 @@ impl Native {
             return None;
         }
         let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-        let exe = exe.to_string_lossy();
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .unwrap_or_default();
+        let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         let want = fs::canonicalize(&self.inner.shim).unwrap_or_else(|_| self.inner.shim.clone());
-        (exe.trim_end_matches(" (deleted)") == want.to_string_lossy()).then_some(pid)
+        shim_identity(
+            &exe.to_string_lossy(),
+            &want.to_string_lossy(),
+            comm.trim(),
+            &argv,
+        )
+        .then_some(pid)
     }
 
     fn rewrite_hosts(&self) {
@@ -1871,6 +1887,25 @@ mod tests {
                 starting: false,
             },
         );
+    }
+
+    #[test]
+    fn shim_from_a_previous_install_path_is_still_ours() {
+        let argv = b"/opt/old/krab\0shim\0--id\0x\0";
+        assert!(shim_identity("/opt/new/krab", "/opt/new/krab", "x", b""));
+        assert!(shim_identity(
+            "/opt/old/krab (deleted)",
+            "/opt/new/krab",
+            "krab",
+            argv
+        ));
+        assert!(!shim_identity("/bin/sh", "/opt/new/krab", "sh", argv));
+        assert!(!shim_identity(
+            "/opt/old/krab",
+            "/opt/new/krab",
+            "krab",
+            b"krab\0agent\0"
+        ));
     }
 
     #[test]
