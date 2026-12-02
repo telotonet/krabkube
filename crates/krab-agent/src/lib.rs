@@ -137,6 +137,15 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     cfg.allow_host_network = opts.allow_host_network;
     cfg.allow_caps = opts.allow_caps;
     cfg.allow_privileged = opts.allow_privileged;
+    let starting = opts
+        .cluster
+        .as_ref()
+        .and_then(|c| c.network_policy.as_ref())
+        .map(|_| {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            cfg.gate = Some(tx);
+            rx
+        });
     let rec = Arc::new(Recorder::new("kubelet"));
     let mut tasks = tokio::task::JoinSet::new();
     let (mirror_ready, wait_for_mirror) = tokio::sync::oneshot::channel();
@@ -190,10 +199,10 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
                 }
             });
         }
-        if let Some(bridge) = cl.network_policy.clone() {
+        if let Some((bridge, starting)) = cl.network_policy.clone().zip(starting) {
             let (c, node) = (client.clone(), opts.node_name.clone());
             tasks.spawn(async move {
-                if let Err(e) = netpol::run(c, node, bridge).await {
+                if let Err(e) = netpol::run(c, node, bridge, starting).await {
                     eprintln!("krab-agent: {e}");
                     std::process::exit(1);
                 }

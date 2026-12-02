@@ -17,6 +17,7 @@ use tokio::time::Instant;
 
 const MAX_BACKOFF: u64 = 300;
 const HOOK_TIMEOUT: u64 = 30;
+const GATE_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_SYNC: u64 = 15;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -837,6 +838,10 @@ impl<R: Runtime> Worker<R> {
         };
         let cname = s(&cjson, "/name").to_string();
         self.event("Created", &format!("Created container: {cname}"), false);
+        if let Err(e) = self.admit(&id).await {
+            let _ = rt.remove(&id, true).await;
+            return self.fail_create(role, i, "CreateContainerError", e);
+        }
         {
             let c = self.slot(role, i);
             c.id = Some(id.clone());
@@ -880,6 +885,38 @@ impl<R: Runtime> Worker<R> {
             );
             let _ = rt.stop(&id, 2).await;
             self.refresh(role, i).await;
+        }
+    }
+
+    async fn admit(&self, id: &str) -> Result<(), String> {
+        let Some(gate) = &self.sh.cfg.gate else {
+            return Ok(());
+        };
+        if self.pod["spec"]["hostNetwork"] == true {
+            return Ok(());
+        }
+        let mut info = ContainerInfo {
+            id: id.to_string(),
+            ..Default::default()
+        };
+        self.sh
+            .rt
+            .inspect(&mut info)
+            .await
+            .map_err(|e| e.to_string())?;
+        if info.ip.is_empty() {
+            return Ok(());
+        }
+        let mut pod = self.pod.clone();
+        pod["status"] = json!({"phase": "Pending", "podIP": info.ip});
+        let (done, applied) = tokio::sync::oneshot::channel();
+        let wait = async {
+            gate.send((pod, done)).await.ok()?;
+            applied.await.ok()
+        };
+        match tokio::time::timeout(GATE_TIMEOUT, wait).await {
+            Ok(Some(())) => Ok(()),
+            _ => Err("network policy is not applied to the pod yet".to_string()),
         }
     }
 

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 pub const TABLE: &str = "krab_np";
 
@@ -137,6 +137,47 @@ struct World<'a> {
 }
 
 impl World<'_> {
+    fn matches(&self, peer: &Value, own_ns: &str, pod: &PodRef) -> bool {
+        let (by_ns, by_pod) = (&peer["namespaceSelector"], &peer["podSelector"]);
+        if by_ns.is_null() && by_pod.is_null() {
+            return false;
+        }
+        let ns_ok = if by_ns.is_null() {
+            pod.namespace == own_ns
+        } else {
+            self.namespaces
+                .get(&pod.namespace)
+                .is_some_and(|l| selects(by_ns, l))
+        };
+        ns_ok && (by_pod.is_null() || selects(by_pod, &pod.labels))
+    }
+
+    fn named_egress(&self, rule: &Value, own_ns: &str) -> Vec<String> {
+        let named: Value = items(&rule["ports"])
+            .filter(|p| p["port"].is_string())
+            .cloned()
+            .collect();
+        if named.as_array().is_none_or(Vec::is_empty) {
+            return Vec::new();
+        }
+        let peers = &rule["to"];
+        let open = peers.as_array().is_none_or(Vec::is_empty);
+        let mut by_port: BTreeMap<String, BTreeSet<Ipv4Addr>> = BTreeMap::new();
+        for pod in self
+            .pods
+            .values()
+            .filter(|p| open || items(peers).any(|peer| self.matches(peer, own_ns, p)))
+        {
+            for port in port_matches(&named, Some(pod)) {
+                by_port.entry(port).or_default().insert(pod.ip);
+            }
+        }
+        by_port
+            .into_iter()
+            .map(|(port, ips)| format!("ip daddr {} {port}", set(ips)))
+            .collect()
+    }
+
     fn peers(&self, peers: &Value, own_ns: &str, field: &str) -> Vec<String> {
         if peers.as_array().is_none_or(Vec::is_empty) {
             return vec![String::new()];
@@ -160,23 +201,10 @@ impl World<'_> {
                 out.push(m);
                 continue;
             }
-            let (by_ns, by_pod) = (&peer["namespaceSelector"], &peer["podSelector"]);
-            if by_ns.is_null() && by_pod.is_null() {
-                continue;
-            }
             ips.extend(
                 self.pods
                     .values()
-                    .filter(|p| {
-                        let ns_ok = if by_ns.is_null() {
-                            p.namespace == own_ns
-                        } else {
-                            self.namespaces
-                                .get(&p.namespace)
-                                .is_some_and(|l| selects(by_ns, l))
-                        };
-                        ns_ok && (by_pod.is_null() || selects(by_pod, &p.labels))
-                    })
+                    .filter(|p| self.matches(peer, own_ns, p))
                     .map(|p| p.ip),
             );
         }
@@ -273,6 +301,11 @@ pub fn compile(
                         lines.insert(format!("\t\t{peer}{port}return\n"));
                     }
                 }
+                if !ingress {
+                    for line in world.named_egress(rule, &pod.namespace) {
+                        lines.insert(format!("\t\t{line}return\n"));
+                    }
+                }
             }
             let chain = format!("p{count}");
             count += 1;
@@ -322,7 +355,31 @@ fn apply<T>(map: &mut BTreeMap<String, T>, msg: Msg, convert: impl Fn(&Value) ->
     }
 }
 
-pub async fn run(c: Arc<Client>, node: String, bridge: String) -> Result<(), String> {
+fn forget_pending(pending: &mut BTreeMap<String, PodRef>, msg: &Msg) {
+    let key = |o: &Value| format!("{}/{}", ns(o), name(o));
+    match msg {
+        Msg::Reset(all) => {
+            let listed: BTreeMap<String, bool> =
+                all.iter().map(|o| (key(o), pod_ref(o).is_some())).collect();
+            pending.retain(|k, _| listed.get(k) == Some(&false));
+        }
+        Msg::Upsert(o) => {
+            if pod_ref(o).is_some() || matches!(s(o, "/status/phase"), "Succeeded" | "Failed") {
+                pending.remove(&key(o));
+            }
+        }
+        Msg::Delete(o) => {
+            pending.remove(&key(o));
+        }
+    }
+}
+
+pub async fn run(
+    c: Arc<Client>,
+    node: String,
+    bridge: String,
+    mut starting: mpsc::Receiver<(Value, oneshot::Sender<()>)>,
+) -> Result<(), String> {
     filter_bridged_traffic(&bridge)?;
     let (tx, mut rx) = mpsc::channel(64);
     for (kind, path) in [
@@ -347,6 +404,8 @@ pub async fn run(c: Arc<Client>, node: String, bridge: String) -> Result<(), Str
     let mut policies = BTreeMap::new();
     let mut namespaces = BTreeMap::new();
     let mut pods = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    let mut waiting: Vec<oneshot::Sender<()>> = Vec::new();
     let mut synced = [false; 3];
     let mut applied = String::new();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -355,6 +414,13 @@ pub async fn run(c: Arc<Client>, node: String, bridge: String) -> Result<(), Str
             m = rx.recv() => match m { Some(m) => Some(m), None => return Ok(()) },
             _ = tick.tick() => {
                 applied.clear();
+                None
+            }
+            Some((pod, done)) = starting.recv() => {
+                if let Some(p) = pod_ref(&pod) {
+                    pending.insert(format!("{}/{}", ns(&pod), name(&pod)), p);
+                }
+                waiting.push(done);
                 None
             }
         };
@@ -366,7 +432,10 @@ pub async fn run(c: Arc<Client>, node: String, bridge: String) -> Result<(), Str
                 1 => apply(&mut namespaces, msg, |o| {
                     Some(labels(&o["metadata"]["labels"]))
                 }),
-                _ => apply(&mut pods, msg, pod_ref),
+                _ => {
+                    forget_pending(&mut pending, &msg);
+                    apply(&mut pods, msg, pod_ref);
+                }
             }
             next = rx.try_recv().ok();
         }
@@ -377,14 +446,21 @@ pub async fn run(c: Arc<Client>, node: String, bridge: String) -> Result<(), Str
             .iter()
             .map(|(k, v): (&String, &Labels)| (k.trim_start_matches('/').to_string(), v.clone()))
             .collect();
-        let script = compile(&policies, &by_name, &pods, &node);
+        let mut known = pods.clone();
+        known.extend(pending.clone());
+        let script = compile(&policies, &by_name, &known, &node);
         if script != applied {
             if let Err(e) = filter_bridged_traffic(&bridge) {
                 eprintln!("krab-agent: {e}");
             }
             match crate::wg::run_cmd("nft", &["-f", "-"], Some(script.as_bytes())).await {
-                Ok(_) => applied = script,
+                Ok(_) => applied = script.clone(),
                 Err(e) => eprintln!("krab-agent: network policy: {e}"),
+            }
+        }
+        if script == applied {
+            for done in waiting.drain(..) {
+                let _ = done.send(());
             }
         }
     }
@@ -482,6 +558,36 @@ mod tests {
         assert!(out.contains("ip saddr 10.42.0.3 jump p0"));
         assert!(out.contains("ip daddr { 10.42.0.2 } return"));
         assert!(!out.contains("ip daddr 10.42.0.3 jump"));
+    }
+
+    #[test]
+    fn named_egress_ports_are_resolved_per_destination() {
+        let (n, p) = world();
+        let out = compile(
+            &policies(
+                json!({"podSelector": {"matchLabels": {"app": "api"}}, "policyTypes": ["Egress"],
+                "egress": [{"to": [{"podSelector": {"matchLabels": {"app": "web"}}}],
+                            "ports": [{"port": "http"}]}]}),
+            ),
+            &n,
+            &p,
+            "me",
+        );
+        assert!(out.contains("ip daddr { 10.42.0.2 } tcp dport { 8080 } return"));
+        assert!(!out.contains("10.42.1.2"));
+    }
+
+    #[test]
+    fn a_starting_pod_is_kept_until_the_api_reports_it() {
+        let (key, p) = pod("a", "web", "10.42.0.2", "me");
+        let mut pending = BTreeMap::from([(key, p)]);
+        let bare =
+            json!({"metadata": {"namespace": "a", "name": "web"}, "status": {"phase": "Pending"}});
+        forget_pending(&mut pending, &Msg::Upsert(bare.clone()));
+        forget_pending(&mut pending, &Msg::Reset(vec![bare.clone()]));
+        assert_eq!(pending.len(), 1);
+        forget_pending(&mut pending, &Msg::Delete(bare));
+        assert!(pending.is_empty());
     }
 
     #[test]

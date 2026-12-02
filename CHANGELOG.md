@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-03
+
+### Added
+
+- NetworkPolicy: named ports in egress rules.
+
+### Fixed
+
+- NetworkPolicy: a new pod could send and receive unfiltered traffic until the
+  API reported its IP. The kubelet now starts it only after its rules are in
+  place, and retries if they cannot be applied.
+
 ## [0.2.7] - 2026-12-02
 
 ### Added

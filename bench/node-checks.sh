@@ -298,7 +298,7 @@ metadata: {name: np-server, labels: {np: server}}
 spec:
   nodeName: $NODE
   containers:
-  - {name: c, image: $BB, command: ["sh","-c","mkdir /www && echo np-ok > /www/index.html && httpd -f -p 8080 -h /www"]}
+  - {name: c, image: $BB, ports: [{name: web, containerPort: 8080}], command: ["sh","-c","mkdir /www && echo np-ok > /www/index.html && httpd -f -p 8080 -h /www"]}
 ---
 apiVersion: v1
 kind: Pod
@@ -346,6 +346,40 @@ spec:
 EOY
 until_true 30 unreach np-friend
 check "egress deny-all cuts the selected pod off" unreach np-friend
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: friend-web-by-name}
+spec:
+  podSelector: {matchLabels: {np: friend}}
+  policyTypes: [Egress]
+  egress:
+  - to: [{podSelector: {matchLabels: {np: server}}}]
+    ports: [{port: web}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: late-no-egress}
+spec:
+  podSelector: {matchLabels: {np: late}}
+  policyTypes: [Egress]
+EOY
+kc -n $NS delete networkpolicy server-from-friend >/dev/null
+until_true 30 reach np-friend
+check "egress to a named port is admitted" reach np-friend
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: np-late, labels: {np: late}}
+spec:
+  nodeName: $NODE
+  restartPolicy: Never
+  containers:
+  - {name: c, image: $BB, command: ["sh","-c","wget -qO- -T3 http://$NPIP:8080/ || echo np-blocked; sleep 3600"]}
+EOY
+late_logged() { kc -n $NS logs np-late 2>/dev/null | grep -q 'np-'; }
+until_true 60 late_logged
+check "a new pod is filtered from its first instruction" bash -c "$KC -n $NS logs np-late | grep -q np-blocked"
 kc -n $NS delete networkpolicy --all >/dev/null
 until_true 30 reach np-stranger
 check "deleting the policies restores traffic" reach np-stranger

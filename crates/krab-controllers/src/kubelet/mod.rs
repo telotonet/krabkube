@@ -15,6 +15,8 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
+pub type PodGate = tokio::sync::mpsc::Sender<(Value, tokio::sync::oneshot::Sender<()>)>;
+
 pub struct Config {
     pub node_name: String,
     pub network: String,
@@ -25,6 +27,7 @@ pub struct Config {
     pub allow_host_network: bool,
     pub allow_caps: Vec<String>,
     pub allow_privileged: bool,
+    pub gate: Option<PodGate>,
 }
 
 impl Config {
@@ -40,6 +43,7 @@ impl Config {
             allow_host_network: false,
             allow_caps: Vec::new(),
             allow_privileged: false,
+            gate: None,
         }
     }
 }
