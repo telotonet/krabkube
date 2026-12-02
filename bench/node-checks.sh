@@ -291,6 +291,65 @@ EOY
 until_true 60 phase_is p-priv Running
 check "privileged pod has all capabilities and the node devices" bash -c "$KC -n $NS exec p-priv -- sh -c 'grep -qE \"^CapEff:[[:space:]]+000001ffffffffff\" /proc/1/status && test -c /dev/kmsg'"
 
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: np-server, labels: {np: server}}
+spec:
+  nodeName: $NODE
+  containers:
+  - {name: c, image: $BB, command: ["sh","-c","mkdir /www && echo np-ok > /www/index.html && httpd -f -p 8080 -h /www"]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: np-friend, labels: {np: friend}}
+spec:
+  nodeName: $NODE
+  containers:
+  - {name: c, image: $BB, command: ["sleep","3600"]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: np-stranger, labels: {np: stranger}}
+spec:
+  nodeName: $NODE
+  containers:
+  - {name: c, image: $BB, command: ["sleep","3600"]}
+EOY
+for p in np-server np-friend np-stranger; do until_true 60 phase_is $p Running; done
+NPIP=$(jp np-server '{.status.podIP}')
+reach() { kc -n $NS exec "$1" -- wget -qO- -T3 "http://$NPIP:8080/" 2>/dev/null | grep -q np-ok; }
+unreach() { ! reach "$1"; }
+both_reach() { reach np-friend && reach np-stranger; }
+until_true 30 both_reach
+check "without a policy both pods reach the server" both_reach
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: server-from-friend}
+spec:
+  podSelector: {matchLabels: {np: server}}
+  ingress:
+  - from: [{podSelector: {matchLabels: {np: friend}}}]
+    ports: [{port: 8080}, {port: 8000, endPort: 9000}]
+EOY
+until_true 30 unreach np-stranger
+check "ingress policy blocks the unselected pod" unreach np-stranger
+check "ingress policy admits the selected pod" reach np-friend
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: friend-no-egress}
+spec:
+  podSelector: {matchLabels: {np: friend}}
+  policyTypes: [Egress]
+EOY
+until_true 30 unreach np-friend
+check "egress deny-all cuts the selected pod off" unreach np-friend
+kc -n $NS delete networkpolicy --all >/dev/null
+until_true 30 reach np-stranger
+check "deleting the policies restores traffic" reach np-stranger
+
 pass=$(grep -c '^PASS' "$RESULTS")
 fail=$(grep -c '^FAIL' "$RESULTS")
 echo "node checks: $pass passed, $fail failed"

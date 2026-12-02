@@ -23,7 +23,7 @@ brew install telotonet/tap/krab        # Linux; or: cargo install krabkube, or t
 ```
 ```sh
 # on the worker, token from `kubeadm token create --print-join-command`
-sudo KRAB_VERSION=v0.2.6 sh deploy/install.sh
+sudo KRAB_VERSION=v0.2.7 sh deploy/install.sh
 sudoedit /etc/krab/agent.env                         # server, ca hash, node name
 sudo sh -c 'umask 077; cat > /etc/krab/join-token'
 sudo systemctl enable --now krab-agent
@@ -51,7 +51,7 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 
 ## Limitations
 
-Beta. Not CNCF-certified. On kubeadm 1.34, 152 of 166 `[NodeConformance]` specs passed; the failures are deliberate restrictions (host-targeting lifecycle hooks, privileged pods, hostPath without opt-in, unsafe sysctls) and a few unsupported behaviours, listed in [bench/RESULTS.md](bench/RESULTS.md). Worker role only, Linux, IPv4. No CSI or NetworkPolicy; `hostNetwork` and privileged pods are opt-in per node. The `kubelet-serving` CSR needs an admin approval, as with kubelet `serverTLSBootstrap`. No HA control plane tests. No third-party security audit.
+Beta. Not CNCF-certified. On kubeadm 1.34, 152 of 166 `[NodeConformance]` specs passed; the failures are deliberate restrictions (host-targeting lifecycle hooks, privileged pods, hostPath without opt-in, unsafe sysctls) and a few unsupported behaviours, listed in [bench/RESULTS.md](bench/RESULTS.md). Worker role only, Linux, IPv4. No CSI; NetworkPolicy, `hostNetwork` and privileged pods are opt-in per node. The `kubelet-serving` CSR needs an admin approval, as with kubelet `serverTLSBootstrap`. No HA control plane tests. No third-party security audit.
 
 ## Standalone mode
 

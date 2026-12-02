@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-02
+
+### Added
+
+- NetworkPolicy for the native runtime (`--network-policy`): ingress and
+  egress, pod, namespace and `ipBlock` peers, ports and port ranges. Needs the
+  `br_netfilter` module and `deploy/cluster/krab-agent-netpol-rbac.yaml`.
+
 ## [0.2.6] - 2026-12-02
 
 ### Fixed

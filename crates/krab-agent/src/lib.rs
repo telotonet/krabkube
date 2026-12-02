@@ -3,6 +3,7 @@ pub mod evict;
 pub mod join;
 pub mod kubelet_api;
 pub mod mirror;
+pub mod netpol;
 pub mod node;
 pub mod projected;
 pub mod push;
@@ -32,6 +33,7 @@ pub struct WireGuard {
 pub struct Cluster {
     pub wireguard: Option<WireGuard>,
     pub service_proxy: bool,
+    pub network_policy: Option<String>,
     pub dns: Option<(std::net::Ipv4Addr, String)>,
 }
 
@@ -188,6 +190,15 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
                 }
             });
         }
+        if let Some(bridge) = cl.network_policy.clone() {
+            let (c, node) = (client.clone(), opts.node_name.clone());
+            tasks.spawn(async move {
+                if let Err(e) = netpol::run(c, node, bridge).await {
+                    eprintln!("krab-agent: {e}");
+                    std::process::exit(1);
+                }
+            });
+        }
         tasks.spawn(services::run(
             client.clone(),
             store.clone(),
@@ -251,6 +262,9 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         }
         if cl.service_proxy {
             services::teardown().await;
+        }
+        if cl.network_policy.is_some() {
+            netpol::teardown().await;
         }
     }
     rt.shutdown().await;
