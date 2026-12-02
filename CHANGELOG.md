@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Privileged containers, opt-in with `--allow-privileged`; without it they are
+  rejected instead of silently running unprivileged.
 - `hostNetwork` pods, opt-in per node with `--allow-host-network`; without it
   such pods are now rejected with `CreateContainerConfigError` instead of
   silently running in the pod network.

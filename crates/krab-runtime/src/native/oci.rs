@@ -427,6 +427,84 @@ pub fn spec_mounts(spec: &ContainerSpec, b: &Bundle) -> io::Result<Vec<Value>> {
     Ok(out)
 }
 
+const ALL_CAPS: [&str; 41] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_ADMIN",
+    "NET_RAW",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_PTRACE",
+    "SYS_PACCT",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_NICE",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "MKNOD",
+    "LEASE",
+    "AUDIT_WRITE",
+    "AUDIT_CONTROL",
+    "SETFCAP",
+    "MAC_OVERRIDE",
+    "MAC_ADMIN",
+    "SYSLOG",
+    "WAKE_ALARM",
+    "BLOCK_SUSPEND",
+    "AUDIT_READ",
+    "PERFMON",
+    "BPF",
+    "CHECKPOINT_RESTORE",
+];
+
+fn unconfine(cfg: &mut Value) {
+    let caps: Vec<String> = ALL_CAPS.iter().map(|c| format!("CAP_{c}")).collect();
+    cfg["process"]["capabilities"] =
+        json!({"bounding": caps, "effective": caps, "permitted": caps});
+    cfg["process"]["noNewPrivileges"] = json!(false);
+    if let Some(mounts) = cfg["mounts"].as_array_mut() {
+        mounts.retain(|m| {
+            !matches!(
+                m["destination"].as_str(),
+                Some("/dev/pts" | "/dev/shm" | "/dev/mqueue")
+            )
+        });
+        for m in mounts {
+            match m["destination"].as_str() {
+                Some("/dev") => {
+                    *m = json!({"destination": "/dev", "type": "bind", "source": "/dev", "options": ["rbind", "rw"]});
+                }
+                Some("/sys" | "/sys/fs/cgroup") => {
+                    if let Some(o) = m["options"].as_array_mut() {
+                        o.retain(|x| x != "ro");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(linux) = cfg["linux"].as_object_mut() {
+        for k in ["maskedPaths", "readonlyPaths", "seccomp", "devices"] {
+            linux.remove(k);
+        }
+        linux["resources"]["devices"] = json!([{"allow": true, "access": "rwm"}]);
+    }
+}
+
 fn dev(path: &str, major: i64, minor: i64) -> Value {
     json!({"path": path, "type": "c", "major": major, "minor": minor, "fileMode": 0o666, "uid": 0, "gid": 0})
 }
@@ -498,7 +576,7 @@ pub fn config_json(
             .collect::<serde_json::Map<_, _>>()
             .into();
     }
-    Ok(json!({
+    let mut cfg = json!({
         "ociVersion": "1.0.2",
         "process": {
             "terminal": spec.tty,
@@ -514,7 +592,11 @@ pub fn config_json(
         "hostname": spec.hostname.clone().unwrap_or_default(),
         "mounts": spec_mounts(spec, b)?,
         "linux": linux,
-    }))
+    });
+    if spec.privileged {
+        unconfine(&mut cfg);
+    }
+    Ok(cfg)
 }
 
 pub fn resolv_conf(host: &str, search: &[String], options: &[String]) -> String {
@@ -1023,6 +1105,28 @@ mod tests {
         assert!(out.starts_with("127.0.0.1 me\n"));
         assert!(out.ends_with("# Entries added by HostAliases.\n10.0.0.9\tdb\n"));
         assert_eq!(host_network_hosts("a\n", &[]), "a\n");
+    }
+
+    #[test]
+    fn privileged_removes_confinement() {
+        let mut cfg = json!({
+            "process": {"noNewPrivileges": true},
+            "mounts": [{"destination": "/dev", "type": "tmpfs"}, {"destination": "/dev/pts"}, {"destination": "/sys", "options": ["nosuid", "ro"]}],
+            "linux": {"maskedPaths": ["/proc/kcore"], "seccomp": {}, "resources": {"devices": [{"allow": false}]}},
+        });
+        unconfine(&mut cfg);
+        assert_eq!(
+            cfg["process"]["capabilities"]["bounding"]
+                .as_array()
+                .unwrap()
+                .len(),
+            41
+        );
+        assert_eq!(cfg["mounts"].as_array().unwrap().len(), 2);
+        assert_eq!(cfg["mounts"][0]["source"], "/dev");
+        assert_eq!(cfg["mounts"][1]["options"], json!(["nosuid"]));
+        assert!(cfg["linux"].get("maskedPaths").is_none() && cfg["linux"].get("seccomp").is_none());
+        assert_eq!(cfg["linux"]["resources"]["devices"][0]["allow"], true);
     }
 
     #[test]

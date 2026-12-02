@@ -276,6 +276,21 @@ check "capabilities drop ALL leaves an empty effective set" bash -c "$KC -n $NS 
 check "adding SYS_ADMIN without opt-in is rejected" bash -c "
   for _ in \$(seq 20); do $KC -n $NS get pod p-capadd -o jsonpath='{.status.containerStatuses[0].state.waiting.message}' | grep -q -- --allow-capability && exit 0; sleep 3; done; exit 1"
 
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: p-priv}
+spec:
+  nodeName: $NODE
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+    securityContext: {privileged: true}
+EOY
+until_true 60 phase_is p-priv Running
+check "privileged pod has all capabilities and the node devices" bash -c "$KC -n $NS exec p-priv -- sh -c 'grep -qE \"^CapEff:[[:space:]]+000001ffffffffff\" /proc/1/status && test -c /dev/kmsg'"
+
 pass=$(grep -c '^PASS' "$RESULTS")
 fail=$(grep -c '^FAIL' "$RESULTS")
 echo "node checks: $pass passed, $fail failed"

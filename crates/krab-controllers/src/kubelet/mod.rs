@@ -24,6 +24,7 @@ pub struct Config {
     pub allow_host_paths: Vec<PathBuf>,
     pub allow_host_network: bool,
     pub allow_caps: Vec<String>,
+    pub allow_privileged: bool,
 }
 
 impl Config {
@@ -38,6 +39,7 @@ impl Config {
             allow_host_paths: Vec::new(),
             allow_host_network: false,
             allow_caps: Vec::new(),
+            allow_privileged: false,
         }
     }
 }

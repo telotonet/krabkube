@@ -334,7 +334,10 @@ fn create_body(spec: &ContainerSpec) -> Value {
         "PidsLimit": 4096,
         "ReadonlyRootfs": spec.read_only_root,
     });
-    if !spec.allow_privilege_escalation {
+    if spec.privileged {
+        host["Privileged"] = json!(true);
+        host["CapDrop"] = json!([]);
+    } else if !spec.allow_privilege_escalation {
         host["SecurityOpt"] = json!(["no-new-privileges"]);
     }
     if let Some(m) = spec.memory_bytes {

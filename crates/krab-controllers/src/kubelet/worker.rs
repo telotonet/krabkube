@@ -734,6 +734,7 @@ impl<R: Runtime> Worker<R> {
             subpaths: Some(&pins),
             allow_host_network: sh.cfg.allow_host_network,
             allow_caps: &sh.cfg.allow_caps,
+            allow_privileged: sh.cfg.allow_privileged,
         };
         let Some(vols) = self.vols.as_ref() else {
             return;

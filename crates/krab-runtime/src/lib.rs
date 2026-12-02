@@ -126,6 +126,7 @@ pub struct ContainerSpec {
     pub host_network: Option<String>,
     pub cap_add: Vec<String>,
     pub cap_drop: Vec<String>,
+    pub privileged: bool,
     pub aliases: Vec<String>,
     pub host_aliases: Vec<(String, String)>,
     pub sysctls: Vec<(String, String)>,

@@ -20,6 +20,7 @@ pub struct Ctx<'a> {
     pub subpaths: Option<&'a Path>,
     pub allow_host_network: bool,
     pub allow_caps: &'a [String],
+    pub allow_privileged: bool,
 }
 
 pub const SPEC_HASH: &str = "krab.io/spec-hash";
@@ -815,6 +816,13 @@ pub fn container_spec(
     if host_net && ctx.host_ip.is_empty() {
         return Err("hostNetwork: the node has no InternalIP yet".into());
     }
+    let privileged = c["securityContext"]["privileged"].as_bool() == Some(true);
+    if privileged && !ctx.allow_privileged {
+        return Err(
+            "privileged containers are not allowed on this node: start the agent with --allow-privileged"
+                .into(),
+        );
+    }
     let (cap_add, cap_drop) = capabilities(c, ctx.allow_caps)?;
     let sysctls = sysctls(pod)?;
     if host_net && sysctls.iter().any(|(k, _)| k.starts_with("net.")) {
@@ -853,6 +861,7 @@ pub fn container_spec(
         host_network: host_net.then(|| ctx.host_ip.to_string()),
         cap_add,
         cap_drop,
+        privileged,
         aliases: if host_net { Vec::new() } else { aliases },
         sysctls,
         extra_gids: extra_gids(pod),
@@ -873,10 +882,10 @@ pub fn container_spec(
         user,
         tty: c["tty"].as_bool() == Some(true),
         stdin: c["stdin"].as_bool() == Some(true),
-        allow_privilege_escalation: c["securityContext"]["allowPrivilegeEscalation"].as_bool()
-            == Some(true),
+        allow_privilege_escalation: privileged
+            || c["securityContext"]["allowPrivilegeEscalation"].as_bool() == Some(true),
         read_only_root: c["securityContext"]["readOnlyRootFilesystem"].as_bool() == Some(true),
-        seccomp,
+        seccomp: seccomp.filter(|_| !privileged),
     })
 }
 
@@ -926,6 +935,7 @@ mod tests {
             subpaths: None,
             allow_host_network: false,
             allow_caps: &[],
+            allow_privileged: false,
         };
         let env: BTreeMap<String, String> = build_env(&ctx, &c).unwrap().into_iter().collect();
         assert_eq!(env["CFG_MODE"], "prod");
@@ -972,6 +982,7 @@ mod tests {
                 subpaths: None,
                 allow_host_network: false,
                 allow_caps: &[],
+                allow_privileged: false,
             };
             container_spec(&ctx, c, false, &HashMap::new(), "krab", vec![])
         };
@@ -1332,6 +1343,7 @@ mod tests {
                 subpaths: None,
                 allow_host_network: allow,
                 allow_caps: &[],
+                allow_privileged: false,
             };
             container_spec(
                 &ctx,
@@ -1375,5 +1387,36 @@ mod tests {
         );
         let (add, drop) = capabilities(&admin, &["NET_ADMIN".into()]).unwrap();
         assert_eq!(krab_runtime::effective_caps(&add, &drop).len(), 14);
+    }
+
+    #[test]
+    fn privileged_needs_the_node_opt_in() {
+        let st = MemStore::new(1 << 20, 16);
+        let pod = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u"},
+            "spec": {"containers": [{"name": "c", "image": "i", "securityContext": {"privileged": true}}]}});
+        let build = |allow: bool| {
+            let ctx = Ctx {
+                store: &st,
+                pod: &pod,
+                node: "n1",
+                pod_ip: "",
+                host_ip: "",
+                subpaths: None,
+                allow_host_network: false,
+                allow_caps: &[],
+                allow_privileged: allow,
+            };
+            container_spec(
+                &ctx,
+                &pod["spec"]["containers"][0],
+                false,
+                &HashMap::new(),
+                "krab",
+                vec![],
+            )
+        };
+        assert!(build(false).unwrap_err().contains("--allow-privileged"));
+        let spec = build(true).unwrap();
+        assert!(spec.privileged && spec.allow_privilege_escalation);
     }
 }
