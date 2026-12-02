@@ -97,9 +97,11 @@ The same kubeadm v1.34.0 benchmark on the emptyDir candidate binary (musl sha1 `
 
 The four previously open functional specs all passed: expected status of a container that exits repeatedly under `RestartPolicy=Always`, pod readiness gates, WebSocket exec, and WebSocket logs. The 14 remaining failures are exactly the intentional policy or documented behavior gaps: lifecycle HTTP/HTTPS hooks targeting the node host (SSRF guard, 4), ephemeral containers (2), privileged pod and `AllowPrivilegeEscalation` (2), HostPath mode/rw/subPath plus `KubeletManagedEtcHosts` (4, hostPath is refused without `--allow-host-path`), unsafe sysctls refused instead of launched with a warning (1), and the container back-off cap (1). No security protection was weakened for any spec.
 
+After the emptyDir mount and cleanup hardening (`497eba4`), a repeat of all 166 specs gave 152 passes and the same 14 failures by JUnit test name. The run took 42m46s and ended at 9356 KiB worker agent RSS. The separate systemd fixture passed service restart, shared read-only and `subPath` access, the 4096 KiB volume limit, and mount cleanup. The mount had `nosuid,nodev,noexec`, and execution from the volume was denied. Fixture RSS was 7084 KiB.
+
 ## Two-hour churn soak (commit 8107ecc, 2026-12-02)
 
-The k3s benchmark with the verified emptyDir candidate binary (musl sha1 `80a62cee1604c3a461121048f920b93f243a7d70`, docker runtime): 20 busybox pods with a one-pod rollout every minute for two hours (`SOAK=7200 SOAK_CHURN=1 PODS=20 RUNS=1`), 118 samples, exit 0. Sampled agent RSS ranged 4716–7048 KiB with the process high-water mark 7988 KiB; RSS settled around 5.0–5.3 MiB after roughly 60 minutes when the allocator returned warm pages. A side sampler recorded zero pod restarts and zero OOMKilled containers across all samples, and teardown reported `leftover containers after delete: 0`.
+The k3s benchmark used the verified emptyDir candidate binary (musl sha1 `80a62cee1604c3a461121048f920b93f243a7d70`, Docker runtime). Two BusyBox replicas underwent approximately one deployment rollout per minute for two hours (`SOAK=7200 SOAK_CHURN=1 PODS=20 RUNS=1`). The script scaled to 20 replicas after the soak. It recorded 118 RSS samples and exited 0. Agent RSS ranged from 4716 to 7048 KiB with a high-water mark of 7988 KiB. RSS settled around 5.0–5.3 MiB after roughly 60 minutes. The available side samples showed zero container restarts and OOM kills. Teardown reported `leftover containers after delete: 0`.
 
 ## Interrupted two-hour soak (0.2.3, 2026-12-02)
 
