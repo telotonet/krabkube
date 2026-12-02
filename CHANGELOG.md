@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Pod readiness gates and legacy `channel.k8s.io` WebSocket exec through kube-apiserver.
+
+### Fixed
+
+- Preserve the final bytes of kubelet logs when kube-apiserver streams them over WebSocket.
+
 ## [0.2.3] - 2026-12-02
 
 ### Changed

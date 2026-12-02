@@ -1,6 +1,7 @@
 use crate::{App, Body, parse_query, percent_decode, pod_log, stream};
 use hyper::body::Incoming;
-use hyper::{Request, Response};
+use hyper::header::{CONNECTION, HeaderValue};
+use hyper::{Request, Response, Version};
 use krab_runtime::Runtime;
 use std::sync::Arc;
 
@@ -62,7 +63,14 @@ pub async fn handle<R: Runtime>(
             if container.is_some() {
                 q.container = container;
             }
-            pod_log(app, ns, pod, &q).await
+            let mut response = pod_log(app, ns, pod, &q).await;
+            if response.status().is_success() {
+                *response.version_mut() = Version::HTTP_10;
+                response
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            }
+            response
         }
         Op::Exec | Op::Attach | Op::PortForward => {
             let sub = match op {

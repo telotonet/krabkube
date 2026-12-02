@@ -81,6 +81,8 @@ kubeadm v1.34.0 control plane, krab worker `krab1`, `E2E_FOCUS='\[NodeConformanc
 
 On the same kubeadm benchmark, pod readiness gates and legacy WebSocket exec passed. WebSocket logs still failed because the client received an empty payload. The harness's ordinary `kubectl logs` and `kubectl exec` smoke checks passed through kube-apiserver on both workers. End-of-run worker agent RSS was 7452 KiB for this three-spec run.
 
+After switching the kubelet log response to close-delimited HTTP, all three specs passed in 24.7 seconds with two parallel workers. Both workers also passed the ordinary log and exec smoke checks. End-of-run krab agent RSS was 7372 KiB. A separate paired diagnostic used the same two BusyBox pods and the same benchmark harness on both binaries. Before and after RSS was 7096 and 7068 KiB. The native worker returned the same 19-byte line over HTTP in both runs and over WebSocket after the fix.
+
 ## Interrupted two-hour soak (0.2.3, 2026-12-02)
 
 The Oracle host ran two BusyBox replicas on the isolated 256 MiB fixture. The sampler captured 84 of 121 scheduled samples over the first 83 minutes and verified eight rollouts. Agent `VmRSS` ranged from 5832 to 6192 KiB, from 5872 KiB initially to 6164 KiB in the last successful sample. Sampled host and fixture OOM kill counters and container restarts stayed at zero. The Kubernetes API tunnel then refused connections. The remaining 37 samples and four rollouts could not be verified.
