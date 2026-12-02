@@ -97,6 +97,10 @@ The same kubeadm v1.34.0 benchmark on the emptyDir candidate binary (musl sha1 `
 
 The four previously open functional specs all passed: expected status of a container that exits repeatedly under `RestartPolicy=Always`, pod readiness gates, WebSocket exec, and WebSocket logs. The 14 remaining failures are exactly the intentional policy or documented behavior gaps: lifecycle HTTP/HTTPS hooks targeting the node host (SSRF guard, 4), ephemeral containers (2), privileged pod and `AllowPrivilegeEscalation` (2), HostPath mode/rw/subPath plus `KubeletManagedEtcHosts` (4, hostPath is refused without `--allow-host-path`), unsafe sysctls refused instead of launched with a warning (1), and the container back-off cap (1). No security protection was weakened for any spec.
 
+## Two-hour churn soak (commit 8107ecc, 2026-12-02)
+
+The k3s benchmark with the verified emptyDir candidate binary (musl sha1 `80a62cee1604c3a461121048f920b93f243a7d70`, docker runtime): 20 busybox pods with a one-pod rollout every minute for two hours (`SOAK=7200 SOAK_CHURN=1 PODS=20 RUNS=1`), 118 samples, exit 0. Sampled agent RSS ranged 4716–7048 KiB with the process high-water mark 7988 KiB; RSS settled around 5.0–5.3 MiB after roughly 60 minutes when the allocator returned warm pages. A side sampler recorded zero pod restarts and zero OOMKilled containers across all samples, and teardown reported `leftover containers after delete: 0`.
+
 ## Interrupted two-hour soak (0.2.3, 2026-12-02)
 
 The Oracle host ran two BusyBox replicas on the isolated 256 MiB fixture. The sampler captured 84 of 121 scheduled samples over the first 83 minutes and verified eight rollouts. Agent `VmRSS` ranged from 5832 to 6192 KiB, from 5872 KiB initially to 6164 KiB in the last successful sample. Sampled host and fixture OOM kill counters and container restarts stayed at zero. The Kubernetes API tunnel then refused connections. The remaining 37 samples and four rollouts could not be verified.
