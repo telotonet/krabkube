@@ -191,15 +191,15 @@ mod imp {
             }
             return Err(io::Error::other("emptyDir mount target is already in use"));
         }
-        let mut options = String::from("mode=0777");
+        let mut options = String::from("mode=1777");
         if let Some(gid) = gid {
-            options = format!("mode=2777,gid={gid}");
+            options = format!("mode=2770,gid={gid}");
         }
         if let Some(size) = size {
             options.push_str(&format!(",size={size}"));
         }
         if systemd {
-            let options = format!("--options=nosuid,nodev,{options}");
+            let options = format!("--options=nosuid,nodev,noexec,{options}");
             command(
                 Command::new("systemd-mount")
                     .args([
@@ -217,7 +217,7 @@ mod imp {
             if mounted_tmpfs(&super::mountinfo()?, &target)? == Some(MANAGED_TMPFS) {
                 return Ok(target);
             }
-            stop_systemd_mount(&target)?;
+            let _ = stop_systemd_mount(&target);
             return Err(io::Error::other(
                 "emptyDir mount is not visible from the agent namespace",
             ));
@@ -229,7 +229,7 @@ mod imp {
                 c"krab-empty-dir".as_ptr(),
                 mount_path.as_ptr(),
                 c"tmpfs".as_ptr(),
-                libc::MS_NOSUID | libc::MS_NODEV,
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
                 options.as_ptr().cast(),
             )
         } != 0
@@ -281,6 +281,13 @@ mod imp {
             return Ok(fs.next());
         }
         Err(io::Error::other("emptyDir mount target is already in use"))
+    }
+
+    pub fn tmpfs_mounted(target: &Path) -> bool {
+        match super::mountinfo() {
+            Ok(info) => mounted_tmpfs(&info, target).is_ok_and(|src| src.is_some()),
+            Err(_) => true,
+        }
     }
 
     fn command(cmd: &Command) -> io::Result<String> {
@@ -360,7 +367,7 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{ensure_tmpfs, open_beneath, pin};
+pub use imp::{ensure_tmpfs, open_beneath, pin, tmpfs_mounted};
 
 #[cfg(not(target_os = "linux"))]
 pub fn ensure_tmpfs(_target: &Path, _size: Option<u64>, _gid: Option<u32>) -> io::Result<PathBuf> {
@@ -368,6 +375,11 @@ pub fn ensure_tmpfs(_target: &Path, _size: Option<u64>, _gid: Option<u32>) -> io
         io::ErrorKind::Unsupported,
         "tmpfs requires Linux",
     ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn tmpfs_mounted(_target: &Path) -> bool {
+    true
 }
 
 #[cfg(not(target_os = "linux"))]

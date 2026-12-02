@@ -475,8 +475,20 @@ impl<R: Runtime> Worker<R> {
             v.iter()
                 .any(|x| x["configMap"].is_object() || x["secret"].is_object())
         });
-        if has {
-            let _ = self.prepare_volumes().await;
+        let mem_lost = self.shared_tmpfs
+            && krab_runtime::subpath::systemd_empty_dir()
+            && memory_tmpfs_missing(&self.pod, &self.sh.cfg.volume_root).await;
+        if has || mem_lost {
+            match self.prepare_volumes().await {
+                Err(e) if mem_lost => {
+                    self.event(
+                        "FailedMount",
+                        &format!("MountVolume.SetUp failed: {e}"),
+                        true,
+                    );
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1241,4 +1253,26 @@ impl<R: Runtime> Worker<R> {
             util::delete(&self.sh.store, &self.key);
         }
     }
+}
+
+async fn memory_tmpfs_missing(pod: &Value, volume_root: &Path) -> bool {
+    let Some(volumes) = pod["spec"]["volumes"].as_array() else {
+        return false;
+    };
+    if !volumes.iter().any(|v| s(v, "/emptyDir/medium") == "Memory") {
+        return false;
+    }
+    let root = volume_root.join(uid(pod)).join(MEMORY_EMPTY_DIR);
+    let targets: Vec<PathBuf> = volumes
+        .iter()
+        .filter(|v| s(v, "/emptyDir/medium") == "Memory")
+        .map(|v| root.join(s(v, "/name").replace('-', "_")))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        targets
+            .iter()
+            .any(|t| !krab_runtime::subpath::tmpfs_mounted(t))
+    })
+    .await
+    .unwrap_or(false)
 }

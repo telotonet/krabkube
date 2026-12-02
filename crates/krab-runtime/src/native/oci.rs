@@ -417,7 +417,12 @@ pub fn spec_mounts(spec: &ContainerSpec, b: &Bundle) -> io::Result<Vec<Value>> {
             }
             Mount::Tmpfs { dst } => (
                 dst,
-                mnt(dst, "tmpfs", "tmpfs", &["nosuid", "nodev", "mode=1777"]),
+                mnt(
+                    dst,
+                    "tmpfs",
+                    "tmpfs",
+                    &["nosuid", "nodev", "noexec", "mode=1777"],
+                ),
             ),
         };
         if !dest_ok(dst) {

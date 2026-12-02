@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
@@ -127,7 +128,11 @@ async fn sweep_volume_dirs(root: &Path, live: &HashSet<String>) {
     }
 }
 
-async fn resync<R: Runtime>(sh: &Arc<Shared<R>>, workers: &mut HashMap<String, Handle>) {
+async fn resync<R: Runtime>(
+    sh: &Arc<Shared<R>>,
+    workers: &mut HashMap<String, Handle>,
+    sweeping: &Arc<AtomicBool>,
+) {
     workers.retain(|_, h| !h.task.is_finished());
     let mut live: HashSet<String> = workers.keys().cloned().collect();
     for (key, pod) in util::list(&sh.store, "pods/") {
@@ -136,7 +141,14 @@ async fn resync<R: Runtime>(sh: &Arc<Shared<R>>, workers: &mut HashMap<String, H
             spawn(sh, workers, &key, &pod);
         }
     }
-    sweep_volume_dirs(&sh.cfg.volume_root, &live).await;
+    if !sweeping.swap(true, Ordering::Relaxed) {
+        let root = sh.cfg.volume_root.clone();
+        let flag = sweeping.clone();
+        tokio::spawn(async move {
+            sweep_volume_dirs(&root, &live).await;
+            flag.store(false, Ordering::Relaxed);
+        });
+    }
     let Ok(list) = sh.rt.list().await else { return };
     let mut left = 0;
     let node = Some(&sh.cfg.node_name);
@@ -178,14 +190,15 @@ pub async fn run<R: Runtime>(store: Arc<MemStore>, rt: Arc<R>, rec: Arc<Recorder
     let mut rx = util::subscribe(&sh.store);
     let mut tick = tokio::time::interval(sh.cfg.resync);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let sweeping = Arc::new(AtomicBool::new(false));
     loop {
         tokio::select! {
             ev = rx.recv() => match ev {
                 Ok(e) => on_event(&sh, &mut workers, &e),
-                Err(RecvError::Lagged(_)) => resync(&sh, &mut workers).await,
+                Err(RecvError::Lagged(_)) => resync(&sh, &mut workers, &sweeping).await,
                 Err(RecvError::Closed) => return,
             },
-            _ = tick.tick() => resync(&sh, &mut workers).await,
+            _ = tick.tick() => resync(&sh, &mut workers, &sweeping).await,
         }
     }
 }

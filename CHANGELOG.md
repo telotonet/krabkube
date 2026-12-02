@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Preserve the final bytes of kubelet logs when kube-apiserver streams them over WebSocket.
-- Keep native memory-backed `emptyDir` data across container and systemd service restarts.
+- Keep native memory-backed `emptyDir` data across container and systemd service
+  restarts. The shared tmpfs is mounted `noexec` with mode `1777` (setgid `2770`
+  and `gid` with `fsGroup`), like kubelet.
 
 ## [0.2.3] - 2026-12-02
 
