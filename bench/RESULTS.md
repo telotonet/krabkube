@@ -107,6 +107,12 @@ The k3s benchmark used the verified emptyDir candidate binary (musl sha1 `80a62c
 
 The Oracle host ran two BusyBox replicas on the isolated 256 MiB fixture. The sampler captured 84 of 121 scheduled samples over the first 83 minutes and verified eight rollouts. Agent `VmRSS` ranged from 5832 to 6192 KiB, from 5872 KiB initially to 6164 KiB in the last successful sample. Sampled host and fixture OOM kill counters and container restarts stayed at zero. The Kubernetes API tunnel then refused connections. The remaining 37 samples and four rollouts could not be verified.
 
+## Restart ownership (native back-off and Docker adoption, 2026-12-02)
+
+Previously the native backend auto-restarted kubelet-owned containers on its own 60-second schedule while the worker applied Kubernetes back-off, so the two schedulers fought over the same container. The worker now owns all restarts: the runtime never auto-restarts a container that carries the kubelet management labels, and on adoption the Docker engine policy of a managed container is replaced with `no` while the running process and its PID are preserved.
+
+Live evidence on the kubeadm v1.34.0 benchmark (candidate binary, native runtime): the previously failing Slow spec `should cap back-off at MaxContainerBackOff` passed, 1 Passed of 7132, suite 26m9s, end-of-run worker agent RSS 7036 KiB. The four targeted specs (expected status of an exiting container, pod readiness gates, WebSocket exec, WebSocket logs) passed in 54.98 seconds, end-of-run worker agent RSS 7564 KiB. On the k3s Docker-runtime fixture an agent restart adopted the running container with the PID preserved and the engine policy switched to `no`; after `SIGKILL` the kubelet restarted the container exactly once (`restartCount` 1, Ready `true`) with the Docker engine `RestartCount` 0. Fixture worker RSS 6564 KiB.
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.

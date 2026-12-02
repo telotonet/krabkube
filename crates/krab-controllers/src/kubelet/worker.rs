@@ -337,7 +337,7 @@ impl<R: Runtime> Worker<R> {
             self.shared_tmpfs = false;
         }
         let mut ok = true;
-        for c in list.into_iter().filter(is_managed) {
+        for mut c in list.into_iter().filter(is_managed) {
             if c.labels.get("krab.io/uid") != Some(&self.uid) {
                 continue;
             }
@@ -374,6 +374,15 @@ impl<R: Runtime> Worker<R> {
                     continue;
                 }
                 self.slot(init, i).restarts = prev + 1;
+                continue;
+            }
+            if let Err(e) = self.sh.rt.disable_auto_restart(&mut c).await {
+                self.event(
+                    "FailedAdoptContainer",
+                    &format!("cannot take restart ownership of container {cname}: {e}"),
+                    true,
+                );
+                ok = false;
                 continue;
             }
             let slot = self.slot(init, i);

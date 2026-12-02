@@ -600,6 +600,17 @@ impl Runtime for Docker {
             .ok_or_else(|| io::Error::other("docker create: no Id"))
     }
 
+    async fn disable_auto_restart(&self, info: &mut ContainerInfo) -> io::Result<()> {
+        self.ensure_managed(&info.id).await?;
+        self.call_bytes(
+            Method::POST,
+            &format!("/containers/{}/update", enc(&info.id)),
+            Some(json!({"RestartPolicy": {"Name": "no"}})),
+        )
+        .await?;
+        self.inspect(info).await
+    }
+
     async fn start(&self, id: &str) -> io::Result<()> {
         self.ensure_managed(id).await?;
         self.call(

@@ -65,6 +65,21 @@ struct Meta {
     layers: Vec<String>,
 }
 
+impl Meta {
+    fn restart_after(&self, code: i64) -> bool {
+        let kubelet_owned = self.labels.get(MANAGED_LABEL).is_some_and(|v| v == "true")
+            && ["krab.io/uid", "krab.io/node", "krab.io/container"]
+                .iter()
+                .all(|key| self.labels.get(*key).is_some_and(|v| !v.is_empty()));
+        !kubelet_owned
+            && match self.restart.as_str() {
+                "Never" => false,
+                "OnFailure" => code != 0,
+                _ => true,
+            }
+    }
+}
+
 struct Entry {
     meta: Meta,
     stopping: bool,
@@ -786,12 +801,7 @@ impl Native {
             e.meta.finished_at = x.finished_at;
             e.meta.pid = 0;
             let _ = self.persist(&e.meta);
-            let restart = !e.stopping
-                && match e.meta.restart.as_str() {
-                    "Never" => false,
-                    "OnFailure" => code != 0,
-                    _ => true,
-                };
+            let restart = !e.stopping && e.meta.restart_after(code);
             if !restart {
                 None
             } else {
@@ -1605,6 +1615,26 @@ impl Runtime for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_kubelet_containers_leave_restarts_to_the_worker() {
+        let mut meta = Meta {
+            restart: "OnFailure".into(),
+            ..Default::default()
+        };
+        assert!(meta.restart_after(1));
+        assert!(!meta.restart_after(0));
+        meta.restart = "Always".into();
+        assert!(meta.restart_after(0));
+        meta.labels.extend([
+            (MANAGED_LABEL.into(), "true".into()),
+            ("krab.io/uid".into(), "uid".into()),
+            ("krab.io/node".into(), "node".into()),
+            ("krab.io/container".into(), "main".into()),
+        ]);
+        assert!(!meta.restart_after(0));
+        assert!(!meta.restart_after(1));
+    }
 
     fn root(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("krab-native-{tag}-{}", std::process::id()));

@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Preserve the final bytes of kubelet logs when kube-apiserver streams them over WebSocket.
+- The kubelet worker is now the sole owner of container restarts. Adopted native
+  and Docker containers no longer self-restart at the runtime layer (the Docker
+  engine policy becomes `no` on adoption), so restart counters and Kubernetes
+  back-off stay correct and the Slow back-off cap spec passes.
 - Keep native memory-backed `emptyDir` data across container and systemd service
   restarts. The shared tmpfs is mounted `noexec` with mode `1777` (setgid `2770`
   and `gid` with `fsGroup`), like kubelet.

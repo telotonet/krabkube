@@ -185,6 +185,12 @@ pub trait Runtime: Send + Sync + 'static {
     ) -> impl Future<Output = io::Result<String>> + Send {
         async { Err(unsupported()) }
     }
+    fn disable_auto_restart(
+        &self,
+        _info: &mut ContainerInfo,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async { Ok(()) }
+    }
     fn start(&self, _id: &str) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(unsupported()) }
     }

@@ -783,11 +783,7 @@ pub fn container_spec(
         working_dir: c["workingDir"].as_str().map(str::to_string),
         ports,
         labels,
-        restart: if init {
-            RestartPolicy::Never
-        } else {
-            RestartPolicy::parse(s(pod, "/spec/restartPolicy"))
-        },
+        restart: RestartPolicy::Never,
         memory_bytes: limit("memory").map(|m| m as i64),
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
         mounts: mounts_in(c, vols, ctx.subpaths)?,
@@ -890,6 +886,7 @@ mod tests {
         assert_eq!(spec.name, "krab_default_p_c");
         assert_eq!(spec.memory_bytes, Some(64 << 20));
         assert_eq!(spec.nano_cpus, Some(500_000_000));
+        assert_eq!(spec.restart, RestartPolicy::Never);
         assert_eq!(spec.labels["krab.io/uid"], "u1");
         assert_eq!(spec.labels[SPEC_HASH], spec_hash(&c));
         let mut c2 = c.clone();
