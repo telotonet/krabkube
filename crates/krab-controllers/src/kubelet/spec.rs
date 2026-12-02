@@ -1,7 +1,9 @@
 use crate::util::{self, base64_decode, name, ns, quantity, s, uid};
 use krab_runtime::policy::{dns_label, host_path, rel_path_ok};
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
-use krab_runtime::{ContainerSpec, MANAGED_LABEL, Mount, PortSpec, RestartPolicy, container_name};
+use krab_runtime::{
+    ContainerSpec, DEFAULT_CAPS, MANAGED_LABEL, Mount, PortSpec, RestartPolicy, container_name,
+};
 use krab_store::MemStore;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -17,6 +19,7 @@ pub struct Ctx<'a> {
     pub host_ip: &'a str,
     pub subpaths: Option<&'a Path>,
     pub allow_host_network: bool,
+    pub allow_caps: &'a [String],
 }
 
 pub const SPEC_HASH: &str = "krab.io/spec-hash";
@@ -714,6 +717,32 @@ fn sysctls(pod: &Value) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
+fn capabilities(c: &Value, allowed: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    let list = |k: &str| -> Result<Vec<String>, String> {
+        c["securityContext"]["capabilities"][k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| {
+                let raw = v.as_str().unwrap_or_default().to_ascii_uppercase();
+                let n = raw.strip_prefix("CAP_").unwrap_or(&raw).to_string();
+                let ok = !n.is_empty() && n.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
+                ok.then_some(n)
+                    .ok_or_else(|| format!("invalid capability {v}"))
+            })
+            .collect()
+    };
+    let (add, drop) = (list("add")?, list("drop")?);
+    for cap in &add {
+        if !DEFAULT_CAPS.contains(&cap.as_str()) && !allowed.iter().any(|a| a == cap) {
+            return Err(format!(
+                "adding capability {cap} is not allowed on this node: start the agent with --allow-capability {cap}"
+            ));
+        }
+    }
+    Ok((add, drop))
+}
+
 pub fn container_spec(
     ctx: &Ctx,
     c: &Value,
@@ -748,6 +777,7 @@ pub fn container_spec(
     }
     let limit = |r: &str| c["resources"]["limits"][r].as_str().and_then(quantity);
     let hostname = match s(pod, "/spec/hostname") {
+        _ if pod["spec"]["hostNetwork"].as_bool() == Some(true) => ctx.node,
         "" => name(pod),
         h => h,
     };
@@ -785,6 +815,7 @@ pub fn container_spec(
     if host_net && ctx.host_ip.is_empty() {
         return Err("hostNetwork: the node has no InternalIP yet".into());
     }
+    let (cap_add, cap_drop) = capabilities(c, ctx.allow_caps)?;
     let sysctls = sysctls(pod)?;
     if host_net && sysctls.iter().any(|(k, _)| k.starts_with("net.")) {
         return Err("net.* sysctls are not allowed with hostNetwork".into());
@@ -820,6 +851,8 @@ pub fn container_spec(
         dns_options,
         network: (!host_net).then(|| network.to_string()),
         host_network: host_net.then(|| ctx.host_ip.to_string()),
+        cap_add,
+        cap_drop,
         aliases: if host_net { Vec::new() } else { aliases },
         sysctls,
         extra_gids: extra_gids(pod),
@@ -892,6 +925,7 @@ mod tests {
             host_ip: "",
             subpaths: None,
             allow_host_network: false,
+            allow_caps: &[],
         };
         let env: BTreeMap<String, String> = build_env(&ctx, &c).unwrap().into_iter().collect();
         assert_eq!(env["CFG_MODE"], "prod");
@@ -937,6 +971,7 @@ mod tests {
                 host_ip: "",
                 subpaths: None,
                 allow_host_network: false,
+                allow_caps: &[],
             };
             container_spec(&ctx, c, false, &HashMap::new(), "krab", vec![])
         };
@@ -1296,6 +1331,7 @@ mod tests {
                 host_ip: "10.0.0.5",
                 subpaths: None,
                 allow_host_network: allow,
+                allow_caps: &[],
             };
             container_spec(
                 &ctx,
@@ -1317,5 +1353,27 @@ mod tests {
         let mut cluster = pod.clone();
         cluster["spec"]["dnsPolicy"] = json!("ClusterFirstWithHostNet");
         assert_eq!(build(&cluster, true).unwrap().dns_search.len(), 3);
+    }
+
+    #[test]
+    fn capabilities_are_honored_and_extra_ones_need_the_node_opt_in() {
+        let c = json!({"securityContext": {"capabilities": {"drop": ["all"], "add": ["CAP_NET_BIND_SERVICE"]}}});
+        let (add, drop) = capabilities(&c, &[]).unwrap();
+        assert_eq!(
+            (add.clone(), drop.clone()),
+            (vec!["NET_BIND_SERVICE".into()], vec!["ALL".into()])
+        );
+        assert_eq!(
+            krab_runtime::effective_caps(&add, &drop),
+            ["NET_BIND_SERVICE"]
+        );
+        let admin = json!({"securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}});
+        assert!(
+            capabilities(&admin, &[])
+                .unwrap_err()
+                .contains("--allow-capability NET_ADMIN")
+        );
+        let (add, drop) = capabilities(&admin, &["NET_ADMIN".into()]).unwrap();
+        assert_eq!(krab_runtime::effective_caps(&add, &drop).len(), 14);
     }
 }

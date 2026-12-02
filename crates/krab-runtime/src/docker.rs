@@ -329,7 +329,8 @@ fn create_body(spec: &ContainerSpec) -> Value {
         "PortBindings": bindings,
         "DnsSearch": spec.dns_search,
         "DnsOptions": spec.dns_options,
-        "CapDrop": ["NET_RAW"],
+        "CapDrop": cap_drop(spec),
+        "CapAdd": spec.cap_add,
         "PidsLimit": 4096,
         "ReadonlyRootfs": spec.read_only_root,
     });
@@ -403,6 +404,14 @@ fn create_body(spec: &ContainerSpec) -> Value {
             json!({"EndpointsConfig": {net.as_str(): {"Aliases": spec.aliases}}});
     }
     body
+}
+
+fn cap_drop(spec: &ContainerSpec) -> Vec<String> {
+    let mut out = spec.cap_drop.clone();
+    if !spec.cap_add.iter().any(|c| c == "NET_RAW") && !out.iter().any(|c| c == "ALL") {
+        out.push("NET_RAW".into());
+    }
+    out
 }
 
 fn demux(buf: &mut BytesMut, out: &mut Vec<u8>, limit: usize) {

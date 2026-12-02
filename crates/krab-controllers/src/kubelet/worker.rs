@@ -733,6 +733,7 @@ impl<R: Runtime> Worker<R> {
             host_ip: &host_ip,
             subpaths: Some(&pins),
             allow_host_network: sh.cfg.allow_host_network,
+            allow_caps: &sh.cfg.allow_caps,
         };
         let Some(vols) = self.vols.as_ref() else {
             return;

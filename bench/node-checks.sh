@@ -248,6 +248,34 @@ check "hostNetwork pod uses the node IP" bash -c "[[ \"\$($KC -n $NS get pod p-h
 check "hostNetwork pod keeps the node hosts file" bash -c "! $KC -n $NS exec p-hostnet -- cat /etc/hosts | grep -q 'Kubernetes-managed'"
 check "ClusterFirstWithHostNet resolves cluster DNS" bash -c "$KC -n $NS exec p-hostnet -- nslookup kubernetes.default.svc.cluster.local >/dev/null"
 
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: p-caps}
+spec:
+  nodeName: $NODE
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+    securityContext: {capabilities: {drop: ["ALL"]}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: p-capadd}
+spec:
+  nodeName: $NODE
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+    securityContext: {capabilities: {add: ["SYS_ADMIN"]}}
+EOY
+until_true 60 phase_is p-caps Running
+check "capabilities drop ALL leaves an empty effective set" bash -c "$KC -n $NS exec p-caps -- grep -qE '^CapEff:[[:space:]]+0{16}' /proc/1/status"
+check "adding SYS_ADMIN without opt-in is rejected" bash -c "
+  for _ in \$(seq 20); do $KC -n $NS get pod p-capadd -o jsonpath='{.status.containerStatuses[0].state.waiting.message}' | grep -q -- --allow-capability && exit 0; sleep 3; done; exit 1"
+
 pass=$(grep -c '^PASS' "$RESULTS")
 fail=$(grep -c '^FAIL' "$RESULTS")
 echo "node checks: $pass passed, $fail failed"

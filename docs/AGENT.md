@@ -79,5 +79,6 @@ Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/
 - Linux and IPv4 only. No Windows, IPv6, NetworkPolicy, CSI or in-tree cloud volumes.
 - Volumes: emptyDir, hostPath (with `--allow-host-path`), ConfigMap, Secret, projected, downwardAPI, local-path PVC.
 - `hostNetwork` pods run only with `--allow-host-network` on the agent (off by default; such a pod sees the node's interfaces and loopback services). `dnsPolicy: ClusterFirstWithHostNet` gives it cluster DNS.
+- `securityContext.capabilities.drop` is applied; adding a capability outside the default set needs `--allow-capability NAME` on the agent.
 - No privileged mode or per-pod seccomp profiles (the operator profile is set with `--native-seccomp-profile`); no `subPath` on disk-backed emptyDir.
 - Not CNCF-certified; see `bench/RESULTS.md` for the `[NodeConformance]` results.

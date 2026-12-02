@@ -124,6 +124,8 @@ pub struct ContainerSpec {
     pub dns_options: Vec<String>,
     pub network: Option<String>,
     pub host_network: Option<String>,
+    pub cap_add: Vec<String>,
+    pub cap_drop: Vec<String>,
     pub aliases: Vec<String>,
     pub host_aliases: Vec<(String, String)>,
     pub sysctls: Vec<(String, String)>,
@@ -134,6 +136,37 @@ pub struct ContainerSpec {
     pub allow_privilege_escalation: bool,
     pub read_only_root: bool,
     pub seccomp: Option<String>,
+}
+
+pub const DEFAULT_CAPS: [&str; 13] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FSETID",
+    "FOWNER",
+    "MKNOD",
+    "SETGID",
+    "SETUID",
+    "SETFCAP",
+    "SETPCAP",
+    "NET_BIND_SERVICE",
+    "SYS_CHROOT",
+    "KILL",
+    "AUDIT_WRITE",
+];
+
+pub fn effective_caps(add: &[String], drop: &[String]) -> Vec<String> {
+    let all = drop.iter().any(|c| c == "ALL");
+    let mut out: Vec<String> = DEFAULT_CAPS
+        .iter()
+        .filter(|c| !all && !drop.iter().any(|d| d == *c))
+        .map(|c| c.to_string())
+        .collect();
+    for c in add {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
 }
 
 pub const MANAGED_LABEL: &str = "krab.io/managed";

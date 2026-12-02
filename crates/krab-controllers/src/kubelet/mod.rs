@@ -23,6 +23,7 @@ pub struct Config {
     pub resync: Duration,
     pub allow_host_paths: Vec<PathBuf>,
     pub allow_host_network: bool,
+    pub allow_caps: Vec<String>,
 }
 
 impl Config {
@@ -36,6 +37,7 @@ impl Config {
             resync: Duration::from_secs(10),
             allow_host_paths: Vec::new(),
             allow_host_network: false,
+            allow_caps: Vec::new(),
         }
     }
 }

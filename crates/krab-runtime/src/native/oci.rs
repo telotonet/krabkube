@@ -6,22 +6,6 @@ use std::path::{Component, Path};
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-const CAPS: [&str; 13] = [
-    "CAP_CHOWN",
-    "CAP_DAC_OVERRIDE",
-    "CAP_FSETID",
-    "CAP_FOWNER",
-    "CAP_MKNOD",
-    "CAP_SETGID",
-    "CAP_SETUID",
-    "CAP_SETFCAP",
-    "CAP_SETPCAP",
-    "CAP_NET_BIND_SERVICE",
-    "CAP_SYS_CHROOT",
-    "CAP_KILL",
-    "CAP_AUDIT_WRITE",
-];
-
 const MASKED: [&str; 11] = [
     "/proc/asound",
     "/proc/acpi",
@@ -457,7 +441,10 @@ pub fn config_json(
     user: &User,
     b: &Bundle,
 ) -> io::Result<Value> {
-    let caps = &CAPS[..];
+    let caps: Vec<String> = crate::effective_caps(&spec.cap_add, &spec.cap_drop)
+        .iter()
+        .map(|c| format!("CAP_{c}"))
+        .collect();
     let mut resources = json!({
         "pids": {"limit": 4096},
         "devices": [

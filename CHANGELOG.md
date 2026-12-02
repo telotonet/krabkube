@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `securityContext.capabilities.drop` (including `ALL`) was silently ignored,
+  so such containers kept the default capability set. Additions outside the
+  default set are now rejected unless allowed with `--allow-capability`.
+
 ### Added
 
 - `hostNetwork` pods, opt-in per node with `--allow-host-network`; without it
