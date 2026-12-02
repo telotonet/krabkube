@@ -79,4 +79,4 @@ Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/
 - Linux and IPv4 only. No Windows, IPv6, NetworkPolicy, CSI or in-tree cloud volumes.
 - Volumes: emptyDir, hostPath (with `--allow-host-path`), ConfigMap, Secret, projected, downwardAPI, local-path PVC.
 - No `hostNetwork`, privileged mode or per-pod seccomp profiles (the operator profile is set with `--native-seccomp-profile`); no `subPath` on disk-backed emptyDir.
-- The official `[Conformance]` suite has not been run; `bench/node-checks.sh` is a fast subset (35 checks), all pass.
+- Not CNCF-certified; see `bench/RESULTS.md` for the `[NodeConformance]` results.

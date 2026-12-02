@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-02
+
 ### Fixed
 
 - Upgrading the agent by starting a binary from another path no longer treats
