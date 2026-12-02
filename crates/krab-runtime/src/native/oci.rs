@@ -471,37 +471,71 @@ const ALL_CAPS: [&str; 41] = [
     "CHECKPOINT_RESTORE",
 ];
 
-fn unconfine(cfg: &mut Value) {
+fn device_numbers(rdev: u64) -> (u64, u64) {
+    (
+        ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff),
+        (rdev & 0xff) | ((rdev >> 12) & !0xff),
+    )
+}
+
+fn host_devices(dir: &Path, depth: u8, out: &mut Vec<Value>) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let (path, name) = (e.path(), e.file_name());
+        if matches!(
+            name.to_str(),
+            Some("pts" | "shm" | "mqueue" | "console" | "ptmx" | "fd")
+        ) {
+            continue;
+        }
+        let Ok(m) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let kind = m.file_type();
+        if kind.is_dir() {
+            if depth > 0 {
+                host_devices(&path, depth - 1, out);
+            }
+            continue;
+        }
+        let kind = if kind.is_char_device() {
+            "c"
+        } else if kind.is_block_device() {
+            "b"
+        } else {
+            continue;
+        };
+        let (major, minor) = device_numbers(m.rdev());
+        out.push(
+            json!({"path": path.to_string_lossy(), "type": kind, "major": major, "minor": minor,
+            "fileMode": m.mode() & 0o777, "uid": m.uid(), "gid": m.gid()}),
+        );
+    }
+}
+
+fn unconfine(cfg: &mut Value, devices: Vec<Value>) {
     let caps: Vec<String> = ALL_CAPS.iter().map(|c| format!("CAP_{c}")).collect();
     cfg["process"]["capabilities"] =
         json!({"bounding": caps, "effective": caps, "permitted": caps});
     cfg["process"]["noNewPrivileges"] = json!(false);
-    if let Some(mounts) = cfg["mounts"].as_array_mut() {
-        mounts.retain(|m| {
-            !matches!(
-                m["destination"].as_str(),
-                Some("/dev/pts" | "/dev/shm" | "/dev/mqueue")
-            )
-        });
-        for m in mounts {
-            match m["destination"].as_str() {
-                Some("/dev") => {
-                    *m = json!({"destination": "/dev", "type": "bind", "source": "/dev", "options": ["rbind", "rw"]});
-                }
-                Some("/sys" | "/sys/fs/cgroup") => {
-                    if let Some(o) = m["options"].as_array_mut() {
-                        o.retain(|x| x != "ro");
-                    }
-                }
-                _ => {}
-            }
+    for m in cfg["mounts"].as_array_mut().into_iter().flatten() {
+        if matches!(m["destination"].as_str(), Some("/sys" | "/sys/fs/cgroup"))
+            && let Some(o) = m["options"].as_array_mut()
+        {
+            o.retain(|x| x != "ro");
         }
     }
     if let Some(linux) = cfg["linux"].as_object_mut() {
-        for k in ["maskedPaths", "readonlyPaths", "seccomp", "devices"] {
+        for k in ["maskedPaths", "readonlyPaths", "seccomp"] {
             linux.remove(k);
         }
         linux["resources"]["devices"] = json!([{"allow": true, "access": "rwm"}]);
+        if !devices.is_empty() {
+            linux.insert("devices".into(), Value::Array(devices));
+        }
     }
 }
 
@@ -594,7 +628,9 @@ pub fn config_json(
         "linux": linux,
     });
     if spec.privileged {
-        unconfine(&mut cfg);
+        let mut devices = Vec::new();
+        host_devices(Path::new("/dev"), 3, &mut devices);
+        unconfine(&mut cfg, devices);
     }
     Ok(cfg)
 }
@@ -1114,7 +1150,7 @@ mod tests {
             "mounts": [{"destination": "/dev", "type": "tmpfs"}, {"destination": "/dev/pts"}, {"destination": "/sys", "options": ["nosuid", "ro"]}],
             "linux": {"maskedPaths": ["/proc/kcore"], "seccomp": {}, "resources": {"devices": [{"allow": false}]}},
         });
-        unconfine(&mut cfg);
+        unconfine(&mut cfg, vec![json!({"path": "/dev/kmsg"})]);
         assert_eq!(
             cfg["process"]["capabilities"]["bounding"]
                 .as_array()
@@ -1122,9 +1158,9 @@ mod tests {
                 .len(),
             41
         );
-        assert_eq!(cfg["mounts"].as_array().unwrap().len(), 2);
-        assert_eq!(cfg["mounts"][0]["source"], "/dev");
-        assert_eq!(cfg["mounts"][1]["options"], json!(["nosuid"]));
+        assert_eq!(cfg["mounts"][2]["options"], json!(["nosuid"]));
+        assert_eq!(cfg["linux"]["devices"][0]["path"], "/dev/kmsg");
+        assert_eq!(device_numbers((1 << 8) | 11), (1, 11));
         assert!(cfg["linux"].get("maskedPaths").is_none() && cfg["linux"].get("seccomp").is_none());
         assert_eq!(cfg["linux"]["resources"]["devices"][0]["allow"], true);
     }
