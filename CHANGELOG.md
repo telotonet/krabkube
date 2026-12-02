@@ -67,8 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `examples/site`: Postgres, Redis, Rust services and nginx as a full site on
-  one 1 GB node, and `examples/dash`, a small single-file node dashboard.
-- Measurements on a real 1 GB machine in `bench/RESULTS.md`.
+  one small node, and `examples/dash`, a small single-file node dashboard.
+- Measurements on a small cloud VM in `bench/RESULTS.md`.
 
 ## [0.2.2] - 2026-12-02
 

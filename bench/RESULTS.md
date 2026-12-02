@@ -14,9 +14,9 @@ Memory of the node container cgroup (`memory.current`, `memory.stat anon`), the 
 
 krab: `krab agent --runtime native` (agent, WireGuard, ClusterIP, DNS, youki shims, pods), run with `RSS_PODS=20 bench/cluster-net.sh`. k3s: `k3s agent` in its own container (kubelet, kube-proxy, flannel, containerd, shims, pods), median of 3, `docs` baseline run on 2026-11-30.
 
-## Real 1 GB machine (2026-12-02)
+## Small cloud VM (2026-12-02)
 
-Oracle Cloud x86_64, 2 vCPU, 952 MiB RAM, Ubuntu 24.04, kernel 7.0, `krab` 0.2.2 joined a k3s 1.34 control plane with a bootstrap token (`bench/oracle-cp.sh`), unit limited to `MemoryMax=300M`, 10 busybox pods with 32 MiB limits, neighbours (nginx, other services) running on the same host.
+Cloud VM, x86_64, 2 vCPU, 952 MiB RAM, Ubuntu 24.04, kernel 7.0, `krab` 0.2.2 joined a k3s 1.34 control plane with a bootstrap token (`bench/remote-cp.sh`), unit limited to `MemoryMax=300M`, 10 busybox pods with 32 MiB limits, neighbours (nginx, other services) running on the same host.
 
 | Metric | Value |
 |---|---|
@@ -49,7 +49,7 @@ A separate 192 MiB ext4 image store reached 13% free. The next GC cycle removed 
 | --- | --- | --- | --- |
 | Docker backend, k3s, median of 3 | 4.8 to 5.2 MiB | 6.2 to 6.8 MiB | `bench/agent-k3s.sh` |
 | after the security fixes (bigger buffers, connection pool) | 5.2 MiB | 8.0 MiB | `bench/agent-k3s.sh` |
-| native backend, 1 GB Oracle VM, one run | 5.1 MiB | 6.8 MiB | manual, `systemd-run` MemoryMax |
+| native backend, small x86_64 VM, one run | 5.1 MiB | 6.8 MiB | manual, `systemd-run` MemoryMax |
 | native backend, two nodes, WireGuard + ClusterIP | 6.1 MiB | 8.7 MiB | `bench/cluster-net.sh` |
 | arm64 (Colima VM on a Mac), median of 3 | 4.9 MiB | 6.5 MiB | `bench/agent-k3s.sh` |
 | about 24 pods at once, full node-checks run | | 10.2 MiB | `bench/node-checks.sh` |
@@ -105,7 +105,7 @@ The k3s benchmark used the verified emptyDir candidate binary (musl sha1 `80a62c
 
 ## Interrupted two-hour soak (0.2.3, 2026-12-02)
 
-The Oracle host ran two BusyBox replicas on the isolated 256 MiB fixture. The sampler captured 84 of 121 scheduled samples over the first 83 minutes and verified eight rollouts. Agent `VmRSS` ranged from 5832 to 6192 KiB, from 5872 KiB initially to 6164 KiB in the last successful sample. Sampled host and fixture OOM kill counters and container restarts stayed at zero. The Kubernetes API tunnel then refused connections. The remaining 37 samples and four rollouts could not be verified.
+The test host ran two BusyBox replicas on the isolated 256 MiB fixture. The sampler captured 84 of 121 scheduled samples over the first 83 minutes and verified eight rollouts. Agent `VmRSS` ranged from 5832 to 6192 KiB, from 5872 KiB initially to 6164 KiB in the last successful sample. Sampled host and fixture OOM kill counters and container restarts stayed at zero. The Kubernetes API tunnel then refused connections. The remaining 37 samples and four rollouts could not be verified.
 
 ## Restart ownership (native back-off and Docker adoption, 2026-12-02)
 

@@ -1,6 +1,6 @@
 # krab
 
-**A 6 MiB kubelet for real Kubernetes.** One static Rust binary turns a 1 GB machine into a worker node of k3s or kubeadm (1.30 to 1.34). A whole node with 20 pods takes **42 MiB instead of 268 MiB**.
+**A 6 MiB kubelet for real Kubernetes.** One static Rust binary turns a low-powered machine into a worker node of k3s or kubeadm (1.30 to 1.34). A whole node with 20 pods takes **42 MiB instead of 268 MiB**.
 
 [![crates.io](https://img.shields.io/crates/v/krabkube)](https://crates.io/crates/krabkube) [![release](https://img.shields.io/github/v/release/telotonet/krabkube)](https://github.com/telotonet/krabkube/releases) [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -14,7 +14,7 @@
 | agent process RSS, idle / 20 pods | **5 to 6 / 7 to 9 MiB** | kubelet + kube-proxy + flannel: 61 / 73 MiB |
 | binary | **6 MiB** | 200 MiB |
 
-krab node = agent + WireGuard + ClusterIP + DNS + youki shims + pods. k3s node = kubelet + kube-proxy + flannel + containerd + shims + pods, same method, same host, [bench/RESULTS.md](bench/RESULTS.md). The same agent measured 4.9 / 6.5 MiB on arm64 and 5.1 / 6.8 MiB on a real 1 GB VM; a 30-minute soak with a rollout every minute stays at 3.7 to 4.0 MiB after the allocator trims (growth under churn is about 13 KiB per rollout, being tracked).
+krab node = agent + WireGuard + ClusterIP + DNS + youki shims + pods. k3s node = kubelet + kube-proxy + flannel + containerd + shims + pods, same method, same host, [bench/RESULTS.md](bench/RESULTS.md). The same agent measured 4.9 / 6.5 MiB on arm64 and 5.1 / 6.8 MiB on a small cloud VM; a 30-minute soak with a rollout every minute stays at 3.7 to 4.0 MiB after the allocator trims (growth under churn is about 13 KiB per rollout, being tracked).
 
 ## Install
 

@@ -1,10 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-NAME=${NAME:-krab-oracle-cp}
+NAME=${NAME:-krab-remote-cp}
 PORT=${PORT:-16410}
 IMAGE=${K3S_IMAGE:-rancher/k3s:v1.34.1-k3s1}
-OUT=${OUT:-$HOME/krab-oracle}
+OUT=${OUT:-$HOME/krab-remote}
 kc() { docker exec "$NAME" kubectl "$@"; }
 kci() { docker exec -i "$NAME" kubectl "$@"; }
 if [ "${1:-}" = down ]; then
