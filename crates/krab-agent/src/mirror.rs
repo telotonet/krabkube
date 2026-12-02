@@ -70,10 +70,18 @@ fn sync_gate_conditions(local: &mut Value, observed: &Value) -> bool {
     changed
 }
 
+fn ephemerals_changed(cur: &Value, next: &Value) -> bool {
+    cur["spec"]["ephemeralContainers"] != next["spec"]["ephemeralContainers"]
+}
+
 pub async fn admit(store: &MemStore, proj: &Projector, mut pod: Value) {
-    let known = util::get(store, &key(&pod)).is_some_and(|c| uid(&c) == uid(&pod));
+    let cur = util::get(store, &key(&pod));
+    let known = cur.as_ref().is_some_and(|c| uid(c) == uid(&pod));
+    let eph = cur.as_ref().is_some_and(|c| ephemerals_changed(c, &pod));
     if !known {
         proj.prepare(store, &mut pod).await;
+    } else if eph {
+        proj.prepare_ephemeral(store, &pod).await;
     }
     apply(store, pod);
 }
@@ -246,6 +254,26 @@ mod tests {
         let p = util::get(&st, "pods/d/p").unwrap();
         assert_eq!(uid(&p), "u2");
         assert!(p["status"]["phase"].is_null());
+    }
+
+    #[test]
+    fn ephemeral_spec_changes_are_detected_without_disturbing_volumes() {
+        let st = MemStore::new(1 << 20, 16);
+        apply(&st, pod("u1", "a"));
+        util::update(&st, "pods/d/p", |p| {
+            p["spec"]["volumes"][0] =
+                json!({"name": "kube-api-access-x", "configMap": {"name": "krab-proj-u1"}});
+            true
+        });
+        let cur = util::get(&st, "pods/d/p").unwrap();
+        let mut remote = pod("u1", "a");
+        assert!(!ephemerals_changed(&cur, &remote));
+        remote["spec"]["ephemeralContainers"] = json!([{"name": "dbg", "image": "d:1"}]);
+        assert!(ephemerals_changed(&cur, &remote));
+        apply(&st, remote);
+        let p = util::get(&st, "pods/d/p").unwrap();
+        assert!(p["spec"]["volumes"][0]["configMap"].is_object());
+        assert_eq!(p["spec"]["ephemeralContainers"][0]["name"], "dbg");
     }
 
     #[test]

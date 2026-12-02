@@ -117,6 +117,25 @@ fn mirror_object(store: &MemStore, kind: &str, mut obj: Value) {
     }
 }
 
+fn env_refs(c: &Value, out: &mut BTreeSet<(&'static str, String)>) {
+    for e in c["env"].as_array().into_iter().flatten() {
+        if let Some(n) = e["valueFrom"]["configMapKeyRef"]["name"].as_str() {
+            out.insert(("configmaps", n.to_string()));
+        }
+        if let Some(n) = e["valueFrom"]["secretKeyRef"]["name"].as_str() {
+            out.insert(("secrets", n.to_string()));
+        }
+    }
+    for e in c["envFrom"].as_array().into_iter().flatten() {
+        if let Some(n) = e["configMapRef"]["name"].as_str() {
+            out.insert(("configmaps", n.to_string()));
+        }
+        if let Some(n) = e["secretRef"]["name"].as_str() {
+            out.insert(("secrets", n.to_string()));
+        }
+    }
+}
+
 fn refs(pod: &Value) -> BTreeSet<(&'static str, String)> {
     let mut out = BTreeSet::new();
     for v in pod["spec"]["volumes"].as_array().into_iter().flatten() {
@@ -127,25 +146,22 @@ fn refs(pod: &Value) -> BTreeSet<(&'static str, String)> {
             out.insert(("secrets", n.to_string()));
         }
     }
-    for field in ["initContainers", "containers"] {
+    for field in ["initContainers", "containers", "ephemeralContainers"] {
         for c in pod["spec"][field].as_array().into_iter().flatten() {
-            for e in c["env"].as_array().into_iter().flatten() {
-                if let Some(n) = e["valueFrom"]["configMapKeyRef"]["name"].as_str() {
-                    out.insert(("configmaps", n.to_string()));
-                }
-                if let Some(n) = e["valueFrom"]["secretKeyRef"]["name"].as_str() {
-                    out.insert(("secrets", n.to_string()));
-                }
-            }
-            for e in c["envFrom"].as_array().into_iter().flatten() {
-                if let Some(n) = e["configMapRef"]["name"].as_str() {
-                    out.insert(("configmaps", n.to_string()));
-                }
-                if let Some(n) = e["secretRef"]["name"].as_str() {
-                    out.insert(("secrets", n.to_string()));
-                }
-            }
+            env_refs(c, &mut out);
         }
+    }
+    out
+}
+
+fn ephemeral_refs(pod: &Value) -> BTreeSet<(&'static str, String)> {
+    let mut out = BTreeSet::new();
+    for c in pod["spec"]["ephemeralContainers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        env_refs(c, &mut out);
     }
     out
 }
@@ -204,9 +220,9 @@ impl Projector {
         }
     }
 
-    pub async fn prepare(&self, store: &MemStore, pod: &mut Value) {
+    async fn hydrate(&self, store: &MemStore, pod: &Value, want: BTreeSet<(&'static str, String)>) {
         let namespace = ns(pod).to_string();
-        for (kind, n) in refs(pod) {
+        for (kind, n) in want {
             if let Some(o) = self.fetch(kind, &namespace, &n).await {
                 mirror_object(store, kind, o);
             }
@@ -217,7 +233,15 @@ impl Projector {
                 .or_default()
                 .insert(uid(pod).to_string());
         }
+    }
+
+    pub async fn prepare(&self, store: &MemStore, pod: &mut Value) {
+        self.hydrate(store, pod, refs(pod)).await;
         self.convert(store, pod, false).await;
+    }
+
+    pub async fn prepare_ephemeral(&self, store: &MemStore, pod: &Value) {
+        self.hydrate(store, pod, ephemeral_refs(pod)).await;
     }
 
     async fn convert(&self, store: &MemStore, pod: &mut Value, refresh: bool) {
@@ -560,7 +584,8 @@ mod tests {
     fn collects_references() {
         let pod = json!({"spec": {
             "volumes": [{"name": "a", "configMap": {"name": "cm1"}}, {"name": "b", "secret": {"secretName": "s1"}}, {"name": "c", "emptyDir": {}}],
-            "containers": [{"name": "x", "env": [{"name": "E", "valueFrom": {"secretKeyRef": {"name": "s2", "key": "k"}}}], "envFrom": [{"configMapRef": {"name": "cm2"}}]}]
+            "containers": [{"name": "x", "env": [{"name": "E", "valueFrom": {"secretKeyRef": {"name": "s2", "key": "k"}}}], "envFrom": [{"configMapRef": {"name": "cm2"}}]}],
+            "ephemeralContainers": [{"name": "dbg", "env": [{"name": "T", "valueFrom": {"secretKeyRef": {"name": "s3", "key": "k"}}}], "envFrom": [{"configMapRef": {"name": "cm3"}}]}]
         }});
         let r: Vec<(&str, String)> = refs(&pod).into_iter().collect();
         assert_eq!(
@@ -568,8 +593,18 @@ mod tests {
             vec![
                 ("configmaps", "cm1".to_string()),
                 ("configmaps", "cm2".to_string()),
+                ("configmaps", "cm3".to_string()),
                 ("secrets", "s1".to_string()),
-                ("secrets", "s2".to_string())
+                ("secrets", "s2".to_string()),
+                ("secrets", "s3".to_string())
+            ]
+        );
+        let e: Vec<(&str, String)> = ephemeral_refs(&pod).into_iter().collect();
+        assert_eq!(
+            e,
+            vec![
+                ("configmaps", "cm3".to_string()),
+                ("secrets", "s3".to_string())
             ]
         );
     }

@@ -113,6 +113,12 @@ Previously the native backend auto-restarted kubelet-owned containers on its own
 
 Live evidence on the kubeadm v1.34.0 benchmark (candidate binary, native runtime): the previously failing Slow spec `should cap back-off at MaxContainerBackOff` passed, 1 Passed of 7132, suite 26m9s, end-of-run worker agent RSS 7036 KiB. The four targeted specs (expected status of an exiting container, pod readiness gates, WebSocket exec, WebSocket logs) passed in 54.98 seconds, end-of-run worker agent RSS 7564 KiB. On the k3s Docker-runtime fixture an agent restart adopted the running container with the PID preserved and the engine policy switched to `no`; after `SIGKILL` the kubelet restarted the container exactly once (`restartCount` 1, Ready `true`) with the Docker engine `RestartCount` 0. Fixture worker RSS 6564 KiB.
 
+## Untargeted ephemeral debug containers (commit d77aba8 plus ephemeral patch, 2026-12-02)
+
+`kubectl debug` style ephemeral containers now run on the krab node: run-once (`RestartPolicy=Never` at the runtime level, worker-owned), reported in `ephemeralContainerStatuses` without `lastState`, no influence on pod phase or Ready. Appended ConfigMap/Secret environment references are hydrated without disturbing projected volumes. Targeted PID sharing (`targetContainerName`, `shareProcessNamespace`) and privilege requests are refused explicitly, matching the existing security policy.
+
+Live evidence on the merged tree (ephemeral plus restart ownership, musl build) on the kubeadm v1.34.0 benchmark: the lifecycle fixture passed end to end — one-shot exit code 17 with `restartCount` 0, the ConfigMap marker readable through `kubectl logs -c`, the main container snapshot (uid, startTime, Ready, restartCount) untouched, pod status and ephemeral logs intact across `systemctl restart` of the agent service, and pod deletion removed the container directory. Fixture worker RSS 6752 KiB. The two `[NodeConformance]` Ephemeral Containers specs plus the expected-status and WebSocket exec specs passed together: 4 Passed of 7132 in 61.98 seconds on a warm-cache stand, end-of-run worker agent RSS 7452 KiB. The Docker adoption fixture reran green on the same merged binary (engine policy `no` on adoption, exactly one kubelet-owned restart, engine `RestartCount` 0), worker RSS 6264 KiB.
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.

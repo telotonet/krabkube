@@ -5,7 +5,7 @@ use super::spec::{
 };
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
-use krab_runtime::{ContainerInfo, LogOpts, Runtime, is_managed};
+use krab_runtime::{ContainerInfo, LogOpts, RestartPolicy, Runtime, is_managed};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io;
@@ -18,6 +18,13 @@ use tokio::time::Instant;
 const MAX_BACKOFF: u64 = 300;
 const HOOK_TIMEOUT: u64 = 30;
 const VOLUME_SYNC: u64 = 15;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Init,
+    Main,
+    Ephemeral,
+}
 
 struct CState {
     spec: Value,
@@ -156,6 +163,24 @@ fn term_path(root: &Path, uid: &str, cname: &str) -> PathBuf {
     root.join(uid).join("termlog").join(cname)
 }
 
+fn seed_ephemeral(pod: &Value, c: &mut CState) {
+    let Some(prev) = pod["status"]["ephemeralContainerStatuses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|x| x["name"] == c.name())
+    else {
+        return;
+    };
+    if prev["state"]["terminated"].is_object() {
+        c.last_term = Some(prev["state"].clone());
+        c.done = true;
+        c.started = true;
+    } else if prev["state"]["running"].is_object() {
+        c.started = true;
+    }
+}
+
 fn real_time(s: &str) -> Value {
     if s.is_empty() || s.starts_with("0001-") {
         Value::Null
@@ -176,6 +201,7 @@ pub struct Worker<R> {
     pod: Value,
     init: Vec<CState>,
     main: Vec<CState>,
+    ephemeral: Vec<CState>,
     vols: Option<HashMap<String, VolSrc>>,
     shared_tmpfs: bool,
     aliases: Option<Vec<String>>,
@@ -202,9 +228,14 @@ impl<R: Runtime> Worker<R> {
             }
             v
         };
+        let mut ephemeral = with_term(list("ephemeralContainers"));
+        for c in &mut ephemeral {
+            seed_ephemeral(&pod, c);
+        }
         Self {
             init: with_term(list("initContainers")),
             main: with_term(list("containers")),
+            ephemeral,
             uid: uid(&pod).to_string(),
             shared_tmpfs: sh.rt.name() == "native",
             sh,
@@ -295,19 +326,19 @@ impl<R: Runtime> Worker<R> {
         out
     }
 
-    fn slot(&mut self, init: bool, i: usize) -> &mut CState {
-        if init {
-            &mut self.init[i]
-        } else {
-            &mut self.main[i]
+    fn slot(&mut self, role: Role, i: usize) -> &mut CState {
+        match role {
+            Role::Init => &mut self.init[i],
+            Role::Main => &mut self.main[i],
+            Role::Ephemeral => &mut self.ephemeral[i],
         }
     }
 
-    fn prev_restarts(&self, init: bool, cname: &str) -> u64 {
-        let f = if init {
-            "initContainerStatuses"
-        } else {
-            "containerStatuses"
+    fn prev_restarts(&self, role: Role, cname: &str) -> u64 {
+        let f = match role {
+            Role::Init => "initContainerStatuses",
+            Role::Main => "containerStatuses",
+            Role::Ephemeral => "ephemeralContainerStatuses",
         };
         self.pod["status"][f]
             .as_array()
@@ -346,15 +377,26 @@ impl<R: Runtime> Worker<R> {
                 .get("krab.io/container")
                 .cloned()
                 .unwrap_or_default();
-            let init = c.labels.contains_key("krab.io/init");
-            let prev = self.prev_restarts(init, &cname);
-            let slots = if init { &self.init } else { &self.main };
+            let role = if c.labels.contains_key("krab.io/ephemeral") {
+                Role::Ephemeral
+            } else if c.labels.contains_key("krab.io/init") {
+                Role::Init
+            } else {
+                Role::Main
+            };
+            let prev = self.prev_restarts(role, &cname);
+            let slots: &[CState] = match role {
+                Role::Init => &self.init,
+                Role::Main => &self.main,
+                Role::Ephemeral => &self.ephemeral,
+            };
             let Some(i) = slots.iter().position(|x| x.name() == cname) else {
                 continue;
             };
-            if c.labels
-                .get(SPEC_HASH)
-                .is_some_and(|h| *h != spec_hash(&slots[i].spec))
+            if role != Role::Ephemeral
+                && c.labels
+                    .get(SPEC_HASH)
+                    .is_some_and(|h| *h != spec_hash(&slots[i].spec))
             {
                 let id = c.id.clone();
                 self.event(
@@ -373,7 +415,7 @@ impl<R: Runtime> Worker<R> {
                     ok = false;
                     continue;
                 }
-                self.slot(init, i).restarts = prev + 1;
+                self.slot(role, i).restarts = prev + 1;
                 continue;
             }
             if let Err(e) = self.sh.rt.disable_auto_restart(&mut c).await {
@@ -385,10 +427,14 @@ impl<R: Runtime> Worker<R> {
                 ok = false;
                 continue;
             }
-            let slot = self.slot(init, i);
+            let slot = self.slot(role, i);
             slot.restarts = prev.saturating_sub(c.restart_count);
             slot.docker_restarts = c.restart_count;
             slot.id = Some(c.id.clone());
+            if role == Role::Ephemeral && matches!(c.state.as_str(), "running" | "exited" | "dead")
+            {
+                slot.started = true;
+            }
             slot.info = Some(c);
         }
         ok
@@ -551,6 +597,10 @@ impl<R: Runtime> Worker<R> {
                 }
             }
         }
+        self.sync_ephemeral();
+        for i in 0..self.ephemeral.len() {
+            self.step_ephemeral(i).await;
+        }
         for i in 0..self.init.len() {
             if self.init[i].done {
                 continue;
@@ -568,9 +618,9 @@ impl<R: Runtime> Worker<R> {
         self.write_status();
     }
 
-    async fn refresh(&mut self, init: bool, i: usize) {
+    async fn refresh(&mut self, role: Role, i: usize) {
         let rt = self.sh.rt.clone();
-        let c = self.slot(init, i);
+        let c = self.slot(role, i);
         let Some(id) = c.id.clone() else { return };
         let mut info = ContainerInfo {
             id: id.clone(),
@@ -581,7 +631,9 @@ impl<R: Runtime> Worker<R> {
                 info.id = id;
                 if info.restart_count > c.docker_restarts {
                     c.docker_restarts = info.restart_count;
-                    c.reset_probes();
+                    if role != Role::Ephemeral {
+                        c.reset_probes();
+                    }
                 }
                 let failed =
                     matches!(info.state.as_str(), "exited" | "dead") && info.exit_code != 0;
@@ -601,13 +653,15 @@ impl<R: Runtime> Worker<R> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 c.id = None;
                 c.info = None;
-                c.restarts += 1;
+                if role != Role::Ephemeral {
+                    c.restarts += 1;
+                }
             }
             Err(_) => {}
         }
     }
 
-    async fn pull(&mut self, init: bool, i: usize, image: &str) -> bool {
+    async fn pull(&mut self, role: Role, i: usize, image: &str) -> bool {
         self.event("Pulling", &format!("Pulling image \"{image}\""), false);
         match self.sh.rt.pull_image(image).await {
             Ok(()) => {
@@ -625,7 +679,7 @@ impl<R: Runtime> Worker<R> {
                     true,
                 );
                 self.event("Failed", "Error: ErrImagePull", true);
-                let c = self.slot(init, i);
+                let c = self.slot(role, i);
                 c.waiting = Some(("ErrImagePull".into(), e.to_string()));
                 c.schedule_backoff();
                 false
@@ -633,18 +687,18 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
-    fn fail_create(&mut self, init: bool, i: usize, reason: &str, msg: String) {
+    fn fail_create(&mut self, role: Role, i: usize, reason: &str, msg: String) {
         self.event("Failed", &format!("Error: {msg}"), true);
-        let c = self.slot(init, i);
+        let c = self.slot(role, i);
         c.waiting = Some((reason.into(), msg));
         c.schedule_backoff();
     }
 
-    async fn create(&mut self, init: bool, i: usize) {
+    async fn create(&mut self, role: Role, i: usize) {
         let sh = self.sh.clone();
         let rt = &sh.rt;
-        let cjson = self.slot(init, i).spec.clone();
-        if let Some((reason, _)) = self.slot(init, i).waiting.clone()
+        let cjson = self.slot(role, i).spec.clone();
+        if let Some((reason, _)) = self.slot(role, i).waiting.clone()
             && reason == "ErrImagePull"
         {
             let image = s(&cjson, "/image").to_string();
@@ -654,7 +708,7 @@ impl<R: Runtime> Worker<R> {
                 false,
             );
         }
-        let aliases = if init || i > 0 {
+        let aliases = if role != Role::Main || i > 0 {
             Vec::new()
         } else {
             self.desired_aliases()
@@ -677,18 +731,29 @@ impl<R: Runtime> Worker<R> {
         let Some(vols) = self.vols.as_ref() else {
             return;
         };
-        let mut spec =
-            match container_spec(&ctx, &cjson, init, vols, &sh.cfg.network, aliases.clone()) {
-                Ok(s) => s,
-                Err(e) => return self.fail_create(init, i, "CreateContainerConfigError", e),
-            };
+        let mut spec = match container_spec(
+            &ctx,
+            &cjson,
+            role == Role::Init,
+            vols,
+            &sh.cfg.network,
+            aliases.clone(),
+        ) {
+            Ok(s) => s,
+            Err(e) => return self.fail_create(role, i, "CreateContainerConfigError", e),
+        };
+        if role == Role::Ephemeral {
+            spec.restart = RestartPolicy::Never;
+            spec.labels
+                .insert("krab.io/ephemeral".into(), "true".into());
+        }
         let tpath = match s(&cjson, "/terminationMessagePath") {
             "" => "/dev/termination-log",
             p => p,
         };
         if tpath.starts_with('/')
             && !tpath.contains(':')
-            && let Some(f) = self.slot(init, i).term_file.clone()
+            && let Some(f) = self.slot(role, i).term_file.clone()
             && prepare_term_file(&f).is_ok()
         {
             spec.mounts.push(krab_runtime::Mount::Bind {
@@ -702,7 +767,7 @@ impl<R: Runtime> Worker<R> {
             .as_str()
             .unwrap_or_else(|| default_pull_policy(&image))
             .to_string();
-        if policy == "Always" && !self.pull(init, i, &image).await {
+        if policy == "Always" && !self.pull(role, i, &image).await {
             return;
         }
         let mut res = rt.create_container(&spec).await;
@@ -715,8 +780,21 @@ impl<R: Runtime> Worker<R> {
             };
             if rt.inspect(&mut info).await.is_ok() && is_managed(&info) {
                 if info.labels.get("krab.io/uid") == Some(&self.uid) {
-                    let c = self.slot(init, i);
+                    if role == Role::Ephemeral && !info.labels.contains_key("krab.io/ephemeral") {
+                        return self.fail_create(
+                            role,
+                            i,
+                            "CreateContainerError",
+                            "conflicting container role".to_string(),
+                        );
+                    }
+                    let c = self.slot(role, i);
                     c.id = Some(info.id.clone());
+                    if role == Role::Ephemeral
+                        && matches!(info.state.as_str(), "running" | "exited" | "dead")
+                    {
+                        c.started = true;
+                    }
                     c.info = Some(info);
                     return;
                 }
@@ -728,10 +806,10 @@ impl<R: Runtime> Worker<R> {
             Err(e) if e.kind() == io::ErrorKind::NotFound && policy == "Never" => {
                 let msg =
                     format!("Container image \"{image}\" is not present with pull policy of Never");
-                return self.fail_create(init, i, "ErrImageNeverPull", msg);
+                return self.fail_create(role, i, "ErrImageNeverPull", msg);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound && policy == "IfNotPresent" => {
-                if !self.pull(init, i, &image).await {
+                if !self.pull(role, i, &image).await {
                     return;
                 }
                 res = rt.create_container(&spec).await;
@@ -747,12 +825,12 @@ impl<R: Runtime> Worker<R> {
         }
         let id = match res {
             Ok(id) => id,
-            Err(e) => return self.fail_create(init, i, "CreateContainerError", e.to_string()),
+            Err(e) => return self.fail_create(role, i, "CreateContainerError", e.to_string()),
         };
         let cname = s(&cjson, "/name").to_string();
         self.event("Created", &format!("Created container: {cname}"), false);
         {
-            let c = self.slot(init, i);
+            let c = self.slot(role, i);
             c.id = Some(id.clone());
             c.waiting = None;
             c.reset_probes();
@@ -762,9 +840,12 @@ impl<R: Runtime> Worker<R> {
             Ok(()) => {
                 started = true;
                 self.event("Started", &format!("Started container {cname}"), false);
-                let c = self.slot(init, i);
+                let c = self.slot(role, i);
                 c.next_start = None;
-                if !init && i == 0 {
+                if role == Role::Ephemeral {
+                    c.started = true;
+                }
+                if role == Role::Main && i == 0 {
                     self.aliases = Some(aliases);
                 }
             }
@@ -774,25 +855,28 @@ impl<R: Runtime> Worker<R> {
                     &format!("Error: failed to start container {cname}: {e}"),
                     true,
                 );
-                let c = self.slot(init, i);
+                let c = self.slot(role, i);
                 c.waiting = Some(("RunContainerError".into(), e.to_string()));
                 c.schedule_backoff();
             }
         }
-        self.refresh(init, i).await;
-        if started && let Err(e) = self.run_hook(init, i, "postStart").await {
+        self.refresh(role, i).await;
+        if started
+            && role != Role::Ephemeral
+            && let Err(e) = self.run_hook(role, i, "postStart").await
+        {
             self.event(
                 "FailedPostStartHook",
                 &format!("PostStartHook failed: {e}"),
                 true,
             );
             let _ = rt.stop(&id, 2).await;
-            self.refresh(init, i).await;
+            self.refresh(role, i).await;
         }
     }
 
-    async fn run_hook(&mut self, init: bool, i: usize, which: &str) -> Result<(), String> {
-        let c = self.slot(init, i);
+    async fn run_hook(&mut self, role: Role, i: usize, which: &str) -> Result<(), String> {
+        let c = self.slot(role, i);
         let mut hook = c.spec["lifecycle"][which].clone();
         if !hook.is_object() {
             return Ok(());
@@ -803,11 +887,11 @@ impl<R: Runtime> Worker<R> {
         probe::run(&*self.sh.rt, &id, &spec, &hook, &ip).await
     }
 
-    async fn restart_exited(&mut self, init: bool, i: usize) {
+    async fn restart_exited(&mut self, role: Role, i: usize) {
         let rt = self.sh.rt.clone();
-        let cname = self.slot(init, i).name().to_string();
+        let cname = self.slot(role, i).name().to_string();
         let pod_ref = format!("{}_{}", name(&self.pod), ns(&self.pod));
-        let c = self.slot(init, i);
+        let c = self.slot(role, i);
         if c.next_start.is_none() {
             c.last_term = c.terminated();
             let d = c.schedule_backoff();
@@ -828,17 +912,17 @@ impl<R: Runtime> Worker<R> {
         if rt.start(&id).await.is_ok() {
             self.event("Started", &format!("Started container {cname}"), false);
         }
-        self.refresh(init, i).await;
+        self.refresh(role, i).await;
     }
 
     async fn step_init(&mut self, i: usize) {
         if self.init[i].id.is_none() {
             if self.init[i].gate_open() {
-                self.create(true, i).await;
+                self.create(Role::Init, i).await;
             }
             return;
         }
-        self.refresh(true, i).await;
+        self.refresh(Role::Init, i).await;
         let c = &mut self.init[i];
         if !matches!(c.state(), "exited" | "dead") {
             return;
@@ -853,17 +937,17 @@ impl<R: Runtime> Worker<R> {
             self.init_failed = true;
             return;
         }
-        self.restart_exited(true, i).await;
+        self.restart_exited(Role::Init, i).await;
     }
 
     async fn step_main(&mut self, i: usize) {
         if self.main[i].id.is_none() {
             if self.main[i].gate_open() {
-                self.create(false, i).await;
+                self.create(Role::Main, i).await;
             }
             return;
         }
-        self.refresh(false, i).await;
+        self.refresh(Role::Main, i).await;
         let state = self.main[i].state().to_string();
         match state.as_str() {
             "running" => self.probe_all(i).await,
@@ -881,10 +965,123 @@ impl<R: Runtime> Worker<R> {
                     _ => true,
                 };
                 if restart {
-                    self.restart_exited(false, i).await;
+                    self.restart_exited(Role::Main, i).await;
                 }
             }
             _ => self.main[i].ready = false,
+        }
+    }
+
+    fn sync_ephemeral(&mut self) {
+        for spec in self.pod["spec"]["ephemeralContainers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let cname = s(spec, "/name");
+            if self.ephemeral.iter().any(|e| e.name() == cname) {
+                continue;
+            }
+            let mut c = CState::new(spec);
+            c.term_file = Some(term_path(&self.sh.cfg.volume_root, &self.uid, cname));
+            seed_ephemeral(&self.pod, &mut c);
+            self.ephemeral.push(c);
+        }
+    }
+
+    fn ephemeral_reject(&self, i: usize) -> Option<String> {
+        let c = &self.ephemeral[i];
+        let cname = c.name();
+        if cname.is_empty() {
+            return Some("container name is required".to_string());
+        }
+        if self.ephemeral.iter().filter(|x| x.name() == cname).count() > 1
+            || self
+                .main
+                .iter()
+                .chain(self.init.iter())
+                .any(|x| x.name() == cname)
+        {
+            return Some(format!(
+                "container name \"{cname}\" is not unique in the pod"
+            ));
+        }
+        if !s(&c.spec, "/targetContainerName").is_empty() {
+            return Some("targetContainerName is not supported".to_string());
+        }
+        if self.pod["spec"]["shareProcessNamespace"].as_bool() == Some(true) {
+            return Some("shareProcessNamespace is not supported".to_string());
+        }
+        let security = &c.spec["securityContext"];
+        if security["privileged"].as_bool() == Some(true)
+            || security["allowPrivilegeEscalation"].as_bool() == Some(true)
+            || security["capabilities"]["add"]
+                .as_array()
+                .is_some_and(|caps| !caps.is_empty())
+        {
+            return Some("ephemeral container requests unsupported privileges".to_string());
+        }
+        None
+    }
+
+    async fn step_ephemeral(&mut self, i: usize) {
+        if self.ephemeral[i].done {
+            return;
+        }
+        if let Some(msg) = self.ephemeral_reject(i) {
+            if !self.ephemeral[i]
+                .waiting
+                .as_ref()
+                .is_some_and(|(r, m)| r == "CreateContainerConfigError" && *m == msg)
+            {
+                self.event("Failed", &format!("Error: {msg}"), true);
+                self.ephemeral[i].waiting = Some(("CreateContainerConfigError".into(), msg));
+            }
+            return;
+        }
+        if self.ephemeral[i].id.is_none() {
+            if self.ephemeral[i].started {
+                let c = &mut self.ephemeral[i];
+                if c.last_term.is_none() {
+                    c.last_term = Some(json!({"terminated": {
+                        "exitCode": 255,
+                        "reason": "ContainerStatusUnknown",
+                        "message": "container metadata not found"
+                    }}));
+                }
+                c.done = true;
+                return;
+            }
+            if self.ephemeral[i].gate_open() {
+                self.create(Role::Ephemeral, i).await;
+            }
+            return;
+        }
+        self.refresh(Role::Ephemeral, i).await;
+        let state = self.ephemeral[i].state().to_string();
+        match state.as_str() {
+            "created" if self.ephemeral[i].gate_open() && !self.ephemeral[i].started => {
+                let id = self.ephemeral[i].id.clone().unwrap_or_default();
+                match self.sh.rt.start(&id).await {
+                    Ok(()) => {
+                        let c = &mut self.ephemeral[i];
+                        c.started = true;
+                        c.next_start = None;
+                        c.waiting = None;
+                        self.refresh(Role::Ephemeral, i).await;
+                    }
+                    Err(e) => {
+                        self.fail_create(Role::Ephemeral, i, "RunContainerError", e.to_string())
+                    }
+                }
+            }
+            "exited" | "dead" => {
+                let c = &mut self.ephemeral[i];
+                c.next_start = None;
+                c.last_term = c.terminated();
+                c.done = true;
+            }
+            _ => {}
         }
     }
 
@@ -926,7 +1123,7 @@ impl<R: Runtime> Worker<R> {
         let id = self.main[i].id.clone().unwrap_or_default();
         let rt = self.sh.rt.clone();
         let _ = rt.stop(&id, grace).await;
-        self.refresh(false, i).await;
+        self.refresh(Role::Main, i).await;
         let c = &mut self.main[i];
         c.last_term = c.terminated();
         c.restarts += 1;
@@ -934,7 +1131,7 @@ impl<R: Runtime> Worker<R> {
         if rt.start(&id).await.is_ok() {
             self.event("Started", &format!("Started container {name}"), false);
         }
-        self.refresh(false, i).await;
+        self.refresh(Role::Main, i).await;
     }
 
     async fn probe_all(&mut self, i: usize) {
@@ -1013,7 +1210,7 @@ impl<R: Runtime> Worker<R> {
         if rt.connect_network(&id, &net, &want).await.is_ok() {
             self.aliases = Some(want);
         }
-        self.refresh(false, 0).await;
+        self.refresh(Role::Main, 0).await;
     }
 
     fn container_status(c: &CState) -> Value {
@@ -1053,6 +1250,21 @@ impl<R: Runtime> Worker<R> {
         });
         if let Some(id) = &c.id {
             st["containerID"] = json!(format!("docker://{id}"));
+        }
+        st
+    }
+
+    fn ephemeral_status(c: &CState) -> Value {
+        let mut st = Self::container_status(c);
+        st.as_object_mut().unwrap().remove("lastState");
+        if c.done
+            && c.info.is_none()
+            && let Some(t) = c.last_term.as_ref()
+        {
+            st["state"] = t.clone();
+            if let Some(id) = t.pointer("/terminated/containerID").and_then(Value::as_str) {
+                st["containerID"] = json!(id);
+            }
         }
         st
     }
@@ -1121,6 +1333,7 @@ impl<R: Runtime> Worker<R> {
                 v
             })
             .collect();
+        let eph_statuses: Vec<Value> = self.ephemeral.iter().map(Self::ephemeral_status).collect();
         let incomplete = self
             .init
             .iter()
@@ -1161,6 +1374,9 @@ impl<R: Runtime> Worker<R> {
             st["containerStatuses"] = json!(statuses);
             if !init_statuses.is_empty() {
                 st["initContainerStatuses"] = json!(init_statuses);
+            }
+            if !eph_statuses.is_empty() {
+                st["ephemeralContainerStatuses"] = json!(eph_statuses);
             }
             set_condition(p, "PodScheduled", true, "", "");
             if init_done {
@@ -1211,6 +1427,7 @@ impl<R: Runtime> Worker<R> {
             .main
             .iter()
             .chain(self.init.iter())
+            .chain(self.ephemeral.iter())
             .filter_map(|c| Some((c.id.clone()?, c.name().to_string())))
             .collect();
         if let Ok(list) = rt.list().await {
@@ -1235,7 +1452,7 @@ impl<R: Runtime> Worker<R> {
                 {
                     let budget = Duration::from_secs(grace.max(1));
                     if let Ok(Err(e)) =
-                        tokio::time::timeout(budget, self.run_hook(false, i, "preStop")).await
+                        tokio::time::timeout(budget, self.run_hook(Role::Main, i, "preStop")).await
                     {
                         self.event(
                             "FailedPreStopHook",

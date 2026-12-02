@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Pod readiness gates and legacy `channel.k8s.io` WebSocket exec through kube-apiserver.
+- Untargeted ephemeral debug containers (`kubectl debug`): they run once, never
+  restart and never affect pod readiness; ConfigMap and Secret environment
+  references are hydrated, logs and exec reuse the existing kubelet endpoints,
+  and the container is adopted across agent restarts and cleaned up with the
+  pod. `targetContainerName`, process-namespace sharing and any privilege
+  request are refused with `CreateContainerConfigError`.
 
 ### Fixed
 

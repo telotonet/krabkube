@@ -586,6 +586,67 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn appended_ephemeral_container_runs_once() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "debug:1"]));
+        let _t = start(&st, &rt, cfg("eph"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-eph",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+                && util::pod_ready(&util::get(&st, "pods/default/p").unwrap())
+        })
+        .await;
+        let starts = rt.count("start");
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"]["ephemeralContainers"] =
+                json!([{"name": "dbg", "image": "debug:1", "stdin": true, "tty": true}]);
+            true
+        });
+        wait(|| {
+            rt.by_name("krab_default_p_dbg")
+                .is_some_and(|c| c.state == "running")
+                && status(&st, "pods/default/p")["ephemeralContainerStatuses"][0]["state"]["running"]
+                    .is_object()
+        })
+        .await;
+        assert_eq!(
+            rt.by_name("krab_default_p_dbg").unwrap().labels["krab.io/ephemeral"],
+            "true"
+        );
+        let s = status(&st, "pods/default/p");
+        assert_eq!(s["phase"], "Running");
+        assert_eq!(s["containerStatuses"][0]["restartCount"], 0);
+        assert!(util::pod_ready(&util::get(&st, "pods/default/p").unwrap()));
+        rt.set_state("krab_default_p_dbg", "exited", 7);
+        wait(|| {
+            status(&st, "pods/default/p")["ephemeralContainerStatuses"][0]["state"]["terminated"]
+                .is_object()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let s = status(&st, "pods/default/p");
+        assert_eq!(
+            s["ephemeralContainerStatuses"][0]["state"]["terminated"]["exitCode"],
+            7
+        );
+        assert_eq!(s["ephemeralContainerStatuses"][0]["restartCount"], 0);
+        assert!(s["ephemeralContainerStatuses"][0]["lastState"].is_null());
+        assert_eq!(s["phase"], "Running");
+        assert_eq!(rt.by_name("krab_default_p_dbg").unwrap().state, "exited");
+        assert_eq!(rt.count("start"), starts + 1);
+        assert!(util::pod_ready(&util::get(&st, "pods/default/p").unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn service_aliases_follow_endpoints() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
