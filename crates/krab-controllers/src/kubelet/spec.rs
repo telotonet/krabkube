@@ -1,5 +1,6 @@
 use crate::util::{self, base64_decode, name, ns, quantity, s, uid};
 use krab_runtime::policy::{dns_label, host_path, rel_path_ok};
+use krab_runtime::subpath::MEMORY_EMPTY_DIR;
 use krab_runtime::{ContainerSpec, MANAGED_LABEL, Mount, PortSpec, RestartPolicy, container_name};
 use krab_store::MemStore;
 use serde_json::Value;
@@ -208,6 +209,7 @@ pub fn prepare_volumes(
     pod: &Value,
     root: &Path,
     allow: &[PathBuf],
+    native_tmpfs: bool,
 ) -> Result<HashMap<String, VolSrc>, String> {
     let mut out = HashMap::new();
     let namespace = ns(pod);
@@ -222,7 +224,32 @@ pub fn prepare_volumes(
         }
         let src = if v["emptyDir"].is_object() {
             if s(v, "/emptyDir/medium") == "Memory" {
-                VolSrc::Tmpfs
+                if native_tmpfs {
+                    real_dir(&pod_dir)?;
+                    let memory_dir = pod_dir.join(MEMORY_EMPTY_DIR);
+                    real_dir(&memory_dir)?;
+                    let dir = memory_dir.join(vname.replace('-', "_"));
+                    real_dir(&dir)?;
+                    let size = v.pointer("/emptyDir/sizeLimit").filter(|v| !v.is_null());
+                    let size = size
+                        .map(|v| {
+                            v.as_str()
+                                .and_then(quantity)
+                                .or_else(|| v.as_f64())
+                                .filter(|n| n.is_finite() && *n >= 0.0)
+                                .ok_or_else(|| {
+                                    format!("volume {vname}: invalid emptyDir sizeLimit")
+                                })
+                        })
+                        .transpose()?
+                        .filter(|n| *n > 0.0)
+                        .map(|n| n.ceil() as u64);
+                    let dir = krab_runtime::subpath::ensure_tmpfs(&dir, size, fs_group(pod))
+                        .map_err(|e| format!("volume {vname}: {e}"))?;
+                    VolSrc::Bind(dir.to_string_lossy().into_owned())
+                } else {
+                    VolSrc::Tmpfs
+                }
             } else {
                 VolSrc::Named(volume_name(uid(pod), &vname))
             }
@@ -325,10 +352,12 @@ fn sub_path(base: &str, sub: &str) -> Result<String, String> {
 }
 
 fn pinned(base: &str, sub: &str, pin: Option<&Path>, i: usize) -> Result<String, String> {
-    let checked = sub_path(base, sub)?;
     let Some(dir) = pin.filter(|_| !sub.is_empty()) else {
-        return Ok(checked);
+        return sub_path(base, sub);
     };
+    if !rel_path_ok(sub) {
+        return Err(format!("invalid subPath {sub:?}"));
+    }
     let target = dir.join(i.to_string());
     let root = fs::canonicalize(base).map_err(|e| format!("volume {base}: {e}"))?;
     krab_runtime::subpath::pin(&root, sub, &target).map_err(|e| format!("subPath {sub:?}: {e}"))?;
@@ -933,16 +962,16 @@ mod tests {
         let pod = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u3"}, "spec": {"volumes": [
             {"name": "c", "configMap": {"name": "cfg", "optional": true}}
         ]}});
-        prepare_volumes(&st, &pod, &root, &[]).unwrap();
+        prepare_volumes(&st, &pod, &root, &[], false).unwrap();
         assert!(root.join("u3/c/b").exists());
         util::update(&st, "configmaps/default/cfg", |c| {
             c["data"] = json!({"a": "1"});
             true
         });
-        prepare_volumes(&st, &pod, &root, &[]).unwrap();
+        prepare_volumes(&st, &pod, &root, &[], false).unwrap();
         assert!(root.join("u3/c/a").exists() && !root.join("u3/c/b").exists());
         util::delete(&st, "configmaps/default/cfg");
-        prepare_volumes(&st, &pod, &root, &[]).unwrap();
+        prepare_volumes(&st, &pod, &root, &[], false).unwrap();
         assert!(!root.join("u3/c/a").exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -967,7 +996,7 @@ mod tests {
             {"name": "e", "emptyDir": {}},
             {"name": "m", "emptyDir": {"medium": "Memory"}}
         ]}});
-        let vols = prepare_volumes(&st, &pod, &root, &[]).unwrap();
+        let vols = prepare_volumes(&st, &pod, &root, &[], false).unwrap();
         let f = root.join("u2/s/token");
         assert_eq!(fs::read(&f).unwrap(), b"hunter2");
         #[cfg(unix)]
@@ -1000,7 +1029,7 @@ mod tests {
         assert!(matches!(&m[2], Mount::Tmpfs { .. }));
         fs::remove_dir_all(&root).unwrap();
         let missing = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u3"}, "spec": {"volumes": [{"name": "s", "secret": {"secretName": "nope"}}]}});
-        assert!(prepare_volumes(&st, &missing, &root, &[]).is_err());
+        assert!(prepare_volumes(&st, &missing, &root, &[], false).is_err());
     }
 
     #[test]
@@ -1010,15 +1039,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("krab-pvcvol-{}", util::rand_suffix(8)));
         crate::pvc::ensure_default_class(&st);
         let pod = |claim: &str, ro: bool| json!({"metadata": {"name": "p", "namespace": "default", "uid": "u9"}, "spec": {"volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": claim, "readOnly": ro}}]}});
-        assert!(prepare_volumes(&st, &pod("data", false), &root, &[]).is_err());
+        assert!(prepare_volumes(&st, &pod("data", false), &root, &[], false).is_err());
         util::create(
             &st,
             "persistentvolumeclaims/default/data",
             json!({"metadata": {"name": "data", "namespace": "default"}, "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}, "status": {"phase": "Pending"}}),
         );
-        assert!(prepare_volumes(&st, &pod("data", false), &root, &[]).is_err());
+        assert!(prepare_volumes(&st, &pod("data", false), &root, &[], false).is_err());
         crate::pvc::sync_all(&st, &rec, &root);
-        let vols = prepare_volumes(&st, &pod("data", false), &root, &[]).unwrap();
+        let vols = prepare_volumes(&st, &pod("data", false), &root, &[], false).unwrap();
         let c = json!({"volumeMounts": [{"name": "d", "mountPath": "/data"}, {"name": "d", "mountPath": "/sub", "subPath": "a/b", "readOnly": true}]});
         let m = mounts(&c, &vols).unwrap();
         let claim = util::get(&st, "persistentvolumeclaims/default/data").unwrap();
@@ -1035,7 +1064,7 @@ mod tests {
         );
         let bad = json!({"volumeMounts": [{"name": "d", "mountPath": "/x", "subPath": "../.."}]});
         assert!(mounts(&bad, &vols).is_err());
-        let vols = prepare_volumes(&st, &pod("data", true), &root, &[]).unwrap();
+        let vols = prepare_volumes(&st, &pod("data", true), &root, &[], false).unwrap();
         assert!(matches!(
             &mounts(&c, &vols).unwrap()[0],
             Mount::Bind {
@@ -1051,7 +1080,7 @@ mod tests {
                 true
             },
         );
-        assert!(prepare_volumes(&st, &pod("data", false), &root, &[]).is_err());
+        assert!(prepare_volumes(&st, &pod("data", false), &root, &[], false).is_err());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1068,31 +1097,35 @@ mod tests {
         );
         let pod = |uid: &str, vols: Value| json!({"metadata": {"name": "p", "namespace": "default", "uid": uid}, "spec": {"volumes": vols}});
         let abs_key = pod("u1", json!([{"name": "c", "configMap": {"name": "evil"}}]));
-        assert!(prepare_volumes(&st, &abs_key, &root, &[]).is_err());
+        assert!(prepare_volumes(&st, &abs_key, &root, &[], false).is_err());
         let abs_item = pod(
             "u2",
             json!([{"name": "c", "configMap": {"name": "evil", "items": [{"key": "ok", "path": outside.join("f").to_string_lossy()}]}}]),
         );
-        assert!(prepare_volumes(&st, &abs_item, &root, &[]).is_err());
+        assert!(prepare_volumes(&st, &abs_item, &root, &[], false).is_err());
         assert!(!outside.join("f").exists());
         for bad in ["/", "../../etc", "a/b"] {
             let p = pod("u3", json!([{"name": bad, "nfs": {}}]));
-            assert!(prepare_volumes(&st, &p, &root, &[]).is_err(), "{bad}");
+            assert!(
+                prepare_volumes(&st, &p, &root, &[], false).is_err(),
+                "{bad}"
+            );
         }
         let unknown = pod("u3", json!([{"name": "n", "nfs": {}}]));
-        assert!(prepare_volumes(&st, &unknown, &root, &[]).is_err());
+        assert!(prepare_volumes(&st, &unknown, &root, &[], false).is_err());
         let host = pod("u4", json!([{"name": "h", "hostPath": {"path": "/"}}]));
-        assert!(prepare_volumes(&st, &host, &root, &[]).is_err());
+        assert!(prepare_volumes(&st, &host, &root, &[], false).is_err());
         let sock = pod(
             "u4",
             json!([{"name": "h", "hostPath": {"path": "/var/run/docker.sock"}}]),
         );
-        assert!(prepare_volumes(&st, &sock, &root, &[PathBuf::from("/")]).is_err());
+        assert!(prepare_volumes(&st, &sock, &root, &[PathBuf::from("/")], false).is_err());
         let allowed = pod(
             "u5",
             json!([{"name": "h", "hostPath": {"path": outside.join("data").to_string_lossy()}}]),
         );
-        let vols = prepare_volumes(&st, &allowed, &root, std::slice::from_ref(&outside)).unwrap();
+        let vols =
+            prepare_volumes(&st, &allowed, &root, std::slice::from_ref(&outside), false).unwrap();
         assert!(outside.join("data").is_dir());
         #[cfg(unix)]
         std::os::unix::fs::symlink("/", outside.join("data/up")).unwrap();
@@ -1116,10 +1149,10 @@ mod tests {
             "u6",
             json!([{"name": "c", "configMap": {"name": "good", "items": [{"key": "a", "path": "sub/a"}]}}]),
         );
-        assert!(prepare_volumes(&st, &linked, &root, &[]).is_err());
+        assert!(prepare_volumes(&st, &linked, &root, &[], false).is_err());
         assert!(!outside.join("a").exists());
         let ro = pod("u7", json!([{"name": "c", "configMap": {"name": "good"}}]));
-        let vols = prepare_volumes(&st, &ro, &root, &[]).unwrap();
+        let vols = prepare_volumes(&st, &ro, &root, &[], false).unwrap();
         let c = json!({"volumeMounts": [{"name": "c", "mountPath": "/c"}]});
         assert!(matches!(
             &mounts(&c, &vols).unwrap()[0],

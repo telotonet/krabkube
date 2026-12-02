@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Preserve the final bytes of kubelet logs when kube-apiserver streams them over WebSocket.
+- Keep native memory-backed `emptyDir` data across container and systemd service restarts.
 
 ## [0.2.3] - 2026-12-02
 

@@ -70,11 +70,13 @@ Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/
 - Node conditions MemoryPressure (under 100 MiB available), DiskPressure (under 10% free) and PIDPressure (over 90% of threads) are real; the control plane stops scheduling. Under memory pressure the agent evicts one pod per 30 s: BestEffort first, then Burstable, newest first; Guaranteed, `kube-system` and `system-*` priority are spared.
 - Unused native images are removed when free disk drops under 15% (down to 25% free); images younger than 10 minutes are kept.
 - ConfigMap and Secret updates reach running pods in 1 to 3 minutes (not `subPath`, not env vars, as in kubelet).
+- The native runtime shares memory-backed `emptyDir` volumes across containers in a pod and honors positive `sizeLimit` values. Existing pods that use the legacy per-container layout keep it until they are recreated.
+- The shipped systemd unit uses transient tmpfs mount units to keep these volumes available across service restarts with `PrivateTmp=yes`. This uses the system D-Bus, the systemd command-line utilities and GNU `timeout`. Keep the volume root on a filesystem that propagates host mounts into the service namespace, such as the default `/var/lib/krab-agent/volumes` on a standard systemd host.
 - The kubelet API accepts at most 16 connections per IP and 64 in total.
 - The kubelet-serving certificate is renewed at 80% of its lifetime with a new CSR that an admin must approve again.
 
 ## Limitations
 - Linux and IPv4 only. No Windows, IPv6, NetworkPolicy, CSI or in-tree cloud volumes.
 - Volumes: emptyDir, hostPath (with `--allow-host-path`), ConfigMap, Secret, projected, downwardAPI, local-path PVC.
-- No `hostNetwork`, privileged mode or per-pod seccomp profiles (the operator profile is set with `--native-seccomp-profile`); no `subPath` on emptyDir.
+- No `hostNetwork`, privileged mode or per-pod seccomp profiles (the operator profile is set with `--native-seccomp-profile`); no `subPath` on disk-backed emptyDir.
 - The official `[Conformance]` suite has not been run; `bench/node-checks.sh` is a fast subset (35 checks), all pass.

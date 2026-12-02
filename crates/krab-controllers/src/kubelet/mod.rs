@@ -102,14 +102,27 @@ fn uid_like(s: &str) -> bool {
         })
 }
 
-fn sweep_volume_dirs(root: &Path, live: &HashSet<String>) {
+pub(super) async fn remove_volume_dir(dir: PathBuf) {
+    let remove = move || {
+        if let Err(e) = krab_runtime::subpath::remove_dir_safely(&dir) {
+            eprintln!("krab: remove pod volume directory {}: {e}", dir.display());
+        }
+    };
+    if krab_runtime::subpath::systemd_empty_dir() {
+        let _ = tokio::task::spawn_blocking(remove).await;
+    } else {
+        remove();
+    }
+}
+
+async fn sweep_volume_dirs(root: &Path, live: &HashSet<String>) {
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if uid_like(&name) && !live.contains(&name) && e.file_type().is_ok_and(|t| t.is_dir()) {
-            let _ = krab_runtime::subpath::remove_dir_safely(&e.path());
+            remove_volume_dir(e.path()).await;
         }
     }
 }
@@ -123,7 +136,7 @@ async fn resync<R: Runtime>(sh: &Arc<Shared<R>>, workers: &mut HashMap<String, H
             spawn(sh, workers, &key, &pod);
         }
     }
-    sweep_volume_dirs(&sh.cfg.volume_root, &live);
+    sweep_volume_dirs(&sh.cfg.volume_root, &live).await;
     let Ok(list) = sh.rt.list().await else { return };
     let mut left = 0;
     let node = Some(&sh.cfg.node_name);
@@ -591,15 +604,15 @@ mod tests {
         .await;
     }
 
-    #[test]
-    fn orphan_volume_dirs_are_swept() {
+    #[tokio::test]
+    async fn orphan_volume_dirs_are_swept() {
         let root = std::env::temp_dir().join(format!("krab-sweep-{}", util::rand_suffix(6)));
         let live = "0123abcd-0000-4000-8000-00000000aaaa";
         let dead = "0123abcd-0000-4000-8000-00000000bbbb";
         for d in [live, dead, "keep-me"] {
             std::fs::create_dir_all(root.join(d).join("s")).unwrap();
         }
-        sweep_volume_dirs(&root, &HashSet::from([live.to_string()]));
+        sweep_volume_dirs(&root, &HashSet::from([live.to_string()])).await;
         assert!(root.join(live).exists());
         assert!(!root.join(dead).exists());
         assert!(root.join("keep-me").exists());

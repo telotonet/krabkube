@@ -126,6 +126,7 @@ async fn list_and_watch(
     store: &MemStore,
     proj: &Projector,
     node: &str,
+    ready: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), String> {
     let base = format!(
         "/api/v1/pods?fieldSelector=spec.nodeName%3D{}",
@@ -147,6 +148,9 @@ async fn list_and_watch(
             proj.forget(store, &p);
             util::delete(store, &k);
         }
+    }
+    if let Some(ready) = ready.take() {
+        let _ = ready.send(());
     }
     loop {
         let path = format!(
@@ -180,11 +184,18 @@ async fn list_and_watch(
     }
 }
 
-pub async fn run(c: Arc<Client>, store: Arc<MemStore>, proj: Arc<Projector>, node: String) {
+pub async fn run(
+    c: Arc<Client>,
+    store: Arc<MemStore>,
+    proj: Arc<Projector>,
+    node: String,
+    ready: tokio::sync::oneshot::Sender<()>,
+) {
+    let mut ready = Some(ready);
     let mut backoff = 1u64;
     loop {
         let started = tokio::time::Instant::now();
-        if let Err(e) = list_and_watch(&c, &store, &proj, &node).await {
+        if let Err(e) = list_and_watch(&c, &store, &proj, &node, &mut ready).await {
             eprintln!("krab-agent: pod watch: {e}");
         }
         backoff = if started.elapsed() > Duration::from_secs(30) {

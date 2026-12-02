@@ -4,6 +4,7 @@ use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, prepare_volumes, spec_hash,
 };
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
+use krab_runtime::subpath::MEMORY_EMPTY_DIR;
 use krab_runtime::{ContainerInfo, LogOpts, Runtime, is_managed};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -176,6 +177,7 @@ pub struct Worker<R> {
     init: Vec<CState>,
     main: Vec<CState>,
     vols: Option<HashMap<String, VolSrc>>,
+    shared_tmpfs: bool,
     aliases: Option<Vec<String>>,
     adopted: bool,
     terminal: bool,
@@ -204,6 +206,7 @@ impl<R: Runtime> Worker<R> {
             init: with_term(list("initContainers")),
             main: with_term(list("containers")),
             uid: uid(&pod).to_string(),
+            shared_tmpfs: sh.rt.name() == "native",
             sh,
             key,
             pod,
@@ -319,6 +322,20 @@ impl<R: Runtime> Worker<R> {
         let Ok(list) = self.sh.rt.list().await else {
             return false;
         };
+        if self.shared_tmpfs
+            && list
+                .iter()
+                .any(|c| is_managed(c) && c.labels.get("krab.io/uid") == Some(&self.uid))
+            && !self
+                .sh
+                .cfg
+                .volume_root
+                .join(&self.uid)
+                .join(MEMORY_EMPTY_DIR)
+                .is_dir()
+        {
+            self.shared_tmpfs = false;
+        }
         let mut ok = true;
         for c in list.into_iter().filter(is_managed) {
             if c.labels.get("krab.io/uid") != Some(&self.uid) {
@@ -418,7 +435,38 @@ impl<R: Runtime> Worker<R> {
         true
     }
 
-    fn refresh_volumes(&mut self) {
+    async fn prepare_volumes(&self) -> Result<HashMap<String, VolSrc>, String> {
+        let sh = &self.sh;
+        if self.shared_tmpfs
+            && krab_runtime::subpath::systemd_empty_dir()
+            && self.pod["spec"]["volumes"]
+                .as_array()
+                .is_some_and(|volumes| volumes.iter().any(|v| s(v, "/emptyDir/medium") == "Memory"))
+        {
+            let sh = sh.clone();
+            let pod = self.pod.clone();
+            return tokio::task::spawn_blocking(move || {
+                prepare_volumes(
+                    &sh.store,
+                    &pod,
+                    &sh.cfg.volume_root,
+                    &sh.cfg.allow_host_paths,
+                    true,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        prepare_volumes(
+            &sh.store,
+            &self.pod,
+            &sh.cfg.volume_root,
+            &sh.cfg.allow_host_paths,
+            self.shared_tmpfs,
+        )
+    }
+
+    async fn refresh_volumes(&mut self) {
         if self.vols.is_none() || self.vols_synced.elapsed() < Duration::from_secs(VOLUME_SYNC) {
             return;
         }
@@ -428,13 +476,7 @@ impl<R: Runtime> Worker<R> {
                 .any(|x| x["configMap"].is_object() || x["secret"].is_object())
         });
         if has {
-            let sh = &self.sh;
-            let _ = prepare_volumes(
-                &sh.store,
-                &self.pod,
-                &sh.cfg.volume_root,
-                &sh.cfg.allow_host_paths,
-            );
+            let _ = self.prepare_volumes().await;
         }
     }
 
@@ -442,7 +484,7 @@ impl<R: Runtime> Worker<R> {
         if self.terminal {
             return;
         }
-        self.refresh_volumes();
+        self.refresh_volumes().await;
         if self.evicted().await {
             return;
         }
@@ -475,12 +517,7 @@ impl<R: Runtime> Worker<R> {
             }
         }
         if self.vols.is_none() {
-            match prepare_volumes(
-                &sh.store,
-                &self.pod,
-                &sh.cfg.volume_root,
-                &sh.cfg.allow_host_paths,
-            ) {
+            match self.prepare_volumes().await {
                 Ok(v) => self.vols = Some(v),
                 Err(e) => {
                     self.event(
@@ -1196,7 +1233,7 @@ impl<R: Runtime> Worker<R> {
                 let _ = rt.remove_volume(&n).await;
             }
         }
-        let _ = krab_runtime::subpath::remove_dir_safely(&self.sh.cfg.volume_root.join(&self.uid));
+        super::remove_volume_dir(self.sh.cfg.volume_root.join(&self.uid)).await;
         if finalize
             && util::get(&self.sh.store, &self.key)
                 .is_some_and(|p| uid(&p) == self.uid && terminating(&p))

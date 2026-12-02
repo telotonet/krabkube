@@ -131,6 +131,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     cfg.allow_host_paths = opts.allow_host_paths;
     let rec = Arc::new(Recorder::new("kubelet"));
     let mut tasks = tokio::task::JoinSet::new();
+    let (mirror_ready, wait_for_mirror) = tokio::sync::oneshot::channel();
     let proj = projected::Projector::new(client.clone(), cfg.volume_root.clone());
     tasks.spawn(proj.clone().refresh_loop(store.clone()));
     tasks.spawn(mirror::run(
@@ -138,13 +139,22 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         store.clone(),
         proj,
         opts.node_name.clone(),
+        mirror_ready,
     ));
     tasks.spawn(push::run(
         client.clone(),
         store.clone(),
         opts.node_name.clone(),
     ));
-    tasks.spawn(kubelet::run(store.clone(), rt.clone(), rec, cfg));
+    {
+        let store = store.clone();
+        let rt = rt.clone();
+        tasks.spawn(async move {
+            if wait_for_mirror.await.is_ok() {
+                kubelet::run(store, rt, rec, cfg).await;
+            }
+        });
+    }
     tasks.spawn(evict::run(store.clone(), opts.node_name.clone()));
     if let Some(dir) = opts.rotate_dir.clone() {
         tasks.spawn(join::rotate_loop(

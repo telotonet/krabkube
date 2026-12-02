@@ -83,6 +83,14 @@ On the same kubeadm benchmark, pod readiness gates and legacy WebSocket exec pas
 
 After switching the kubelet log response to close-delimited HTTP, all three specs passed in 24.7 seconds with two parallel workers. Both workers also passed the ordinary log and exec smoke checks. End-of-run krab agent RSS was 7372 KiB. A separate paired diagnostic used the same two BusyBox pods and the same benchmark harness on both binaries. Before and after RSS was 7096 and 7068 KiB. The native worker returned the same 19-byte line over HTTP in both runs and over WebSocket after the fix.
 
+## Native memory-backed emptyDir restart retention (on 79e3bec, 2026-12-02)
+
+Memory-backed `emptyDir` is now one manager-owned tmpfs per pod volume, shared by its containers. Under the shipped systemd unit (`PrivateTmp=yes`) the agent creates transient tmpfs mount units through `systemd-mount`, verifies each mount by `statx` mount ID and expected source, and stops only the exact unit it owns. Ordinary runs mount tmpfs directly.
+
+The kubeadm systemd fixture (`systemd/probe.sh`) ran the agent as a `PrivateTmp=yes` service. A pod with a 4 MiB memory emptyDir kept its counter through two container restarts (restartCount 2, marker 3), read the same data over a second read-only mount, and `df` reported at most 4096 KiB. `systemctl restart` of the service produced a new mount namespace and a new MainPID; the container was not replaced, the counter stayed readable, and a post-restart write reached the same manager-owned mount. After pod deletion both the volume directory and its `/proc/self/mountinfo` entry were gone and did not reappear. Ordinary `kubectl logs` and `kubectl exec` smoke passed on both workers. End-of-run worker agent RSS was 6908 KiB for this fixture run.
+
+On the same candidate binary the four targeted NodeConformance specs (expected status of an exiting container, pod readiness gates, WebSocket exec, WebSocket logs) all passed in 54.2 seconds. End-of-run worker agent RSS was 7520 KiB. An earlier direct-mount Linux probe recorded 6868 KiB with two container restarts, shared read-only data and a 4096 KiB limit. These figures come from different workloads and are not comparable to the full-suite number.
+
 ## Interrupted two-hour soak (0.2.3, 2026-12-02)
 
 The Oracle host ran two BusyBox replicas on the isolated 256 MiB fixture. The sampler captured 84 of 121 scheduled samples over the first 83 minutes and verified eight rollouts. Agent `VmRSS` ranged from 5832 to 6192 KiB, from 5872 KiB initially to 6164 KiB in the last successful sample. Sampled host and fixture OOM kill counters and container restarts stayed at zero. The Kubernetes API tunnel then refused connections. The remaining 37 samples and four rollouts could not be verified.

@@ -1,6 +1,19 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub const MEMORY_EMPTY_DIR: &str = ".memory-emptydir";
+
+pub fn systemd_empty_dir() -> bool {
+    std::env::var_os("KRAB_SYSTEMD_EMPTYDIR").is_some_and(|v| v == "1")
+}
+
+fn mountinfo() -> io::Result<String> {
+    #[cfg(target_os = "linux")]
+    return std::fs::read_to_string("/proc/self/mountinfo");
+    #[cfg(not(target_os = "linux"))]
+    Ok(String::new())
+}
+
 fn unescape(s: &str) -> String {
     s.replace("\\040", " ")
         .replace("\\011", "\t")
@@ -15,7 +28,12 @@ pub fn mount_points_under(mountinfo: &str, dir: &Path) -> Vec<PathBuf> {
         .map(|p| PathBuf::from(unescape(p)))
         .filter(|p| p.starts_with(dir) && p != dir)
         .collect();
-    v.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+    v.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
     v.dedup();
     v
 }
@@ -27,7 +45,10 @@ mod imp {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const MANAGED_TMPFS: &str = "krab-empty-dir-systemd";
 
     fn cstr(s: &[u8]) -> io::Result<CString> {
         CString::new(s).map_err(|_| io::Error::other("path contains NUL"))
@@ -155,10 +176,199 @@ mod imp {
         }
         Ok(())
     }
+
+    pub fn ensure_tmpfs(target: &Path, size: Option<u64>, gid: Option<u32>) -> io::Result<PathBuf> {
+        let target = fs::canonicalize(target)?;
+        let systemd = super::systemd_empty_dir();
+        let expected = if systemd {
+            MANAGED_TMPFS
+        } else {
+            "krab-empty-dir"
+        };
+        if let Some(source) = mounted_tmpfs(&super::mountinfo()?, &target)? {
+            if source == expected {
+                return Ok(target);
+            }
+            return Err(io::Error::other("emptyDir mount target is already in use"));
+        }
+        let mut options = String::from("mode=0777");
+        if let Some(gid) = gid {
+            options = format!("mode=2777,gid={gid}");
+        }
+        if let Some(size) = size {
+            options.push_str(&format!(",size={size}"));
+        }
+        if systemd {
+            let options = format!("--options=nosuid,nodev,{options}");
+            command(
+                Command::new("systemd-mount")
+                    .args([
+                        "--system",
+                        "--no-ask-password",
+                        "--collect",
+                        "--type=tmpfs",
+                        "--property=TimeoutSec=10s",
+                        &options,
+                        "--",
+                        MANAGED_TMPFS,
+                    ])
+                    .arg(&target),
+            )?;
+            if mounted_tmpfs(&super::mountinfo()?, &target)? == Some(MANAGED_TMPFS) {
+                return Ok(target);
+            }
+            stop_systemd_mount(&target)?;
+            return Err(io::Error::other(
+                "emptyDir mount is not visible from the agent namespace",
+            ));
+        }
+        let options = cstr(options.as_bytes())?;
+        let mount_path = cstr(target.as_os_str().as_bytes())?;
+        if unsafe {
+            libc::mount(
+                c"krab-empty-dir".as_ptr(),
+                mount_path.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                options.as_ptr().cast(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(target)
+    }
+
+    fn mounted_tmpfs<'a>(info: &'a str, target: &Path) -> io::Result<Option<&'a str>> {
+        let mut mounts = info
+            .lines()
+            .filter_map(|line| line.split_once(" - "))
+            .filter(|(mount, _)| {
+                mount
+                    .split_ascii_whitespace()
+                    .nth(4)
+                    .is_some_and(|p| Path::new(&super::unescape(p)) == target)
+            });
+        let Some((mount, fs)) = mounts.next() else {
+            return Ok(None);
+        };
+        if mounts.next().is_some() || mount.split_ascii_whitespace().nth(3) != Some("/") {
+            return Err(io::Error::other("emptyDir mount target is already in use"));
+        }
+        let mount_id = mount
+            .split_ascii_whitespace()
+            .next()
+            .and_then(|id| id.parse().ok());
+        let path = cstr(target.as_os_str().as_bytes())?;
+        let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::statx(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::AT_NO_AUTOMOUNT | libc::AT_SYMLINK_NOFOLLOW,
+                libc::STATX_MNT_ID,
+                &mut stat,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if stat.stx_mask & libc::STATX_MNT_ID == 0 || mount_id != Some(stat.stx_mnt_id) {
+            return Err(io::Error::other("emptyDir mount is not the visible mount"));
+        }
+        let mut fs = fs.split_ascii_whitespace();
+        if fs.next() == Some("tmpfs") {
+            return Ok(fs.next());
+        }
+        Err(io::Error::other("emptyDir mount target is already in use"))
+    }
+
+    fn command(cmd: &Command) -> io::Result<String> {
+        let name = cmd.get_program().to_string_lossy().into_owned();
+        let out = Command::new("timeout")
+            .args(["--kill-after=2s", "20s"])
+            .arg(cmd.get_program())
+            .args(cmd.get_args())
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "{name} {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        String::from_utf8(out.stdout).map_err(io::Error::other)
+    }
+
+    fn stop_systemd_mount(target: &Path) -> io::Result<()> {
+        let unit = command(
+            Command::new("systemd-escape")
+                .args(["--path", "--suffix=mount", "--"])
+                .arg(target),
+        )?;
+        let unit = unit.trim();
+        let properties = command(Command::new("systemctl").args([
+            "--system",
+            "--no-ask-password",
+            "show",
+            "--property=Transient,What,Where,Type",
+            "--",
+            unit,
+        ]))?;
+        let has = |property: &str| properties.lines().any(|line| line == property);
+        if !has("Transient=yes")
+            || !has("Type=tmpfs")
+            || !has(&format!("What={MANAGED_TMPFS}"))
+            || !has(&format!("Where={}", target.display()))
+        {
+            return Err(io::Error::other("emptyDir mount is not owned by the agent"));
+        }
+        command(Command::new("systemctl").args([
+            "--system",
+            "--no-ask-password",
+            "stop",
+            "--",
+            unit,
+        ]))?;
+        Ok(())
+    }
+
+    pub fn unmount_under(info: &str, path: &Path) -> io::Result<()> {
+        if path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|p| p == super::MEMORY_EMPTY_DIR)
+            && info
+                .lines()
+                .filter_map(|line| line.split_once(" - "))
+                .any(|(mount, fs)| {
+                    fs.starts_with("tmpfs krab-empty-dir-systemd ")
+                        && mount
+                            .split_ascii_whitespace()
+                            .nth(4)
+                            .is_some_and(|p| Path::new(&super::unescape(p)) == path)
+                })
+        {
+            if mounted_tmpfs(info, path)? != Some(MANAGED_TMPFS) {
+                return Err(io::Error::other("emptyDir mount target is already in use"));
+            }
+            stop_systemd_mount(path)
+        } else {
+            umount(path)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{open_beneath, pin};
+pub use imp::{ensure_tmpfs, open_beneath, pin};
+
+#[cfg(not(target_os = "linux"))]
+pub fn ensure_tmpfs(_target: &Path, _size: Option<u64>, _gid: Option<u32>) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "tmpfs requires Linux",
+    ))
+}
 
 #[cfg(not(target_os = "linux"))]
 pub fn pin(_base: &Path, _sub: &str, _target: &Path) -> io::Result<()> {
@@ -169,10 +379,10 @@ pub fn pin(_base: &Path, _sub: &str, _target: &Path) -> io::Result<()> {
 }
 
 pub fn unpin_under(dir: &Path) -> io::Result<()> {
-    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let info = mountinfo()?;
     for p in mount_points_under(&info, dir) {
         #[cfg(target_os = "linux")]
-        imp::umount(&p)?;
+        imp::unmount_under(&info, &p)?;
         #[cfg(not(target_os = "linux"))]
         let _ = p;
     }
@@ -180,8 +390,15 @@ pub fn unpin_under(dir: &Path) -> io::Result<()> {
 }
 
 pub fn remove_dir_safely(dir: &Path) -> io::Result<()> {
+    let dir = match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => std::fs::canonicalize(dir)?,
+        Ok(_) => return std::fs::remove_dir_all(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let dir = dir.as_path();
     unpin_under(dir)?;
-    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let info = mountinfo()?;
     if !mount_points_under(&info, dir).is_empty() {
         return Err(io::Error::other(format!(
             "{} still has mounts",
