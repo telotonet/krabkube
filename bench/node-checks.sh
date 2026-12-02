@@ -95,7 +95,7 @@ pod p-vol Never '  volumes:
     - {name: dw, mountPath: /dw}
     - {name: pj, mountPath: /pj}'
 pod p-tmpfs Never '  volumes:
-  - {name: mem, emptyDir: {medium: Memory, sizeLimit: 16Mi}}' '["sh","-c","df /mem | tail -1"]' '    volumeMounts: [{name: mem, mountPath: /mem}]'
+  - {name: mem, emptyDir: {medium: Memory, sizeLimit: 16Mi}}' '["sh","-c","grep /mem /proc/mounts"]' '    volumeMounts: [{name: mem, mountPath: /mem}]'
 pod p-init Never '  volumes: [{name: sh, emptyDir: {}}]
   initContainers:
   - {name: i1, image: '"$BB"', command: ["sh","-c","echo a > /shared/x"], volumeMounts: [{name: sh, mountPath: /shared}]}
@@ -151,7 +151,7 @@ check "projected configMap and secret" bash -c "grep -q 'cmval' <<<'$VOL'"
 check "readOnly mount rejects writes" bash -c "grep -q 'ro-ok' <<<'$VOL'"
 check "subPath mount of a single configMap file" bash -c "[ \$(grep -c '^aval' <<<'$VOL') -ge 2 ]"
 until_true 90 phase_is p-tmpfs Succeeded
-check "emptyDir medium Memory is tmpfs" bash -c "$KC -n $NS logs p-tmpfs | grep -q tmpfs"
+check "emptyDir medium Memory is tmpfs" bash -c "$KC -n $NS logs p-tmpfs | grep -q ' /mem tmpfs '"
 until_true 90 phase_is p-init Succeeded
 check "init containers run in order and share a volume" bash -c "$KC -n $NS logs p-init | tr '\n' ' ' | grep -q 'a b'"
 check "failing init container with restartPolicy Never fails the pod and blocks main" bash -c "
