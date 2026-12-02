@@ -571,6 +571,18 @@ pub fn pod_hosts(hostname: &str, ip: &str, pairs: &[(String, String)]) -> String
     pod_hosts_with(hostname, ip, pairs, &[])
 }
 
+pub fn host_network_hosts(host: &str, host_aliases: &[(String, String)]) -> String {
+    let mut out = host.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let entries = pod_hosts_with("", "", &[], host_aliases);
+    if let Some(i) = entries.find("\n# Entries added by HostAliases.\n") {
+        out.push_str(&entries[i..]);
+    }
+    out
+}
+
 pub fn pod_hosts_with(
     hostname: &str,
     ip: &str,
@@ -1016,6 +1028,14 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(e.to_string().contains("seccomp profile"), "{e}");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn host_network_hosts_keep_the_node_file_and_append_aliases() {
+        let out = host_network_hosts("127.0.0.1 me", &[("10.0.0.9".into(), "db".into())]);
+        assert!(out.starts_with("127.0.0.1 me\n"));
+        assert!(out.ends_with("# Entries added by HostAliases.\n10.0.0.9\tdb\n"));
+        assert_eq!(host_network_hosts("a\n", &[]), "a\n");
     }
 
     #[test]

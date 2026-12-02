@@ -16,6 +16,7 @@ pub struct Ctx<'a> {
     pub pod_ip: &'a str,
     pub host_ip: &'a str,
     pub subpaths: Option<&'a Path>,
+    pub allow_host_network: bool,
 }
 
 pub const SPEC_HASH: &str = "krab.io/spec-hash";
@@ -774,6 +775,33 @@ pub fn container_spec(
         None => u.to_string(),
     });
     let seccomp = seccomp_profile(pod, c)?;
+    let host_net = pod["spec"]["hostNetwork"].as_bool() == Some(true);
+    if host_net && !ctx.allow_host_network {
+        return Err(
+            "hostNetwork is not allowed on this node: start the agent with --allow-host-network"
+                .into(),
+        );
+    }
+    if host_net && ctx.host_ip.is_empty() {
+        return Err("hostNetwork: the node has no InternalIP yet".into());
+    }
+    let sysctls = sysctls(pod)?;
+    if host_net && sysctls.iter().any(|(k, _)| k.starts_with("net.")) {
+        return Err("net.* sysctls are not allowed with hostNetwork".into());
+    }
+    let cluster_dns = !host_net || s(pod, "/spec/dnsPolicy") == "ClusterFirstWithHostNet";
+    let (dns_search, dns_options) = if cluster_dns {
+        (
+            vec![
+                format!("{namespace}.svc.cluster.local"),
+                "svc.cluster.local".into(),
+                "cluster.local".into(),
+            ],
+            vec!["ndots:5".into()],
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(ContainerSpec {
         name: container_name(namespace, name(pod), cname),
         image: s(c, "/image").to_string(),
@@ -788,15 +816,12 @@ pub fn container_spec(
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
         mounts: mounts_in(c, vols, ctx.subpaths)?,
         hostname: Some(hostname.chars().take(63).collect()),
-        dns_search: vec![
-            format!("{namespace}.svc.cluster.local"),
-            "svc.cluster.local".into(),
-            "cluster.local".into(),
-        ],
-        dns_options: vec!["ndots:5".into()],
-        network: Some(network.to_string()),
-        aliases,
-        sysctls: sysctls(pod)?,
+        dns_search,
+        dns_options,
+        network: (!host_net).then(|| network.to_string()),
+        host_network: host_net.then(|| ctx.host_ip.to_string()),
+        aliases: if host_net { Vec::new() } else { aliases },
+        sysctls,
         extra_gids: extra_gids(pod),
         host_aliases: pod["spec"]["hostAliases"]
             .as_array()
@@ -866,6 +891,7 @@ mod tests {
             pod_ip: "10.1.1.1",
             host_ip: "",
             subpaths: None,
+            allow_host_network: false,
         };
         let env: BTreeMap<String, String> = build_env(&ctx, &c).unwrap().into_iter().collect();
         assert_eq!(env["CFG_MODE"], "prod");
@@ -910,6 +936,7 @@ mod tests {
                 pod_ip: "",
                 host_ip: "",
                 subpaths: None,
+                allow_host_network: false,
             };
             container_spec(&ctx, c, false, &HashMap::new(), "krab", vec![])
         };
@@ -1253,5 +1280,42 @@ mod tests {
         let pod = json!({"spec": {"securityContext": {"fsGroup": 2000, "supplementalGroups": [3000, 2000, 1000]}}});
         assert_eq!(extra_gids(&pod), vec![1000, 2000, 3000]);
         assert!(extra_gids(&json!({"spec": {}})).is_empty());
+    }
+
+    #[test]
+    fn host_network_needs_the_node_opt_in() {
+        let st = MemStore::new(1 << 20, 16);
+        let pod = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u"},
+            "spec": {"hostNetwork": true, "containers": [{"name": "c", "image": "i"}]}});
+        let build = |pod: &Value, allow: bool| {
+            let ctx = Ctx {
+                store: &st,
+                pod,
+                node: "n1",
+                pod_ip: "10.0.0.5",
+                host_ip: "10.0.0.5",
+                subpaths: None,
+                allow_host_network: allow,
+            };
+            container_spec(
+                &ctx,
+                &pod["spec"]["containers"][0],
+                false,
+                &HashMap::new(),
+                "krab",
+                vec![],
+            )
+        };
+        assert!(
+            build(&pod, false)
+                .unwrap_err()
+                .contains("--allow-host-network")
+        );
+        let spec = build(&pod, true).unwrap();
+        assert_eq!(spec.host_network.as_deref(), Some("10.0.0.5"));
+        assert!(spec.network.is_none() && spec.dns_search.is_empty());
+        let mut cluster = pod.clone();
+        cluster["spec"]["dnsPolicy"] = json!("ClusterFirstWithHostNet");
+        assert_eq!(build(&cluster, true).unwrap().dns_search.len(), 3);
     }
 }

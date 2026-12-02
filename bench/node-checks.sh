@@ -229,6 +229,25 @@ kc -n $NS patch configmap cm-live -p '{"data":{"k":"v2"}}' >/dev/null
 check "configMap update reaches a running pod" bash -c "
   for _ in \$(seq 80); do [[ \"\$($KC -n $NS exec p-cmlive -- cat /cfg/k 2>/dev/null)\" == v2 ]] && exit 0; sleep 3; done; exit 1"
 
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: p-hostnet}
+spec:
+  nodeName: $NODE
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+EOY
+until_true 60 phase_is p-hostnet Running
+HOSTIP=$(kc get node $NODE -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+check "hostNetwork pod uses the node IP" bash -c "[[ \"\$($KC -n $NS get pod p-hostnet -o jsonpath='{.status.podIP}')\" == $HOSTIP ]] && $KC -n $NS exec p-hostnet -- ip -4 addr | grep -qF ' $HOSTIP/'"
+check "hostNetwork pod keeps the node hosts file" bash -c "! $KC -n $NS exec p-hostnet -- cat /etc/hosts | grep -q 'Kubernetes-managed'"
+check "ClusterFirstWithHostNet resolves cluster DNS" bash -c "$KC -n $NS exec p-hostnet -- nslookup kubernetes.default.svc.cluster.local >/dev/null"
+
 pass=$(grep -c '^PASS' "$RESULTS")
 fail=$(grep -c '^FAIL' "$RESULTS")
 echo "node checks: $pass passed, $fail failed"

@@ -28,7 +28,7 @@ fn usage() -> ! {
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy]\n\
-         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]... [--teardown-on-exit]   (--native-subnet auto uses Node.spec.podCIDR)\n\
+         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network]   (--native-subnet auto uses Node.spec.podCIDR)\n\
          \x20  krab agent join --server https://HOST:PORT --token-file FILE --ca-hash sha256:HEX [--data-dir DIR]\n\
          \x20            [--node-name NAME] ...agent flags above\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
@@ -242,6 +242,7 @@ fn agent(args: &[String]) {
     let mut wg_endpoint: Option<String> = None;
     let mut service_proxy = false;
     let mut teardown_on_exit = false;
+    let mut allow_host_network = false;
     let mut cluster_dns = false;
     let mut cluster_domain = "cluster.local".to_string();
     let mut kubelet_listen = "0.0.0.0:10250".to_string();
@@ -277,6 +278,7 @@ fn agent(args: &[String]) {
             "--wireguard-endpoint" => wg_endpoint = Some(next_val(&mut rest, &name)),
             "--service-proxy" => service_proxy = true,
             "--teardown-on-exit" => teardown_on_exit = true,
+            "--allow-host-network" => allow_host_network = true,
             "--cluster-dns" => cluster_dns = true,
             "--cluster-domain" => cluster_domain = next_val(&mut rest, &name),
             "--kubelet-listen" => kubelet_listen = next_val(&mut rest, &name),
@@ -341,6 +343,7 @@ fn agent(args: &[String]) {
         volume_root: vol_root.map(PathBuf::from),
         network,
         allow_host_paths: allow_host,
+        allow_host_network,
         kubelet_bind,
         serving_dir: serving_dir.map(PathBuf::from).unwrap_or_else(|| {
             let home = agent_home();

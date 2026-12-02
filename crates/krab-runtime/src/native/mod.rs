@@ -60,6 +60,8 @@ struct Meta {
     aliases: Vec<String>,
     #[serde(default)]
     host_aliases: Vec<(String, String)>,
+    #[serde(default)]
+    host_ip: Option<String>,
     hostname: String,
     no_new_privs: bool,
     layers: Vec<String>,
@@ -361,6 +363,9 @@ impl Native {
     }
 
     fn ip_of(&self, m: &Meta) -> String {
+        if let Some(ip) = &m.host_ip {
+            return ip.clone();
+        }
         match &self.inner.net {
             Some(n) => pod_key(&m.labels)
                 .ok()
@@ -646,7 +651,7 @@ impl Native {
             .collect();
         all.sort();
         all.dedup();
-        for e in g.values() {
+        for e in g.values().filter(|e| e.meta.host_ip.is_none()) {
             let _ = fs::write(
                 self.dir(&e.meta.id).join("hosts"),
                 oci::pod_hosts_with(
@@ -1294,7 +1299,12 @@ impl Runtime for Native {
             crate::cgroup::native_cgroup_path(&id).unwrap_or_default()
         );
         self.cleanup_dir(&id);
-        let attach = match self.inner.net.clone() {
+        let pod_net = self
+            .inner
+            .net
+            .clone()
+            .filter(|_| spec.host_network.is_none());
+        let attach = match pod_net {
             Some(n) => {
                 let key = pod_key(&spec.labels)?;
                 let (aid, ports) = (id.clone(), spec.ports.clone());
@@ -1332,10 +1342,18 @@ impl Runtime for Native {
                     ensure_volume(&self.inner.root.join("volumes").join(name))?;
                 }
             }
-            let hostname = spec.hostname.clone().unwrap_or_default();
+            let hostname = match &spec.host_network {
+                Some(_) => fs::read_to_string("/proc/sys/kernel/hostname")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                None => spec.hostname.clone().unwrap_or_default(),
+            };
             fs::write(d.join("hostname"), format!("{hostname}\n"))?;
-            let resolv = match (&attach, &self.inner.net) {
-                (Some(_), Some(n)) => net::pod_resolv_with(
+            let cluster_dns =
+                attach.is_some() || (spec.host_network.is_some() && !spec.dns_search.is_empty());
+            let resolv = match (cluster_dns, &self.inner.net) {
+                (true, Some(n)) => net::pod_resolv_with(
                     n.dns(),
                     &host_resolv(),
                     &fs::read_to_string("/run/systemd/resolve/resolv.conf").unwrap_or_default(),
@@ -1347,19 +1365,24 @@ impl Runtime for Native {
                 d.join("resolv.conf"),
                 oci::resolv_conf(&resolv, &spec.dns_search, &spec.dns_options),
             )?;
-            let own_ip = attach
-                .as_ref()
-                .map(|a| a.ip.to_string())
+            let own_ip = spec
+                .host_network
+                .clone()
+                .or_else(|| attach.as_ref().map(|a| a.ip.to_string()))
                 .unwrap_or_else(|| POD_IP.into());
             for e in process.env.iter_mut() {
                 if e.contains(crate::POD_IP_TOKEN) {
                     *e = e.replace(crate::POD_IP_TOKEN, &own_ip);
                 }
             }
-            fs::write(
-                d.join("hosts"),
-                oci::pod_hosts_with(&hostname, &own_ip, &[], &spec.host_aliases),
-            )?;
+            let hosts = match &spec.host_network {
+                Some(_) => oci::host_network_hosts(
+                    &fs::read_to_string("/etc/hosts").unwrap_or_default(),
+                    &spec.host_aliases,
+                ),
+                None => oci::pod_hosts_with(&hostname, &own_ip, &[], &spec.host_aliases),
+            };
+            fs::write(d.join("hosts"), hosts)?;
             let b = oci::Bundle {
                 cgroups_path: &cg,
                 hosts: &d.join("hosts"),
@@ -1393,6 +1416,7 @@ impl Runtime for Native {
                 .into(),
                 aliases: spec.aliases.clone(),
                 host_aliases: spec.host_aliases.clone(),
+                host_ip: spec.host_network.clone(),
                 hostname,
                 no_new_privs: !spec.allow_privilege_escalation,
                 layers: rec.layers.clone(),

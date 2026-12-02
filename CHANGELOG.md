@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hostNetwork` pods, opt-in per node with `--allow-host-network`; without it
+  such pods are now rejected with `CreateContainerConfigError` instead of
+  silently running in the pod network.
+
 ## [0.2.5] - 2026-12-02
 
 ### Fixed

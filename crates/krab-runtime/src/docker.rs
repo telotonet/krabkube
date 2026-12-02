@@ -390,7 +390,14 @@ fn create_body(spec: &ContainerSpec) -> Value {
     if let Some(u) = &spec.user {
         body["User"] = json!(u);
     }
-    if let Some(net) = &spec.network {
+    if spec.host_network.is_some() {
+        body["HostConfig"]["NetworkMode"] = json!("host");
+        body["HostConfig"]["PortBindings"] = json!({});
+        body["ExposedPorts"] = json!({});
+        if let Some(o) = body.as_object_mut() {
+            o.remove("Hostname");
+        }
+    } else if let Some(net) = &spec.network {
         body["HostConfig"]["NetworkMode"] = json!(net);
         body["NetworkingConfig"] =
             json!({"EndpointsConfig": {net.as_str(): {"Aliases": spec.aliases}}});

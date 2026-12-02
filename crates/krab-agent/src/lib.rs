@@ -42,6 +42,7 @@ pub struct Options {
     pub volume_root: Option<PathBuf>,
     pub network: Option<String>,
     pub allow_host_paths: Vec<PathBuf>,
+    pub allow_host_network: bool,
     pub kubelet_bind: Option<SocketAddr>,
     pub serving_dir: PathBuf,
     pub client_ca: Option<PathBuf>,
@@ -129,6 +130,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         cfg.network = n;
     }
     cfg.allow_host_paths = opts.allow_host_paths;
+    cfg.allow_host_network = opts.allow_host_network;
     let rec = Arc::new(Recorder::new("kubelet"));
     let mut tasks = tokio::task::JoinSet::new();
     let (mirror_ready, wait_for_mirror) = tokio::sync::oneshot::channel();

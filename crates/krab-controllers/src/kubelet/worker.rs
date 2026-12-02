@@ -713,7 +713,12 @@ impl<R: Runtime> Worker<R> {
         } else {
             self.desired_aliases()
         };
-        let (pod_ip, host_ip) = (self.pod_ip(), self.host_ip());
+        let host_ip = self.host_ip();
+        let pod_ip = if self.pod["spec"]["hostNetwork"].as_bool() == Some(true) {
+            host_ip.clone()
+        } else {
+            self.pod_ip()
+        };
         let pins = sh
             .cfg
             .volume_root
@@ -727,6 +732,7 @@ impl<R: Runtime> Worker<R> {
             pod_ip: &pod_ip,
             host_ip: &host_ip,
             subpaths: Some(&pins),
+            allow_host_network: sh.cfg.allow_host_network,
         };
         let Some(vols) = self.vols.as_ref() else {
             return;
@@ -1196,6 +1202,9 @@ impl<R: Runtime> Worker<R> {
     }
 
     async fn sync_aliases(&mut self) {
+        if self.pod["spec"]["hostNetwork"].as_bool() == Some(true) {
+            return;
+        }
         let Some(c) = self.main.first() else { return };
         let Some(id) = c.id.clone().filter(|_| c.state() == "running") else {
             return;
