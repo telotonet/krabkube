@@ -9,8 +9,13 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 
 const NODE_GET_INFO_PATH: &str = "http://localhost/csi.v1.Node/NodeGetInfo";
+const NODE_GET_CAPABILITIES_PATH: &str = "http://localhost/csi.v1.Node/NodeGetCapabilities";
+const NODE_PUBLISH_PATH: &str = "http://localhost/csi.v1.Node/NodePublishVolume";
+const NODE_UNPUBLISH_PATH: &str = "http://localhost/csi.v1.Node/NodeUnpublishVolume";
 const PAYLOAD_LIMIT: usize = 16 << 10;
 const NODE_ID_LIMIT: usize = 256;
+const VOLUME_ID_LIMIT: usize = 256;
+const PATH_LIMIT: usize = 4096;
 
 #[derive(Debug, PartialEq)]
 pub struct NodeInfo {
@@ -59,7 +64,76 @@ impl fmt::Display for CsiError {
 impl std::error::Error for CsiError {}
 
 pub async fn node_get_info(stream: UnixStream, deadline: Duration) -> Result<NodeInfo, CsiError> {
-    match tokio::time::timeout(deadline, node_get_info_rpc(stream)).await {
+    rpc(stream, deadline, NODE_GET_INFO_PATH, &[], decode_node_info).await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RuntimeCapability {
+    StageTargetPath,
+    VolumeMountGroup,
+    Other(i32),
+}
+
+pub async fn node_get_capabilities(
+    stream: UnixStream,
+    deadline: Duration,
+) -> Result<Vec<RuntimeCapability>, CsiError> {
+    rpc(
+        stream,
+        deadline,
+        NODE_GET_CAPABILITIES_PATH,
+        &[],
+        decode_capabilities,
+    )
+    .await
+}
+
+#[derive(Debug)]
+pub struct PublishRequest<'a> {
+    pub volume_id: &'a str,
+    pub target_path: &'a str,
+    pub staging_target_path: Option<&'a str>,
+    pub fs_type: Option<&'a str>,
+    pub volume_mount_group: Option<&'a str>,
+    pub mount_flags: &'a [&'a str],
+    pub readonly: bool,
+}
+
+pub async fn node_publish_volume(
+    stream: UnixStream,
+    deadline: Duration,
+    request: &PublishRequest<'_>,
+) -> Result<(), CsiError> {
+    let payload = publish_payload(request)?;
+    rpc(stream, deadline, NODE_PUBLISH_PATH, &payload, decode_empty).await
+}
+
+pub async fn node_unpublish_volume(
+    stream: UnixStream,
+    deadline: Duration,
+    volume_id: &str,
+    target_path: &str,
+) -> Result<(), CsiError> {
+    let payload = unpublish_payload(volume_id, target_path)?;
+    rpc(
+        stream,
+        deadline,
+        NODE_UNPUBLISH_PATH,
+        &payload,
+        decode_empty,
+    )
+    .await
+}
+
+async fn rpc<T>(
+    stream: UnixStream,
+    deadline: Duration,
+    path: &'static str,
+    payload: &[u8],
+    decode: fn(&[u8]) -> Result<T, CsiError>,
+) -> Result<T, CsiError> {
+    let body = grpc_request(payload);
+    match tokio::time::timeout(deadline, rpc_inner(stream, path, body, decode)).await {
         Err(_) => Err(CsiError::Deadline),
         Ok(result) => result,
     }
@@ -73,28 +147,38 @@ impl Drop for ConnectionTask {
     }
 }
 
-async fn node_get_info_rpc(stream: UnixStream) -> Result<NodeInfo, CsiError> {
+async fn rpc_inner<T>(
+    stream: UnixStream,
+    path: &'static str,
+    body: Bytes,
+    decode: fn(&[u8]) -> Result<T, CsiError>,
+) -> Result<T, CsiError> {
     let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
         .await
         .map_err(|e| CsiError::Transport(e.to_string()))?;
     let _conn = ConnectionTask(tokio::spawn(async move {
         let _ = conn.await;
     }));
-    unary(&mut sender).await
+    let message = unary(&mut sender, path, body).await?;
+    decode(&message)
 }
 
-async fn unary(sender: &mut http2::SendRequest<Full<Bytes>>) -> Result<NodeInfo, CsiError> {
+async fn unary(
+    sender: &mut http2::SendRequest<Full<Bytes>>,
+    path: &'static str,
+    body: Bytes,
+) -> Result<Bytes, CsiError> {
     sender
         .ready()
         .await
         .map_err(|e| CsiError::Transport(e.to_string()))?;
     let request = Request::builder()
         .method(Method::POST)
-        .uri(NODE_GET_INFO_PATH)
+        .uri(path)
         .header(CONTENT_TYPE, "application/grpc")
         .header("te", "trailers")
         .header("user-agent", "krab-agent")
-        .body(Full::new(request_frame()))
+        .body(Full::new(body))
         .map_err(|e| CsiError::Transport(e.to_string()))?;
     let response = sender
         .send_request(request)
@@ -147,14 +231,183 @@ async fn unary(sender: &mut http2::SendRequest<Full<Bytes>>) -> Result<NodeInfo,
             message: grpc_message(&parts.headers, trailers.as_ref()),
         });
     }
-    let message = single_message(&payload)?;
-    decode_node_info(message)
+    let message_len = single_message(&payload)?.len();
+    let payload = payload.freeze();
+    Ok(payload.slice(5..5 + message_len))
 }
 
-fn request_frame() -> Bytes {
-    let mut frame = BytesMut::with_capacity(5);
-    frame.extend_from_slice(&[0u8, 0, 0, 0, 0]);
+fn grpc_request(payload: &[u8]) -> Bytes {
+    let mut frame = BytesMut::with_capacity(5 + payload.len());
+    frame.extend_from_slice(&[0u8]);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
     frame.freeze()
+}
+
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn put_field(out: &mut Vec<u8>, field: u64, value: &[u8]) {
+    put_varint(out, (field << 3) | 2);
+    put_varint(out, value.len() as u64);
+    out.extend_from_slice(value);
+}
+
+fn check_limited(value: &str, limit: usize, name: &str) -> Result<(), CsiError> {
+    if value.is_empty() {
+        return Err(CsiError::Invalid(format!("{name} is required")));
+    }
+    if value.len() > limit {
+        return Err(CsiError::Invalid(format!("{name} exceeds {limit} bytes")));
+    }
+    Ok(())
+}
+
+fn publish_payload(request: &PublishRequest<'_>) -> Result<Vec<u8>, CsiError> {
+    check_limited(request.volume_id, VOLUME_ID_LIMIT, "volume_id")?;
+    check_limited(request.target_path, PATH_LIMIT, "target_path")?;
+    if let Some(path) = request.staging_target_path {
+        check_limited(path, PATH_LIMIT, "staging_target_path")?;
+    }
+    let mut mount = Vec::new();
+    if let Some(fs) = request.fs_type {
+        put_field(&mut mount, 1, fs.as_bytes());
+    }
+    for flag in request.mount_flags {
+        put_field(&mut mount, 2, flag.as_bytes());
+    }
+    if let Some(group) = request.volume_mount_group {
+        put_field(&mut mount, 3, group.as_bytes());
+    }
+    let mut capability = Vec::new();
+    put_field(&mut capability, 1, &mount);
+    let mut access = Vec::new();
+    put_varint(&mut access, 1 << 3);
+    put_varint(&mut access, if request.readonly { 2 } else { 1 });
+    put_field(&mut capability, 3, &access);
+    let mut payload = Vec::new();
+    put_field(&mut payload, 1, request.volume_id.as_bytes());
+    put_field(&mut payload, 4, request.target_path.as_bytes());
+    put_field(&mut payload, 6, &capability);
+    if request.readonly {
+        put_varint(&mut payload, 7 << 3);
+        put_varint(&mut payload, 1);
+    }
+    if let Some(path) = request.staging_target_path {
+        put_field(&mut payload, 8, path.as_bytes());
+    }
+    Ok(payload)
+}
+
+fn unpublish_payload(volume_id: &str, target_path: &str) -> Result<Vec<u8>, CsiError> {
+    check_limited(volume_id, VOLUME_ID_LIMIT, "volume_id")?;
+    check_limited(target_path, PATH_LIMIT, "target_path")?;
+    let mut payload = Vec::new();
+    put_field(&mut payload, 1, volume_id.as_bytes());
+    put_field(&mut payload, 2, target_path.as_bytes());
+    Ok(payload)
+}
+
+fn decode_empty(message: &[u8]) -> Result<(), CsiError> {
+    if message.is_empty() {
+        Ok(())
+    } else {
+        Err(CsiError::Proto("expected an empty response".into()))
+    }
+}
+
+fn decode_capabilities(message: &[u8]) -> Result<Vec<RuntimeCapability>, CsiError> {
+    let mut capabilities = Vec::new();
+    let mut at = 0;
+    while at < message.len() {
+        let key = varint(message, &mut at)?;
+        let field = key >> 3;
+        if field > (1 << 29) - 1 {
+            return Err(CsiError::Proto("field number exceeds 2^29-1".into()));
+        }
+        let wire = (key & 7) as u8;
+        match (field, wire) {
+            (1, 2) => {
+                let end = take_length(message, &mut at)?;
+                capabilities.push(decode_capability(&message[at..end])?);
+                at = end;
+            }
+            _ => at = skip_field(wire, message, at)?,
+        }
+    }
+    Ok(capabilities)
+}
+
+fn decode_capability(message: &[u8]) -> Result<RuntimeCapability, CsiError> {
+    let mut rpc: Option<i32> = None;
+    let mut at = 0;
+    while at < message.len() {
+        let key = varint(message, &mut at)?;
+        let field = key >> 3;
+        if field > (1 << 29) - 1 {
+            return Err(CsiError::Proto("field number exceeds 2^29-1".into()));
+        }
+        let wire = (key & 7) as u8;
+        match (field, wire) {
+            (1, 2) => {
+                let end = take_length(message, &mut at)?;
+                rpc = Some(decode_runtime_node(&message[at..end])?);
+                at = end;
+            }
+            (2, _) => {
+                return Err(CsiError::Proto(
+                    "deprecated volume capabilities are not supported".into(),
+                ));
+            }
+            _ => at = skip_field(wire, message, at)?,
+        }
+    }
+    let Some(rpc) = rpc else {
+        return Err(CsiError::Invalid(
+            "runtime node capability is missing its rpc type".into(),
+        ));
+    };
+    Ok(match rpc {
+        1 => RuntimeCapability::StageTargetPath,
+        2 => RuntimeCapability::VolumeMountGroup,
+        other => RuntimeCapability::Other(other),
+    })
+}
+
+fn decode_runtime_node(message: &[u8]) -> Result<i32, CsiError> {
+    let mut rpc: Option<i32> = None;
+    let mut at = 0;
+    while at < message.len() {
+        let key = varint(message, &mut at)?;
+        let field = key >> 3;
+        if field > (1 << 29) - 1 {
+            return Err(CsiError::Proto("field number exceeds 2^29-1".into()));
+        }
+        let wire = (key & 7) as u8;
+        match (field, wire) {
+            (1, 0) => {
+                let value = varint(message, &mut at)?;
+                rpc = Some(
+                    i32::try_from(value)
+                        .map_err(|_| CsiError::Proto("rpc type exceeds i32 range".into()))?,
+                );
+            }
+            _ => at = skip_field(wire, message, at)?,
+        }
+    }
+    let Some(rpc) = rpc else {
+        return Err(CsiError::Invalid("rpc type is required".into()));
+    };
+    Ok(rpc)
 }
 
 fn grpc_status(
@@ -424,40 +677,22 @@ mod tests {
         Frame::data(wire.freeze())
     }
 
-    fn put_varint(out: &mut Vec<u8>, mut value: u64) {
-        loop {
-            let byte = (value & 0x7f) as u8;
-            value >>= 7;
-            if value == 0 {
-                out.push(byte);
-                return;
-            }
-            out.push(byte | 0x80);
-        }
-    }
-
-    fn put_string_field(out: &mut Vec<u8>, field: u64, value: &[u8]) {
-        put_varint(out, (field << 3) | 2);
-        put_varint(out, value.len() as u64);
-        out.extend_from_slice(value);
-    }
-
     fn node_get_info_proto(
         node_id: &str,
         max_volumes: Option<i64>,
         topology: &[(&str, &str)],
     ) -> Vec<u8> {
         let mut out = Vec::new();
-        put_string_field(&mut out, 1, node_id.as_bytes());
+        put_field(&mut out, 1, node_id.as_bytes());
         if let Some(v) = max_volumes {
             put_varint(&mut out, 2 << 3);
             put_varint(&mut out, v as u64);
         }
         for (key, value) in topology {
             let mut entry = Vec::new();
-            put_string_field(&mut entry, 1, key.as_bytes());
-            put_string_field(&mut entry, 2, value.as_bytes());
-            put_string_field(&mut out, 3, &entry);
+            put_field(&mut entry, 1, key.as_bytes());
+            put_field(&mut entry, 2, value.as_bytes());
+            put_field(&mut out, 3, &entry);
         }
         out
     }
@@ -699,6 +934,339 @@ mod tests {
                 .await
                 .unwrap_err(),
             CsiError::Deadline
+        );
+    }
+
+    #[derive(PartialEq)]
+    struct Captured {
+        path: String,
+        body: Vec<u8>,
+    }
+
+    async fn serve_capture(
+        response: Response<ScriptBody>,
+    ) -> (
+        UnixStream,
+        std::sync::Arc<std::sync::Mutex<Option<Captured>>>,
+    ) {
+        serve_capture_after(response, Duration::ZERO).await
+    }
+
+    async fn serve_capture_after(
+        response: Response<ScriptBody>,
+        delay: Duration,
+    ) -> (
+        UnixStream,
+        std::sync::Arc<std::sync::Mutex<Option<Captured>>>,
+    ) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("csi.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let pending = std::sync::Mutex::new(Some(response));
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sink = captured.clone();
+        tokio::spawn(async move {
+            let _keep = dir;
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = server::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |req: Request<Incoming>| {
+                        let response = pending.lock().unwrap().take().unwrap();
+                        let sink = sink.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let mut collected = Vec::new();
+                            let mut body = req.into_body();
+                            while let Some(frame) = body.frame().await {
+                                if let Ok(Ok(data)) = frame.map(|f| f.into_data()) {
+                                    collected.extend_from_slice(&data);
+                                }
+                            }
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            *sink.lock().unwrap() = Some(Captured {
+                                path,
+                                body: collected,
+                            });
+                            Ok::<_, Infallible>(response)
+                        }
+                    }),
+                )
+                .await;
+        });
+        let stream = UnixStream::connect(path).await.unwrap();
+        (stream, captured)
+    }
+
+    fn empty_ok_response() -> Response<ScriptBody> {
+        csi_response(
+            grpc_headers(None),
+            vec![grpc_frame(0, &[])],
+            Some(status_trailers(Some("0"), None)),
+        )
+    }
+
+    fn publish_request() -> PublishRequest<'static> {
+        PublishRequest {
+            volume_id: "pvc-42",
+            target_path: "/var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc-42/mount",
+            staging_target_path: Some("/var/lib/kubelet/plugins/csi/pvc-42/globalmount"),
+            fs_type: Some("ext4"),
+            volume_mount_group: Some("grp-7"),
+            mount_flags: &["noatime"],
+            readonly: true,
+        }
+    }
+
+    fn fields(message: &[u8]) -> Vec<(u64, u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < message.len() {
+            let mut cursor = at;
+            let key = varint(message, &mut cursor).unwrap();
+            let wire = (key & 7) as u8;
+            let value = match wire {
+                0 => {
+                    let start = cursor;
+                    let _ = varint(message, &mut cursor).unwrap();
+                    message[start..cursor].to_vec()
+                }
+                2 => {
+                    let end = take_length(message, &mut cursor).unwrap();
+                    let value = message[cursor..end].to_vec();
+                    cursor = end;
+                    value
+                }
+                _ => unreachable!("test fields are varint or length-delimited"),
+            };
+            out.push((key >> 3, wire, value));
+            at = cursor;
+        }
+        out
+    }
+
+    #[test]
+    fn publish_payload_encodes_spec_fields() {
+        let payload = publish_payload(&publish_request()).unwrap();
+        let got = fields(&payload);
+        assert_eq!(got[0].0, 1);
+        assert_eq!(got[0].2, b"pvc-42");
+        let cap = got.iter().find(|(f, _, _)| *f == 6).unwrap().2.clone();
+        let mount = fields(&cap)
+            .into_iter()
+            .find(|(f, _, _)| *f == 1)
+            .unwrap()
+            .2;
+        assert_eq!(
+            fields(&mount),
+            vec![
+                (1, 2, b"ext4".to_vec()),
+                (2, 2, b"noatime".to_vec()),
+                (3, 2, b"grp-7".to_vec()),
+            ]
+        );
+        let access = fields(&cap)
+            .into_iter()
+            .find(|(f, _, _)| *f == 3)
+            .unwrap()
+            .2;
+        assert_eq!(access[0], 1 << 3);
+        assert_eq!(access[1], 2);
+        let readonly = got.iter().find(|(f, _, _)| *f == 7).unwrap();
+        assert_eq!((readonly.1, readonly.2.as_slice()), (0u8, &[1u8][..]));
+        assert_eq!(got[got.len() - 1].0, 8);
+    }
+
+    #[tokio::test]
+    async fn node_publish_volume_sends_frame_and_accepts_empty_response() {
+        let (stream, captured) = serve_capture(empty_ok_response()).await;
+        node_publish_volume(stream, DEADLINE, &publish_request())
+            .await
+            .unwrap();
+        let captured = captured.lock().unwrap().take().unwrap();
+        assert_eq!(captured.path, "/csi.v1.Node/NodePublishVolume");
+        let payload = publish_payload(&publish_request()).unwrap();
+        let mut expected = Vec::from([0u8].as_slice());
+        expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&payload);
+        assert_eq!(captured.body, expected);
+    }
+
+    #[tokio::test]
+    async fn node_publish_volume_reports_grpc_status() {
+        let response = csi_response(
+            grpc_headers(None),
+            vec![],
+            Some(status_trailers(Some("9"), Some("target path is busy"))),
+        );
+        let stream = serve(response).await;
+        assert_eq!(
+            node_publish_volume(stream, DEADLINE, &publish_request())
+                .await
+                .unwrap_err(),
+            CsiError::GrpcStatus {
+                code: 9,
+                message: Some("target path is busy".into()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn node_publish_volume_rejects_non_empty_response() {
+        let mut proto = Vec::new();
+        put_field(&mut proto, 1, b"unexpected");
+        let response = csi_response(
+            grpc_headers(None),
+            vec![grpc_frame(0, &proto)],
+            Some(status_trailers(Some("0"), None)),
+        );
+        let stream = serve(response).await;
+        assert_eq!(
+            node_publish_volume(stream, DEADLINE, &publish_request())
+                .await
+                .unwrap_err(),
+            CsiError::Proto("expected an empty response".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_volume_rejects_invalid_identifiers_before_connecting() {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let request = PublishRequest {
+            volume_id: "",
+            ..publish_request()
+        };
+        assert_eq!(
+            node_publish_volume(stream, DEADLINE, &request)
+                .await
+                .unwrap_err(),
+            CsiError::Invalid("volume_id is required".into())
+        );
+        let (stream, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let long = "x".repeat(PATH_LIMIT + 1);
+        let request = PublishRequest {
+            target_path: &long,
+            ..publish_request()
+        };
+        assert_eq!(
+            node_publish_volume(stream, DEADLINE, &request)
+                .await
+                .unwrap_err(),
+            CsiError::Invalid(format!("target_path exceeds {PATH_LIMIT} bytes"))
+        );
+    }
+
+    #[tokio::test]
+    async fn node_publish_volume_deadline_aborts_slow_rpc() {
+        let (stream, _captured) =
+            serve_capture_after(empty_ok_response(), Duration::from_secs(5)).await;
+        assert_eq!(
+            node_publish_volume(stream, Duration::from_millis(100), &publish_request())
+                .await
+                .unwrap_err(),
+            CsiError::Deadline
+        );
+    }
+
+    #[tokio::test]
+    async fn node_unpublish_volume_sends_frame_and_accepts_empty_response() {
+        let (stream, captured) = serve_capture(empty_ok_response()).await;
+        node_unpublish_volume(stream, DEADLINE, "pvc-42", "/var/lib/kubelet/pods/u/mount")
+            .await
+            .unwrap();
+        let captured = captured.lock().unwrap().take().unwrap();
+        assert_eq!(captured.path, "/csi.v1.Node/NodeUnpublishVolume");
+        let mut payload = Vec::new();
+        put_field(&mut payload, 1, b"pvc-42");
+        put_field(&mut payload, 2, b"/var/lib/kubelet/pods/u/mount");
+        let mut expected = Vec::from([0u8].as_slice());
+        expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&payload);
+        assert_eq!(captured.body, expected);
+    }
+
+    fn capability_proto(rpcs: &[i64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for rpc in rpcs {
+            let mut runtime = Vec::new();
+            put_varint(&mut runtime, 1 << 3);
+            put_varint(&mut runtime, *rpc as u64);
+            let mut capability = Vec::new();
+            put_field(&mut capability, 1, &runtime);
+            put_field(&mut out, 1, &capability);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn node_get_capabilities_decodes_runtime_capabilities() {
+        let response = csi_response(
+            grpc_headers(None),
+            vec![grpc_frame(0, &capability_proto(&[1, 2]))],
+            Some(status_trailers(Some("0"), None)),
+        );
+        let stream = serve(response).await;
+        assert_eq!(
+            node_get_capabilities(stream, DEADLINE).await.unwrap(),
+            vec![
+                RuntimeCapability::StageTargetPath,
+                RuntimeCapability::VolumeMountGroup,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn node_get_capabilities_maps_unknown_rpc_types() {
+        let response = csi_response(
+            grpc_headers(None),
+            vec![grpc_frame(0, &capability_proto(&[0, 77]))],
+            Some(status_trailers(Some("0"), None)),
+        );
+        let stream = serve(response).await;
+        assert_eq!(
+            node_get_capabilities(stream, DEADLINE).await.unwrap(),
+            vec![RuntimeCapability::Other(0), RuntimeCapability::Other(77)]
+        );
+    }
+
+    #[tokio::test]
+    async fn node_get_capabilities_rejects_legacy_and_incomplete_entries() {
+        let mut capability = Vec::new();
+        put_field(&mut capability, 2, b"legacy");
+        let mut message = Vec::new();
+        put_field(&mut message, 1, &capability);
+        let response = csi_response(
+            grpc_headers(None),
+            vec![grpc_frame(0, &message)],
+            Some(status_trailers(Some("0"), None)),
+        );
+        let stream = serve(response).await;
+        assert_eq!(
+            node_get_capabilities(stream, DEADLINE).await.unwrap_err(),
+            CsiError::Proto("deprecated volume capabilities are not supported".into())
+        );
+        let empty_runtime = {
+            let mut capability = Vec::new();
+            put_field(&mut capability, 1, &[]);
+            let mut message = Vec::new();
+            put_field(&mut message, 1, &capability);
+            message
+        };
+        let response = csi_response(
+            grpc_headers(None),
+            vec![grpc_frame(0, &empty_runtime)],
+            Some(status_trailers(Some("0"), None)),
+        );
+        let stream = serve(response).await;
+        assert_eq!(
+            node_get_capabilities(stream, DEADLINE).await.unwrap_err(),
+            CsiError::Invalid("rpc type is required".into())
         );
     }
 }
