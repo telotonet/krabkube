@@ -242,6 +242,8 @@ struct State {
     subnet: String,
     last: u32,
     pods: BTreeMap<String, PodNet>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pending_setup: BTreeSet<String>,
     ports: BTreeMap<String, Vec<HostPort>>,
     parked: BTreeMap<String, Vec<HostPort>>,
 }
@@ -304,7 +306,9 @@ impl State {
     fn dial_ip(&self, key: &str, id: &str, uid: &str) -> Option<Ipv4Addr> {
         self.pods
             .get(key)
-            .filter(|p| p.uid == uid && p.members.contains(id))?
+            .filter(|p| {
+                p.uid == uid && p.members.contains(id) && !self.pending_setup.contains(key)
+            })?
             .ip
     }
 
@@ -1170,6 +1174,11 @@ impl Net {
     }
 
     fn setup_pod(&self, key: &str, ip: Ipv4Addr) -> io::Result<()> {
+        {
+            let mut st = self.st();
+            st.pending_setup.insert(key.to_string());
+            self.persist(&st)?;
+        }
         let (ns, v) = (netns_name(key), veth_name(key));
         self.delete_pod_links(key)?;
         let addr = format!("{ip}/{}", self.cfg.subnet.prefix);
@@ -1183,6 +1192,17 @@ impl Net {
         self.ip(&["-n", &ns, "addr", "add", &addr, "dev", "eth0"])?;
         self.ip(&["-n", &ns, "link", "set", "eth0", "up"])?;
         self.ip(&["-n", &ns, "route", "add", "default", "via", &gw])?;
+        self.clear_pending_setup(key)
+    }
+
+    fn clear_pending_setup(&self, key: &str) -> io::Result<()> {
+        let mut st = self.st();
+        if st.pending_setup.remove(key)
+            && let Err(e) = self.persist(&st)
+        {
+            st.pending_setup.insert(key.to_string());
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1213,9 +1233,8 @@ impl Net {
     fn clean_host(&self) -> io::Result<()> {
         let bridge_owned = self.bridge_owned()?;
         self.holds().clear();
-        let keys: Vec<String> = self.st().pods.keys().cloned().collect();
-        for k in &keys {
-            self.delete_pod_links(k)?;
+        for k in self.network_keys() {
+            self.delete_pod_links(&k)?;
         }
         if bridge_owned {
             self.ip(&["link", "del", &self.cfg.bridge])?;
@@ -1227,6 +1246,11 @@ impl Net {
         ))?;
         self.restore_sysctls();
         Ok(())
+    }
+
+    fn network_keys(&self) -> BTreeSet<String> {
+        let st = self.st();
+        st.pods.keys().chain(&st.pending_setup).cloned().collect()
     }
 
     fn need_root() -> io::Result<()> {
@@ -1259,6 +1283,7 @@ impl Net {
                     .filter(|(k, _)| netns_path(k).exists())
                     .map(|(k, _)| k.clone()),
             );
+            keep.retain(|k| !st.pending_setup.contains(k));
             keep
         } else {
             BTreeSet::new()
@@ -1267,14 +1292,7 @@ impl Net {
             self.clean_host()?;
         } else {
             self.holds().clear();
-            let gone: Vec<String> = self
-                .st()
-                .pods
-                .keys()
-                .filter(|k| !keep.contains(*k))
-                .cloned()
-                .collect();
-            for k in &gone {
+            for k in self.network_keys().difference(&keep) {
                 self.delete_pod_links(k)?;
             }
         }
@@ -1331,6 +1349,11 @@ impl Net {
             }
             st.pods
                 .retain(|_, p| !p.members.is_empty() || !p.uid.is_empty());
+            let pending = std::mem::take(&mut st.pending_setup);
+            st.pending_setup = pending
+                .into_iter()
+                .filter(|k| st.pods.contains_key(k))
+                .collect();
             let active = std::mem::take(&mut st.ports);
             st.parked.extend(active);
             st.parked.retain(|id, _| live.contains(id));
@@ -1426,7 +1449,8 @@ impl Net {
             ip
         };
         let res = (|| -> io::Result<()> {
-            if !netns_path(key).exists() {
+            let pending = self.st().pending_setup.contains(key);
+            if pending || !netns_path(key).try_exists()? {
                 self.setup_pod(key, ip)?;
             }
             let rules = self.port_rules_for(id, ip, ports)?;
@@ -1441,8 +1465,14 @@ impl Net {
                 let _ = self.persist(&st);
                 gone
             };
-            if gone {
-                let _ = self.delete_pod_links(key);
+            if gone
+                && let Err(cleanup) = self
+                    .delete_pod_links(key)
+                    .and_then(|()| self.clear_pending_setup(key))
+            {
+                return Err(io::Error::other(format!(
+                    "pod network attach failed: {e}; cleanup failed: {cleanup}"
+                )));
             }
             return Err(e);
         }
@@ -1549,6 +1579,7 @@ impl Net {
         self.holds().remove(id);
         if let Some(k) = gone {
             self.delete_pod_links(&k)?;
+            self.clear_pending_setup(&k)?;
         }
         if had_ports {
             self.apply_rules()?;
@@ -1567,11 +1598,15 @@ impl Net {
         }
         self.delete_pod_links(key)?;
         let mut st = self.st();
-        if let Some(saved) = st.forget_key(key, uid)
-            && let Err(e) = self.persist(&st)
-        {
-            st.pods.insert(key.to_string(), saved);
-            return Err(e);
+        if let Some(saved) = st.forget_key(key, uid) {
+            let pending = st.pending_setup.remove(key);
+            if let Err(e) = self.persist(&st) {
+                st.pods.insert(key.to_string(), saved);
+                if pending {
+                    st.pending_setup.insert(key.to_string());
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1751,6 +1786,19 @@ unreachable 10.88.7.0/24\n",
             .unwrap();
         assert_eq!(st.dial_ip("ns/p", "c1", "u1"), Some(ip));
         assert_eq!(st.dial_ip("ns/p", "c1", ""), None);
+    }
+
+    #[test]
+    fn pending_setup_survives_reload_and_blocks_dial() {
+        let mut st: State = serde_json::from_str("{}").unwrap();
+        let ip = st.reserve("ns/p", "c1", "u1", &cfg().subnet).unwrap();
+        st.pending_setup.insert("ns/p".to_string());
+        let mut reloaded: State =
+            serde_json::from_slice(&serde_json::to_vec(&st).unwrap()).unwrap();
+
+        assert_eq!(reloaded.dial_ip("ns/p", "c1", "u1"), None);
+        reloaded.pending_setup.remove("ns/p");
+        assert_eq!(reloaded.dial_ip("ns/p", "c1", "u1"), Some(ip));
     }
 
     #[test]
@@ -2358,7 +2406,19 @@ table inet x {
                 ],
             )
             .unwrap();
-        let b = net.attach("t/b", "krab_t_b_c", "", &[]).unwrap();
+        let partial_ip = {
+            let mut st = net.st();
+            let ip = st
+                .reserve("t/b", "krab_t_b_c", "ub", &net.cfg.subnet)
+                .unwrap();
+            st.pending_setup.insert("t/b".to_string());
+            net.persist(&st).unwrap();
+            ip
+        };
+        net.ip(&["netns", "add", &netns_name("t/b")]).unwrap();
+        let b = net.attach("t/b", "krab_t_b_c", "ub", &[]).unwrap();
+        assert_eq!(b.ip, partial_ip);
+        assert!(net.st().pending_setup.is_empty());
         assert_ne!(a.ip, b.ip);
         assert!(a.netns.exists() && b.netns.exists());
         let busy = net.attach("t/c", "krab_t_c_c", "", &[spec(80, port, "TCP", None)]);
