@@ -29,3 +29,6 @@ rustls-pki-types = { version = "1", default-features = false, features = ["std"]
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+csi = []

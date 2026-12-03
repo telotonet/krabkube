@@ -1,4 +1,6 @@
 pub mod client;
+#[cfg(feature = "csi")]
+pub mod csi;
 pub mod evict;
 pub mod join;
 pub mod kubelet_api;
