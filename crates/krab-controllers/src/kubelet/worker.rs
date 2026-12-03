@@ -862,9 +862,9 @@ impl<R: Runtime> Worker<R> {
         };
         let cname = s(&cjson, "/name").to_string();
         self.event("Created", &format!("Created container: {cname}"), false);
-        if let Err(e) = self.admit(&id).await {
+        if !self.admit_start(role, i, &id).await {
             let _ = rt.remove(&id, true).await;
-            return self.fail_create(role, i, "CreateContainerError", e);
+            return;
         }
         {
             let c = self.slot(role, i);
@@ -928,8 +928,8 @@ impl<R: Runtime> Worker<R> {
             .inspect(&mut info)
             .await
             .map_err(|e| e.to_string())?;
-        if info.ip.is_empty() {
-            return Ok(());
+        if info.ip.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err("network policy requires a valid pod IP before start".into());
         }
         let mut pod = self.pod.clone();
         pod["status"] = json!({"phase": "Pending", "podIP": info.ip});
@@ -941,6 +941,16 @@ impl<R: Runtime> Worker<R> {
         match tokio::time::timeout(GATE_TIMEOUT, wait).await {
             Ok(Some(())) => Ok(()),
             _ => Err("network policy is not applied to the pod yet".to_string()),
+        }
+    }
+
+    async fn admit_start(&mut self, role: Role, i: usize, id: &str) -> bool {
+        match self.admit(id).await {
+            Ok(()) => true,
+            Err(e) => {
+                self.fail_create(role, i, "NetworkPolicyNotReady", e);
+                false
+            }
         }
     }
 
@@ -975,7 +985,12 @@ impl<R: Runtime> Worker<R> {
             return;
         }
         let Some(id) = c.id.clone() else { return };
+        if !self.admit_start(role, i, &id).await {
+            return;
+        }
+        let c = self.slot(role, i);
         c.next_start = None;
+        c.waiting = None;
         c.restarts += 1;
         c.reset_probes();
         if rt.start(&id).await.is_ok() {
@@ -992,6 +1007,14 @@ impl<R: Runtime> Worker<R> {
             return;
         }
         self.refresh(Role::Init, i).await;
+        if self.init[i].state() == "created"
+            && self.init[i].gate_open()
+            && let Some(id) = self.init[i].id.clone()
+            && self.admit_start(Role::Init, i, &id).await
+        {
+            let _ = self.sh.rt.start(&id).await;
+            self.refresh(Role::Init, i).await;
+        }
         let c = &mut self.init[i];
         if !matches!(c.state(), "exited" | "dead") {
             return;
@@ -1018,6 +1041,11 @@ impl<R: Runtime> Worker<R> {
         }
         let image = image.to_string();
         if let Some(id) = c.id.clone() {
+            self.event(
+                "Killing",
+                &format!("Container {} image changed, will be restarted", c.name()),
+                false,
+            );
             let rt = self.sh.rt.clone();
             if !matches!(c.state(), "exited" | "dead") {
                 let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
@@ -1048,6 +1076,7 @@ impl<R: Runtime> Worker<R> {
         let c = &mut self.main[i];
         c.spec["image"] = json!(image);
         c.info = None;
+        c.restarts += c.docker_restarts;
         c.docker_restarts = 0;
         c.backoff = 0;
         c.next_start = None;
@@ -1071,9 +1100,12 @@ impl<R: Runtime> Worker<R> {
         let state = self.main[i].state().to_string();
         match state.as_str() {
             "running" => self.probe_all(i).await,
-            "created" => {
-                let id = self.main[i].id.clone().unwrap_or_default();
-                let _ = self.sh.rt.start(&id).await;
+            "created" if self.main[i].gate_open() => {
+                if let Some(id) = self.main[i].id.clone()
+                    && self.admit_start(Role::Main, i, &id).await
+                {
+                    let _ = self.sh.rt.start(&id).await;
+                }
             }
             "exited" | "dead" => {
                 let c = &mut self.main[i];
@@ -1182,6 +1214,9 @@ impl<R: Runtime> Worker<R> {
         match state.as_str() {
             "created" if self.ephemeral[i].gate_open() && !self.ephemeral[i].started => {
                 let id = self.ephemeral[i].id.clone().unwrap_or_default();
+                if !self.admit_start(Role::Ephemeral, i, &id).await {
+                    return;
+                }
                 match self.sh.rt.start(&id).await {
                     Ok(()) => {
                         let c = &mut self.ephemeral[i];
@@ -1248,6 +1283,10 @@ impl<R: Runtime> Worker<R> {
         self.refresh(Role::Main, i).await;
         let c = &mut self.main[i];
         c.last_term = c.terminated();
+        if !self.admit_start(Role::Main, i, &id).await {
+            return;
+        }
+        let c = &mut self.main[i];
         c.restarts += 1;
         c.reset_probes();
         if rt.start(&id).await.is_ok() {

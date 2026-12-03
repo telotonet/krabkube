@@ -633,6 +633,68 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn restart_waits_for_network_policy() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let c = cfg("np-restart");
+        let root = c.volume_root.clone();
+        let t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-np",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| rt.running().len() == 1).await;
+        drop(t);
+        rt.set_state("krab_default_p_c", "exited", 1);
+        let (gate, mut recv) = tokio::sync::mpsc::channel(1);
+        let mut c = cfg("np-restart");
+        c.volume_root = root;
+        c.gate = Some(gate);
+        let _t = start(&st, &rt, c);
+
+        let (pending, done) = tokio::time::timeout(Duration::from_secs(20), recv.recv())
+            .await
+            .expect("restart did not ask for network policy")
+            .unwrap();
+        assert_eq!(pending["metadata"]["uid"], "u-np");
+        assert_eq!(rt.count("start"), 1);
+        done.send(()).unwrap();
+        wait(|| rt.count("start") == 2).await;
+        assert_eq!(rt.running().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_policy_requires_pod_ip_before_start() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let (gate, mut recv) = tokio::sync::mpsc::channel(1);
+        let mut c = cfg("np-no-ip");
+        c.gate = Some(gate);
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-no-ip",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            status(&st, "pods/default/p")["containerStatuses"][0]["state"]["waiting"]["reason"]
+                == "NetworkPolicyNotReady"
+        })
+        .await;
+        assert_eq!(rt.count("start"), 0);
+        assert!(recv.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn live_image_update_resets_backoff() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1", "app:2"]));
