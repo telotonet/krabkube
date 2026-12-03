@@ -13,15 +13,23 @@ RSS_PODS=${RSS_PODS:-0}
 NODEAUTH=${NODEAUTH:-0}
 JOIN=${JOIN:-0}
 TOP=${TOP:-0}
+HA=${HA:-0}
 [[ "$RSS_PODS" =~ ^(0|[1-9][0-9]?)$ ]]
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
 NODE=krab-net-node-$$
+HAP=krab-net-ha-$$
+S2=${SERVER}-2
+S3=${SERVER}-3
+ENDPOINT=$SERVER
+HAPROXY_IMAGE=${HAPROXY_IMAGE:-haproxy:3.0-alpine}
 TMP=$(mktemp -d)
 chmod 700 "$TMP"
 TOKEN=$(openssl rand -hex 16)
-kc() { docker exec $SERVER kubectl "$@"; }
-kci() { docker exec -i $SERVER kubectl "$@"; }
+KUBECTL_SERVER=$SERVER
+kube_args=()
+kc() { docker exec "$KUBECTL_SERVER" kubectl "${kube_args[@]}" "$@"; }
+kci() { docker exec -i "$KUBECTL_SERVER" kubectl "${kube_args[@]}" "$@"; }
 rss() { docker exec "$1" awk '$1 == "VmRSS:" { print $2 }' /proc/1/status; }
 record_rss() {
   local phase=$1 limit=$2 value
@@ -44,10 +52,14 @@ cleanup() {
         docker logs --tail 40 "${NODE}-$n" >&2 || true
       fi
     done
+    if docker inspect --type container "$HAP" >/dev/null 2>&1; then
+      echo "haproxy log" >&2
+      docker logs --tail 40 "$HAP" >&2 || true
+    fi
   fi
   [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
   [ -n "$KEEP" ] && return 0
-  docker rm -f ${NODE}-a ${NODE}-b $SERVER >/dev/null 2>&1 || true
+  docker rm -fv "${NODE}-a" "${NODE}-b" "$S2" "$S3" "$HAP" "$SERVER" >/dev/null 2>&1 || true
   docker volume rm ${NODE}-a-data ${NODE}-b-data >/dev/null 2>&1 || true
   docker network rm $NETWORK >/dev/null 2>&1 || true
   rm -rf "$TMP"
@@ -64,7 +76,17 @@ EOD
 net_args=()
 [[ "$TOP" == 1 ]] && net_args=(--subnet 172.31.77.0/24)
 docker network create "${net_args[@]}" $NETWORK >/dev/null
-docker run -d --name $SERVER --privileged --network $NETWORK --label krab.io/bench=1 -e K3S_TOKEN="$TOKEN" "$IMAGE" server --disable=traefik --disable=servicelb --disable=metrics-server --disable=local-storage --disable=coredns --disable-agent --egress-selector-mode=disabled --tls-san $SERVER --write-kubeconfig-mode=600 ${JOIN_ARGS:+$JOIN_ARGS} ${K3S_EXTRA:-} >/dev/null
+server_args=(--disable=traefik --disable=servicelb --disable=metrics-server --disable=local-storage --disable=coredns --disable-agent --egress-selector-mode=disabled --tls-san "$SERVER" --write-kubeconfig-mode=600)
+if [[ "$HA" == 1 ]]; then
+  server_args+=(--tls-san "$HAP")
+fi
+[[ -n "$JOIN_ARGS" ]] && server_args+=($JOIN_ARGS)
+[[ -n "${K3S_EXTRA:-}" ]] && server_args+=($K3S_EXTRA)
+server_cmd=(server "${server_args[@]}")
+if [[ "$HA" == 1 ]]; then
+  server_cmd+=(--cluster-init)
+fi
+docker run -d --name $SERVER --privileged --network $NETWORK --label krab.io/bench=1 -e K3S_TOKEN="$TOKEN" "$IMAGE" "${server_cmd[@]}" >/dev/null
 wait_until() {
   local deadline=$((SECONDS + 120))
   until "$@"; do
@@ -79,8 +101,50 @@ server_ready() { kc get --raw /readyz >/dev/null 2>&1; }
 wait_until server_ready
 API_IP=$(docker inspect "$SERVER" -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")
 [ -n "$API_IP" ]
+CP_IPS="$API_IP"
+if [[ "$HA" == 1 ]]; then
+  server_on() { docker exec "$1" kubectl get --raw /readyz >/dev/null 2>&1; }
+  ha_ready() { docker exec "$S3" kubectl --server="https://$HAP:6443" get --raw /readyz >/dev/null 2>&1; }
+  for s in $S2 $S3; do
+    docker run -d --name "$s" --privileged --network $NETWORK --label krab.io/bench=1 -e K3S_TOKEN="$TOKEN" "$IMAGE" server --server "https://$SERVER:6443" "${server_args[@]}" >/dev/null
+    ip=$(docker inspect "$s" -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")
+    [ -n "$ip" ]
+    CP_IPS="$CP_IPS $ip"
+    wait_until server_on "$s"
+  done
+  cat >"$TMP/haproxy.cfg" <<EOH
+global
+    log stdout format raw local0 warning
+defaults
+    mode tcp
+    timeout connect 5s
+    timeout client 30m
+    timeout server 30m
+    timeout check 3s
+frontend apiserver
+    bind :6443
+    default_backend apiservers
+backend apiservers
+    option tcp-check
+    server s1 $SERVER:6443 check inter 2s fall 3 rise 2
+    server s2 $S2:6443 check inter 2s fall 3 rise 2
+    server s3 $S3:6443 check inter 2s fall 3 rise 2
+EOH
+  docker run -d --name $HAP --network $NETWORK --label krab.io/bench=1 -v "$TMP/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" "$HAPROXY_IMAGE" >/dev/null
+  ip=$(docker inspect $HAP -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")
+  [ -n "$ip" ]
+  CP_IPS="$CP_IPS $ip"
+  wait_until server_ready
+  wait_until ha_ready
+  ENDPOINT=$HAP
+  echo "Passed embedded etcd HA control plane with HAProxy endpoint"
+fi
+control_args=()
+for ip in $CP_IPS; do
+  control_args+=(--native-allow-cidr "$ip/32")
+done
 docker cp $SERVER:/etc/rancher/k3s/k3s.yaml "$TMP/kubeconfig" >/dev/null
-sed "s#https://127.0.0.1:6443#https://$SERVER:6443#" "$TMP/kubeconfig" > "$TMP/config"
+sed "s#https://127.0.0.1:6443#https://$ENDPOINT:6443#" "$TMP/kubeconfig" > "$TMP/config"
 mv "$TMP/config" "$TMP/kubeconfig"
 chmod 600 "$TMP/kubeconfig"
 
@@ -200,7 +264,7 @@ for n in a b; do
     chmod 644 "$cfg/token"
     docker cp "$SERVER:/var/lib/rancher/k3s/server/tls/client-ca.crt" "$cfg/client-ca.crt" >/dev/null
     auth_args=(--client-ca /cfg/client-ca.crt)
-    mode_args=(join --server "https://$SERVER:6443" --token-file /cfg/token --ca-hash "sha256:$JOIN_HASH" --data-dir /data/agent)
+    mode_args=(join --server "https://$ENDPOINT:6443" --token-file /cfg/token --ca-hash "sha256:$JOIN_HASH" --data-dir /data/agent)
   elif [[ "$NODEAUTH" == 1 ]]; then
     cfg="$TMP/node-$n"
     node_credentials "node-$n" "$cfg"
@@ -208,14 +272,17 @@ for n in a b; do
   fi
   top_args=()
   if [[ "$TOP" == 1 ]]; then
-    top_args=(--native-trust-cidr "$API_IP/32" --native-pod-host-port 10250 --native-allow-cidr 172.31.77.3/32 --native-allow-cidr 172.31.77.4/32)
+    for ip in $CP_IPS; do
+      top_args+=(--native-trust-cidr "$ip/32")
+    done
+    top_args+=(--native-pod-host-port 10250 --native-allow-cidr 172.31.77.3/32 --native-allow-cidr 172.31.77.4/32)
   fi
   docker run -d --name ${NODE}-$n --privileged --cgroupns=private --network $NETWORK --hostname node-$n --label krab.io/bench=1 \
     -v "$cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data krab-node:dev \
     sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
     krab agent "${mode_args[@]}" --node-name node-$n --runtime native --youki /usr/local/bin/youki \
     --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving "${auth_args[@]}" \
-    --native-allow-cidr "$API_IP/32" "${top_args[@]}" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
+    "${control_args[@]}" "${top_args[@]}" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
 done
 node_registered() { kc get node "$1" >/dev/null 2>&1; }
 for n in a b; do
@@ -505,4 +572,47 @@ EOY
   }
   wait_until rejected_seccomp
   echo "Passed rejection of an unsupported seccomp profile"
+fi
+
+if [[ "$HA" == 1 ]]; then
+  docker stop -t 15 "$SERVER" >/dev/null
+  echo "Stopped the initial control-plane server"
+  wait_until ha_ready
+  KUBECTL_SERVER=$S2
+  kube_args=(--server="https://$HAP:6443")
+  ha_pod_ready() { [[ "$(kc get pod "ha-$1" -o jsonpath='{.spec.nodeName},{.status.conditions[?(@.type=="Ready")].status}')" == "node-$1,True" ]]; }
+  for n in a b; do
+    kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: ha-$n, labels: {app: web, endpoint: ha}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-$n}
+  containers:
+  - name: c
+    image: $BB
+    command: ["httpd", "-f", "-p", "8080", "-h", "/etc"]
+    ports: [{containerPort: 8080, name: http}]
+EOY
+  done
+  for n in a b; do
+    wait_until ha_pod_ready "$n"
+  done
+  echo "Passed two new pinned pods on both krab workers after failover"
+  wait_until probe web2 wget -qO- -T 5 http://web-local.default.svc.cluster.local/hostname
+  wait_until probe "$VIP" nslookup web.default.svc.cluster.local
+  seen=""
+  for _ in $(seq 40); do
+    hostname=$(kc exec client -- wget -qO- -T 5 http://web.default.svc.cluster.local/hostname) || hostname=""
+    seen="$seen $hostname "
+    if [[ "$seen" == *" web "* && "$seen" == *" web2 "* && "$seen" == *" ha-a "* && "$seen" == *" ha-b "* ]]; then
+      break
+    fi
+    sleep 2
+  done
+  if [[ "$seen" != *" web "* || "$seen" != *" web2 "* || "$seen" != *" ha-a "* || "$seen" != *" ha-b "* ]]; then
+    echo "Expected web, web2, ha-a and ha-b through the Service after failover, got:$seen" >&2
+    exit 1
+  fi
+  echo "Passed Service connectivity to all endpoints after control-plane failover"
 fi

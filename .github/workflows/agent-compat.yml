@@ -1,6 +1,11 @@
 name: agent compatibility
 on:
   workflow_dispatch:
+    inputs:
+      ha:
+        description: Run the embedded etcd HA control-plane fixture
+        type: boolean
+        default: false
   schedule:
     - cron: '0 3 * * *'
   push:
@@ -54,11 +59,11 @@ jobs:
           path: agent-compat.log
   k3s-join-top:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: ${{ matrix.mode == 'HA' && 35 || 25 }}
     strategy:
       fail-fast: false
       matrix:
-        mode: [JOIN, TOP]
+        mode: ${{ inputs.ha && fromJSON('["JOIN","TOP","HA"]') || fromJSON('["JOIN","TOP"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -76,11 +81,12 @@ jobs:
             --output "$archive"
           echo "e3ec521c90b4885b8e9a32494d98cf95e742957a6f010bccac78090ed69186ca  $archive" | sha256sum --check
           tar -xzf "$archive" -C "$RUNNER_TEMP" youki
-      - name: Test bootstrap join or kubectl top
+      - name: Test bootstrap join, metrics, or HA failover
         env:
           K3S_IMAGE: rancher/k3s:v1.34.1-k3s1
-          JOIN: ${{ matrix.mode == 'JOIN' && '1' || '0' }}
+          JOIN: ${{ matrix.mode != 'TOP' && '1' || '0' }}
           TOP: ${{ matrix.mode == 'TOP' && '1' || '0' }}
+          HA: ${{ matrix.mode == 'HA' && '1' || '0' }}
         run: |
           set -o pipefail
           KRAB="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/krab" \
