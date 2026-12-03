@@ -10,6 +10,7 @@ FLANNEL_VERSION=${FLANNEL_VERSION:-v0.28.11}
 PODS=${PODS:-20}
 SETTLE=${SETTLE:-180}
 PF_RSS=${PF_RSS:-0}
+PF_CONNECTIONS=12
 KRAB=${KRAB:-}
 if [[ -n $KRAB ]]; then
   [[ $VARIANT == krab ]] || { echo "KRAB is only supported for the krab variant" >&2; exit 1; }
@@ -18,6 +19,8 @@ fi
 if [[ $PF_RSS != [01] ]]; then echo "PF_RSS must be 0 or 1" >&2; exit 1; fi
 if [[ $PF_RSS == 1 ]]; then
   [[ $VARIANT == krab ]] || { echo "PF_RSS is only supported for the krab variant" >&2; exit 1; }
+  [[ $PODS =~ ^[1-9][0-9]*$ && $PODS -ge $PF_CONNECTIONS ]] ||
+    { echo "PF_RSS requires at least $PF_CONNECTIONS pods" >&2; exit 1; }
 fi
 VM_MEM=${VM_MEM:-1024}
 OUT=${OUT:-$PWD/vm-$VARIANT.txt}
@@ -25,6 +28,7 @@ NODE=worker-1gb
 CP=krab-vm-cp
 NET=krab-vm-net
 CPIP=172.32.89.2
+NETGW=172.32.89.1
 TMP=$(mktemp -d)
 chmod 700 "$TMP"
 
@@ -69,9 +73,16 @@ ssh_authorized_keys: ["$(cat "$TMP/key.pub")"]
 EOC
 echo "instance-id: $NODE" > "$TMP/meta-data"
 cloud-localds "$TMP/seed.img" "$TMP/user-data" "$TMP/meta-data"
+qemu_net='user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22'
+node_ip_arg=''
+if [[ $PF_RSS == 1 ]]; then
+  docker network create --subnet 172.32.89.0/24 --gateway "$NETGW" "$NET" >/dev/null
+  qemu_net+=",hostfwd=tcp:$NETGW:10250-:10250"
+  node_ip_arg=" --node-ip $NETGW"
+fi
 sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$VM_MEM" \
   -drive "file=$TMP/disk.qcow2,if=virtio" -drive "file=$TMP/seed.img,if=virtio,format=raw" \
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n0 \
+  -netdev "$qemu_net" -device virtio-net-pci,netdev=n0 \
   -display none -serial "file:$TMP/serial.log" -pidfile "$TMP/qemu.pid" -daemonize
 wait_until vm true
 vm 'sudo cloud-init status --wait' >/dev/null || true
@@ -94,7 +105,9 @@ snapshot() {
 }
 snapshot clean
 
-docker network create --subnet 172.32.89.0/24 "$NET" >/dev/null
+if [[ $PF_RSS == 0 ]]; then
+  docker network create --subnet 172.32.89.0/24 "$NET" >/dev/null
+fi
 node_ready() { [[ "$(kc get node "$NODE" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" == True ]]; }
 apt_k8s() {
   vm "sudo mkdir -p /etc/apt/keyrings && curl -fsSL https://pkgs.k8s.io/core:/stable:/$K8S_MINOR/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/k8s.gpg && echo 'deb [signed-by=/etc/apt/keyrings/k8s.gpg] https://pkgs.k8s.io/core:/stable:/$K8S_MINOR/deb/ /' | sudo tee /etc/apt/sources.list.d/k8s.list >/dev/null && sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $* >/dev/null"
@@ -157,7 +170,7 @@ EOY
     kci apply -f - >/dev/null < ../deploy/cluster/krab-agent-rbac.yaml
     tar -C .. -czf - deploy | vm 'tar -xzf -'
     vm "sudo DEBIAN_FRONTEND=noninteractive sh -c 'command -v nft >/dev/null || { apt-get update -qq && apt-get install -y -qq nftables >/dev/null; }' && sudo KRAB_VERSION=$KRAB_VERSION sh deploy/install.sh >/dev/null"
-    printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32\n' "$CPIP" "$HASH" "$NODE" "$CPIP" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
+    printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32%s\n' "$CPIP" "$HASH" "$NODE" "$CPIP" "$node_ip_arg" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
     printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'
     if [[ -n $KRAB ]]; then
       candidate_hash=$(sha256sum < "$KRAB")
@@ -170,6 +183,16 @@ EOY
 fi
 
 WAIT=420 wait_until node_ready
+if [[ $PF_RSS == 1 ]]; then
+  approve_serving_csr() {
+    local csr
+    csr=$(kc get csr --no-headers -o 'custom-columns=NAME:.metadata.name,SIGNER:.spec.signerName,USER:.spec.username' |
+      awk -v node="$NODE" '$2 == "kubernetes.io/kubelet-serving" && $3 == "system:node:" node && index($1, "csr-krab-" node "-") == 1 {print $1; exit}')
+    [[ -n $csr ]] && kc certificate approve "$csr"
+  }
+  WAIT=120 wait_until approve_serving_csr
+  WAIT=60 wait_until kc get --raw "/api/v1/nodes/$NODE/proxy/healthz"
+fi
 sleep "$SETTLE"
 snapshot idle
 
@@ -202,7 +225,7 @@ if [[ $PF_RSS == 1 ]]; then
   pid=$(vm 'systemctl show -p MainPID --value krab-agent')
   [[ $pid =~ ^[1-9][0-9]*$ ]]
   pf_log=$TMP/pf.log
-  docker exec -i "$CP" timeout --kill-after=5 240 bash -s "$PODS" >"$pf_log" 2>&1 <<'EOS' &
+  docker exec -i "$CP" timeout --kill-after=5 240 bash -s "$PODS" "$PF_CONNECTIONS" >"$pf_log" 2>&1 <<'EOS' &
 set -euo pipefail
 export KUBECTL_PORT_FORWARD_WEBSOCKETS=false
 dir=$(mktemp -d)
@@ -211,6 +234,7 @@ trap 'for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done; rm -rf 
 names=$(kubectl get pods -l app=bb -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}')
 mapfile -t pods <<< "$names"
 [[ ${#pods[@]} == "$1" ]] || { echo "Expected $1 Pods, got ${#pods[@]}" >&2; exit 1; }
+pods=("${pods[@]:0:$2}")
 for pod in "${pods[@]}"; do
   kubectl port-forward --address 127.0.0.1 "pod/$pod" :8080 >"$dir/$pod" 2>&1 &
   pids+=("$!")
@@ -239,7 +263,7 @@ for round in 1 2 3 4; do
 done
 EOS
   pf_pid=$!
-  echo "### port-forward RSS (SPDY, $PODS connections)" >>"$OUT"
+  echo "### port-forward RSS (SPDY, $PF_CONNECTIONS connections, $PODS pods)" >>"$OUT"
   for round in 1 2 3 4; do
     deadline=$((SECONDS + 90))
     until grep -qx "PF_SAMPLE $round" "$pf_log"; do

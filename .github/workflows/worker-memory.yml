@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       port_forward:
-        description: Compare RSS during 20 concurrent SPDY port-forwards on the same runner
+        description: Compare RSS during concurrent SPDY port-forwards on the same runner
         type: boolean
         default: false
   push:
