@@ -419,6 +419,35 @@ else
   kc -n $NS patch pod ip-keep -p "{\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"$BB2\"}]}}" >/dev/null
   until_true 150 ip_holds
   check "pod keeps its IP when its last container is replaced" ip_holds
+
+  holds_after_failed_pull() {
+    [[ "$(jp ip-keep '{.status.podIP}')" == "$IP0" && -n "$IP0" ]] &&
+      [[ "$(jp ip-keep '{.status.containerStatuses[0].image}')" == "$BB2" &&
+         "$(jp ip-keep '{.status.containerStatuses[0].ready}')" == true ]]
+  }
+  kc -n $NS patch pod ip-keep -p "{\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"${BB%:*}:krab-missing-tag\"}]}}" >/dev/null
+  sleep 20
+  kc -n $NS patch pod ip-keep -p "{\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"$BB2\"}]}}" >/dev/null
+  until_true 180 holds_after_failed_pull
+  check "pod keeps its IP across a failed image pull" holds_after_failed_pull
+
+  kc -n $NS delete pod ip-keep --wait=false >/dev/null
+  kc -n $NS wait --for=delete pod/ip-keep --timeout=120s >/dev/null 2>&1
+  kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: ip-keep}
+spec:
+  nodeName: $NODE
+  restartPolicy: Always
+  containers:
+  - {name: c, image: $BB, command: ["sh","-c","mkdir -p /w; echo ip-ok > /w/i; httpd -f -p 8080 -h /w"]}
+EOY
+  until_true 90 bash -c "[[ \"\$($KC -n $NS get pod ip-keep -o jsonpath='{.status.containerStatuses[0].ready}')\" == true ]]"
+  POD1=$(jp ip-keep '{.status.podIP}')
+  self_http() { kc -n $NS exec ip-keep -- wget -qO- -T3 "http://$POD1:8080/i" 2>/dev/null | grep -q ip-ok; }
+  until_true 60 self_http
+  check "a recreated pod with the same name keeps working network" self_http
 fi
 
 pass=$(grep -c '^PASS' "$RESULTS")
