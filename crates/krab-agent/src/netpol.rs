@@ -1,6 +1,7 @@
 use crate::client::Client;
 use crate::watcher::{self, Msg};
-use krab_controllers::util::{name, ns, s};
+use krab_controllers::util::{name, ns, s, uid};
+use krab_runtime::{ContainerInfo, Runtime, is_managed};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -14,6 +15,7 @@ type Labels = BTreeMap<String, String>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PodRef {
+    uid: Box<str>,
     namespace: String,
     labels: Labels,
     ip: Ipv4Addr,
@@ -38,6 +40,7 @@ pub fn pod_ref(o: &Value) -> Option<PodRef> {
         return None;
     }
     Some(PodRef {
+        uid: uid(o).into(),
         namespace: ns(o).to_string(),
         labels: labels(&o["metadata"]["labels"]),
         ip: s(o, "/status/podIP").parse().ok()?,
@@ -363,25 +366,50 @@ fn apply<T>(map: &mut BTreeMap<String, T>, msg: Msg, convert: impl Fn(&Value) ->
 
 fn forget_pending(pending: &mut BTreeMap<String, PodRef>, msg: &Msg) {
     let key = |o: &Value| format!("{}/{}", ns(o), name(o));
+    let matches = |p: &PodRef, o: &Value| {
+        p.uid.as_ref() == uid(o)
+            && (matches!(s(o, "/status/phase"), "Succeeded" | "Failed")
+                || s(o, "/status/podIP").parse::<Ipv4Addr>().ok() == Some(p.ip))
+    };
     match msg {
         Msg::Reset(all) => {
-            let listed: BTreeMap<String, bool> =
-                all.iter().map(|o| (key(o), pod_ref(o).is_some())).collect();
-            pending.retain(|k, _| listed.get(k) == Some(&false));
+            for o in all {
+                let k = key(o);
+                if pending.get(&k).is_some_and(|p| matches(p, o)) {
+                    pending.remove(&k);
+                }
+            }
         }
         Msg::Upsert(o) => {
-            if pod_ref(o).is_some() || matches!(s(o, "/status/phase"), "Succeeded" | "Failed") {
-                pending.remove(&key(o));
+            let k = key(o);
+            if pending.get(&k).is_some_and(|p| matches(p, o)) {
+                pending.remove(&k);
             }
         }
         Msg::Delete(o) => {
-            pending.remove(&key(o));
+            let k = key(o);
+            if pending.get(&k).is_some_and(|p| p.uid.as_ref() == uid(o)) {
+                pending.remove(&k);
+            }
         }
     }
 }
 
-pub async fn run(
+fn live_ips(containers: &[ContainerInfo]) -> BTreeMap<Ipv4Addr, &str> {
+    containers
+        .iter()
+        .filter(|c| is_managed(c))
+        .filter_map(|c| Some((c.ip.parse().ok()?, c.labels.get("krab.io/uid")?.as_str())))
+        .collect()
+}
+
+fn owns_ip(p: &PodRef, live: &BTreeMap<Ipv4Addr, &str>) -> bool {
+    !p.uid.is_empty() && live.get(&p.ip) == Some(&p.uid.as_ref())
+}
+
+pub async fn run<R: Runtime>(
     c: Arc<Client>,
+    rt: Arc<R>,
     node: String,
     bridge: String,
     mut starting: mpsc::Receiver<(Value, oneshot::Sender<()>)>,
@@ -411,7 +439,7 @@ pub async fn run(
     let mut namespaces = BTreeMap::new();
     let mut pods = BTreeMap::new();
     let mut pending = BTreeMap::new();
-    let mut waiting: Vec<oneshot::Sender<()>> = Vec::new();
+    let mut waiting = Vec::new();
     let mut synced = [false; 3];
     let mut applied = String::new();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -423,10 +451,11 @@ pub async fn run(
                 None
             }
             Some((pod, done)) = starting.recv() => {
-                if let Some(p) = pod_ref(&pod) {
-                    pending.insert(format!("{}/{}", ns(&pod), name(&pod)), p);
+                if let Some(p) = pod_ref(&pod).filter(|p| p.node == node && !p.uid.is_empty()) {
+                    let k = format!("{}/{}", ns(&pod), name(&pod));
+                    waiting.push((k.clone(), p.uid.clone(), p.ip, done));
+                    pending.insert(k, p);
                 }
-                waiting.push(done);
                 None
             }
         };
@@ -445,14 +474,25 @@ pub async fn run(
             }
             next = rx.try_recv().ok();
         }
+        waiting.retain(|(_, _, _, done)| !done.is_closed());
         if synced != [true; 3] {
             continue;
         }
+        let containers = match rt.list().await {
+            Ok(containers) => containers,
+            Err(e) => {
+                eprintln!("krab-agent: network policy cannot confirm local pod IPs: {e}");
+                continue;
+            }
+        };
+        let live = live_ips(&containers);
+        pending.retain(|_, p| owns_ip(p, &live));
         let by_name: BTreeMap<String, Labels> = namespaces
             .iter()
             .map(|(k, v): (&String, &Labels)| (k.trim_start_matches('/').to_string(), v.clone()))
             .collect();
         let mut known = pods.clone();
+        known.retain(|_, p| p.node != node || owns_ip(p, &live));
         known.extend(pending.clone());
         let script = compile(&policies, &by_name, &known, &node);
         if script != applied {
@@ -465,8 +505,13 @@ pub async fn run(
             }
         }
         if script == applied {
-            for done in waiting.drain(..) {
-                let _ = done.send(());
+            for (key, uid, ip, done) in waiting.drain(..) {
+                if known
+                    .get(&key)
+                    .is_some_and(|p| p.node == node && p.uid == uid && p.ip == ip)
+                {
+                    let _ = done.send(());
+                }
             }
         }
     }
@@ -585,15 +630,37 @@ mod tests {
 
     #[test]
     fn a_starting_pod_is_kept_until_the_api_reports_it() {
-        let (key, p) = pod("a", "web", "10.42.0.2", "me");
+        let (key, mut p) = pod("a", "web", "10.42.0.2", "me");
+        p.uid = "current".into();
         let mut pending = BTreeMap::from([(key, p)]);
-        let bare =
-            json!({"metadata": {"namespace": "a", "name": "web"}, "status": {"phase": "Pending"}});
+        let bare = json!({"metadata": {"namespace": "a", "name": "web", "uid": "current"}, "status": {"phase": "Pending"}});
         forget_pending(&mut pending, &Msg::Upsert(bare.clone()));
         forget_pending(&mut pending, &Msg::Reset(vec![bare.clone()]));
+        forget_pending(&mut pending, &Msg::Reset(vec![]));
+        let mut stale = bare.clone();
+        stale["metadata"]["uid"] = json!("previous");
+        stale["status"]["podIP"] = json!("10.42.0.2");
+        forget_pending(&mut pending, &Msg::Upsert(stale.clone()));
+        forget_pending(&mut pending, &Msg::Reset(vec![stale.clone()]));
+        forget_pending(&mut pending, &Msg::Delete(stale));
+        let mut status = bare;
+        status["status"]["podIP"] = json!("10.42.0.3");
+        forget_pending(&mut pending, &Msg::Upsert(status.clone()));
         assert_eq!(pending.len(), 1);
-        forget_pending(&mut pending, &Msg::Delete(bare));
+        status["status"]["podIP"] = json!("10.42.0.2");
+        forget_pending(&mut pending, &Msg::Upsert(status));
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_reused_ip_only_matches_its_current_pod() {
+        let (_, mut p) = pod("a", "web", "10.42.0.2", "me");
+        let owned = BTreeMap::from([(p.ip, "current")]);
+        p.uid = "previous".into();
+        assert!(!owns_ip(&p, &owned));
+        p.uid = "current".into();
+        assert!(owns_ip(&p, &owned));
+        assert!(!owns_ip(&p, &BTreeMap::new()));
     }
 
     #[test]

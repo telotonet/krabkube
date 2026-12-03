@@ -203,8 +203,9 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         }
         if let Some((bridge, starting)) = cl.network_policy.clone().zip(starting) {
             let (c, node) = (client.clone(), opts.node_name.clone());
+            let rt = rt.clone();
             tasks.spawn(async move {
-                if let Err(e) = netpol::run(c, node, bridge, starting).await {
+                if let Err(e) = netpol::run(c, rt, node, bridge, starting).await {
                     eprintln!("krab-agent: {e}");
                     std::process::exit(1);
                 }
