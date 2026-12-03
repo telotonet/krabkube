@@ -1037,6 +1037,9 @@ impl<R: Runtime> Worker<R> {
     }
 
     async fn step_init(&mut self, i: usize) {
+        if !self.reconcile_image(Role::Init, i).await {
+            return;
+        }
         if self.init[i].id.is_none() {
             if self.init[i].gate_open() {
                 self.create(Role::Init, i).await;
@@ -1069,9 +1072,13 @@ impl<R: Runtime> Worker<R> {
         self.restart_exited(Role::Init, i).await;
     }
 
-    async fn reconcile_main_image(&mut self, i: usize) -> bool {
-        let c = &self.main[i];
-        let desired = &self.pod["spec"]["containers"][i];
+    async fn reconcile_image(&mut self, role: Role, i: usize) -> bool {
+        let (field, c) = match role {
+            Role::Init => ("initContainers", &self.init[i]),
+            Role::Main => ("containers", &self.main[i]),
+            Role::Ephemeral => return true,
+        };
+        let desired = &self.pod["spec"][field][i];
         let image = s(desired, "/image");
         if s(desired, "/name") != c.name() || image.is_empty() || image == s(&c.spec, "/image") {
             return true;
@@ -1090,7 +1097,7 @@ impl<R: Runtime> Worker<R> {
                     .unwrap_or(30)
                     .min(30);
                 let _ = rt.stop(&id, grace).await;
-                self.refresh(Role::Main, i).await;
+                self.refresh(role, i).await;
             }
             if let Err(e) = rt.remove(&id, true).await
                 && e.kind() != io::ErrorKind::NotFound
@@ -1102,7 +1109,7 @@ impl<R: Runtime> Worker<R> {
                 );
                 return false;
             }
-            let c = &mut self.main[i];
+            let c = self.slot(role, i);
             if matches!(c.state(), "exited" | "dead") {
                 c.last_term = c.terminated();
             }
@@ -1110,7 +1117,7 @@ impl<R: Runtime> Worker<R> {
                 c.restarts += 1;
             }
         }
-        let c = &mut self.main[i];
+        let c = self.slot(role, i);
         c.spec["image"] = json!(image);
         c.info = None;
         c.restarts += c.docker_restarts;
@@ -1124,7 +1131,7 @@ impl<R: Runtime> Worker<R> {
     }
 
     async fn step_main(&mut self, i: usize) {
-        if !self.reconcile_main_image(i).await {
+        if !self.reconcile_image(Role::Main, i).await {
             return;
         }
         if self.main[i].id.is_none() {

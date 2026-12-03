@@ -772,6 +772,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn live_init_image_update_resets_backoff() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["init:1", "init:2", "app:1"]));
+        let _t = start(&st, &rt, cfg("init-image"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-init-image",
+                json!({
+                    "initContainers": [{"name": "init", "image": "init:1"}],
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| rt.running().len() == 1).await;
+        rt.set_state("krab_default_p_init", "exited", 1);
+        wait(|| reasons(&st).contains(&"BackOff".to_string())).await;
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"]["initContainers"][0]["image"] = json!("init:2");
+            true
+        });
+        tokio::time::timeout(
+            Duration::from_secs(9),
+            wait(|| {
+                rt.by_name("krab_default_p_init")
+                    .is_some_and(|c| c.image == "init:2" && c.state == "running")
+            }),
+        )
+        .await
+        .expect("init container kept its previous back-off");
+        assert!(rt.by_name("krab_default_p_c").is_none());
+        rt.set_state("krab_default_p_init", "exited", 0);
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn init_containers_run_first() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["busybox:1", "app:1"]));

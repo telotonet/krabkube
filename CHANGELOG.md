@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An image update replaces an unfinished init container and resets its
+  restart back-off.
+
 ## [0.2.9] - 2026-12-03
 
 ### Added
