@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 VARIANT=${VARIANT:?kubeadm, k3s or krab}
-KRAB_VERSION=${KRAB_VERSION:-v0.2.8}
+KRAB_VERSION=${KRAB_VERSION:-v0.2.9}
 K8S_MINOR=${K8S_MINOR:-v1.34}
 KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
 K3S_VERSION=${K3S_VERSION:-v1.34.1+k3s1}

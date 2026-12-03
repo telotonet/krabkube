@@ -73,6 +73,31 @@ halves. The +20 KiB is inside the run-to-run noise band (the `f718e7b`
 pair measured −20 KiB), so no regression was confirmed and no memory
 investigation opened.
 
+### Paired run after 0.2.9 (2026-12-03)
+
+[Run 47144671987](https://github.com/telotonet/krabkube/actions/runs/47144671987)
+paired the released 0.2.8 binary against `b5344a9` on one runner again, 20
+BusyBox pods in each half. `b5344a9` is main after 0.2.9: sidecar semantics
+for restartable init containers, projected volumes that stay unpublished
+while a required source is missing, the Pod IP reservation that survives
+container replacement, and port-forward dialed from inside the pod network
+namespace.
+
+| Worker binary | VM used at idle | VM used with 20 pods | Agent RSS at idle | Agent RSS with 20 pods | Restarts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.2.8 release, same runner | 233 MiB | 280 MiB | 6008 KiB | 8584 KiB | 0 |
+| [`b5344a9`](https://github.com/telotonet/krabkube/actions/runs/47144671987), same runner | 235 MiB | 258 MiB | 5792 KiB | 8508 KiB | 0 |
+
+With 20 pods the candidate measured 76 KiB less agent RSS and 22 MiB less
+whole-worker memory, with 84 KiB more `MemAvailable`, 64 KiB more
+`AnonPages` and 184 KiB more `Slab`. At idle it measured 216 KiB less agent
+RSS. All 40 pods stayed Running with zero restarts in both halves, so there
+is no regression to investigate. `bench/vm-worker.sh` pinned `v0.2.8` as the
+baseline binary, so this pair and every earlier pair in this section share
+the same anchor. The pin now follows the current release; until the crate
+version moves for the next release both halves report `krab-native://0.2.9`,
+and the halves are told apart by the candidate checksum the run prints.
+
 ## Small cloud VM (2026-12-02)
 
 Cloud VM, x86_64, 2 vCPU, 952 MiB RAM, Ubuntu 24.04, kernel 7.0, `krab` 0.2.2 joined a k3s 1.34 control plane with a bootstrap token (`bench/remote-cp.sh`), unit limited to `MemoryMax=300M`, 10 busybox pods with 32 MiB limits, neighbours (nginx, other services) running on the same host.
