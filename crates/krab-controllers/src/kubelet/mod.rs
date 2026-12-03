@@ -633,6 +633,66 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn live_image_update_resets_backoff() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "app:2"]));
+        let _t = start(&st, &rt, cfg("lu"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-lu",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        rt.set_state("krab_default_p_c", "exited", 1);
+        wait(|| {
+            status(&st, "pods/default/p")["containerStatuses"][0]["state"]["waiting"]["reason"]
+                == "CrashLoopBackOff"
+        })
+        .await;
+        assert!(reasons(&st).contains(&"BackOff".to_string()));
+        let old = rt.by_name("krab_default_p_c").unwrap().id;
+        let t0 = tokio::time::Instant::now();
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"]["containers"][0]["image"] = json!("app:2");
+            true
+        });
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.image == "app:2" && c.state == "running")
+                && status(&st, "pods/default/p")["containerStatuses"][0]["image"] == "app:2"
+        })
+        .await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "recreate waited {}s, not under the initial 10s backoff",
+            t0.elapsed().as_secs_f64()
+        );
+        let new = rt.by_name("krab_default_p_c").unwrap();
+        assert_ne!(new.id, old);
+        assert_eq!(rt.count("create"), 2);
+        assert_eq!(
+            rt.count("start"),
+            2,
+            "the crashed app:1 container was restarted"
+        );
+        let statuses = status(&st, "pods/default/p");
+        assert_eq!(statuses["containerStatuses"][0]["restartCount"], 1);
+        assert_eq!(
+            statuses["containerStatuses"][0]["lastState"]["terminated"]["exitCode"],
+            1
+        );
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn init_containers_run_first() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["busybox:1", "app:1"]));

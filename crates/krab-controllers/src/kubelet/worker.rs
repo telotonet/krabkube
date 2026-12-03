@@ -1009,7 +1009,58 @@ impl<R: Runtime> Worker<R> {
         self.restart_exited(Role::Init, i).await;
     }
 
+    async fn reconcile_main_image(&mut self, i: usize) -> bool {
+        let c = &self.main[i];
+        let desired = &self.pod["spec"]["containers"][i];
+        let image = s(desired, "/image");
+        if s(desired, "/name") != c.name() || image.is_empty() || image == s(&c.spec, "/image") {
+            return true;
+        }
+        let image = image.to_string();
+        if let Some(id) = c.id.clone() {
+            let rt = self.sh.rt.clone();
+            if !matches!(c.state(), "exited" | "dead") {
+                let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
+                    .as_u64()
+                    .unwrap_or(30)
+                    .min(30);
+                let _ = rt.stop(&id, grace).await;
+                self.refresh(Role::Main, i).await;
+            }
+            if let Err(e) = rt.remove(&id, true).await
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                self.event(
+                    "FailedKillPod",
+                    &format!("cannot replace container {id}: {e}"),
+                    true,
+                );
+                return false;
+            }
+            let c = &mut self.main[i];
+            if matches!(c.state(), "exited" | "dead") {
+                c.last_term = c.terminated();
+            }
+            if c.id.take().is_some() {
+                c.restarts += 1;
+            }
+        }
+        let c = &mut self.main[i];
+        c.spec["image"] = json!(image);
+        c.info = None;
+        c.docker_restarts = 0;
+        c.backoff = 0;
+        c.next_start = None;
+        c.waiting = None;
+        c.log_message = None;
+        c.reset_probes();
+        true
+    }
+
     async fn step_main(&mut self, i: usize) {
+        if !self.reconcile_main_image(i).await {
+            return;
+        }
         if self.main[i].id.is_none() {
             if self.main[i].gate_open() {
                 self.create(Role::Main, i).await;
