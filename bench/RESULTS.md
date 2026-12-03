@@ -27,7 +27,29 @@ control plane, 20 BusyBox pods and the shipped systemd unit.
 These are individual samples from separate runners. The candidate recorded
 156 KiB more agent RSS and 23 MiB more whole-worker memory with 20 pods.
 `AnonPages` was 68356 KiB on the release and 68336 KiB on the candidate.
-The regression remains open pending a paired run on the same runner.
+
+### Paired run on one runner (2026-12-03)
+
+[`f718e7b`](https://github.com/telotonet/krabkube/commit/f718e7b) added a
+candidate mode that measures the released 0.2.8 binary and a local musl
+build back to back on the same runner.
+[Run 47116069129](https://github.com/telotonet/krabkube/actions/runs/47116069129)
+used it with 20 BusyBox pods in each half:
+
+| Worker binary | VM used at idle | VM used with 20 pods | Agent RSS with 20 pods | Restarts |
+| --- | ---: | ---: | ---: | ---: |
+| 0.2.8 release, same runner | 255 MiB | 272 MiB | 8576 KiB | 0 |
+| [`f718e7b`](https://github.com/telotonet/krabkube/actions/runs/47116069129), same runner | 257 MiB | 260 MiB | 8556 KiB | 0 |
+
+With 20 pods on the same runner the candidate measured 20 KiB less agent
+RSS, 12 MiB less whole-worker memory and 76 KiB less `AnonPages` than the
+released 0.2.8; `Slab` was 124 KiB higher. All 40 pods stayed Running with
+zero restarts in both halves. The +156 KiB from the separate-runner sample
+did not reproduce.
+
+`f718e7b` is not the release candidate. The candidate `d382eb7` adds
+`d85f6ed`, a six-line OOM status assignment in the native runtime, so the
+release still waits for a paired run on `d382eb7` itself.
 
 ## Small cloud VM (2026-12-02)
 
