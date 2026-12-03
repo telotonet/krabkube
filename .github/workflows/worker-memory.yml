@@ -6,6 +6,10 @@ on:
         description: Compare the krab release and this commit on the same runner
         type: boolean
         default: false
+      port_forward:
+        description: Compare RSS during 20 concurrent SPDY port-forwards on the same runner
+        type: boolean
+        default: false
   push:
     branches: ['bench/**']
 permissions:
@@ -13,38 +17,43 @@ permissions:
 jobs:
   vm:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.candidate && 55 || 35 }}
+    timeout-minutes: ${{ inputs.port_forward && 70 || (inputs.candidate && 55 || 35) }}
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ inputs.candidate && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
+        variant: ${{ (inputs.candidate || inputs.port_forward) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        if: inputs.candidate
+        if: inputs.candidate || inputs.port_forward
         with:
           targets: x86_64-unknown-linux-musl
       - name: Build krab candidate
-        if: inputs.candidate
+        if: inputs.candidate || inputs.port_forward
         run: |
           sudo apt-get update && sudo apt-get install -y musl-tools
           cargo build --locked --release -p krabkube --target x86_64-unknown-linux-musl
           echo "KRAB=$PWD/target/x86_64-unknown-linux-musl/release/krab" >> "$GITHUB_ENV"
       - name: Prepare QEMU
+        timeout-minutes: 8
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y qemu-system-x86 qemu-utils cloud-image-utils
           sudo modprobe br_netfilter
           test -e /dev/kvm
       - name: Measure the released krab binary
-        if: inputs.candidate
+        if: inputs.candidate || inputs.port_forward
         env:
           VARIANT: krab
           KRAB: ''
+          PF_RSS: ${{ inputs.port_forward && '1' || '0' }}
           OUT: ${{ github.workspace }}/bench/vm-krab-baseline.txt
         run: bash bench/vm-worker.sh
       - name: Measure a 1 GB worker
         env:
           VARIANT: ${{ matrix.variant }}
+          PF_RSS: ${{ inputs.port_forward && '1' || '0' }}
         run: bash bench/vm-worker.sh
       - uses: actions/upload-artifact@v4
         if: always()
@@ -52,7 +61,7 @@ jobs:
           name: worker-${{ matrix.variant }}
           path: bench/vm-${{ matrix.variant }}.txt
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.candidate
+        if: always() && (inputs.candidate || inputs.port_forward)
         with:
           name: worker-krab-baseline
           path: bench/vm-krab-baseline.txt

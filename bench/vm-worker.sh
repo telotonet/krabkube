@@ -9,10 +9,15 @@ K3S_VERSION=${K3S_VERSION:-v1.34.1+k3s1}
 FLANNEL_VERSION=${FLANNEL_VERSION:-v0.28.11}
 PODS=${PODS:-20}
 SETTLE=${SETTLE:-180}
+PF_RSS=${PF_RSS:-0}
 KRAB=${KRAB:-}
 if [[ -n $KRAB ]]; then
   [[ $VARIANT == krab ]] || { echo "KRAB is only supported for the krab variant" >&2; exit 1; }
   [[ $KRAB = /* && -f $KRAB && -x $KRAB ]] || { echo "KRAB must be an absolute path to an executable: $KRAB" >&2; exit 1; }
+fi
+if [[ $PF_RSS != [01] ]]; then echo "PF_RSS must be 0 or 1" >&2; exit 1; fi
+if [[ $PF_RSS == 1 ]]; then
+  [[ $VARIANT == krab ]] || { echo "PF_RSS is only supported for the krab variant" >&2; exit 1; }
 fi
 VM_MEM=${VM_MEM:-1024}
 OUT=${OUT:-$PWD/vm-$VARIANT.txt}
@@ -26,9 +31,11 @@ chmod 700 "$TMP"
 kc() { docker exec "$CP" kubectl "$@"; }
 kci() { docker exec -i "$CP" kubectl "$@"; }
 vm() { ssh -q -i "$TMP/key" -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 ubuntu@127.0.0.1 "$@"; }
+RSS_CMD='pid=$(systemctl show -p MainPID --value krab-agent); test "$pid" -gt 0 && grep "^VmRSS:" "/proc/$pid/status"'
 
 cleanup() {
-  local status=$?
+  local status=$? j
+  for j in $(jobs -p); do kill "$j" 2>/dev/null || true; done
   if (( status != 0 )); then
     kc get nodes,pods -A -o wide >&2 || true
     vm 'sudo journalctl --no-pager -n 60 -u kubelet -u k3s-agent -u krab-agent' >&2 || true
@@ -79,7 +86,7 @@ snapshot() {
   show 'free -m'
   show 'ps -eo rss,comm --sort=-rss | head -n 16'
   if [[ $VARIANT == krab && $1 != clean ]]; then
-    show 'pid=$(systemctl show -p MainPID --value krab-agent); test "$pid" -gt 0 && grep "^VmRSS:" "/proc/$pid/status"'
+    show "$RSS_CMD"
   fi
   echo "### $1 totals" >> "$OUT"
   show "sudo awk '/^(MemTotal|MemAvailable|AnonPages|Slab):/' /proc/meminfo"
@@ -166,6 +173,11 @@ WAIT=420 wait_until node_ready
 sleep "$SETTLE"
 snapshot idle
 
+pod_workload='command: ["sleep", "infinity"]'
+if [[ $PF_RSS == 1 ]]; then
+  pod_workload='command: ["sh", "-c", "nc -l -p 8080 -e cat; exec sleep infinity"]
+        ports: [{containerPort: 8080}]'
+fi
 kci apply -f - >/dev/null <<EOY
 apiVersion: apps/v1
 kind: Deployment
@@ -181,11 +193,73 @@ spec:
       containers:
       - name: c
         image: busybox:1.37
-        command: ["sleep", "infinity"]
+        $pod_workload
 EOY
 kc rollout status deployment/bb --timeout=420s >/dev/null
 sleep "$SETTLE"
 snapshot pods
+if [[ $PF_RSS == 1 ]]; then
+  pid=$(vm 'systemctl show -p MainPID --value krab-agent')
+  [[ $pid =~ ^[1-9][0-9]*$ ]]
+  pf_log=$TMP/pf.log
+  docker exec -i "$CP" timeout --kill-after=5 240 bash -s "$PODS" >"$pf_log" 2>&1 <<'EOS' &
+set -euo pipefail
+export KUBECTL_PORT_FORWARD_WEBSOCKETS=false
+dir=$(mktemp -d)
+pids=() fds=()
+trap 'for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done; rm -rf "$dir"' EXIT
+names=$(kubectl get pods -l app=bb -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}')
+mapfile -t pods <<< "$names"
+[[ ${#pods[@]} == "$1" ]] || { echo "Expected $1 Pods, got ${#pods[@]}" >&2; exit 1; }
+for pod in "${pods[@]}"; do
+  kubectl port-forward --address 127.0.0.1 "pod/$pod" :8080 >"$dir/$pod" 2>&1 &
+  pids+=("$!")
+done
+deadline=$((SECONDS + 45))
+for pod in "${pods[@]}"; do
+  until port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) -> 8080$/\1/p' "$dir/$pod") && [[ -n $port ]]; do
+    (( SECONDS < deadline )) || { cat "$dir/$pod" >&2; exit 1; }
+    sleep 1
+  done
+  exec {fd}<>"/dev/tcp/127.0.0.1/$port"
+  fds+=("$fd")
+done
+for round in 1 2 3 4; do
+  for fd in "${fds[@]}"; do
+    printf '%s\n' "$round" >&"$fd"
+  done
+  for fd in "${fds[@]}"; do
+    if ! IFS= read -r -t 5 answer <&"$fd" || [[ $answer != "$round" ]]; then
+      echo "Missing TCP echo in round $round" >&2
+      exit 1
+    fi
+  done
+  echo "PF_SAMPLE $round"
+  sleep 15
+done
+EOS
+  pf_pid=$!
+  echo "### port-forward RSS (SPDY, $PODS connections)" >>"$OUT"
+  for round in 1 2 3 4; do
+    deadline=$((SECONDS + 90))
+    until grep -qx "PF_SAMPLE $round" "$pf_log"; do
+      if ! kill -0 "$pf_pid" 2>/dev/null || (( SECONDS >= deadline )); then
+        cat "$pf_log" >&2
+        exit 1
+      fi
+      sleep 1
+    done
+    rss=$(vm "$RSS_CMD")
+    [[ $(vm 'systemctl show -p MainPID --value krab-agent') == "$pid" ]]
+    printf 'sample %s %s\n' "$round" "$rss" >>"$OUT"
+  done
+  wait "$pf_pid" || { cat "$pf_log" >&2; exit 1; }
+  sleep 10
+  rss=$(vm "$RSS_CMD")
+  [[ $(vm 'systemctl show -p MainPID --value krab-agent') == "$pid" ]]
+  printf 'after close %s\n' "$rss" >>"$OUT"
+fi
+
 {
   echo "### cluster"
   echo '$ kubectl get nodes -o wide'
@@ -196,4 +270,5 @@ snapshot pods
   echo
   echo "restarts: $(kc get pods -A --field-selector "spec.nodeName=$NODE" -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')"
 } >> "$OUT"
+
 cat "$OUT"
