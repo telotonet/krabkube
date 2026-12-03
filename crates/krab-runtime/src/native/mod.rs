@@ -89,6 +89,7 @@ struct Entry {
     backoff_ms: u64,
     launched: Option<Instant>,
     starting: bool,
+    removing: bool,
 }
 
 struct ExecState {
@@ -389,11 +390,14 @@ impl Native {
         i
     }
 
-    async fn net_release(&self, id: &str) {
+    async fn net_release(&self, id: &str) -> io::Result<()> {
         if let Some(n) = self.inner.net.clone() {
             let id = id.to_string();
-            let _ = tokio::task::spawn_blocking(move || n.release(&id)).await;
+            tokio::task::spawn_blocking(move || n.release(&id))
+                .await
+                .map_err(io::Error::other)??;
         }
+        Ok(())
     }
 
     fn adopt_pending(&self) {
@@ -493,6 +497,7 @@ impl Native {
                     backoff_ms: 0,
                     launched: None,
                     starting: false,
+                    removing: false,
                 },
             );
         }
@@ -690,7 +695,8 @@ impl Native {
         let (meta, epoch) = {
             let mut g = self.lock();
             let e = g.get_mut(&id).ok_or_else(|| not_found(&id))?;
-            if e.starting
+            if e.removing
+                || e.starting
                 || e.meta.state == "running"
                 || expect.is_some_and(|ep| ep != e.epoch || e.stopping)
             {
@@ -1439,7 +1445,7 @@ impl Runtime for Native {
             Ok(m) => m,
             Err(e) => {
                 self.cleanup_dir(&id);
-                self.net_release(&id).await;
+                let _ = self.net_release(&id).await;
                 return Err(e);
             }
         };
@@ -1452,6 +1458,7 @@ impl Runtime for Native {
                 backoff_ms: 0,
                 launched: None,
                 starting: false,
+                removing: false,
             },
         );
         self.rewrite_hosts();
@@ -1463,6 +1470,12 @@ impl Runtime for Native {
         {
             let mut g = self.lock();
             let e = g.get_mut(id).ok_or_else(|| not_found(id))?;
+            if e.removing {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "container is being removed",
+                ));
+            }
             if e.meta.state == "running" || e.starting {
                 return Ok(());
             }
@@ -1506,31 +1519,55 @@ impl Runtime for Native {
 
     async fn remove(&self, id: &str, force: bool) -> io::Result<()> {
         self.ensure_managed(id)?;
-        if self.is_running(id) {
-            if !force {
+        {
+            let mut entries = self.lock();
+            let entry = entries.get_mut(id).ok_or_else(|| not_found(id))?;
+            if entry.starting || entry.removing {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "container lifecycle operation is in progress",
+                ));
+            }
+            if entry.meta.state == "running" && !force {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("container {id} is running"),
                 ));
             }
-            self.stop(id, 0).await?;
+            entry.removing = true;
+            entry.stopping = true;
         }
-        let _ = self.youki_status(&["delete", "--force", id]).await;
-        self.lock().remove(id);
-        self.cleanup_dir(id);
-        self.net_release(id).await;
-        let log = self.log_path(id);
-        let _ = fs::remove_file(logfile::rotated(&log));
-        let _ = fs::remove_file(&log);
-        if let Some(cg) = crate::cgroup::native_cgroup_path(id) {
-            let p = Path::new(CGROUP_ROOT).join(cg);
-            let _ = fs::remove_dir(&p);
-            if let Some(parent) = p.parent() {
-                let _ = fs::remove_dir(parent);
+        let rt = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let result = async {
+                rt.stop(&id, 0).await?;
+                let _ = rt.youki_status(&["delete", "--force", &id]).await;
+                rt.net_release(&id).await?;
+                rt.cleanup_dir(&id);
+                let log = rt.log_path(&id);
+                let _ = fs::remove_file(logfile::rotated(&log));
+                let _ = fs::remove_file(&log);
+                if let Some(cg) = crate::cgroup::native_cgroup_path(&id) {
+                    let p = Path::new(CGROUP_ROOT).join(cg);
+                    let _ = fs::remove_dir(&p);
+                    if let Some(parent) = p.parent() {
+                        let _ = fs::remove_dir(parent);
+                    }
+                }
+                Ok(())
             }
-        }
-        self.rewrite_hosts();
-        Ok(())
+            .await;
+            if result.is_ok() {
+                rt.lock().remove(&id);
+                rt.rewrite_hosts();
+            } else if let Some(entry) = rt.lock().get_mut(&id) {
+                entry.removing = false;
+            }
+            result
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     async fn net_forget(&self, key: &str, uid: &str) {
@@ -1555,7 +1592,7 @@ impl Runtime for Native {
             let entries = self.lock();
             let meta = &entries
                 .get(&info.id)
-                .filter(|e| e.meta.labels == info.labels)
+                .filter(|e| !e.removing && e.meta.labels == info.labels)
                 .ok_or_else(|| not_found(&info.id))?
                 .meta;
             match (&self.inner.net, &meta.host_ip) {
@@ -1971,6 +2008,7 @@ mod tests {
                 backoff_ms: 0,
                 launched: None,
                 starting: false,
+                removing: false,
             },
         );
     }
@@ -2056,6 +2094,34 @@ mod tests {
             assert!(n.start(id).await.is_err());
             let e = &n.lock()[id];
             assert_eq!((e.epoch, e.starting), (5, false));
+        });
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[test]
+    fn removal_keeps_the_container_id_unavailable() {
+        let r = root("removing");
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "exited");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            n.lock().get_mut(id).unwrap().removing = true;
+            assert_eq!(
+                n.start(id).await.unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                n.remove(id, true).await.unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(n.lock().contains_key(id));
+            n.lock().get_mut(id).unwrap().removing = false;
+            n.remove(id, true).await.unwrap();
+            assert!(!n.lock().contains_key(id));
         });
         fs::remove_dir_all(&r).unwrap();
     }
