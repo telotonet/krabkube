@@ -60,7 +60,7 @@ impl Params {
                 "stdout" | "output" => p.stdout = v == "true",
                 "stderr" | "error" => p.stderr = v == "true",
                 "tty" => p.tty = v == "true",
-                "ports" => {
+                "port" | "ports" => {
                     p.ports
                         .extend(v.split(',').filter_map(|x| x.trim().parse::<u16>().ok()));
                 }
@@ -1260,6 +1260,15 @@ mod tests {
             }
         }
         (out, err, error)
+    }
+
+    #[test]
+    fn params_accept_port_and_ports() {
+        let a = Params::parse(Some("port=80&port=443"));
+        let b = Params::parse(Some("ports=80,443"));
+        assert_eq!(a.ports, vec![80, 443]);
+        assert_eq!(b.ports, vec![80, 443]);
+        assert!(Params::parse(Some("tcp=80")).ports.is_empty());
     }
 
     #[tokio::test]
