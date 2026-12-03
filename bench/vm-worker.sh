@@ -9,6 +9,11 @@ K3S_VERSION=${K3S_VERSION:-v1.34.1+k3s1}
 FLANNEL_VERSION=${FLANNEL_VERSION:-v0.28.11}
 PODS=${PODS:-20}
 SETTLE=${SETTLE:-180}
+KRAB=${KRAB:-}
+if [[ -n $KRAB ]]; then
+  [[ $VARIANT == krab ]] || { echo "KRAB is only supported for the krab variant" >&2; exit 1; }
+  [[ $KRAB = /* && -f $KRAB && -x $KRAB ]] || { echo "KRAB must be an absolute path to an executable: $KRAB" >&2; exit 1; }
+fi
 VM_MEM=${VM_MEM:-1024}
 OUT=${OUT:-$PWD/vm-$VARIANT.txt}
 NODE=worker-1gb
@@ -144,6 +149,12 @@ EOY
     vm "sudo DEBIAN_FRONTEND=noninteractive sh -c 'command -v nft >/dev/null || { apt-get update -qq && apt-get install -y -qq nftables >/dev/null; }' && sudo KRAB_VERSION=$KRAB_VERSION sh deploy/install.sh >/dev/null"
     printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32\n' "$CPIP" "$HASH" "$NODE" "$CPIP" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
     printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'
+    if [[ -n $KRAB ]]; then
+      candidate_hash=$(sha256sum < "$KRAB")
+      installed_hash=$(vm 'sudo tee /usr/local/bin/krab >/dev/null && sha256sum < /usr/local/bin/krab' < "$KRAB")
+      [[ "$candidate_hash" == "$installed_hash" ]] || { echo "Candidate binary checksum mismatch" >&2; exit 1; }
+      printf '### krab candidate\n%s\n' "$installed_hash" >> "$OUT"
+    fi
     vm 'sudo systemctl enable -q --now krab-agent'
   fi
 fi

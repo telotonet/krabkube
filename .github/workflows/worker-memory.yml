@@ -1,6 +1,11 @@
 name: worker memory
 on:
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: Build this commit as the krab candidate binary and benchmark only the krab VM
+        type: boolean
+        default: false
   push:
     branches: ['bench/**']
 permissions:
@@ -12,9 +17,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [kubeadm, k3s, krab]
+        variant: ${{ inputs.candidate && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.candidate
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build krab candidate
+        if: inputs.candidate
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          cargo build --locked --release -p krabkube --target x86_64-unknown-linux-musl
+          echo "KRAB=$PWD/target/x86_64-unknown-linux-musl/release/krab" >> "$GITHUB_ENV"
       - name: Prepare QEMU
         run: |
           sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils
