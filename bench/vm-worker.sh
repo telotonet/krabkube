@@ -69,7 +69,7 @@ sleep "$SETTLE"
 show() { printf '$ %s\n' "$1" >> "$OUT"; vm "$1" >> "$OUT"; echo >> "$OUT"; }
 snapshot() {
   echo "### $1" >> "$OUT"
-  vm 'sync; echo 3 | sudo tee /proc/sys/vm/drop_caches' >/dev/null
+  vm 'sudo systemctl stop packagekit 2>/dev/null; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches' >/dev/null
   sleep 5
   show 'free -m'
   show 'ps -eo rss,comm --sort=-rss | head -n 16'
