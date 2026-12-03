@@ -275,9 +275,6 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         if cl.service_proxy {
             services::teardown().await;
         }
-        if cl.network_policy.is_some() {
-            netpol::teardown().await;
-        }
     }
     rt.shutdown().await;
     res

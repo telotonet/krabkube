@@ -2,6 +2,7 @@ use crate::client::Client;
 use crate::watcher::{self, Msg};
 use krab_controllers::kubelet::PodGateRequest;
 use krab_controllers::util::{name, ns, s, uid};
+use krab_runtime::native::net::policy_table;
 use krab_runtime::{ContainerInfo, Runtime, is_managed};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,8 +10,6 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-pub const TABLE: &str = "krab_np";
 
 type Labels = BTreeMap<String, String>;
 
@@ -275,8 +274,10 @@ pub fn compile(
     namespaces: &BTreeMap<String, Labels>,
     pods: &BTreeMap<String, PodRef>,
     node: &str,
+    bridge: &str,
 ) -> String {
     let world = World { namespaces, pods };
+    let table = policy_table(bridge);
     let mut jumps = String::new();
     let mut chains = String::new();
     let mut count = 0usize;
@@ -284,6 +285,7 @@ pub fn compile(
         (true, "ingress", "from", "saddr", "daddr"),
         (false, "egress", "to", "daddr", "saddr"),
     ] {
+        let hook = if ingress { "oifname" } else { "iifname" };
         for pod in pods.values().filter(|p| p.node == node) {
             let selected: Vec<&Value> = policies
                 .values()
@@ -308,19 +310,22 @@ pub fn compile(
             }
             let chain = format!("p{count}");
             count += 1;
-            jumps.push_str(&format!("\t\tip {own_field} {} jump {chain}\n", pod.ip));
+            jumps.push_str(&format!(
+                "\t\t{hook} \"{bridge}\" ip {own_field} {} jump {chain}\n",
+                pod.ip
+            ));
             chains.push_str(&format!(
                 "\tchain {chain} {{\n{}\t\tdrop\n\t}}\n",
                 lines.into_iter().collect::<String>()
             ));
         }
     }
-    let reset = format!("table inet {TABLE} {{}}\ndelete table inet {TABLE}\n");
+    let reset = format!("table inet {table} {{}}\ndelete table inet {table}\n");
     if count == 0 {
         return reset;
     }
     format!(
-        "{reset}table inet {TABLE} {{\n\tchain forward {{\n\t\ttype filter hook forward priority filter; policy accept;\n\t\tct state established,related accept\n{jumps}\t}}\n{chains}}}\n"
+        "{reset}table inet {table} {{\n\tchain forward {{\n\t\ttype filter hook forward priority filter; policy accept;\n\t\tct state established,related accept\n{jumps}\t}}\n{chains}}}\n"
     )
 }
 
@@ -533,7 +538,7 @@ pub async fn run<R: Runtime>(
         let mut known = pods.clone();
         known.retain(|_, p| p.node != node || owns_ip(p, &live));
         known.extend(pending.clone());
-        let script = compile(&policies, &by_name, &known, &node);
+        let script = compile(&policies, &by_name, &known, &node, &bridge);
         if script != applied {
             if let Err(e) = filter_bridged_traffic(&bridge) {
                 eprintln!("krab-agent: {e}");
@@ -568,10 +573,6 @@ pub async fn run<R: Runtime>(
             }
         }
     }
-}
-
-pub async fn teardown() {
-    let _ = crate::wg::run_cmd("nft", &["delete", "table", "inet", TABLE], None).await;
 }
 
 #[cfg(test)]
@@ -613,16 +614,45 @@ mod tests {
     fn no_policy_leaves_no_table() {
         let (n, p) = world();
         assert_eq!(
-            compile(&BTreeMap::new(), &n, &p, "me"),
+            compile(&BTreeMap::new(), &n, &p, "me", "krab0"),
             "table inet krab_np {}\ndelete table inet krab_np\n"
         );
+        let table = policy_table("cni0");
+        assert_ne!(table, "krab_np");
+        assert_eq!(
+            compile(&BTreeMap::new(), &n, &p, "me", "cni0"),
+            format!("table inet {table} {{}}\ndelete table inet {table}\n")
+        );
+    }
+
+    #[test]
+    fn pod_jumps_are_scoped_to_the_bridge_and_own_table() {
+        let (n, p) = world();
+        let out = compile(
+            &policies(json!({"podSelector": {}, "policyTypes": ["Ingress", "Egress"]})),
+            &n,
+            &p,
+            "me",
+            "krab9",
+        );
+        let table = policy_table("krab9");
+        assert!(out.contains(&format!("table inet {table} {{\n")));
+        assert!(out.contains("oifname \"krab9\" ip daddr 10.42.0.2 jump"));
+        assert!(out.contains("iifname \"krab9\" ip saddr 10.42.0.2 jump"));
+        assert!(!out.contains("iifname \"krab9\" ip daddr"));
+        assert!(!out.contains("oifname \"krab9\" ip saddr"));
+        assert!(!out.contains("krab_np "));
+        assert!(!out.contains("krab_np\n"));
     }
 
     #[test]
     fn default_deny_isolates_only_local_pods_of_the_namespace() {
         let (n, p) = world();
-        let out = compile(&policies(json!({"podSelector": {}})), &n, &p, "me");
-        assert!(out.contains("ip daddr 10.42.0.2 jump") && out.contains("ip daddr 10.42.0.3 jump"));
+        let out = compile(&policies(json!({"podSelector": {}})), &n, &p, "me", "krab0");
+        assert!(
+            out.contains("oifname \"krab0\" ip daddr 10.42.0.2 jump")
+                && out.contains("oifname \"krab0\" ip daddr 10.42.0.3 jump")
+        );
         assert!(!out.contains("10.42.1.2") && !out.contains("ip saddr 10.42.0.2 jump"));
         assert!(!out.contains("return"));
     }
@@ -640,6 +670,7 @@ mod tests {
             &n,
             &p,
             "me",
+            "krab0",
         );
         assert!(out.contains("ip saddr { 10.42.0.2 } tcp dport { 8080, 9000-9010 } return"));
         assert!(out.contains("ip saddr { 10.42.0.2 } meta l4proto udp return"));
@@ -658,8 +689,9 @@ mod tests {
             &n,
             &p,
             "me",
+            "krab0",
         );
-        assert!(out.contains("ip saddr 10.42.0.3 jump p0"));
+        assert!(out.contains("iifname \"krab0\" ip saddr 10.42.0.3 jump p0"));
         assert!(out.contains("ip daddr { 10.42.0.2 } return"));
         assert!(!out.contains("ip daddr 10.42.0.3 jump"));
     }
@@ -676,6 +708,7 @@ mod tests {
             &n,
             &p,
             "me",
+            "krab0",
         );
         assert!(out.contains("ip daddr { 10.42.0.2 } tcp dport { 8080 } return"));
         assert!(!out.contains("10.42.1.2"));
@@ -768,6 +801,7 @@ mod tests {
             &n,
             &p,
             "me",
+            "krab0",
         );
         assert!(!out.contains("return"));
     }

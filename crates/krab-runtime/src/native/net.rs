@@ -355,6 +355,15 @@ pub fn veth_name(key: &str) -> String {
     format!("kv{}", hash10(key))
 }
 
+pub fn policy_table(bridge: &str) -> String {
+    if bridge == "krab0" {
+        "krab_np".to_string()
+    } else {
+        let encoded: String = bridge.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("krabnp_{encoded}")
+    }
+}
+
 pub fn netns_path(key: &str) -> PathBuf {
     Path::new(NETNS_DIR).join(netns_name(key))
 }
@@ -1090,16 +1099,20 @@ impl Net {
     }
 
     fn clean_host(&self) -> io::Result<()> {
+        let bridge_owned = self.bridge_owned()?;
         self.holds().clear();
         let keys: Vec<String> = self.st().pods.keys().cloned().collect();
         for k in &keys {
             self.delete_pod_links(k);
         }
-        if self.bridge_owned()? {
+        if bridge_owned {
             self.ip(&["link", "del", &self.cfg.bridge])?;
         }
         let t = self.cfg.table();
-        self.nft_apply(&format!("table inet {t} {{}}\ndelete table inet {t}\n"))?;
+        let p = policy_table(&self.cfg.bridge);
+        self.nft_apply(&format!(
+            "table inet {t} {{}}\ndelete table inet {t}\ntable inet {p} {{}}\ndelete table inet {p}\n"
+        ))?;
         self.restore_sysctls();
         Ok(())
     }
@@ -1546,6 +1559,14 @@ unreachable 10.88.7.0/24\n",
         assert!(veth_name(k).len() <= 15);
         assert!(netns_name(k).starts_with("krab-"));
         assert_eq!(netns_path(k), Path::new("/run/netns").join(netns_name(k)));
+    }
+
+    #[test]
+    fn policy_tables_are_unique_per_bridge() {
+        assert_eq!(policy_table("krab0"), "krab_np");
+        assert_eq!(policy_table("br-9"), "krabnp_62722d39");
+        assert_ne!(policy_table("br-9"), policy_table("br_9"));
+        assert_ne!(policy_table("krab0"), policy_table("Krab0"));
     }
 
     fn spec(cp: u16, hp: u16, proto: &str, hip: Option<&str>) -> PortSpec {
