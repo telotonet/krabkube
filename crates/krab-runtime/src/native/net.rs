@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "ipam6.rs"]
+mod ipam6;
+
 use crate::PortSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
