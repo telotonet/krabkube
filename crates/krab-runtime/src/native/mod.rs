@@ -1508,6 +1508,17 @@ impl Runtime for Native {
                 e.stopping = true;
             }
         }
+        let wait_started = Instant::now();
+        let startup_wait = Duration::from_secs(timeout_secs.max(1));
+        while self.lock().get(id).is_some_and(|entry| entry.starting) {
+            if wait_started.elapsed() >= startup_wait {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "container is still starting",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         if !self.is_running(id) {
             return Ok(());
         }
@@ -2110,6 +2121,23 @@ mod tests {
             let e = &n.lock()[id];
             assert_eq!((e.epoch, e.starting), (epoch, false));
         });
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_a_pending_start() {
+        let r = root("stop-starting");
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "created");
+        n.lock().get_mut(id).unwrap().starting = true;
+        let mut stop = std::pin::pin!(n.stop(id, 1));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(stop.as_mut().poll(&mut cx).is_pending());
+        assert!(n.lock()[id].stopping);
+
+        n.lock().get_mut(id).unwrap().starting = false;
+        stop.await.unwrap();
         fs::remove_dir_all(&r).unwrap();
     }
 
