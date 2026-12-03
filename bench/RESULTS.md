@@ -116,20 +116,39 @@ After the emptyDir mount and cleanup hardening (`497eba4`), a repeat of all 166 
 
 ## Full NodeConformance on GitHub Actions (2026-12-03)
 
-Both runs used kubeadm v1.34.0, four Ginkgo workers and a native krab worker. The conformance fixture allowed `/tmp` and `/etc` as hostPath prefixes, alongside the runtime's protected path checks.
+The three runs used kubeadm v1.34.0, four Ginkgo workers and a native krab worker. The conformance fixture allowed `/tmp` and `/etc` as hostPath prefixes, alongside the runtime's protected path checks.
 
 | Commit | Specs passed | Specs failed | Ginkgo duration | Agent RSS at end |
 | --- | ---: | ---: | ---: | ---: |
 | [`1d638cf`](https://github.com/telotonet/krabkube/actions/runs/47103735521) | 156/166 | 10 | 2188.404 s | 10900 KiB |
 | [`6311029`](https://github.com/telotonet/krabkube/actions/runs/47104075061) | 163/166 | 3 | 2171.134 s | 11016 KiB |
+| [`b024e84`](https://github.com/telotonet/krabkube/actions/runs/47111496009) | 164/166 | 2 | 2052.817 s | 11096 KiB |
 
 ![Full NodeConformance pass counts on kubeadm 1.34](../docs/assets/media/en/conformance.png)
 
 With `--allow-probe-host` enabled on the fixture, all four HTTP and HTTPS lifecycle hook specs passed on `6311029`. The unsafe sysctl spec passed after the agent reported `SysctlForbidden`. The projected ConfigMap and Secret specs also passed in the second run. They failed in the first run with missing projected files. The cause of the difference remains open.
 
-Three specs failed in both runs. The protected host `/etc/hosts` mount was refused. An unprivileged process did not gain privileges with an omitted `allowPrivilegeEscalation` field. The worker did not reset the restart back-off when the pod's image changed. Ginkgo totals agree with the JUnit spec records after excluding suite hooks. The CI logs also show temporary report cleanup errors in both runs.
+The image-update back-off spec passed after the worker started applying image
+changes to active pods in `b024e84`. The two remaining specs expect access
+to the host's protected `/etc/hosts` file and privilege escalation when
+`allowPrivilegeEscalation` is omitted. Ginkgo totals agree with the JUnit
+spec records after excluding suite hooks. The first two runs also reported
+temporary report cleanup errors.
 
-The two RSS values are single end-of-run samples from the conformance fixture. The separate 20-pod VM comparison is recorded above.
+All four HTTP and HTTPS lifecycle specs passed again after probe host
+validation and HTTP request hardening on [`d382eb7`](https://github.com/telotonet/krabkube/actions/runs/47117217156).
+
+The RSS figures are single end-of-run samples from the conformance fixture.
+The separate 20-pod VM comparison is recorded above.
+
+## k3s control-plane failover (2026-12-03)
+
+The HA fixture ran k3s `v1.34.1+k3s1` with three embedded etcd servers, an
+HAProxy API endpoint and two native krab workers. After stopping the first
+control-plane server, the fixture created one new pod on each worker and
+reached all four Service backends, including the two existing pods.
+The agent RSS readings during the network checks before failover were
+7296 KiB and 6864 KiB. [GitHub Actions run](https://github.com/telotonet/krabkube/actions/runs/47117222758/job/144291371411)
 
 ## Two-hour churn soak (commit 8107ecc, 2026-12-02)
 
