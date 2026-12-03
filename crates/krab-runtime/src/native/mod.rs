@@ -1614,11 +1614,8 @@ impl Runtime for Native {
             }
         };
         if let Some((net, key, uid)) = network {
-            let id = info.id.clone();
-            let s = tokio::task::spawn_blocking(move || net.dial(&key, &id, &uid, port))
-                .await
-                .map_err(io::Error::other)??;
-            return Ok(Box::new(tokio::net::TcpStream::from_std(s)?) as Box<dyn crate::Duplex>);
+            let s = net.dial(key, info.id.clone(), uid, port).await?;
+            return Ok(Box::new(s));
         }
         if direct_ip.is_empty() {
             return Err(io::Error::new(

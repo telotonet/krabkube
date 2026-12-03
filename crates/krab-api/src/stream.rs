@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{self, Receiver};
+use tokio::sync::watch;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
@@ -25,6 +26,7 @@ const WS_V1: &str = "channel.k8s.io";
 const WS_PF_B64: &str = "v4.base64.channel.k8s.io";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const PF_MAX_PORTS: usize = 64;
+const PF_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const COLLECT_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_MSG_MAX: usize = 1 << 20;
 const WS_QUEUE: usize = 32;
@@ -779,6 +781,7 @@ async fn ws_portforward<R: Runtime>(
         }
     }
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..ports.len()).map(|_| mpsc::channel(8)).unzip();
+    let (live, closed) = watch::channel(());
     let reader = tokio::spawn(async move {
         while let Some(msg) = stream.next().await {
             let b = match msg {
@@ -801,13 +804,15 @@ async fn ws_portforward<R: Runtime>(
             }
             let _ = senders[idx].send(Bytes::copy_from_slice(rest)).await;
         }
+        drop(live);
     });
     let mut handles = Vec::new();
     for (i, rrx) in receivers.into_iter().enumerate() {
         let (tx, app, pod, info) = (tx.clone(), app.clone(), pod.clone(), info.clone());
         let port = ports[i];
+        let closed = closed.clone();
         handles.push(tokio::spawn(async move {
-            pf_ws_pair(app, tx, rrx, pod, info, port, i).await;
+            pf_ws_pair(app, tx, rrx, pod, info, (port, i), closed).await;
         }));
     }
     for h in handles {
@@ -818,18 +823,36 @@ async fn ws_portforward<R: Runtime>(
     reader.abort();
 }
 
+async fn forward_connect(
+    dial: impl Future<Output = std::io::Result<Box<dyn krab_runtime::Duplex>>>,
+    mut closed: watch::Receiver<()>,
+) -> Option<std::io::Result<Box<dyn krab_runtime::Duplex>>> {
+    tokio::select! {
+        biased;
+        _ = closed.changed() => None,
+        result = tokio::time::timeout(PF_CONNECT_TIMEOUT, dial) => {
+            Some(result.unwrap_or_else(|e| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, e))))
+        }
+    }
+}
+
 async fn pf_ws_pair<R: Runtime>(
     app: Arc<App<R>>,
     tx: mpsc::Sender<Out>,
     mut rx: mpsc::Receiver<Bytes>,
     pod: String,
     info: ContainerInfo,
-    port: u16,
-    idx: usize,
+    (port, idx): (u16, usize),
+    closed: watch::Receiver<()>,
 ) {
     let ech = (idx as u8) * 2 + 1;
     let dch = (idx as u8) * 2;
-    let tcp = match app.rt.pod_dial(&info, port).await {
+    let connected = tokio::select! {
+        _ = tx.closed() => return,
+        result = forward_connect(app.rt.pod_dial(&info, port), closed) => result,
+    };
+    let Some(connected) = connected else { return };
+    let tcp = match connected {
         Ok(t) => t,
         Err(e) => {
             let msg = format!("error forwarding port {port} to pod {pod}: {e}");
@@ -880,6 +903,7 @@ async fn portforward<R: Runtime>(
     ports: Vec<u16>,
 ) {
     let mut pairs: HashMap<String, PfPair> = HashMap::new();
+    let (_live, closed) = watch::channel(());
     loop {
         tokio::select! {
             inc = accept.recv() => {
@@ -888,14 +912,18 @@ async fn portforward<R: Runtime>(
                 let t = inc.header("streamtype").unwrap_or("").to_string();
                 let rid = inc.header("requestid").unwrap_or("0").to_string();
                 let port = inc.header("port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-                let pair = pairs.entry(rid).or_insert(PfPair { err: None, data: None, port: 0 });
+                let mut pair = pairs.remove(&rid).unwrap_or(PfPair { err: None, data: None, port: 0 });
                 if port != 0 {
                     pair.port = port;
                 }
                 match t.as_str() {
                     "error" => pair.err = Some(inc.id),
                     "data" => pair.data = Some((inc.id, DataReader::new(inc.data))),
-                    _ => {}
+                    _ => {
+                        sess.rst(inc.id).await;
+                        pairs.insert(rid, pair);
+                        continue;
+                    }
                 }
                 let ready = match (pair.err.take(), pair.data.take()) {
                     (Some(e), Some(d))
@@ -906,18 +934,19 @@ async fn portforward<R: Runtime>(
                     (e, d) => {
                         pair.err = e;
                         pair.data = d;
+                        pairs.insert(rid, pair);
                         None
                     }
                 };
                 if let Some((err_id, (data_id, dr), port)) = ready {
                     tokio::spawn(pf_conn(
                         sess.clone(),
-                        err_id,
-                        data_id,
+                        (err_id, data_id),
                         dr,
                         app.clone(),
                         info.clone(),
                         port,
+                        closed.clone(),
                     ));
                 }
             }
@@ -928,15 +957,18 @@ async fn portforward<R: Runtime>(
 
 async fn pf_conn<R: Runtime>(
     sess: Session,
-    err_id: u32,
-    data_id: u32,
+    (err_id, data_id): (u32, u32),
     mut dr: DataReader,
     app: Arc<App<R>>,
     info: ContainerInfo,
     port: u16,
+    closed: watch::Receiver<()>,
 ) {
     let finned = Arc::new(AtomicBool::new(false));
-    let tcp = match app.rt.pod_dial(&info, port).await {
+    let Some(connected) = forward_connect(app.rt.pod_dial(&info, port), closed).await else {
+        return;
+    };
+    let tcp = match connected {
         Ok(t) => t,
         Err(e) => {
             sess.data(
@@ -1234,6 +1266,16 @@ mod tests {
         assert_eq!(a.ports, vec![80, 443]);
         assert_eq!(b.ports, vec![80, 443]);
         assert!(Params::parse(Some("tcp=80")).ports.is_empty());
+    }
+
+    #[tokio::test]
+    async fn port_forward_stops_waiting_for_a_connection_when_the_session_closes() {
+        let (live, closed) = watch::channel(());
+        let mut connect = std::pin::pin!(forward_connect(std::future::pending(), closed));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(connect.as_mut().poll(&mut cx).is_pending());
+        drop(live);
+        assert!(connect.await.is_none());
     }
 
     #[tokio::test]

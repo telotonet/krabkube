@@ -8,7 +8,8 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::net::{TcpSocket, TcpStream};
 
 const NETNS_DIR: &str = "/run/netns";
 const DEFAULT_BLOCK: [&str; 9] = [
@@ -454,35 +455,15 @@ pub fn policy_table(bridge: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn dial_netns(ns: fs::File, port: u16, fallback: Ipv4Addr) -> io::Result<std::net::TcpStream> {
-    let local: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
-    let alt: SocketAddr = (fallback, port).into();
-    std::thread::Builder::new()
-        .spawn(move || {
-            if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let t = std::time::Duration::from_secs(5);
-            let start = std::time::Instant::now();
-            let s = match std::net::TcpStream::connect_timeout(&local, t) {
-                Ok(s) => s,
-                Err(e) => {
-                    let remaining = t.saturating_sub(start.elapsed());
-                    if remaining.is_zero() {
-                        return Err(e);
-                    }
-                    std::net::TcpStream::connect_timeout(&alt, remaining)?
-                }
-            };
-            s.set_nonblocking(true)?;
-            Ok(s)
-        })?
-        .join()
-        .map_err(|_| io::Error::other("netns dial thread panicked"))?
+fn netns_sockets(ns: &fs::File) -> io::Result<(TcpSocket, TcpSocket)> {
+    if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((TcpSocket::new_v4()?, TcpSocket::new_v4()?))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn dial_netns(_ns: fs::File, _port: u16, _fallback: Ipv4Addr) -> io::Result<std::net::TcpStream> {
+fn netns_sockets(_ns: &fs::File) -> io::Result<(TcpSocket, TcpSocket)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "netns dialing requires linux",
@@ -1408,21 +1389,32 @@ impl Net {
         self.st().restore_owners(owners)
     }
 
-    pub fn dial(
-        &self,
-        key: &str,
-        id: &str,
-        uid: &str,
+    pub async fn dial(
+        self: Arc<Self>,
+        key: String,
+        id: String,
+        uid: String,
         port: u16,
-    ) -> io::Result<std::net::TcpStream> {
-        let (ns, ip) = {
-            let _op = self.op();
-            let ip = self.st().dial_ip(key, id, uid).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "pod no longer owns the network")
-            })?;
-            (fs::File::open(netns_path(key))?, ip)
-        };
-        dial_netns(ns, port, ip)
+    ) -> io::Result<TcpStream> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new().spawn(move || {
+            let result = (|| {
+                let (ns, ip) = {
+                    let _op = self.op();
+                    let ip = self.st().dial_ip(&key, &id, &uid).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "pod no longer owns the network")
+                    })?;
+                    (fs::File::open(netns_path(&key))?, ip)
+                };
+                Ok::<_, io::Error>((netns_sockets(&ns)?, ip))
+            })();
+            let _ = send.send(result);
+        })?;
+        let ((loopback, pod), ip) = receive.await.map_err(io::Error::other)??;
+        match loopback.connect((Ipv4Addr::LOCALHOST, port).into()).await {
+            Ok(stream) => Ok(stream),
+            Err(_) => pod.connect((ip, port).into()).await,
+        }
     }
 
     pub fn attach(&self, key: &str, id: &str, uid: &str, ports: &[PortSpec]) -> io::Result<Attach> {
