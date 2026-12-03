@@ -1,6 +1,6 @@
 # krab
 
-**A 6 MiB kubelet for real Kubernetes.** One static Rust binary turns a low-powered machine into a worker node of k3s or kubeadm (1.30 to 1.34). A whole node with 20 pods takes **42 MiB instead of 268 MiB**.
+**A 6–7 MiB kubelet for real Kubernetes.** One static Rust binary turns a low-powered machine into a worker node of k3s or kubeadm (1.30 to 1.34). A whole node with 20 pods takes **42 MiB instead of 268 MiB**.
 
 [![crates.io](https://img.shields.io/crates/v/krabkube)](https://crates.io/crates/krabkube) [![release](https://img.shields.io/github/v/release/telotonet/krabkube)](https://github.com/telotonet/krabkube/releases) [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -12,7 +12,7 @@
 | node anonymous memory | **9.8 MiB** | 204.1 MiB |
 | idle node memory | **12.2 MiB** | 94.4 MiB |
 | agent process RSS, idle / 20 pods | **5 to 6 / 7 to 9 MiB** | kubelet + kube-proxy + flannel: 61 / 73 MiB |
-| binary | **6 MiB** | 200 MiB |
+| binary | **6–7 MiB** | 200 MiB |
 
 krab node = agent + WireGuard + ClusterIP + DNS + youki shims + pods. k3s node = kubelet + kube-proxy + flannel + containerd + shims + pods, same method, same host, [bench/RESULTS.md](bench/RESULTS.md). The same agent measured 4.9 / 6.5 MiB on arm64 and 5.1 / 6.8 MiB on a small cloud VM; a 30-minute soak with a rollout every minute stays at 3.7 to 4.0 MiB after the allocator trims (growth under churn is about 13 KiB per rollout, being tracked).
 
@@ -23,7 +23,7 @@ brew install telotonet/tap/krab        # Linux; or: cargo install krabkube, or t
 ```
 ```sh
 # on the worker, token from `kubeadm token create --print-join-command`
-sudo KRAB_VERSION=v0.2.7 sh deploy/install.sh
+sudo KRAB_VERSION=v0.2.8 sh deploy/install.sh
 sudoedit /etc/krab/agent.env                         # server, ca hash, node name
 sudo sh -c 'umask 077; cat > /etc/krab/join-token'
 sudo systemctl enable --now krab-agent
@@ -38,7 +38,7 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 - **kubectl:** `logs`, `exec`, `attach`, `port-forward`, `top` (real metrics-server).
 - **Network:** pod CIDR from the node, WireGuard between krab nodes, ClusterIP via nftables, cluster DNS.
 - **Node health:** real Memory/Disk/PID pressure, eviction (BestEffort first), unused image GC.
-- **Isolation:** youki with a default seccomp profile, no privileged or host-network pods, node authorizer, SubjectAccessReview on the kubelet API.
+- **Isolation:** youki with a default seccomp profile, privileged and host-network pods refused unless the node opts in, node authorizer, SubjectAccessReview on the kubelet API.
 
 ## Compatibility
 
@@ -47,7 +47,7 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 | k3s 1.34 | agent suite, join with rotation, `kubectl top`, two-node networking |
 | kubeadm 1.30 to 1.34 | containerd node next to a krab node: join, Deployment on both, logs, exec |
 
-[bench/node-checks.sh](bench/node-checks.sh): 35 sig-node behaviour checks, all pass. CI runs the full matrix nightly and on tags.
+[bench/node-checks.sh](bench/node-checks.sh): 49 behaviour checks, including NetworkPolicy, pass on every kubeadm version above. CI runs the full matrix nightly and on tags.
 
 ## Limitations
 
