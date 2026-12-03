@@ -58,6 +58,7 @@ EOY
 
 {
 pod p-ok Never "" '["sh","-c","echo hi-ok"]'
+pod p-pvc Never '  volumes: [{name: work, persistentVolumeClaim: {claimName: missing}}]' '["true"]' '    volumeMounts: [{name: work, mountPath: /work}]'
 pod p-false Never "" '["false"]'
 pod p-onfail OnFailure "" '["sh","-c","echo run; exit 1"]'
 pod p-crash Always "" '["sh","-c","exit 3"]'
@@ -389,6 +390,31 @@ EOY
 late_logged() { kc -n $NS logs np-late 2>/dev/null | grep -q 'np-'; }
 until_true 60 late_logged
 check "a new pod is filtered from its first instruction" bash -c "$KC -n $NS logs np-late | grep -q np-blocked"
+if [[ ${POLICY_BURST:-0} == 1 ]]; then
+  kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: np-burst}
+spec:
+  replicas: 20
+  selector: {matchLabels: {burst: np}}
+  template:
+    metadata: {labels: {burst: np, np: late}}
+    spec:
+      nodeName: $NODE
+      containers:
+      - {name: c, image: $BB, command: ["sh","-c","wget -qO- -T3 http://$NPIP:8080/ || echo np-blocked; sleep 3600"]}
+EOY
+  burst_filtered() {
+    local output
+    output=$(kc -n "$NS" logs -l burst=np --tail=10 --max-log-requests=20 2>/dev/null) || return 1
+    [[ $(grep -cFx np-blocked <<<"$output") -eq 20 ]]
+  }
+  kc -n "$NS" rollout status deployment/np-burst --timeout=90s >/dev/null
+  until_true 30 burst_filtered
+  check "all 20 pods in a start burst are filtered from their first request" burst_filtered
+  kc -n "$NS" delete deployment np-burst --wait=false >/dev/null
+fi
 kc -n $NS delete networkpolicy --all >/dev/null
 until_true 30 reach np-stranger
 check "deleting the policies restores traffic" reach np-stranger
@@ -474,6 +500,16 @@ sibling_netns_holds() {
 }
 until_true 60 sibling_netns_holds
 check "a restarted container keeps the network of its pod siblings" sibling_netns_holds
+
+unsupported_pvc() {
+  local events
+  events=$(kc -n "$NS" get events --field-selector involvedObject.name=p-pvc,reason=FailedMount \
+    -o 'jsonpath={.items[*].message}') || return 1
+  [[ $events == *'volume work: persistentVolumeClaim volumes are not supported by krab agent'* ]] &&
+    [[ -z $(jp p-pvc '{.status.containerStatuses[0].containerID}') ]]
+}
+until_true 30 unsupported_pvc
+check "the agent reports unsupported PVCs as FailedMount" unsupported_pvc
 
 pass=$(grep -c '^PASS' "$RESULTS")
 fail=$(grep -c '^FAIL' "$RESULTS")

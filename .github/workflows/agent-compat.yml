@@ -124,6 +124,7 @@ jobs:
       - name: Test a kubeadm cluster with containerd and krab nodes
         env:
           KIND_NODE_IMAGE: kindest/node:${{ matrix.version }}
+          POLICY_BURST: ${{ matrix.version == 'v1.34.0' && '1' || '0' }}
           NODE_CHECKS: '1'
         run: |
           set -o pipefail
