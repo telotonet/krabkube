@@ -110,10 +110,8 @@ pub fn target(p: &Value, pod_ip: &str, allowed: Option<Subnet>) -> Result<String
     let Some(host) = host.filter(|h| *h != pod_ip) else {
         return Ok(pod_ip.to_string());
     };
-    let inside = allowed.is_some_and(|net| {
-        host.parse::<Ipv4Addr>()
-            .is_ok_and(|ip| Subnet::parse(&format!("{ip}/{}", net.prefix)).ok() == Some(net))
-    });
+    let inside =
+        allowed.is_some_and(|net| host.parse::<Ipv4Addr>().is_ok_and(|ip| net.contains(ip)));
     if inside {
         Ok(host.to_string())
     } else {

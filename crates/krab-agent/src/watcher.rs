@@ -9,6 +9,7 @@ pub enum Msg {
     Reset(Vec<Value>),
     Upsert(Value),
     Delete(Value),
+    Stale,
 }
 
 const PAGE: usize = 500;
@@ -98,7 +99,7 @@ pub async fn run(c: Arc<Client>, path: String, tx: mpsc::Sender<Msg>) {
     loop {
         let started = tokio::time::Instant::now();
         if let Err(e) = once(&c, &path, &tx).await {
-            if tx.is_closed() {
+            if tx.send(Msg::Stale).await.is_err() {
                 return;
             }
             eprintln!("krab-agent: watch {path}: {e}");

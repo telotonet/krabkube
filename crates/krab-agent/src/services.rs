@@ -224,6 +224,7 @@ fn apply_all(m: &mut BTreeMap<String, Value>, msg: Msg) {
         Msg::Delete(o) => {
             m.remove(&key(&o));
         }
+        Msg::Stale => {}
     }
 }
 

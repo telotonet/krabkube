@@ -1,9 +1,9 @@
-use super::Shared;
 use super::probe::{self, Kind};
 use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, forbidden_sysctl, prepare_volumes,
     spec_hash,
 };
+use super::{PodGateRequest, Shared};
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
 use krab_runtime::{ContainerInfo, LogOpts, RestartPolicy, Runtime, is_managed};
@@ -935,7 +935,7 @@ impl<R: Runtime> Worker<R> {
         pod["status"] = json!({"phase": "Pending", "podIP": info.ip});
         let (done, applied) = tokio::sync::oneshot::channel();
         let wait = async {
-            gate.send((pod, done)).await.ok()?;
+            gate.send(PodGateRequest::Start { pod, done }).await.ok()?;
             applied.await.ok()
         };
         match tokio::time::timeout(GATE_TIMEOUT, wait).await {
@@ -954,6 +954,43 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
+    async fn probe_target(&self, p: &Value) -> Result<String, String> {
+        let own_ip = self.pod_ip();
+        let target = probe::target(p, &own_ip, self.sh.cfg.probe_hosts)?;
+        if target == own_ip {
+            return Ok(target);
+        }
+        let target_ip = target.parse().map_err(|_| "invalid probe host")?;
+        if self.pod["spec"]["hostNetwork"] == true || target == self.host_ip() {
+            return Err("probe host overrides require two pod network addresses".into());
+        }
+        let containers = self.sh.rt.list().await.map_err(|e| e.to_string())?;
+        let target_uid = containers
+            .iter()
+            .filter(|c| is_managed(c) && c.ip == target && c.state == "running")
+            .find_map(|c| c.labels.get("krab.io/uid"))
+            .ok_or("probe host is not a running pod on this node")?;
+        if let Some(gate) = &self.sh.cfg.gate {
+            let (done, applied) = tokio::sync::oneshot::channel();
+            let request = PodGateRequest::ProbeOverride {
+                source_uid: self.uid.clone(),
+                target_uid: target_uid.clone(),
+                target_ip,
+                done,
+            };
+            let wait = async {
+                gate.send(request).await.ok()?;
+                applied.await.ok()
+            };
+            if !matches!(tokio::time::timeout(GATE_TIMEOUT, wait).await, Ok(Some(()))) {
+                return Err(
+                    "probe host override is unavailable for pods isolated by network policy".into(),
+                );
+            }
+        }
+        Ok(target)
+    }
+
     async fn run_hook(&mut self, role: Role, i: usize, which: &str) -> Result<(), String> {
         let c = self.slot(role, i);
         let mut hook = c.spec["lifecycle"][which].clone();
@@ -962,7 +999,7 @@ impl<R: Runtime> Worker<R> {
         }
         hook["timeoutSeconds"] = json!(HOOK_TIMEOUT);
         let (id, spec) = (c.id.clone().unwrap_or_default(), c.spec.clone());
-        let ip = probe::target(&hook, &self.pod_ip(), self.sh.cfg.probe_hosts)?;
+        let ip = self.probe_target(&hook).await?;
         probe::run(&*self.sh.rt, &id, &spec, &hook, &ip).await
     }
 
@@ -1257,7 +1294,7 @@ impl<R: Runtime> Worker<R> {
         }
         let id = c.id.clone().unwrap_or_default();
         let spec = c.spec.clone();
-        let res = match probe::target(&p, &self.pod_ip(), self.sh.cfg.probe_hosts) {
+        let res = match self.probe_target(&p).await {
             Ok(ip) => probe::run(&*self.sh.rt, &id, &spec, &p, &ip).await,
             Err(e) => Err(e),
         };

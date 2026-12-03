@@ -81,7 +81,7 @@ Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/
 - Volumes: emptyDir, hostPath (with `--allow-host-path`), ConfigMap, Secret, projected, downwardAPI, local-path PVC.
 - `hostNetwork` pods run only with `--allow-host-network` on the agent (off by default; such a pod sees the node's interfaces and loopback services). `dnsPolicy: ClusterFirstWithHostNet` gives it cluster DNS.
 - `securityContext.capabilities.drop` is applied; adding a capability outside the default set needs `--allow-capability NAME` on the agent.
-- `host` in probes and lifecycle hooks is refused unless the agent has `--allow-probe-host` (needs `--cluster-cidr`), and then only pod addresses are accepted. These requests come from the node, so NetworkPolicy does not apply to them.
+- A different `host` in a probe or lifecycle hook requires `--allow-probe-host` and an IP assigned to a running pod on the same worker within `--cluster-cidr`. With NetworkPolicy enabled, the override requires a current policy snapshot and is refused when the source has egress isolation or the target has ingress isolation.
 - Pods with a sysctl outside the safe list fail with `SysctlForbidden`.
 - Privileged containers run only with `--allow-privileged` (off by default; they get every capability, the node's `/dev` and no seccomp).
 - No per-pod seccomp profiles (the operator profile is set with `--native-seccomp-profile`); no `subPath` on disk-backed emptyDir.

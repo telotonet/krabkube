@@ -1,5 +1,6 @@
 use crate::client::Client;
 use crate::watcher::{self, Msg};
+use krab_controllers::kubelet::PodGateRequest;
 use krab_controllers::util::{name, ns, s, uid};
 use krab_runtime::{ContainerInfo, Runtime, is_managed};
 use serde_json::Value;
@@ -7,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 pub const TABLE: &str = "krab_np";
 
@@ -286,12 +287,7 @@ pub fn compile(
         for pod in pods.values().filter(|p| p.node == node) {
             let selected: Vec<&Value> = policies
                 .values()
-                .filter(|p| {
-                    let (i, e) = policy_types(p);
-                    ns(p) == pod.namespace
-                        && if ingress { i } else { e }
-                        && selects(&p["spec"]["podSelector"], &pod.labels)
-                })
+                .filter(|p| isolates(p, pod, ingress))
                 .collect();
             if selected.is_empty() {
                 continue;
@@ -361,6 +357,7 @@ fn apply<T>(map: &mut BTreeMap<String, T>, msg: Msg, convert: impl Fn(&Value) ->
         Msg::Delete(o) => {
             map.remove(&key(&o));
         }
+        Msg::Stale => {}
     }
 }
 
@@ -392,7 +389,36 @@ fn forget_pending(pending: &mut BTreeMap<String, PodRef>, msg: &Msg) {
                 pending.remove(&k);
             }
         }
+        Msg::Stale => {}
     }
+}
+
+fn isolates(policy: &Value, pod: &PodRef, ingress: bool) -> bool {
+    let (i, e) = policy_types(policy);
+    ns(policy) == pod.namespace
+        && (if ingress { i } else { e })
+        && selects(&policy["spec"]["podSelector"], &pod.labels)
+}
+
+fn allows_probe_override(
+    policies: &BTreeMap<String, Value>,
+    pods: &BTreeMap<String, PodRef>,
+    node: &str,
+    source_uid: &str,
+    target_uid: &str,
+    target_ip: Ipv4Addr,
+) -> bool {
+    let find = |uid: &str| {
+        pods.values()
+            .find(|p| p.node == node && p.uid.as_ref() == uid)
+    };
+    let (Some(source), Some(target)) = (find(source_uid), find(target_uid)) else {
+        return false;
+    };
+    target.ip == target_ip
+        && policies
+            .values()
+            .all(|p| !isolates(p, source, false) && !isolates(p, target, true))
 }
 
 fn live_ips(containers: &[ContainerInfo]) -> BTreeMap<Ipv4Addr, &str> {
@@ -412,7 +438,7 @@ pub async fn run<R: Runtime>(
     rt: Arc<R>,
     node: String,
     bridge: String,
-    mut starting: mpsc::Receiver<(Value, oneshot::Sender<()>)>,
+    mut commands: mpsc::Receiver<PodGateRequest>,
 ) -> Result<(), String> {
     filter_bridged_traffic(&bridge)?;
     let (tx, mut rx) = mpsc::channel(64);
@@ -440,6 +466,7 @@ pub async fn run<R: Runtime>(
     let mut pods = BTreeMap::new();
     let mut pending = BTreeMap::new();
     let mut waiting = Vec::new();
+    let mut probe_requests = Vec::new();
     let mut synced = [false; 3];
     let mut applied = String::new();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -450,18 +477,29 @@ pub async fn run<R: Runtime>(
                 applied.clear();
                 None
             }
-            Some((pod, done)) = starting.recv() => {
-                if let Some(p) = pod_ref(&pod).filter(|p| p.node == node && !p.uid.is_empty()) {
-                    let k = format!("{}/{}", ns(&pod), name(&pod));
-                    waiting.push((k.clone(), p.uid.clone(), p.ip, done));
-                    pending.insert(k, p);
+            Some(command) = commands.recv() => {
+                match command {
+                    PodGateRequest::Start { pod, done } => {
+                        if let Some(p) = pod_ref(&pod).filter(|p| p.node == node && !p.uid.is_empty()) {
+                            let k = format!("{}/{}", ns(&pod), name(&pod));
+                            waiting.push((k.clone(), p.uid.clone(), p.ip, done));
+                            pending.insert(k, p);
+                        }
+                    }
+                    PodGateRequest::ProbeOverride { source_uid, target_uid, target_ip, done } => {
+                        probe_requests.push((source_uid, target_uid, target_ip, done));
+                    }
                 }
                 None
             }
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         while let Some((kind, msg)) = next {
-            synced[kind] |= matches!(msg, Msg::Reset(_));
+            match &msg {
+                Msg::Reset(_) => synced[kind] = true,
+                Msg::Stale => synced[kind] = false,
+                _ => {}
+            }
             match kind {
                 0 => apply(&mut policies, msg, |o| Some(o.clone())),
                 1 => apply(&mut namespaces, msg, |o| {
@@ -475,6 +513,7 @@ pub async fn run<R: Runtime>(
             next = rx.try_recv().ok();
         }
         waiting.retain(|(_, _, _, done)| !done.is_closed());
+        probe_requests.retain(|(_, _, _, done)| !done.is_closed());
         if synced != [true; 3] {
             continue;
         }
@@ -498,6 +537,8 @@ pub async fn run<R: Runtime>(
         if script != applied {
             if let Err(e) = filter_bridged_traffic(&bridge) {
                 eprintln!("krab-agent: {e}");
+                applied.clear();
+                continue;
             }
             match crate::wg::run_cmd("nft", &["-f", "-"], Some(script.as_bytes())).await {
                 Ok(_) => applied = script.clone(),
@@ -510,6 +551,18 @@ pub async fn run<R: Runtime>(
                     .get(&key)
                     .is_some_and(|p| p.node == node && p.uid == uid && p.ip == ip)
                 {
+                    let _ = done.send(());
+                }
+            }
+            for (source_uid, target_uid, target_ip, done) in probe_requests.drain(..) {
+                if allows_probe_override(
+                    &policies,
+                    &known,
+                    &node,
+                    &source_uid,
+                    &target_uid,
+                    target_ip,
+                ) {
                     let _ = done.send(());
                 }
             }
@@ -661,6 +714,29 @@ mod tests {
         p.uid = "current".into();
         assert!(owns_ip(&p, &owned));
         assert!(!owns_ip(&p, &BTreeMap::new()));
+    }
+
+    #[test]
+    fn probe_override_requires_live_unisolated_source_and_target() {
+        let (source_key, mut source) = pod("a", "source", "10.42.0.2", "me");
+        let (target_key, mut target) = pod("a", "target", "10.42.0.3", "me");
+        source.uid = "source".into();
+        target.uid = "target".into();
+        let target_ip = target.ip;
+        let pods = BTreeMap::from([(source_key, source), (target_key, target)]);
+        let check = |policies: &BTreeMap<String, Value>, uid: &str| {
+            allows_probe_override(policies, &pods, "me", "source", uid, target_ip)
+        };
+        assert!(check(&BTreeMap::new(), "target"));
+        assert!(!check(&BTreeMap::new(), "previous"));
+        let ingress = policies(json!({
+            "podSelector": {"matchLabels": {"app": "target"}}, "policyTypes": ["Ingress"]
+        }));
+        let egress = policies(json!({
+            "podSelector": {"matchLabels": {"app": "source"}}, "policyTypes": ["Egress"]
+        }));
+        assert!(!check(&ingress, "target"));
+        assert!(!check(&egress, "target"));
     }
 
     #[test]

@@ -15,7 +15,20 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
-pub type PodGate = tokio::sync::mpsc::Sender<(Value, tokio::sync::oneshot::Sender<()>)>;
+pub type PodGate = tokio::sync::mpsc::Sender<PodGateRequest>;
+
+pub enum PodGateRequest {
+    Start {
+        pod: Value,
+        done: tokio::sync::oneshot::Sender<()>,
+    },
+    ProbeOverride {
+        source_uid: String,
+        target_uid: String,
+        target_ip: std::net::Ipv4Addr,
+        done: tokio::sync::oneshot::Sender<()>,
+    },
+}
 
 pub struct Config {
     pub node_name: String,
@@ -657,10 +670,14 @@ mod tests {
         c.gate = Some(gate);
         let _t = start(&st, &rt, c);
 
-        let (pending, done) = tokio::time::timeout(Duration::from_secs(20), recv.recv())
-            .await
-            .expect("restart did not ask for network policy")
-            .unwrap();
+        let PodGateRequest::Start { pod: pending, done } =
+            tokio::time::timeout(Duration::from_secs(20), recv.recv())
+                .await
+                .expect("restart did not ask for network policy")
+                .unwrap()
+        else {
+            panic!("expected start admission");
+        };
         assert_eq!(pending["metadata"]["uid"], "u-np");
         assert_eq!(rt.count("start"), 1);
         done.send(()).unwrap();

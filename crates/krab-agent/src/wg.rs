@@ -313,6 +313,7 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
                     }
                     Some(Msg::Upsert(n)) => { nodes.insert(name(&n).to_string(), n); }
                     Some(Msg::Delete(n)) => { nodes.remove(name(&n)); pins.remove(name(&n)); }
+                    Some(Msg::Stale) => {}
                     None => return Ok(()),
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -321,6 +322,7 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
                         Msg::Reset(items) => nodes = items.into_iter().map(|n| (name(&n).to_string(), n)).collect(),
                         Msg::Upsert(n) => { nodes.insert(name(&n).to_string(), n); }
                         Msg::Delete(n) => { nodes.remove(name(&n)); }
+                        Msg::Stale => {}
                     }
                 }
             }

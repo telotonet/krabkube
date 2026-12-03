@@ -12,7 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `--allow-probe-host`: probes and lifecycle hooks may set `host`, limited to
-  pod addresses inside `--cluster-cidr`.
+  running pods on the same worker inside `--cluster-cidr`. With NetworkPolicy
+  enabled, overrides require a current policy snapshot and are refused across
+  isolated pod directions.
 - NodeConformance workflow (`.github/workflows/conformance.yml`).
 
 ### Changed
@@ -31,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restart back-off.
 - The NodeConformance workflow fails when Ginkgo fails or no specs run and
   retains the JUnit report for inspection.
+- NetworkPolicy admission runs before container restarts and checks that the
+  pod UID owns the local IP recorded in policy.
 
 ## [0.2.8] - 2026-12-03
 
