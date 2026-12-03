@@ -23,7 +23,9 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 const V4: &str = "v4.channel.k8s.io";
 const PF: &str = "portforward.k8s.io";
 const WS_V1: &str = "channel.k8s.io";
+const WS_PF_B64: &str = "v4.base64.channel.k8s.io";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const PF_MAX_PORTS: usize = 64;
 const COLLECT_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_MSG_MAX: usize = 1 << 20;
 const WS_QUEUE: usize = 32;
@@ -58,7 +60,10 @@ impl Params {
                 "stdout" | "output" => p.stdout = v == "true",
                 "stderr" | "error" => p.stderr = v == "true",
                 "tty" => p.tty = v == "true",
-                "ports" => p.ports.extend(v.parse::<u16>().ok()),
+                "ports" => {
+                    p.ports
+                        .extend(v.split(',').filter_map(|x| x.trim().parse::<u16>().ok()));
+                }
                 "container" => p.container = Some(v).filter(|c| !c.is_empty()),
                 _ => {}
             }
@@ -118,37 +123,6 @@ pub async fn handle<R: Runtime>(
             "too many concurrent stream sessions",
         );
     };
-    if ws {
-        if sub != "exec" && sub != "attach" {
-            return failure(
-                400,
-                "BadRequest",
-                "only exec and attach upgrades are supported over websockets",
-            );
-        }
-        let accept = match ws_accept(req.headers()) {
-            Ok(v) => v,
-            Err(e) => return failure(400, "BadRequest", &e),
-        };
-        let upgraded = hyper::upgrade::on(&mut req);
-        let resp = Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header("upgrade", "websocket")
-            .header("connection", "Upgrade")
-            .header("sec-websocket-accept", accept)
-            .header("sec-websocket-protocol", WS_V1)
-            .body(Body::full(""))
-            .unwrap();
-        let (sub, cid) = (sub.to_string(), info.id);
-        tokio::spawn(async move {
-            let Ok(Ok(io)) = tokio::time::timeout(Duration::from_secs(10), upgraded).await else {
-                return;
-            };
-            let _seat = seat;
-            ws_session(app, io, sub, cid, p).await;
-        });
-        return resp;
-    }
     let declared: Vec<u16> = v
         .pointer("/spec/containers")
         .and_then(Value::as_array)
@@ -163,6 +137,56 @@ pub async fn handle<R: Runtime>(
         .filter_map(|p| p.get("containerPort")?.as_u64()?.try_into().ok())
         .collect();
     let (cid, pod_ip) = (info.id, info.ip);
+    if ws {
+        let pf = sub == "portforward";
+        if !pf && sub != "exec" && sub != "attach" {
+            return failure(
+                400,
+                "BadRequest",
+                "only exec, attach and portforward upgrades are supported over websockets",
+            );
+        }
+        let (accept, echo, b64) = if pf {
+            if p.ports.is_empty() {
+                return failure(400, "BadRequest", "query parameter \"ports\" is required");
+            }
+            if p.ports.contains(&0) || p.ports.len() > PF_MAX_PORTS {
+                return failure(400, "BadRequest", "query parameter \"ports\" is invalid");
+            }
+            match ws_accept_pf(req.headers()) {
+                Ok(v) => v,
+                Err(e) => return failure(400, "BadRequest", &e),
+            }
+        } else {
+            match ws_accept(req.headers()) {
+                Ok(v) => (v, Some(WS_V1.to_string()), false),
+                Err(e) => return failure(400, "BadRequest", &e),
+            }
+        };
+        let upgraded = hyper::upgrade::on(&mut req);
+        let mut b = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .header("sec-websocket-accept", accept);
+        if let Some(echo) = &echo {
+            b = b.header("sec-websocket-protocol", echo);
+        }
+        let resp = b.body(Body::full("")).unwrap();
+        let (sub, cid, pod) = (sub.to_string(), cid, format!("{ns}/{name}"));
+        tokio::spawn(async move {
+            let Ok(Ok(io)) = tokio::time::timeout(Duration::from_secs(10), upgraded).await else {
+                return;
+            };
+            let _seat = seat;
+            if pf {
+                ws_portforward(io, pod, pod_ip, p.ports, declared, b64).await;
+            } else {
+                ws_session(app, io, sub, cid, p).await;
+            }
+        });
+        return resp;
+    }
     let upgraded = hyper::upgrade::on(&mut req);
     let proto = if sub == "portforward" { PF } else { V4 };
     let resp = Response::builder()
@@ -192,7 +216,7 @@ pub async fn handle<R: Runtime>(
     resp
 }
 
-fn ws_accept(headers: &hyper::HeaderMap) -> Result<String, String> {
+fn ws_handshake_key(headers: &hyper::HeaderMap) -> Result<String, String> {
     if !header_tokens(headers, "connection")
         .iter()
         .any(|t| t.eq_ignore_ascii_case("upgrade"))
@@ -221,6 +245,18 @@ fn ws_accept(headers: &hyper::HeaderMap) -> Result<String, String> {
     {
         return Err("Sec-WebSocket-Version must be 13".to_string());
     }
+    Ok(key.to_string())
+}
+
+fn ws_reply(key: &str) -> String {
+    let mut h = Sha1::new();
+    h.update(key.as_bytes());
+    h.update(WS_GUID.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(h.finalize())
+}
+
+fn ws_accept(headers: &hyper::HeaderMap) -> Result<String, String> {
+    let key = ws_handshake_key(headers)?;
     let mut offered = headers
         .get("sec-websocket-protocol")
         .and_then(|v| v.to_str().ok())
@@ -231,10 +267,32 @@ fn ws_accept(headers: &hyper::HeaderMap) -> Result<String, String> {
     if !offered.any(|p| p == WS_V1) {
         return Err(format!("websocket subprotocol \"{WS_V1}\" is required"));
     }
-    let mut h = Sha1::new();
-    h.update(key.as_bytes());
-    h.update(WS_GUID.as_bytes());
-    Ok(base64::engine::general_purpose::STANDARD.encode(h.finalize()))
+    Ok(ws_reply(&key))
+}
+
+fn ws_accept_pf(headers: &hyper::HeaderMap) -> Result<(String, Option<String>, bool), String> {
+    let key = ws_handshake_key(headers)?;
+    let reply = ws_reply(&key);
+    let Some(hv) = headers.get("sec-websocket-protocol") else {
+        return Ok((reply, None, false));
+    };
+    let offered = hv
+        .to_str()
+        .map_err(|_| "invalid Sec-WebSocket-Protocol header".to_string())?;
+    let mut empty = true;
+    for p in offered.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        empty = false;
+        if p == V4 {
+            return Ok((reply, Some(p.to_string()), false));
+        }
+        if p == WS_PF_B64 {
+            return Ok((reply, Some(p.to_string()), true));
+        }
+    }
+    if empty {
+        return Ok((reply, None, false));
+    }
+    Err(format!("websocket subprotocol \"{V4}\" is required"))
 }
 
 fn header_tokens(headers: &hyper::HeaderMap, name: &str) -> Vec<String> {
@@ -691,6 +749,148 @@ async fn attach(sess: Session, mut accept: Receiver<Incoming>, mut dead: Receive
     }
 }
 
+async fn ws_portforward(
+    io: hyper::upgrade::Upgraded,
+    pod: String,
+    pod_ip: String,
+    ports: Vec<u16>,
+    declared: Vec<u16>,
+    b64: bool,
+) {
+    let cfg = WebSocketConfig::default()
+        .max_message_size(Some(WS_MSG_MAX))
+        .max_frame_size(Some(WS_MSG_MAX))
+        .max_write_buffer_size(WS_MSG_MAX);
+    let ws =
+        WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(io), Role::Server, Some(cfg))
+            .await;
+    let (mut sink, mut stream) = ws.split();
+    let (tx, mut rx) = mpsc::channel::<Out>(WS_QUEUE);
+    let writer = tokio::spawn(async move {
+        while let Some(item) = rx.recv().await {
+            let msg = match item {
+                Out::Data(b) if b64 => {
+                    Message::Text(base64::engine::general_purpose::STANDARD.encode(&b).into())
+                }
+                Out::Data(b) => Message::binary(b),
+                Out::Close => break,
+            };
+            if sink.send(msg).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.send(Message::Close(None)).await;
+        let _ = sink.close().await;
+    });
+    for (i, port) in ports.iter().enumerate() {
+        let hdr = Bytes::copy_from_slice(&port.to_le_bytes());
+        for ch in [(i as u8) * 2, (i as u8) * 2 + 1] {
+            if tx
+                .send(Out::Data(channel_frame(ch, hdr.clone())))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+    let (senders, receivers): (Vec<_>, Vec<_>) = (0..ports.len()).map(|_| mpsc::channel(8)).unzip();
+    let reader = tokio::spawn(async move {
+        while let Some(msg) = stream.next().await {
+            let b = match msg {
+                Ok(Message::Binary(b)) => b,
+                Ok(Message::Text(t)) => {
+                    match base64::engine::general_purpose::STANDARD.decode(t.as_bytes()) {
+                        Ok(v) => Bytes::from(v),
+                        Err(_) => continue,
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => continue,
+            };
+            let Some((&ch, rest)) = b.as_ref().split_first() else {
+                continue;
+            };
+            let idx = ch as usize / 2;
+            if ch % 2 != 0 || idx >= senders.len() {
+                continue;
+            }
+            let _ = senders[idx].send(Bytes::copy_from_slice(rest)).await;
+        }
+    });
+    let mut handles = Vec::new();
+    for (i, rrx) in receivers.into_iter().enumerate() {
+        let (tx, pod, pod_ip, declared) =
+            (tx.clone(), pod.clone(), pod_ip.clone(), declared.clone());
+        let port = ports[i];
+        handles.push(tokio::spawn(async move {
+            pf_ws_pair(tx, rrx, pod, pod_ip, port, i, declared.contains(&port)).await;
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    drop(tx);
+    let _ = writer.await;
+    reader.abort();
+}
+
+async fn pf_ws_pair(
+    tx: mpsc::Sender<Out>,
+    mut rx: mpsc::Receiver<Bytes>,
+    pod: String,
+    pod_ip: String,
+    port: u16,
+    idx: usize,
+    declared: bool,
+) {
+    let ech = (idx as u8) * 2 + 1;
+    let dch = (idx as u8) * 2;
+    let tcp = if !declared {
+        Err(std::io::Error::other(
+            "port is not declared in the pod spec (containerPort)",
+        ))
+    } else if pod_ip.is_empty() {
+        Err(std::io::Error::other("pod has no IP"))
+    } else {
+        TcpStream::connect((pod_ip.as_str(), port)).await
+    };
+    let tcp = match tcp {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = format!("error forwarding port {port} to pod {pod}: {e}");
+            let _ = tx
+                .send(Out::Data(channel_frame(ech, Bytes::from(msg))))
+                .await;
+            return;
+        }
+    };
+    let (mut tr, mut tw) = tcp.into_split();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        tokio::select! {
+            biased;
+            b = rx.recv() => match b {
+                None => break,
+                Some(b) => {
+                    if tw.write_all(&b).await.is_err() || tw.flush().await.is_err() {
+                        break;
+                    }
+                }
+            },
+            r = tr.read(&mut buf) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let frame = channel_frame(dch, Bytes::copy_from_slice(&buf[..n]));
+                    if tx.send(Out::Data(frame)).await.is_err() {
+                        break;
+                    }
+                }
+            },
+        }
+    }
+}
+
 struct PfPair {
     err: Option<u32>,
     data: Option<(u32, DataReader)>,
@@ -870,14 +1070,15 @@ mod tests {
     #[derive(Default)]
     struct Echo {
         codes: Mutex<HashMap<String, i64>>,
+        ip: Option<String>,
     }
 
-    fn managed() -> ContainerInfo {
+    fn managed(ip: &str) -> ContainerInfo {
         ContainerInfo {
             id: "cid1".into(),
             name: "/krab_d_p_c".into(),
             state: "running".into(),
-            ip: "10.42.0.2".into(),
+            ip: ip.into(),
             labels: [
                 ("krab.io/managed".to_string(), "true".to_string()),
                 ("krab.io/uid".to_string(), "u1".to_string()),
@@ -895,11 +1096,11 @@ mod tests {
         }
 
         async fn list(&self) -> io::Result<Vec<ContainerInfo>> {
-            Ok(vec![managed()])
+            Ok(vec![managed(self.ip.as_deref().unwrap_or("10.42.0.2"))])
         }
 
         async fn inspect(&self, info: &mut ContainerInfo) -> io::Result<()> {
-            *info = managed();
+            *info = managed(self.ip.as_deref().unwrap_or("10.42.0.2"));
             Ok(())
         }
 
@@ -1157,14 +1358,180 @@ mod tests {
         assert_eq!(error["reason"], "NotImplemented");
     }
 
+    fn app_pf(port: u16) -> Arc<App<Echo>> {
+        let store = MemStore::new(1 << 20, 64);
+        let pod = json!({
+            "metadata": {"name": "p", "namespace": "d", "uid": "u1"},
+            "spec": {"containers": [{"name": "c", "image": "busybox",
+                "ports": [{"containerPort": port}]}]}
+        });
+        store.put("pods/d/p", |_| {
+            Bytes::from(serde_json::to_vec(&pod).unwrap())
+        });
+        App::new(
+            Config::default(),
+            Echo {
+                ip: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+            store,
+        )
+    }
+
+    async fn fake_pod() -> (u16, tokio::task::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            let Ok((mut t, _)) = l.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 8];
+            let n = t.read(&mut buf).await.unwrap_or(0);
+            if n > 0 {
+                let _ = t.write_all(&[b'x'; 100]).await;
+                let _ = t.flush().await;
+            }
+        });
+        (port, h)
+    }
+
+    async fn pf_msg(ws: &mut Client) -> Vec<u8> {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+            Err(_) => panic!("portforward stream stalled"),
+            Ok(None) | Ok(Some(Err(_))) => panic!("portforward stream error"),
+            Ok(Some(Ok(Message::Binary(b)))) => b.to_vec(),
+            Ok(Some(Ok(Message::Text(t)))) => base64::engine::general_purpose::STANDARD
+                .decode(t.as_bytes())
+                .unwrap(),
+            Ok(Some(Ok(m))) => panic!("unexpected message: {m:?}"),
+        }
+    }
+
     #[tokio::test]
-    async fn ws_portforward_rejected_before_upgrade() {
+    async fn ws_portforward_announces_ports_and_proxies_tcp() {
+        let (port, pod) = fake_pod().await;
+        let base = ws_server(app_pf(port), "portforward").await;
+        let (mut ws, resp) = dial(&base, &format!("ports={port}"), "v4.channel.k8s.io").await;
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers()["sec-websocket-protocol"],
+            "v4.channel.k8s.io"
+        );
+        let a = pf_msg(&mut ws).await;
+        assert_eq!(a, vec![0, (port & 0xff) as u8, (port >> 8) as u8]);
+        let a = pf_msg(&mut ws).await;
+        assert_eq!(a, vec![1, (port & 0xff) as u8, (port >> 8) as u8]);
+        ws.send(Message::binary(vec![0, b'd', b'e', b'f']))
+            .await
+            .unwrap();
+        let mut data = Vec::new();
+        loop {
+            let m = pf_msg(&mut ws).await;
+            match m.split_first() {
+                Some((0, rest)) => data.extend_from_slice(rest),
+                Some((1, _)) | Some((2, _)) | Some((3, _)) => {}
+                _ => panic!("unexpected channel in {m:?}"),
+            }
+            if data.len() >= 100 {
+                break;
+            }
+        }
+        assert_eq!(data, vec![b'x'; 100]);
+        pod.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_portforward_closes_when_the_pod_hang_up() {
+        let (port, pod) = fake_pod().await;
+        let base = ws_server(app_pf(port), "portforward").await;
+        let (mut ws, _) = dial(&base, &format!("ports={port}"), "v4.channel.k8s.io").await;
+        pf_msg(&mut ws).await;
+        pf_msg(&mut ws).await;
+        ws.send(Message::binary(vec![0, b'd', b'e', b'f']))
+            .await
+            .unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+                Err(_) => panic!("no close frame after the pod hung up"),
+                Ok(None) => break,
+                Ok(Some(Ok(Message::Close(_)))) => break,
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(_))) => break,
+            }
+        }
+        pod.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_portforward_base64_uses_text_frames() {
+        let (port, pod) = fake_pod().await;
+        let base = ws_server(app_pf(port), "portforward").await;
+        let (mut ws, resp) =
+            dial(&base, &format!("ports={port}"), "v4.base64.channel.k8s.io").await;
+        assert_eq!(
+            resp.headers()["sec-websocket-protocol"],
+            "v4.base64.channel.k8s.io"
+        );
+        let a = pf_msg(&mut ws).await;
+        assert_eq!(a[0], 0);
+        ws.send(Message::Text(
+            base64::engine::general_purpose::STANDARD
+                .encode([0u8, b'd', b'e', b'f'])
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let mut data = Vec::new();
+        while data.len() < 100 {
+            let m = pf_msg(&mut ws).await;
+            if let Some((0, rest)) = m.split_first() {
+                data.extend_from_slice(rest);
+            }
+        }
+        assert_eq!(data, vec![b'x'; 100]);
+        pod.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_portforward_reports_undeclared_port_on_the_error_channel() {
+        let base = ws_server(app_pf(18080), "portforward").await;
+        let (mut ws, _) = dial(&base, "ports=18081", "v4.channel.k8s.io").await;
+        let a = pf_msg(&mut ws).await;
+        let le = 18081u16.to_le_bytes();
+        assert_eq!(a, vec![0, le[0], le[1]]);
+        let a = pf_msg(&mut ws).await;
+        assert_eq!(a[0], 1);
+        let e = pf_msg(&mut ws).await;
+        assert_eq!(e[0], 1);
+        let msg = String::from_utf8_lossy(&e[1..]);
+        assert!(
+            msg.contains("error forwarding port 18081 to pod d/p") && msg.contains("not declared"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_portforward_rejects_unsupported_subprotocol() {
         let base = ws_server(app(), "portforward").await;
-        let e = match connect_async(client_request(&base, "ports=80", "channel.k8s.io")).await {
-            Ok(_) => panic!("portforward websocket must be rejected"),
-            Err(e) => e.to_string(),
-        };
-        assert!(e.contains("400"), "{e}");
+        for proto in ["channel.k8s.io", "portforward.k8s.io"] {
+            let e = match connect_async(client_request(&base, "ports=80", proto)).await {
+                Ok(_) => panic!("unsupported subprotocol {proto} must be rejected"),
+                Err(e) => e.to_string(),
+            };
+            assert!(e.contains("400"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_portforward_requires_ports_parameter() {
+        let base = ws_server(app(), "portforward").await;
+        for q in ["", "ports=", "ports=0"] {
+            let e = match connect_async(client_request(&base, q, "v4.channel.k8s.io")).await {
+                Ok(_) => panic!("query {q:?} must be rejected before the upgrade"),
+                Err(e) => e.to_string(),
+            };
+            assert!(e.contains("400"), "{e}");
+        }
     }
 
     #[tokio::test]
