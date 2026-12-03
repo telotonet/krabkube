@@ -393,8 +393,37 @@ kc -n $NS delete networkpolicy --all >/dev/null
 until_true 30 reach np-stranger
 check "deleting the policies restores traffic" reach np-stranger
 
+BB2=${BENCH_IMAGE_ALT:-${BB%:*}:1.36}
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: ip-keep}
+spec:
+  nodeName: $NODE
+  restartPolicy: Always
+  containers:
+  - {name: c, image: $BB, command: ["sleep","3600"]}
+EOY
+until_true 60 bash -c "[[ \"\$($KC -n $NS get pod ip-keep -o jsonpath='{.status.containerStatuses[0].ready}')\" == true ]]"
+IP0=$(jp ip-keep '{.status.podIP}')
+START0=$(jp ip-keep '{.status.containerStatuses[0].state.running.startedAt}')
+if [[ "$BB2" == "$BB" ]]; then
+  echo "SKIP pod keeps its IP when its last container is replaced (set BENCH_IMAGE_ALT)" | tee -a "$RESULTS"
+else
+  ip_holds() {
+    [[ -n $IP0 && "$(jp ip-keep '{.status.podIP}')" == "$IP0" ]] &&
+      [[ "$(jp ip-keep '{.status.containerStatuses[0].state.running.startedAt}')" != "$START0" &&
+         "$(jp ip-keep '{.status.containerStatuses[0].image}')" == "$BB2" &&
+         "$(jp ip-keep '{.status.containerStatuses[0].ready}')" == true ]]
+  }
+  kc -n $NS patch pod ip-keep -p "{\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"$BB2\"}]}}" >/dev/null
+  until_true 150 ip_holds
+  check "pod keeps its IP when its last container is replaced" ip_holds
+fi
+
 pass=$(grep -c '^PASS' "$RESULTS")
 fail=$(grep -c '^FAIL' "$RESULTS")
-echo "node checks: $pass passed, $fail failed"
+skip=$(grep -c '^SKIP' "$RESULTS")
+echo "node checks: $pass passed, $fail failed, $skip skipped"
 [ -n "${KEEP_NS:-}" ] || kc delete namespace $NS --wait=false >/dev/null 2>&1
 [ "$fail" -eq 0 ]
