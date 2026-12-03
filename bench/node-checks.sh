@@ -450,6 +450,31 @@ EOY
   check "a recreated pod with the same name keeps working network" self_http
 fi
 
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: ip-multi}
+spec:
+  nodeName: $NODE
+  restartPolicy: Always
+  containers:
+  - {name: a, image: $BB, command: ["sleep","3600"]}
+  - {name: b, image: $BB, command: ["sh","-c","mkdir -p /w; echo ip-ok > /w/i; httpd -f -p 8080 -h /w"]}
+EOY
+ready_b() { [[ "$(jp ip-multi '{.status.containerStatuses[?(@.name=="b")].ready}')" == true ]]; }
+until_true 90 ready_b
+MIP=$(jp ip-multi '{.status.podIP}')
+kc -n $NS exec ip-multi -c a -- kill 1 >/dev/null 2>&1
+restarted_a() { [[ "$(jp ip-multi '{.status.containerStatuses[?(@.name=="a")].restartCount}')" -ge 1 ]]; }
+until_true 90 restarted_a
+sibling_netns_holds() {
+  [[ -n $MIP && "$(jp ip-multi '{.status.podIP}')" == "$MIP" ]] &&
+    [[ "$(jp ip-multi '{.status.containerStatuses[?(@.name=="a")].ready}')" == true ]] &&
+    kc -n $NS exec ip-multi -c a -- wget -qO- -T3 http://127.0.0.1:8080/i 2>/dev/null | grep -q ip-ok
+}
+until_true 60 sibling_netns_holds
+check "a restarted container keeps the network of its pod siblings" sibling_netns_holds
+
 pass=$(grep -c '^PASS' "$RESULTS")
 fail=$(grep -c '^FAIL' "$RESULTS")
 skip=$(grep -c '^SKIP' "$RESULTS")
