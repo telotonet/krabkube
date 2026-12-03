@@ -326,10 +326,16 @@ pub fn compile(
 }
 
 pub fn filter_bridged_traffic(bridge: &str) -> Result<(), String> {
-    let path = format!("/sys/class/net/{bridge}/bridge/nf_call_iptables");
-    std::fs::write(&path, "1").map_err(|e| {
-        format!("--network-policy needs the br_netfilter kernel module (modprobe br_netfilter): {path}: {e}")
-    })
+    for (knob, required) in [("nf_call_iptables", true), ("nf_call_ip6tables", false)] {
+        let path = format!("/sys/class/net/{bridge}/bridge/{knob}");
+        let written = std::fs::write(&path, "1");
+        if required || std::path::Path::new("/proc/sys/net/ipv6").exists() {
+            written.map_err(|e| {
+                format!("--network-policy needs the br_netfilter kernel module (modprobe br_netfilter): {path}: {e}")
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn apply<T>(map: &mut BTreeMap<String, T>, msg: Msg, convert: impl Fn(&Value) -> Option<T>) {

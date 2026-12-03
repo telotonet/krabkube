@@ -336,6 +336,9 @@ EOY
 until_true 30 unreach np-stranger
 check "ingress policy blocks the unselected pod" unreach np-stranger
 check "ingress policy admits the selected pod" reach np-friend
+LL=$(kc -n $NS exec np-server -- ip -6 -o addr show dev eth0 scope link 2>/dev/null | awk '{sub(/\/.*/,"",$4); print $4; exit}')
+unreach6() { [[ -z "$LL" ]] || ! kc -n $NS exec np-stranger -- wget -qO- -T3 "http://[$LL%eth0]:8080/" 2>/dev/null | grep -q np-ok; }
+check "IPv6 link-local does not bypass the policy" unreach6
 kc -n $NS apply -f - >/dev/null <<EOY
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

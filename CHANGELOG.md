@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - NetworkPolicy: a new pod could send and receive unfiltered traffic until the
   API reported its IP. The kubelet now starts it only after its rules are in
   place, and retries if they cannot be applied.
+- NetworkPolicy: IPv6 between pods on the bridge is now always passed to
+  nftables, which drops it, instead of depending on the host sysctl.
 
 ## [0.2.7] - 2026-12-02
 

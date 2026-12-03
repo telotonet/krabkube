@@ -77,7 +77,7 @@ Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/
 
 ## Limitations
 - Linux and IPv4 only. No Windows, IPv6, CSI or in-tree cloud volumes.
-- NetworkPolicy is off by default. Enable it with `--network-policy`, `modprobe br_netfilter` and `kubectl apply -f deploy/cluster/krab-agent-netpol-rbac.yaml` (nodes may then list all pods, namespaces and policies). A pod starts only after its rules are in place (container creation fails and is retried if they cannot be applied within 15 s); policies match source addresses, so do not combine them with pods that may forge packets (`NET_RAW`, privileged); clusters above 20000 pods are not supported.
+- NetworkPolicy is off by default. Enable it with `--network-policy`, `modprobe br_netfilter` and `kubectl apply -f deploy/cluster/krab-agent-netpol-rbac.yaml` (nodes may then list all pods, namespaces and policies). A pod starts only after its rules are in place (container creation fails and is retried if they cannot be applied within 15 s); DNS to the node resolver stays allowed under egress rules; policies match source addresses, so do not combine them with pods that may forge packets (`NET_RAW`, privileged); clusters above 20000 pods are not supported.
 - Volumes: emptyDir, hostPath (with `--allow-host-path`), ConfigMap, Secret, projected, downwardAPI, local-path PVC.
 - `hostNetwork` pods run only with `--allow-host-network` on the agent (off by default; such a pod sees the node's interfaces and loopback services). `dnsPolicy: ClusterFirstWithHostNet` gives it cluster DNS.
 - `securityContext.capabilities.drop` is applied; adding a capability outside the default set needs `--allow-capability NAME` on the agent.
