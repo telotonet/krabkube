@@ -48,11 +48,11 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 | k3s 1.34 HA | three-server embedded etcd control plane and two krab workers, API and Service traffic after one server stops |
 | kubeadm 1.30 to 1.34 | containerd node next to a krab node: join, Deployment on both, logs, exec |
 
-[bench/node-checks.sh](bench/node-checks.sh): 49 behaviour checks, including NetworkPolicy, pass on every kubeadm version above. CI runs the full matrix nightly and on tags.
+[bench/node-checks.sh](bench/node-checks.sh): 55 behaviour checks, including NetworkPolicy, pass on every kubeadm version above. CI runs the full matrix nightly and on tags.
 
 ## Limitations
 
-Beta. On kubeadm 1.34, 164 of 166 `[NodeConformance]` specs passed at commit `b024e84`. The remaining specs expect a host `/etc/hosts` mount and implicit privilege escalation, both restricted by krab. See [benchmark results](bench/RESULTS.md) for run details. The project has no CNCF certification or third-party security audit. The agent supports Linux IPv4 workers. NetworkPolicy, `hostNetwork` and privileged pods are opt-in per node. The `kubelet-serving` CSR requires admin approval, as with kubelet `serverTLSBootstrap`. CSI support is pending.
+Beta. On kubeadm 1.34, 164 of 166 `[NodeConformance]` specs passed at commit `26b03f0`. The remaining specs expect a host `/etc/hosts` mount and implicit privilege escalation, both restricted by krab. See [benchmark results](bench/RESULTS.md) for run details. The project has no CNCF certification or third-party security audit. The agent supports Linux IPv4 workers. NetworkPolicy, `hostNetwork` and privileged pods are opt-in per node. The `kubelet-serving` CSR requires admin approval, as with kubelet `serverTLSBootstrap`. CSI support is pending.
 
 ## Standalone mode
 
