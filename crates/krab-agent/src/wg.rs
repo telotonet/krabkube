@@ -38,6 +38,7 @@ pub struct Peer {
 pub(crate) async fn run_cmd(prog: &str, args: &[&str], stdin: Option<&[u8]>) -> io::Result<String> {
     let mut cmd = Command::new(prog);
     cmd.args(args)
+        .kill_on_drop(true)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {

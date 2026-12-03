@@ -10,6 +10,10 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep_until};
+
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(4);
 
 type Labels = BTreeMap<String, String>;
 
@@ -475,6 +479,8 @@ pub async fn run<R: Runtime>(
     let mut synced = [false; 3];
     let mut applied = String::new();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
+    let mut retry_at = None;
+    let mut retry_delay = RETRY_MIN;
     loop {
         let mut command = None;
         let mut next = tokio::select! {
@@ -483,8 +489,8 @@ pub async fn run<R: Runtime>(
                 applied.clear();
                 None
             }
-            _ = tokio::time::sleep(Duration::from_secs(1)),
-                if synced == [true; 3] && (!waiting.is_empty() || !probe_requests.is_empty()) => None,
+            _ = sleep_until(retry_at.unwrap_or_else(Instant::now)),
+                if synced == [true; 3] && retry_at.is_some() => None,
             Some(request) = commands.recv() => {
                 command = Some(request);
                 None
@@ -533,57 +539,70 @@ pub async fn run<R: Runtime>(
         }
         waiting.retain(|(_, _, _, done)| !done.is_closed());
         probe_requests.retain(|(_, _, _, done)| !done.is_closed());
-        if synced != [true; 3] {
+        if synced != [true; 3] || retry_at.is_some_and(|at| Instant::now() < at) {
             continue;
         }
-        let containers = match rt.list().await {
-            Ok(containers) => containers,
+        let result = async {
+            let containers = rt
+                .list()
+                .await
+                .map_err(|e| format!("cannot confirm local pod IPs: {e}"))?;
+            let live = live_ips(&containers);
+            pending.retain(|_, p| owns_ip(p, &live));
+            let by_name: BTreeMap<String, Labels> = namespaces
+                .iter()
+                .map(|(k, v): (&String, &Labels)| {
+                    (k.trim_start_matches('/').to_string(), v.clone())
+                })
+                .collect();
+            let mut known = pods.clone();
+            known.retain(|_, p| p.node != node || owns_ip(p, &live));
+            known.extend(pending.clone());
+            let script = compile(&policies, &by_name, &known, &node, &bridge);
+            if script != applied {
+                applied.clear();
+                filter_bridged_traffic(&bridge)?;
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    crate::wg::run_cmd("nft", &["-f", "-"], Some(script.as_bytes())),
+                )
+                .await
+                .map_err(|_| "timed out applying nft rules")?
+                .map_err(|e| e.to_string())?;
+                applied = script;
+            }
+            Ok::<_, String>(known)
+        }
+        .await;
+        let known = match result {
+            Ok(known) => known,
             Err(e) => {
-                eprintln!("krab-agent: network policy cannot confirm local pod IPs: {e}");
+                eprintln!("krab-agent: network policy: {e}");
+                retry_at = Some(Instant::now() + retry_delay);
+                retry_delay = (retry_delay * 2).min(RETRY_MAX);
                 continue;
             }
         };
-        let live = live_ips(&containers);
-        pending.retain(|_, p| owns_ip(p, &live));
-        let by_name: BTreeMap<String, Labels> = namespaces
-            .iter()
-            .map(|(k, v): (&String, &Labels)| (k.trim_start_matches('/').to_string(), v.clone()))
-            .collect();
-        let mut known = pods.clone();
-        known.retain(|_, p| p.node != node || owns_ip(p, &live));
-        known.extend(pending.clone());
-        let script = compile(&policies, &by_name, &known, &node, &bridge);
-        if script != applied {
-            if let Err(e) = filter_bridged_traffic(&bridge) {
-                eprintln!("krab-agent: {e}");
-                applied.clear();
-                continue;
-            }
-            match crate::wg::run_cmd("nft", &["-f", "-"], Some(script.as_bytes())).await {
-                Ok(_) => applied = script.clone(),
-                Err(e) => eprintln!("krab-agent: network policy: {e}"),
+        retry_at = None;
+        retry_delay = RETRY_MIN;
+        for (key, uid, ip, done) in waiting.drain(..) {
+            if known
+                .get(&key)
+                .is_some_and(|p| p.node == node && p.uid == uid && p.ip == ip)
+            {
+                let _ = done.send(());
             }
         }
-        if script == applied {
-            for (key, uid, ip, done) in waiting.drain(..) {
-                if known
-                    .get(&key)
-                    .is_some_and(|p| p.node == node && p.uid == uid && p.ip == ip)
-                {
-                    let _ = done.send(());
-                }
-            }
-            for (source_uid, target_uid, target_ip, done) in probe_requests.drain(..) {
-                if allows_probe_override(
-                    &policies,
-                    &known,
-                    &node,
-                    &source_uid,
-                    &target_uid,
-                    target_ip,
-                ) {
-                    let _ = done.send(());
-                }
+        for (source_uid, target_uid, target_ip, done) in probe_requests.drain(..) {
+            if allows_probe_override(
+                &policies,
+                &known,
+                &node,
+                &source_uid,
+                &target_uid,
+                target_ip,
+            ) {
+                let _ = done.send(());
             }
         }
     }
