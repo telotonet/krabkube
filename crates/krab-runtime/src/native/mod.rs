@@ -452,6 +452,7 @@ impl Native {
             if !id_ok(&m.id) || d.file_name().to_string_lossy() != m.id {
                 continue;
             }
+            let epoch = self.inner.seq.fetch_add(1, Ordering::Relaxed);
             if m.state == "running"
                 && let Some(x) = shim::read_exit(&d.path())
             {
@@ -467,7 +468,7 @@ impl Native {
                     .adopt
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((m.id.clone(), 0, pid));
+                    .push((m.id.clone(), epoch, pid));
             } else if m.state == "running" {
                 let youki = |args: &[&str]| {
                     std::process::Command::new(&self.inner.youki)
@@ -493,7 +494,7 @@ impl Native {
                 Entry {
                     meta: m,
                     stopping: false,
-                    epoch: 0,
+                    epoch,
                     backoff_ms: 0,
                     launched: None,
                     starting: false,
@@ -695,6 +696,12 @@ impl Native {
         let (meta, epoch) = {
             let mut g = self.lock();
             let e = g.get_mut(&id).ok_or_else(|| not_found(&id))?;
+            if e.removing && expect.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "container is being removed",
+                ));
+            }
             if e.removing
                 || e.starting
                 || e.meta.state == "running"
@@ -706,17 +713,32 @@ impl Native {
             e.starting = true;
             if expect.is_some() {
                 e.meta.restart_count += 1;
+            } else {
+                e.stopping = false;
             }
-            e.epoch += 1;
+            e.epoch = self.inner.seq.fetch_add(1, Ordering::Relaxed);
             e.launched = Some(Instant::now());
             (e.meta.clone(), e.epoch)
         };
-        let _guard = Starting {
-            n: self,
-            id: &id,
-            epoch,
-        };
-        self.run_launch(&id, &meta, epoch).await
+        let rt = self.clone();
+        tokio::spawn(async move {
+            let _guard = Starting {
+                n: &rt,
+                id: &id,
+                epoch,
+            };
+            if expect.is_none()
+                && let Some(n) = rt.inner.net.clone()
+            {
+                let key = id.clone();
+                tokio::task::spawn_blocking(move || n.resume(&key))
+                    .await
+                    .map_err(io::Error::other)??;
+            }
+            rt.run_launch(&id, &meta, epoch).await
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     async fn run_launch(&self, id: &str, meta: &Meta, epoch: u64) -> io::Result<()> {
@@ -852,7 +874,14 @@ impl Native {
         };
         let Some(delay) = delay else {
             if let Some(n) = self.inner.net.clone() {
-                let _ = tokio::task::spawn_blocking(move || n.suspend(&id)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    n.suspend_when(&id, || {
+                        self.lock()
+                            .get(&id)
+                            .is_some_and(|e| e.epoch == epoch && !e.removing)
+                    })
+                })
+                .await;
             }
             return;
         };
@@ -1454,7 +1483,7 @@ impl Runtime for Native {
             Entry {
                 meta: m,
                 stopping: false,
-                epoch: 0,
+                epoch: self.inner.seq.fetch_add(1, Ordering::Relaxed),
                 backoff_ms: 0,
                 launched: None,
                 starting: false,
@@ -1467,26 +1496,6 @@ impl Runtime for Native {
 
     async fn start(&self, id: &str) -> io::Result<()> {
         self.ensure_managed(id)?;
-        {
-            let mut g = self.lock();
-            let e = g.get_mut(id).ok_or_else(|| not_found(id))?;
-            if e.removing {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "container is being removed",
-                ));
-            }
-            if e.meta.state == "running" || e.starting {
-                return Ok(());
-            }
-            e.stopping = false;
-        }
-        if let Some(n) = self.inner.net.clone() {
-            let nid = id.to_string();
-            tokio::task::spawn_blocking(move || n.resume(&nid))
-                .await
-                .map_err(io::Error::other)??;
-        }
         self.launch(id, None).await
     }
 
@@ -2009,7 +2018,7 @@ mod tests {
                     ..Default::default()
                 },
                 stopping: false,
-                epoch: 5,
+                epoch: n.inner.seq.fetch_add(1, Ordering::Relaxed),
                 backoff_ms: 0,
                 launched: None,
                 starting: false,
@@ -2073,6 +2082,7 @@ mod tests {
         let n = Native::new(&r, "/nonexistent/youki").unwrap();
         let id = "krab_default_p_c";
         managed(&n, id, "exited");
+        let epoch = n.lock()[id].epoch;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2081,25 +2091,43 @@ mod tests {
             n.lock().get_mut(id).unwrap().starting = true;
             n.start(id).await.unwrap();
             n.launch(id, None).await.unwrap();
-            assert_eq!(n.lock()[id].epoch, 5);
+            assert_eq!(n.lock()[id].epoch, epoch);
             n.lock().get_mut(id).unwrap().starting = false;
-            n.launch(id, Some(4)).await.unwrap();
+            n.launch(id, Some(epoch.wrapping_add(1))).await.unwrap();
             n.lock().get_mut(id).unwrap().stopping = true;
-            n.launch(id, Some(5)).await.unwrap();
+            n.launch(id, Some(epoch)).await.unwrap();
             let got = {
                 let g = n.lock();
                 (g[id].epoch, g[id].meta.restart_count)
             };
-            assert_eq!(got, (5, 0));
+            assert_eq!(got, (epoch, 0));
             n.lock().get_mut(id).unwrap().meta.state = "running".into();
             n.start(id).await.unwrap();
             n.launch(id, None).await.unwrap();
-            assert_eq!(n.lock()[id].epoch, 5);
+            assert_eq!(n.lock()[id].epoch, epoch);
             n.lock().get_mut(id).unwrap().meta.state = "exited".into();
             assert!(n.start(id).await.is_err());
             let e = &n.lock()[id];
-            assert_eq!((e.epoch, e.starting), (5, false));
+            assert_eq!((e.epoch, e.starting), (epoch, false));
         });
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_restart_does_not_run_on_a_reused_id() {
+        let r = root("stale-restart");
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "exited");
+        let previous = n.lock()[id].epoch;
+        n.remove(id, true).await.unwrap();
+        managed(&n, id, "exited");
+        let replacement = n.lock()[id].epoch;
+
+        assert_ne!(previous, replacement);
+        n.launch(id, Some(previous)).await.unwrap();
+        assert_eq!(n.lock()[id].epoch, replacement);
+        assert_eq!(n.meta(id).unwrap().restart_count, 0);
         fs::remove_dir_all(&r).unwrap();
     }
 
@@ -2312,7 +2340,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let err = rt.block_on(n.run_launch(id, &meta, 5)).unwrap_err();
+        let epoch = n.lock()[id].epoch;
+        let err = rt.block_on(n.run_launch(id, &meta, epoch)).unwrap_err();
         assert!(err.to_string().contains("failed to start"), "{err}");
         let m = n.meta(id).unwrap();
         assert_eq!((m.state.as_str(), m.exit_code), ("exited", -1));

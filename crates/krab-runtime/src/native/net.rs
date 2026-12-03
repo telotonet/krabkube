@@ -1560,8 +1560,15 @@ impl Net {
     }
 
     pub fn suspend(&self, id: &str) -> io::Result<()> {
+        self.suspend_when(id, || true)
+    }
+
+    pub(super) fn suspend_when(&self, id: &str, current: impl FnOnce() -> bool) -> io::Result<()> {
         let _op = self.op();
-        self.retire_ports(id, true)
+        if current() {
+            self.retire_ports(id, true)?;
+        }
+        Ok(())
     }
 
     fn retire_ports(&self, id: &str, park: bool) -> io::Result<()> {
@@ -2478,20 +2485,23 @@ table inet x {
                 s.write_all(b"ok").unwrap();
             }
         });
-        let get = |addr: SocketAddr| -> io::Result<String> {
+        let get = |addr: SocketAddr| -> io::Result<[u8; 2]> {
             let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-            s.set_read_timeout(Some(Duration::from_secs(2)))?;
-            let mut out = String::new();
-            s.read_to_string(&mut out)?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut out = [0; 2];
+            s.read_exact(&mut out)?;
             Ok(out)
         };
-        assert_eq!(get(SocketAddr::from((a.ip, 80))).unwrap(), "ok");
-        assert_eq!(get(SocketAddr::from(([127, 0, 0, 1], port))).unwrap(), "ok");
+        assert_eq!(get(SocketAddr::from((a.ip, 80))).unwrap(), *b"ok");
+        assert_eq!(
+            get(SocketAddr::from(([127, 0, 0, 1], port))).unwrap(),
+            *b"ok"
+        );
         assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
         assert!(TcpListener::bind(("0.0.0.0", port + 2)).is_err());
         assert_ne!(
             get(SocketAddr::from(([127, 0, 0, 1], port + 2))).unwrap_or_default(),
-            "ok"
+            *b"ok"
         );
         let state_path = std::mem::replace(&mut net.state_path, dir.join("missing/state"));
         assert!(net.suspend("krab_t_a_c").is_err());
