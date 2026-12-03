@@ -278,6 +278,40 @@ impl Projector {
                 continue;
             }
             let vname = s(v, "/name").to_string();
+            let sources: Vec<Value> = v["projected"]["sources"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let pod_key = format!("pods/{namespace}/{}", name(&snapshot));
+            let mut fetched: HashMap<usize, Value> = HashMap::new();
+            let mut missing = false;
+            for (i, src) in sources.iter().enumerate() {
+                if src["configMap"].is_object() || src["secret"].is_object() {
+                    let (kind, body) = if src["secret"].is_object() {
+                        ("secrets", &src["secret"])
+                    } else {
+                        ("configmaps", &src["configMap"])
+                    };
+                    match self.fetch(kind, &namespace, s(body, "/name")).await {
+                        Some(o) => {
+                            fetched.insert(i, o);
+                        }
+                        None if body["optional"].as_bool() != Some(true) => missing = true,
+                        None => {}
+                    }
+                }
+            }
+            let deferred = refresh
+                && util::get(store, &pod_key).is_some_and(|p| {
+                    uid(&p) == pod_uid
+                        && p["spec"]["volumes"].as_array().is_some_and(|vs| {
+                            vs.iter()
+                                .any(|x| s(x, "/name") == vname && x["projected"].is_object())
+                        })
+                });
+            if missing {
+                continue;
+            }
             let mut data: Map<String, Value> = Map::new();
             let mut bin: Map<String, Value> = Map::new();
             let mut put = |path: &str, bytes: Vec<u8>| match String::from_utf8(bytes) {
@@ -291,15 +325,11 @@ impl Projector {
             let mut token_state = None;
             let mut modes: BTreeMap<String, u64> = BTreeMap::new();
             let mut token_paths: Vec<String> = Vec::new();
-            for src in v["projected"]["sources"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-            {
+            for (i, src) in sources.iter().enumerate() {
                 if src["serviceAccountToken"].is_object() {
                     let t = &src["serviceAccountToken"];
                     token_paths.push(s(t, "/path").to_string());
-                    if refresh {
+                    if refresh && !deferred {
                         continue;
                     }
                     let tok = Token {
@@ -328,12 +358,12 @@ impl Projector {
                     }
                 } else if src["configMap"].is_object() || src["secret"].is_object() {
                     let secret = src["secret"].is_object();
-                    let (kind, body) = if secret {
-                        ("secrets", &src["secret"])
+                    let body = if secret {
+                        &src["secret"]
                     } else {
-                        ("configmaps", &src["configMap"])
+                        &src["configMap"]
                     };
-                    let Some(o) = self.fetch(kind, &namespace, s(body, "/name")).await else {
+                    let Some(o) = fetched.get(&i) else {
                         continue;
                     };
                     let all: Vec<(String, Vec<u8>)> = o["data"]
@@ -398,7 +428,9 @@ impl Projector {
                 }
             }
             let cm = format!("krab-proj-{pod_uid}-{vname}");
-            if refresh && let Some(cur) = util::get(store, &format!("configmaps/{namespace}/{cm}"))
+            if refresh
+                && !deferred
+                && let Some(cur) = util::get(store, &format!("configmaps/{namespace}/{cm}"))
             {
                 for p in &token_paths {
                     if let Some(tok) = cur["data"].get(p) {
@@ -409,7 +441,7 @@ impl Projector {
             let data_keys: Vec<String> = data.keys().cloned().collect();
             let bin_keys: Vec<String> = bin.keys().cloned().collect();
             put_cm(store, &namespace, &cm, data, bin);
-            if refresh {
+            if refresh && !deferred {
                 continue;
             }
             let mode = v["projected"]["defaultMode"].clone();
@@ -424,7 +456,21 @@ impl Projector {
                     })
                     .collect();
             }
-            *v = json!({"name": vname, "configMap": src});
+            if deferred {
+                util::update(store, &pod_key, |p| {
+                    uid(p) == pod_uid
+                        && p["spec"]["volumes"].as_array_mut().is_some_and(|vs| {
+                            vs.iter_mut().any(|x| {
+                                s(x, "/name") == vname && x["projected"].is_object() && {
+                                    *x = json!({"name": vname, "configMap": src.clone()});
+                                    true
+                                }
+                            })
+                        })
+                });
+            } else {
+                *v = json!({"name": vname, "configMap": src});
+            }
             if let Some(t) = token_state {
                 self.tokens
                     .lock()
@@ -616,6 +662,184 @@ mod tests {
         assert_eq!(downward(&pod, "spec.nodeName"), "node");
         assert_eq!(downward(&pod, "metadata.labels"), "a=\"b\"");
         assert_eq!(downward(&pod, "nope"), "");
+    }
+
+    #[derive(Clone)]
+    struct FakeApi {
+        objects: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+        token_posts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn json_response(
+        code: u16,
+        body: &Value,
+    ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+        hyper::Response::builder()
+            .status(code)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                body.to_string(),
+            )))
+            .unwrap()
+    }
+
+    async fn handle_api(
+        api: FakeApi,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> std::io::Result<hyper::Response<http_body_util::Full<bytes::Bytes>>> {
+        use http_body_util::BodyExt;
+        let authed = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            == Some("Bearer test");
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let _ = req.into_body().collect().await;
+        if !authed {
+            return Ok(json_response(401, &json!({"kind": "Status", "code": 401})));
+        }
+        if method == hyper::Method::POST && path.ends_with("/token") {
+            api.token_posts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_response(201, &json!({"status": {"token": "tok-1"}})));
+        }
+        match api.objects.lock().unwrap().get(&path) {
+            Some(o) => Ok(json_response(200, o)),
+            None => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
+        }
+    }
+
+    async fn serve_api(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        api: FakeApi,
+    ) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acc, api) = (acceptor.clone(), api.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls);
+                let svc = hyper::service::service_fn(move |req| {
+                    let api = api.clone();
+                    async move { handle_api(api, req).await }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    }
+
+    async fn api_fixture() -> (tempfile::TempDir, Arc<Client>, FakeApi) {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let acceptor = krab_tls::tls::acceptor(&pki).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api = FakeApi {
+            objects: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            token_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        tokio::spawn(serve_api(listener, acceptor, api.clone()));
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: {}\n    server: https://127.0.0.1:{}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            encode_b64(pki.ca_cert_pem.as_bytes()),
+            port
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
+        (dir, client, api)
+    }
+
+    fn proj_pod() -> Value {
+        json!({
+            "metadata": {"name": "p", "namespace": "d", "uid": "u1"},
+            "spec": {"nodeName": "n", "serviceAccountName": "default",
+                "volumes": [{"name": "cfg", "projected": {"defaultMode": 420, "sources": [
+                    {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}},
+                    {"configMap": {"name": "late", "items": [{"key": "k", "path": "k", "mode": 384}]}}
+                ]}}],
+                "containers": [{"name": "c"}]}
+        })
+    }
+
+    fn late_cm() -> Value {
+        json!({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "late", "namespace": "d"}, "data": {"k": "v"}})
+    }
+
+    fn token_posts(api: &FakeApi) -> usize {
+        api.token_posts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn missing_required_projected_source_defers_the_volume() {
+        let (dir, client, api) = api_fixture().await;
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        crate::mirror::admit(&store, &proj, proj_pod()).await;
+        assert!(
+            util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none(),
+            "an unresolved projection must not publish a synthetic ConfigMap"
+        );
+        let stored = util::get(&store, "pods/d/p").unwrap();
+        assert!(stored["spec"]["volumes"][0]["projected"].is_object());
+        assert_eq!(token_posts(&api), 0);
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        proj.convert(&store, &mut scratch, true).await;
+        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        assert_eq!(cm["data"]["k"], "v");
+        assert_eq!(cm["data"]["token"], "tok-1");
+        assert_eq!(token_posts(&api), 1);
+        let stored = util::get(&store, "pods/d/p").unwrap();
+        let vol = &stored["spec"]["volumes"][0];
+        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        let item = vol["configMap"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == "k")
+            .unwrap();
+        assert_eq!(item["mode"], 384);
+        api.objects
+            .lock()
+            .unwrap()
+            .remove("/api/v1/namespaces/d/configmaps/late");
+        let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        proj.convert(&store, &mut scratch, true).await;
+        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        assert_eq!(cm["data"]["k"], "v");
+        assert_eq!(cm["data"]["token"], "tok-1");
+        assert_eq!(token_posts(&api), 1);
+    }
+
+    #[tokio::test]
+    async fn optional_missing_projected_source_still_publishes() {
+        let (dir, client, api) = api_fixture().await;
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] = json!([
+            {"secret": {"name": "gone", "optional": true, "items": [{"key": "x", "path": "x"}]}},
+            {"downwardAPI": {"items": [{"path": "ns", "fieldRef": {"fieldPath": "metadata.namespace"}}]}}
+        ]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").expect("published");
+        assert_eq!(cm["data"]["ns"], "d");
+        assert!(cm["data"].get("x").is_none());
+        let stored = util::get(&store, "pods/d/p").unwrap();
+        assert!(stored["spec"]["volumes"][0]["configMap"].is_object());
+        assert_eq!(token_posts(&api), 0);
     }
 
     #[test]

@@ -308,6 +308,10 @@ pub fn prepare_volumes(
                     VolSrc::ReadOnly(dir.to_string_lossy().into_owned())
                 }
             }
+        } else if v["projected"].is_object() || v["downwardAPI"].is_object() {
+            return Err(format!(
+                "volume {vname}: projected source is not available yet"
+            ));
         } else if v["persistentVolumeClaim"].is_object() {
             let dir = claim_volume(
                 store,
