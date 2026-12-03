@@ -1,0 +1,58 @@
+name: node conformance
+on:
+  workflow_dispatch:
+    inputs:
+      focus:
+        description: Ginkgo focus
+        default: '\[NodeConformance\]'
+permissions:
+  contents: read
+jobs:
+  node-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
+      - name: Prepare native runtime
+        run: |
+          sudo modprobe wireguard
+          sudo modprobe br_netfilter
+          archive="$RUNNER_TEMP/youki.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/youki-dev/youki/releases/download/v0.8.0/youki-0.8.0-x86_64-musl.tar.gz \
+            --output "$archive"
+          echo "e3ec521c90b4885b8e9a32494d98cf95e742957a6f010bccac78090ed69186ca  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" youki
+      - name: Run NodeConformance on a kubeadm 1.34 cluster
+        env:
+          E2E_FOCUS: ${{ inputs.focus }}
+        run: |
+          set -o pipefail
+          KRAB="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/krab" \
+            YOUKI="$RUNNER_TEMP/youki" bash bench/kubeadm-mixed.sh 2>&1 | tee conformance.log
+      - name: List failed specs
+        if: always()
+        run: |
+          python3 - <<'EOPY'
+          import xml.etree.ElementTree as E, glob
+          for f in glob.glob('bench/e2e-node.log.xml'):
+              cases = [c for c in E.parse(f).iter('testcase') if c.find('skipped') is None]
+              bad = [c for c in cases if c.find('failure') is not None or c.find('error') is not None]
+              print('ran', len(cases), 'failed', len(bad))
+              for c in bad:
+                  print('FAIL', c.get('name'))
+          EOPY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: node-conformance
+          path: |
+            conformance.log
+            bench/e2e-node.log
+            bench/e2e-node.log.xml
