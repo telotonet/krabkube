@@ -1,0 +1,185 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+VARIANT=${VARIANT:?kubeadm, k3s or krab}
+KRAB_VERSION=${KRAB_VERSION:-v0.2.8}
+K8S_MINOR=${K8S_MINOR:-v1.34}
+KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
+K3S_VERSION=${K3S_VERSION:-v1.34.1+k3s1}
+FLANNEL_VERSION=${FLANNEL_VERSION:-v0.28.11}
+PODS=${PODS:-20}
+SETTLE=${SETTLE:-180}
+VM_MEM=${VM_MEM:-1024}
+OUT=${OUT:-$PWD/vm-$VARIANT.txt}
+NODE=worker-1gb
+CP=krab-vm-cp
+NET=krab-vm-net
+CPIP=172.32.89.2
+TMP=$(mktemp -d)
+chmod 700 "$TMP"
+
+kc() { docker exec "$CP" kubectl "$@"; }
+kci() { docker exec -i "$CP" kubectl "$@"; }
+vm() { ssh -q -i "$TMP/key" -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 ubuntu@127.0.0.1 "$@"; }
+
+cleanup() {
+  local status=$?
+  if (( status != 0 )); then
+    kc get nodes,pods -A -o wide >&2 || true
+    vm 'sudo journalctl --no-pager -n 60 -u kubelet -u k3s-agent -u krab-agent' >&2 || true
+    tail -30 "$TMP/serial.log" >&2 || true
+  fi
+  [ -f "$TMP/qemu.pid" ] && sudo kill "$(sudo cat "$TMP/qemu.pid")" 2>/dev/null || true
+  docker rm -fv "$CP" >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+  sudo rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+wait_until() {
+  local deadline=$((SECONDS + ${WAIT:-300}))
+  until "$@" >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$deadline" ] || { echo "Timed out waiting for $*" >&2; return 1; }
+    sleep 3
+  done
+}
+
+base=https://cloud-images.ubuntu.com/noble/current
+img=noble-server-cloudimg-amd64.img
+curl -fsSL --retry 3 "$base/$img" -o "$TMP/$img"
+curl -fsSL --retry 3 "$base/SHA256SUMS" | grep " \*$img\$" | (cd "$TMP" && sha256sum --check)
+qemu-img create -q -f qcow2 -b "$TMP/$img" -F qcow2 "$TMP/disk.qcow2" 12G
+ssh-keygen -q -t ed25519 -N '' -f "$TMP/key"
+cat > "$TMP/user-data" <<EOC
+#cloud-config
+hostname: $NODE
+ssh_authorized_keys: ["$(cat "$TMP/key.pub")"]
+EOC
+echo "instance-id: $NODE" > "$TMP/meta-data"
+cloud-localds "$TMP/seed.img" "$TMP/user-data" "$TMP/meta-data"
+sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$VM_MEM" \
+  -drive "file=$TMP/disk.qcow2,if=virtio" -drive "file=$TMP/seed.img,if=virtio,format=raw" \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n0 \
+  -display none -serial "file:$TMP/serial.log" -pidfile "$TMP/qemu.pid" -daemonize
+wait_until vm true
+vm 'sudo cloud-init status --wait' >/dev/null || true
+sleep "$SETTLE"
+
+: > "$OUT"
+show() { printf '$ %s\n' "$1" >> "$OUT"; vm "$1" >> "$OUT"; echo >> "$OUT"; }
+snapshot() {
+  echo "### $1" >> "$OUT"
+  vm 'sudo systemctl stop packagekit 2>/dev/null; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches' >/dev/null
+  sleep 5
+  show 'free -m'
+  show 'ps -eo rss,comm --sort=-rss | head -n 16'
+  echo "### $1 totals" >> "$OUT"
+  show "sudo awk '/^(MemTotal|MemAvailable|AnonPages|Slab):/' /proc/meminfo"
+  show "ps -eo comm= | grep -c shim || true"
+}
+snapshot clean
+
+docker network create --subnet 172.32.89.0/24 "$NET" >/dev/null
+node_ready() { [[ "$(kc get node "$NODE" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" == True ]]; }
+apt_k8s() {
+  vm "sudo mkdir -p /etc/apt/keyrings && curl -fsSL https://pkgs.k8s.io/core:/stable:/$K8S_MINOR/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/k8s.gpg && echo 'deb [signed-by=/etc/apt/keyrings/k8s.gpg] https://pkgs.k8s.io/core:/stable:/$K8S_MINOR/deb/ /' | sudo tee /etc/apt/sources.list.d/k8s.list >/dev/null && sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $* >/dev/null"
+}
+
+if [[ $VARIANT == k3s ]]; then
+  TOKEN=$(openssl rand -hex 16)
+  docker run -d --name "$CP" --privileged --network "$NET" --ip $CPIP -e K3S_TOKEN="$TOKEN" "rancher/k3s:${K3S_VERSION/+/-}" server \
+    --disable=traefik --disable=servicelb --disable=metrics-server --disable=local-storage --disable=coredns \
+    --disable-agent --egress-selector-mode=disabled --advertise-address=$CPIP --tls-san=$CPIP >/dev/null
+  wait_until kc get --raw /readyz
+  vm "curl -fsSL --retry 3 https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}/k3s -o k3s && sudo install -m 755 k3s /usr/local/bin/k3s && rm k3s"
+  printf 'K3S_URL=https://%s:6443\nK3S_TOKEN=%s\n' "$CPIP" "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/k3s-agent.env"'
+  vm 'sudo systemd-run --unit k3s-agent -p EnvironmentFile=/etc/k3s-agent.env -p Delegate=yes -p KillMode=process /usr/local/bin/k3s agent' >/dev/null
+else
+  docker run -d --name "$CP" --hostname cp --privileged --cgroupns=private --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+    --tmpfs /tmp --tmpfs /run --volume /var -v /lib/modules:/lib/modules:ro -e KUBECONFIG=/etc/kubernetes/admin.conf \
+    --network "$NET" --ip $CPIP "$KIND_NODE_IMAGE" >/dev/null
+  wait_until docker exec "$CP" systemctl is-active containerd
+  docker exec -i "$CP" sh -c 'cat > /tmp/kubeadm.yaml' <<EOY
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+nodeRegistration:
+  name: cp
+  criSocket: unix:///run/containerd/containerd.sock
+  kubeletExtraArgs:
+  - {name: node-ip, value: $CPIP}
+localAPIEndpoint: {advertiseAddress: $CPIP, bindPort: 6443}
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+networking: {podSubnet: 10.244.0.0/16, serviceSubnet: 10.96.0.0/12}
+apiServer: {certSANs: ["$CPIP"]}
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+failSwapOn: false
+localStorageCapacityIsolation: false
+imageGCHighThresholdPercent: 100
+evictionHard: {"nodefs.available": "0%", "nodefs.inodesFree": "0%", "imagefs.available": "0%"}
+EOY
+  docker exec "$CP" kubeadm init --config /tmp/kubeadm.yaml --skip-phases=preflight,addon/coredns >"$TMP/init.log" 2>&1 || { tail -30 "$TMP/init.log" >&2; exit 1; }
+  wait_until kc get --raw /readyz
+  JOIN=$(docker exec "$CP" kubeadm token create --print-join-command 2>/dev/null)
+  TOKEN=$(sed -n 's/.*--token \([^ ]*\).*/\1/p' <<<"$JOIN")
+  HASH=$(sed -n 's/.*--discovery-token-ca-cert-hash \(sha256:[0-9a-f]*\).*/\1/p' <<<"$JOIN")
+  patch_affinity() {
+    kc -n "$1" patch daemonset "$2" --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"krab.io/agent","operator":"DoesNotExist"}]}]}}}}}}}' >/dev/null
+  }
+  curl -fsSL --retry 3 "https://github.com/flannel-io/flannel/releases/download/$FLANNEL_VERSION/kube-flannel.yml" | kci apply -f - >/dev/null
+  if [[ $VARIANT == kubeadm ]]; then
+    vm 'sudo modprobe br_netfilter overlay; printf "br_netfilter\noverlay\n" | sudo tee /etc/modules-load.d/k8s.conf >/dev/null; printf "net.ipv4.ip_forward=1\nnet.bridge.bridge-nf-call-iptables=1\n" | sudo tee /etc/sysctl.d/k8s.conf >/dev/null; sudo sysctl -q --system'
+    apt_k8s containerd kubelet kubeadm
+    vm 'sudo mkdir -p /etc/containerd && containerd config default | sed "s/SystemdCgroup = false/SystemdCgroup = true/; s#bin_dir = \"/usr/lib/cni\"#bin_dir = \"/opt/cni/bin\"#; s#bin_dirs = \[\"/usr/lib/cni\"\]#bin_dirs = [\"/opt/cni/bin\"]#" | sudo tee /etc/containerd/config.toml >/dev/null && sudo systemctl restart containerd'
+    vm "sudo kubeadm join $CPIP:6443 --token $TOKEN --discovery-token-ca-cert-hash $HASH --node-name $NODE" >"$TMP/join.log" 2>&1 || { tail -30 "$TMP/join.log" >&2; exit 1; }
+  else
+    patch_affinity kube-system kube-proxy
+    patch_affinity kube-flannel kube-flannel-ds
+    kci apply -f - >/dev/null < ../deploy/cluster/krab-agent-rbac.yaml
+    tar -C .. -czf - deploy | vm 'tar -xzf -'
+    vm "sudo DEBIAN_FRONTEND=noninteractive sh -c 'command -v nft >/dev/null || { apt-get update -qq && apt-get install -y -qq nftables >/dev/null; }' && sudo KRAB_VERSION=$KRAB_VERSION sh deploy/install.sh >/dev/null"
+    printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32\n' "$CPIP" "$HASH" "$NODE" "$CPIP" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
+    printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'
+    vm 'sudo systemctl enable -q --now krab-agent'
+  fi
+fi
+
+WAIT=420 wait_until node_ready
+sleep "$SETTLE"
+snapshot idle
+
+kci apply -f - >/dev/null <<EOY
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: bb}
+spec:
+  replicas: $PODS
+  selector: {matchLabels: {app: bb}}
+  template:
+    metadata: {labels: {app: bb}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: $NODE}
+      terminationGracePeriodSeconds: 1
+      containers:
+      - name: c
+        image: busybox:1.37
+        command: ["sleep", "infinity"]
+EOY
+kc rollout status deployment/bb --timeout=420s >/dev/null
+sleep "$SETTLE"
+snapshot pods
+{
+  echo "### cluster"
+  echo '$ kubectl get nodes -o wide'
+  kc get nodes -o wide
+  echo
+  echo "\$ kubectl get pods -A -o wide --field-selector spec.nodeName=$NODE"
+  kc get pods -A -o wide --field-selector "spec.nodeName=$NODE"
+  echo
+  echo "restarts: $(kc get pods -A --field-selector "spec.nodeName=$NODE" -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')"
+} >> "$OUT"
+cat "$OUT"

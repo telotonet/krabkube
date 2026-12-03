@@ -1,0 +1,31 @@
+name: worker memory
+on:
+  workflow_dispatch:
+  push:
+    branches: ['bench/**']
+permissions:
+  contents: read
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [kubeadm, k3s, krab]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare QEMU
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils
+          sudo modprobe br_netfilter
+          test -e /dev/kvm
+      - name: Measure a 1 GB worker
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: bash bench/vm-worker.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: worker-${{ matrix.variant }}
+          path: bench/vm-${{ matrix.variant }}.txt
