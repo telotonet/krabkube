@@ -98,6 +98,37 @@ the same anchor. The pin now follows the current release; until the crate
 version moves for the next release both halves report `krab-native://0.2.9`,
 and the halves are told apart by the candidate checksum the run prints.
 
+### The idle shift against 0.2.9 is binary layout, not heap (run 47205777664)
+
+The pairs 47186831091 and 47191835102 put the candidate idle about 200 KiB
+above the v0.2.9 baseline, with 52 to 256 KiB scatter with 20 pods, so a
+bisect on single-runner probe pairs walked `d382eb7..main`. Probes through
+`ee95567` and `02343aa` measured at the baseline; the probe on `0ce09e7`
+reproduced the shift (+264 KiB idle, +184 with pods) and every later main
+pair carried it. The entry in the shift is therefore exactly `0ce09e7`, the
+port-forward connection cancellation.
+
+`/proc/PID/statm` sampled beside VmRSS then split the resident set. A
+static musl binary counts its file-backed pages as `shared`, so `shared`
+tracks the resident binary text and `resident - shared` estimates the
+private heap and stacks:
+
+| Sample | Agent VmRSS | resident pages | file-backed (shared) | private (est.) |
+| --- | ---: | ---: | ---: | ---: |
+| candidate at idle | 6120 KiB | 1530 | 5316 KiB | 804 KiB |
+| 0.2.9 baseline at idle | 5840 KiB | 1460 | 5060 KiB | 780 KiB |
+| candidate with 20 pods | 8800 KiB | 2200 | 5672 KiB | 3128 KiB |
+| 0.2.9 baseline with 20 pods | 8644 KiB | 2161 | 5488 KiB | 3156 KiB |
+
+The idle gap is +70 resident pages: +64 of them file-backed binary pages,
+with the private estimate up only 6 pages. With 20 pods the private
+estimate is 28 KiB below the baseline while file-backed pages grow. Host
+`AnonPages` differed by 12 KiB between the halves. The cancellation code
+residents about 256 KiB more binary text than the release build; the heap
+stays flat, so this is a binary layout effect, not an allocation: no leak,
+no code fix. The comparison crosses `0ce09e7` only until the baseline pin
+moves to the next release, after which no pair straddles it.
+
 ## Small cloud VM (2026-12-02)
 
 Cloud VM, x86_64, 2 vCPU, 952 MiB RAM, Ubuntu 24.04, kernel 7.0, `krab` 0.2.2 joined a k3s 1.34 control plane with a bootstrap token (`bench/remote-cp.sh`), unit limited to `MemoryMax=300M`, 10 busybox pods with 32 MiB limits, neighbours (nginx, other services) running on the same host.
