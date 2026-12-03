@@ -1,4 +1,5 @@
 use crate::util::s;
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, uri};
 use krab_runtime::Runtime;
 use krab_runtime::native::net::Subnet;
 use serde_json::Value;
@@ -70,12 +71,9 @@ fn resolve_port(c: &Value, port: &Value) -> Option<u16> {
 
 async fn exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     mut stream: S,
-    req: &str,
+    req: &[u8],
 ) -> Result<(), String> {
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
+    stream.write_all(req).await.map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
     let mut buf = [0u8; 64];
     let mut got = 0;
@@ -89,17 +87,83 @@ async fn exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         }
         got += n;
     }
-    let line = String::from_utf8_lossy(&buf[..got]);
-    let code: u16 = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .ok_or("malformed HTTP response")?;
-    if (200..400).contains(&code) {
+    if got < 12 || !matches!(&buf[..9], b"HTTP/1.0 " | b"HTTP/1.1 ") {
+        return Err("malformed HTTP response".into());
+    }
+    let code = StatusCode::from_bytes(&buf[9..12]).map_err(|_| "malformed HTTP response")?;
+    if code.is_success() || code.is_redirection() {
         Ok(())
     } else {
-        Err(format!("HTTP probe failed with statuscode: {code}"))
+        Err(format!(
+            "HTTP probe failed with statuscode: {}",
+            code.as_u16()
+        ))
     }
+}
+
+fn http_request(section: &Value, addr: &str) -> Result<Vec<u8>, String> {
+    let path = match s(section, "/path") {
+        "" => "/",
+        path => path,
+    };
+    let path: uri::PathAndQuery = path.parse().map_err(|_| "forbidden HTTP probe path")?;
+    if !path.path().starts_with('/') {
+        return Err("HTTP probe path must start with /".into());
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::HOST,
+        addr.parse().map_err(|_| "invalid probe address")?,
+    );
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static("kube-probe/1.34"),
+    );
+    headers.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    let mut custom_host = false;
+    for h in section["httpHeaders"].as_array().into_iter().flatten() {
+        let name: HeaderName = s(h, "/name")
+            .parse()
+            .map_err(|_| "forbidden HTTP probe header name")?;
+        let value: HeaderValue = s(h, "/value")
+            .parse()
+            .map_err(|_| "forbidden HTTP probe header value")?;
+        match name {
+            header::CONNECTION
+            | header::CONTENT_LENGTH
+            | header::TRANSFER_ENCODING
+            | header::TE
+            | header::TRAILER
+            | header::UPGRADE
+            | header::EXPECT => {
+                return Err(format!("HTTP probe cannot set the {name} header"));
+            }
+            header::HOST => {
+                let host = value.to_str().map_err(|_| "invalid HTTP probe Host")?;
+                if custom_host || host.contains('@') || host.parse::<uri::Authority>().is_err() {
+                    return Err("invalid or duplicate HTTP probe Host".into());
+                }
+                custom_host = true;
+                headers.insert(name, value);
+            }
+            header::ACCEPT | header::USER_AGENT => {
+                headers.insert(name, value);
+            }
+            _ => {
+                headers.append(name, value);
+            }
+        }
+    }
+    let mut req = format!("GET {path} HTTP/1.1\r\n").into_bytes();
+    for (name, value) in &headers {
+        req.extend_from_slice(name.as_str().as_bytes());
+        req.extend_from_slice(b": ");
+        req.extend_from_slice(value.as_bytes());
+        req.extend_from_slice(b"\r\n");
+    }
+    req.extend_from_slice(b"\r\n");
+    Ok(req)
 }
 
 pub fn target(p: &Value, pod_ip: &str, allowed: Option<Subnet>) -> Result<String, String> {
@@ -156,44 +220,18 @@ pub async fn run<R: Runtime>(
     };
     let port = resolve_port(c, &section["port"]).ok_or("invalid probe port")?;
     let host = pod_ip;
-    let path = match s(section, "/path") {
-        "" => "/",
-        x => x,
-    };
-    let headers: Vec<(&str, &str)> = section["httpHeaders"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|h| (s(h, "/name"), s(h, "/value")))
-        .collect();
-    let crlf = |x: &str| x.contains(['\r', '\n']);
-    if http
-        && (!path.starts_with('/')
-            || crlf(path)
-            || headers
-                .iter()
-                .any(|(k, v)| k.is_empty() || k.contains(':') || crlf(k) || crlf(v)))
-    {
-        return Err("invalid httpGet probe: path or headers contain forbidden characters".into());
-    }
     if host.is_empty() {
         return Err("pod has no IP".into());
     }
     let addr = format!("{host}:{port}");
+    let req = http.then(|| http_request(section, &addr)).transpose()?;
     let fut = async {
         let stream = TcpStream::connect(&addr)
             .await
             .map_err(|e| format!("dial tcp {addr}: {e}"))?;
-        if !http {
+        let Some(req) = req else {
             return Ok(());
-        }
-        let mut req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: kube-probe/1.34\r\nAccept: */*\r\nConnection: close\r\n"
-        );
-        for (k, v) in &headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        req.push_str("\r\n");
+        };
         if s(section, "/scheme").eq_ignore_ascii_case("https") {
             let tls = krab_tls::tls::connect_probe(stream)
                 .await
@@ -206,5 +244,40 @@ pub async fn run<R: Runtime>(
     match timeout(limit, fut).await {
         Err(_) => Err(format!("Get \"http://{addr}\": context deadline exceeded")),
         Ok(r) => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn probe_request_can_set_one_virtual_host() {
+        let probe = json!({"path": "/ready?check=1", "httpHeaders": [
+            {"name": "Host", "value": "health.example"},
+            {"name": "Accept", "value": "application/json"},
+        ]});
+        let request = String::from_utf8(http_request(&probe, "127.0.0.1:8080").unwrap()).unwrap();
+        assert!(request.starts_with("GET /ready?check=1 HTTP/1.1\r\n"));
+        assert_eq!(request.matches("\r\nhost: ").count(), 1);
+        assert!(request.contains("\r\nhost: health.example\r\n"));
+        assert!(request.contains("\r\naccept: application/json\r\n"));
+        assert!(request.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn probe_request_validates_path_host_and_managed_headers() {
+        for probe in [
+            json!({"path": "/bad path"}),
+            json!({"httpHeaders": [{"name": "Bad Header", "value": "x"}]}),
+            json!({"httpHeaders": [{"name": "Content-Length", "value": "0"}]}),
+            json!({"httpHeaders": [
+                {"name": "Host", "value": "first.example"},
+                {"name": "Host", "value": "second.example"},
+            ]}),
+        ] {
+            assert!(http_request(&probe, "127.0.0.1:8080").is_err());
+        }
     }
 }

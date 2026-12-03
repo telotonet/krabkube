@@ -587,6 +587,7 @@ name = "krab-controllers"
 version = "0.2.9"
 dependencies = [
  "bytes",
+ "http",
  "krab-runtime",
  "krab-store",
  "krab-tls",

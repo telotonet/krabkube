@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retains the JUnit report for inspection.
 - NetworkPolicy admission runs before container restarts and checks that the
   pod UID owns the local IP recorded in policy.
+- HTTP probes validate request paths and headers and send a single Host
+  header with agent-managed framing.
 
 ## [0.2.8] - 2026-12-03
 
