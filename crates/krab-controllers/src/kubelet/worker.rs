@@ -44,6 +44,8 @@ struct CState {
     next_start: Option<Instant>,
     waiting: Option<(String, String)>,
     done: bool,
+    sidecar: bool,
+    gate_passed: bool,
     last_term: Option<Value>,
     term_file: Option<PathBuf>,
     log_message: Option<String>,
@@ -67,6 +69,8 @@ impl CState {
             next_start: None,
             waiting: None,
             done: false,
+            sidecar: s(spec, "/restartPolicy") == "Always",
+            gate_passed: false,
             last_term: None,
             term_file: None,
             log_message: None,
@@ -437,6 +441,11 @@ impl<R: Runtime> Worker<R> {
             {
                 slot.started = true;
             }
+            if role == Role::Init && slot.sidecar && matches!(c.state.as_str(), "running") {
+                slot.done = true;
+                slot.started = true;
+                slot.gate_passed = true;
+            }
             slot.info = Some(c);
         }
         ok
@@ -627,6 +636,14 @@ impl<R: Runtime> Worker<R> {
             self.step_ephemeral(i).await;
         }
         for i in 0..self.init.len() {
+            if self.init[i].sidecar {
+                self.step_init(i).await;
+                if !self.init[i].gate_passed {
+                    self.write_status();
+                    return;
+                }
+                continue;
+            }
             if self.init[i].done {
                 continue;
             }
@@ -1055,6 +1072,22 @@ impl<R: Runtime> Worker<R> {
             let _ = self.sh.rt.start(&id).await;
             self.refresh(Role::Init, i).await;
         }
+        if self.init[i].sidecar {
+            if self.init[i].state() == "running" {
+                let c = &mut self.init[i];
+                c.done = true;
+                c.started = true;
+                c.gate_passed = true;
+                c.backoff = 0;
+                c.waiting = None;
+                return;
+            }
+            if matches!(self.init[i].state(), "exited" | "dead") {
+                self.init[i].done = false;
+                self.restart_exited(Role::Init, i).await;
+            }
+            return;
+        }
         let c = &mut self.init[i];
         if !matches!(c.state(), "exited" | "dead") {
             return;
@@ -1478,7 +1511,10 @@ impl<R: Runtime> Worker<R> {
     }
 
     fn write_status(&mut self) {
-        let init_done = self.init.iter().all(|c| c.done);
+        let init_done = self
+            .init
+            .iter()
+            .all(|c| if c.sidecar { c.gate_passed } else { c.done });
         let all_started = self.main.iter().all(|c| c.id.is_some());
         let term: Vec<i64> = self
             .main
@@ -1634,7 +1670,7 @@ impl<R: Runtime> Worker<R> {
         let mut ids: Vec<(String, String)> = self
             .main
             .iter()
-            .chain(self.init.iter())
+            .chain(self.init.iter().rev())
             .chain(self.ephemeral.iter())
             .filter_map(|c| Some((c.id.clone()?, c.name().to_string())))
             .collect();
@@ -1655,12 +1691,21 @@ impl<R: Runtime> Worker<R> {
         for (id, cname) in ids {
             if finalize {
                 let pos = self.main.iter().position(|c| c.name() == cname);
-                if let Some(i) = pos
-                    && self.main[i].spec["lifecycle"]["preStop"].is_object()
+                let sidecar_pos = self
+                    .init
+                    .iter()
+                    .position(|c| c.sidecar && c.name() == cname);
+                let hook = match (pos, sidecar_pos) {
+                    (Some(i), _) => Some((Role::Main, i)),
+                    (None, Some(j)) => Some((Role::Init, j)),
+                    _ => None,
+                };
+                if let Some((role, idx)) = hook
+                    && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
                 {
                     let budget = Duration::from_secs(grace.max(1));
                     if let Ok(Err(e)) =
-                        tokio::time::timeout(budget, self.run_hook(Role::Main, i, "preStop")).await
+                        tokio::time::timeout(budget, self.run_hook(role, idx, "preStop")).await
                     {
                         self.event(
                             "FailedPreStopHook",

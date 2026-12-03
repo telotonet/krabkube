@@ -854,6 +854,61 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn restartable_init_gates_main_and_survives_crash() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["side:1", "app:1"]));
+        let _t = start(&st, &rt, cfg("sc"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-sc",
+                json!({
+                    "initContainers": [{
+                        "name": "sc", "image": "side:1", "restartPolicy": "Always"
+                    }],
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_sc")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+        let stt = status(&st, "pods/default/p");
+        assert_eq!(stt["phase"], "Running");
+        assert_eq!(stt["initContainerStatuses"][0]["ready"], true);
+        assert_eq!(stt["initContainerStatuses"][0]["started"], true);
+        rt.set_state("krab_default_p_sc", "exited", 1);
+        wait(|| reasons(&st).contains(&"BackOff".to_string())).await;
+        let stt = status(&st, "pods/default/p");
+        assert_eq!(stt["phase"], "Running");
+        assert!(
+            util::condition(&util::get(&st, "pods/default/p").unwrap(), "Initialized")
+                .is_some_and(|c| c["status"] == "True"),
+        );
+        assert_eq!(stt["initContainerStatuses"][0]["ready"], false);
+        wait(|| {
+            rt.by_name("krab_default_p_sc")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        assert_eq!(
+            status(&st, "pods/default/p")["initContainerStatuses"][0]["restartCount"],
+            1
+        );
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn appended_ephemeral_container_runs_once() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1", "debug:1"]));
