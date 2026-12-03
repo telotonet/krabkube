@@ -78,6 +78,9 @@ snapshot() {
   sleep 5
   show 'free -m'
   show 'ps -eo rss,comm --sort=-rss | head -n 16'
+  if [[ $VARIANT == krab && $1 != clean ]]; then
+    show 'pid=$(systemctl show -p MainPID --value krab-agent); test "$pid" -gt 0 && grep "^VmRSS:" "/proc/$pid/status"'
+  fi
   echo "### $1 totals" >> "$OUT"
   show "sudo awk '/^(MemTotal|MemAvailable|AnonPages|Slab):/' /proc/meminfo"
   show "ps -eo comm= | grep -c shim || true"

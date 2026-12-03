@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: Build this commit as the krab candidate binary and benchmark only the krab VM
+        description: Compare the krab release and this commit on the same runner
         type: boolean
         default: false
   push:
@@ -13,7 +13,7 @@ permissions:
 jobs:
   vm:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: ${{ inputs.candidate && 55 || 35 }}
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +35,13 @@ jobs:
           sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils
           sudo modprobe br_netfilter
           test -e /dev/kvm
+      - name: Measure the released krab binary
+        if: inputs.candidate
+        env:
+          VARIANT: krab
+          KRAB: ''
+          OUT: ${{ github.workspace }}/bench/vm-krab-baseline.txt
+        run: bash bench/vm-worker.sh
       - name: Measure a 1 GB worker
         env:
           VARIANT: ${{ matrix.variant }}
@@ -44,3 +51,8 @@ jobs:
         with:
           name: worker-${{ matrix.variant }}
           path: bench/vm-${{ matrix.variant }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.candidate
+        with:
+          name: worker-krab-baseline
+          path: bench/vm-krab-baseline.txt

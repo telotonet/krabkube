@@ -14,6 +14,21 @@ Memory of the node container cgroup (`memory.current`, `memory.stat anon`), the 
 
 krab: `krab agent --runtime native` (agent, WireGuard, ClusterIP, DNS, youki shims, pods), run with `RSS_PODS=20 bench/cluster-net.sh`. k3s: `k3s agent` in its own container (kubelet, kube-proxy, flannel, containerd, shims, pods), median of 3, `docs` baseline run on 2026-11-30.
 
+## Worker VM candidate comparison (2026-12-03)
+
+Each GitHub Actions run used the 1024 MiB QEMU fixture, a kubeadm v1.34.0
+control plane, 20 BusyBox pods and the shipped systemd unit.
+
+| Worker binary | VM used at idle | VM used with 20 pods | Agent RSS with 20 pods | Restarts |
+| --- | ---: | ---: | ---: | ---: |
+| [0.2.8 release](https://github.com/telotonet/krabkube/actions/runs/47098749111) | 233 MiB | 258 MiB | 8620 KiB | 0 |
+| [`37ad2b5`](https://github.com/telotonet/krabkube/actions/runs/47113406753) | 234 MiB | 281 MiB | 8776 KiB | 0 |
+
+These are individual samples from separate runners. The candidate recorded
+156 KiB more agent RSS and 23 MiB more whole-worker memory with 20 pods.
+`AnonPages` was 68356 KiB on the release and 68336 KiB on the candidate.
+The regression remains open pending a paired run on the same runner.
+
 ## Small cloud VM (2026-12-02)
 
 Cloud VM, x86_64, 2 vCPU, 952 MiB RAM, Ubuntu 24.04, kernel 7.0, `krab` 0.2.2 joined a k3s 1.34 control plane with a bootstrap token (`bench/remote-cp.sh`), unit limited to `MemoryMax=300M`, 10 busybox pods with 32 MiB limits, neighbours (nginx, other services) running on the same host.
@@ -114,7 +129,7 @@ With `--allow-probe-host` enabled on the fixture, all four HTTP and HTTPS lifecy
 
 Three specs failed in both runs. The protected host `/etc/hosts` mount was refused. An unprivileged process did not gain privileges with an omitted `allowPrivilegeEscalation` field. The worker did not reset the restart back-off when the pod's image changed. Ginkgo totals agree with the JUnit spec records after excluding suite hooks. The CI logs also show temporary report cleanup errors in both runs.
 
-The two RSS values are single end-of-run samples from the conformance fixture. A repeat of the 20-pod VM measurement is needed for the memory regression check.
+The two RSS values are single end-of-run samples from the conformance fixture. The separate 20-pod VM comparison is recorded above.
 
 ## Two-hour churn soak (commit 8107ecc, 2026-12-02)
 
