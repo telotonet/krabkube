@@ -532,6 +532,18 @@ impl<R: Runtime> Worker<R> {
 
     async fn prepare_volumes(&self) -> Result<HashMap<String, VolSrc>, String> {
         let sh = &self.sh;
+        if !sh.cfg.local_persistent_volumes
+            && let Some(volume) = self.pod["spec"]["volumes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|v| v["persistentVolumeClaim"].is_object())
+        {
+            return Err(format!(
+                "volume {}: persistentVolumeClaim volumes are not supported by krab agent",
+                s(volume, "/name")
+            ));
+        }
         if self.shared_tmpfs
             && krab_runtime::subpath::systemd_empty_dir()
             && self.pod["spec"]["volumes"]

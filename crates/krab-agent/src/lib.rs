@@ -178,6 +178,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         node_obj.clone(),
     );
     let mut cfg = Config::new(opts.node_name.clone());
+    cfg.local_persistent_volumes = false;
     if let Some(v) = opts.volume_root {
         cfg.volume_root = v;
     }

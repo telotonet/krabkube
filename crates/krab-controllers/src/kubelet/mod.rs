@@ -34,6 +34,7 @@ pub struct Config {
     pub node_name: String,
     pub network: String,
     pub volume_root: PathBuf,
+    pub local_persistent_volumes: bool,
     pub sync_period: Duration,
     pub resync: Duration,
     pub allow_host_paths: Vec<PathBuf>,
@@ -51,6 +52,7 @@ impl Config {
             node_name: node_name.into(),
             network: "krab".into(),
             volume_root: PathBuf::from(home).join(".krab/volumes"),
+            local_persistent_volumes: true,
             sync_period: Duration::from_secs(1),
             resync: Duration::from_secs(10),
             allow_host_paths: Vec::new(),
@@ -285,6 +287,37 @@ mod tests {
             .into_iter()
             .map(|(_, e)| e["reason"].as_str().unwrap_or("").to_string())
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_persistent_volume_claim_as_unsupported_on_external_worker() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let mut c = cfg("agent-pvc");
+        c.local_persistent_volumes = false;
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-pvc",
+                json!({
+                    "containers": [{"name": "c", "image": "app:1"}],
+                    "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "work"}}]
+                }),
+            ),
+        );
+        wait(|| {
+            util::list(&st, "events/").iter().any(|(_, e)| {
+                e["reason"] == "FailedMount"
+                    && e["message"].as_str().is_some_and(|m| {
+                        m.contains("volume data: persistentVolumeClaim volumes are not supported by krab agent")
+                    })
+            })
+        })
+        .await;
+        assert_eq!(rt.count("create"), 0);
     }
 
     #[tokio::test(start_paused = true)]
