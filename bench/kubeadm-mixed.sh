@@ -182,7 +182,7 @@ wait_until node_ready w1
 wait_until node_ready krab1
 if [[ -n "${NODE_CHECKS:-}" ]]; then
   KC="docker exec -i $CP kubectl --kubeconfig=/etc/kubernetes/admin.conf" NODE=krab1 BENCH_IMAGE="$BB" \
-    RESULTS="${NODE_CHECKS_LOG:-$PWD/node-checks.txt}" bash "$PWD/node-checks.sh" || true
+    RESULTS="${NODE_CHECKS_LOG:-$PWD/node-checks.txt}" bash "$PWD/node-checks.sh" || NODE_FAILED=1
 fi
 kc get nodes -o wide
 csr_req=$(kc get csr --no-headers -o custom-columns=N:.metadata.name,R:.spec.username | grep 'csr-krab-client-krab1' | head -1)
@@ -242,5 +242,6 @@ if [[ -n "${E2E_FOCUS:-}" ]]; then
   cp "$TMP"/e2e/junit*.xml "${E2E_LOG:-$PWD/e2e-node.log}.xml" 2>/dev/null || true
   grep -E "^Ran |^(SUCCESS|FAIL)!|Passed|Failed" "${E2E_LOG:-$PWD/e2e-node.log}" | tail -5
 fi
+[[ -z "${NODE_FAILED:-}" ]] || { echo "Node checks failed" >&2; exit 1; }
 echo "Passed kubeadm cluster with a containerd node and a krab node"
 echo "RSS krab1: $(docker exec "$KN" awk '$1 == "VmRSS:" { print $2 }' /proc/1/status) KiB"

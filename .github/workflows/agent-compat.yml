@@ -92,7 +92,7 @@ jobs:
           path: agent-${{ matrix.mode }}.log
   kubeadm:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -108,6 +108,7 @@ jobs:
       - name: Prepare native runtime
         run: |
           sudo modprobe wireguard
+          sudo modprobe br_netfilter
           archive="$RUNNER_TEMP/youki.tar.gz"
           curl --fail --silent --show-error --location --retry 3 \
             https://github.com/youki-dev/youki/releases/download/v0.8.0/youki-0.8.0-x86_64-musl.tar.gz \
@@ -117,6 +118,7 @@ jobs:
       - name: Test a kubeadm cluster with containerd and krab nodes
         env:
           KIND_NODE_IMAGE: kindest/node:${{ matrix.version }}
+          NODE_CHECKS: '1'
         run: |
           set -o pipefail
           KRAB="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/krab" \
@@ -125,4 +127,6 @@ jobs:
         if: always()
         with:
           name: kubeadm-${{ matrix.version }}
-          path: kubeadm.log
+          path: |
+            kubeadm.log
+            bench/node-checks.txt
