@@ -447,26 +447,25 @@ pub async fn run<R: Runtime>(
 ) -> Result<(), String> {
     filter_bridged_traffic(&bridge)?;
     let (tx, mut rx) = mpsc::channel(64);
-    for (kind, path) in [
+    let paths = [
         "/apis/networking.k8s.io/v1/networkpolicies",
         "/api/v1/namespaces",
         "/api/v1/pods",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    for (kind, path) in paths.into_iter().enumerate() {
         let (itx, mut irx) = mpsc::channel(16);
         tokio::spawn(watcher::run(c.clone(), path.into(), itx));
         let tx = tx.clone();
         tokio::spawn(async move {
             while let Some(m) = irx.recv().await {
-                if tx.send((kind, m)).await.is_err() {
+                if tx.send((kind, Some(m))).await.is_err() {
                     return;
                 }
             }
-            let _ = tx.send((kind, Msg::Stale)).await;
+            let _ = tx.send((kind, None)).await;
         });
     }
+    drop(tx);
     let mut policies = BTreeMap::new();
     let mut namespaces = BTreeMap::new();
     let mut pods = BTreeMap::new();
@@ -479,7 +478,7 @@ pub async fn run<R: Runtime>(
     loop {
         let mut command = None;
         let mut next = tokio::select! {
-            m = rx.recv() => match m { Some(m) => Some(m), None => return Ok(()) },
+            m = rx.recv() => Some(m.ok_or("network policy watches stopped")?),
             _ = tick.tick() => {
                 applied.clear();
                 None
@@ -514,7 +513,8 @@ pub async fn run<R: Runtime>(
                 }
             }
         }
-        while let Some((kind, msg)) = next {
+        while let Some((kind, msg)) = next.take().or_else(|| rx.try_recv().ok()) {
+            let msg = msg.ok_or_else(|| format!("network policy watch {} stopped", paths[kind]))?;
             match &msg {
                 Msg::Reset(_) => synced[kind] = true,
                 Msg::Stale => synced[kind] = false,
@@ -530,7 +530,6 @@ pub async fn run<R: Runtime>(
                     apply(&mut pods, msg, pod_ref);
                 }
             }
-            next = rx.try_recv().ok();
         }
         waiting.retain(|(_, _, _, done)| !done.is_closed());
         probe_requests.retain(|(_, _, _, done)| !done.is_closed());
