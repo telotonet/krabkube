@@ -51,6 +51,28 @@ did not reproduce.
 `d85f6ed`, a six-line OOM status assignment in the native runtime, so the
 release still waits for a paired run on `d382eb7` itself.
 
+### Paired run on the candidate (2026-12-03)
+
+[Run 47120722939](https://github.com/telotonet/krabkube/actions/runs/47120722939)
+repeated the paired mode on `d382eb7` itself: the released 0.2.8 binary and
+a local musl build of `d382eb7` measured back to back on one runner, 20
+BusyBox pods in each half. The worker reported `krab-native://0.2.8` and
+`krab-native://0.2.9` respectively and the candidate binary hash was
+verified on the worker after install.
+
+| Worker binary | VM used at idle | VM used with 20 pods | Agent RSS at idle | Agent RSS with 20 pods | Restarts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.2.8 release, same runner | 240 MiB | 259 MiB | 6032 KiB | 8592 KiB | 0 |
+| [`d382eb7`](https://github.com/telotonet/krabkube/actions/runs/47120722939), same runner | 252 MiB | 259 MiB | 5828 KiB | 8612 KiB | 0 |
+
+With 20 pods the candidate measured 20 KiB more agent RSS, the same
+whole-worker used memory, 24 KiB more `MemAvailable`, 4 KiB less
+`AnonPages` and 248 KiB more `Slab`. At idle the candidate measured 204
+KiB less agent RSS. All 40 pods stayed Running with zero restarts in both
+halves. The +20 KiB is inside the run-to-run noise band (the `f718e7b`
+pair measured −20 KiB), so no regression was confirmed and no memory
+investigation opened.
+
 ## Small cloud VM (2026-12-02)
 
 Cloud VM, x86_64, 2 vCPU, 952 MiB RAM, Ubuntu 24.04, kernel 7.0, `krab` 0.2.2 joined a k3s 1.34 control plane with a bootstrap token (`bench/remote-cp.sh`), unit limited to `MemoryMax=300M`, 10 busybox pods with 32 MiB limits, neighbours (nginx, other services) running on the same host.
