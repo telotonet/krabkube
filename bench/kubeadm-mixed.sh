@@ -234,8 +234,9 @@ if [[ -n "${E2E_FOCUS:-}" ]]; then
   kc taint node w1 krab.io/e2e-skip=true:NoSchedule >/dev/null
   kc -n kube-system delete deployment/coredns daemonset/kube-proxy --wait=true >/dev/null
   docker cp "$CP:/etc/kubernetes/admin.conf" "$TMP/admin.conf" >/dev/null
-  mkdir -m 777 "$TMP/e2e"
-  docker run --rm --network "$NET" -v "$TMP/admin.conf":/kube.conf:ro -v "$TMP/e2e":/out \
+  chmod 600 "$TMP/admin.conf"
+  mkdir -m 700 "$TMP/e2e"
+  docker run --rm --user "$(id -u):$(id -g)" --network "$NET" -v "$TMP/admin.conf":/kube.conf:ro -v "$TMP/e2e":/out \
     --entrypoint /usr/local/bin/ginkgo "registry.k8s.io/conformance:${E2E_VERSION:-v1.34.0}" --procs="${E2E_PROCS:-4}" --no-color \
     --focus="$E2E_FOCUS" --skip="${E2E_SKIP:-}" --timeout=3h /usr/local/bin/e2e.test -- \
     --kubeconfig=/kube.conf --provider=skeleton --report-dir=/out \

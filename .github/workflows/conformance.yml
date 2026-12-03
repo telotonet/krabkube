@@ -47,12 +47,13 @@ jobs:
           if not report.is_file():
               raise SystemExit('Missing NodeConformance JUnit report')
           cases = [c for c in E.parse(report).iter('testcase') if c.find('skipped') is None]
-          if not cases:
-              raise SystemExit('NodeConformance ran no specs')
+          specs = [c for c in cases if c.get('name', '').startswith('[It] ')]
           bad = [c for c in cases if c.find('failure') is not None or c.find('error') is not None]
-          print('ran', len(cases), 'failed', len(bad))
+          print('ran', len(specs), 'failed', sum(c in bad for c in specs))
           for c in bad:
               print('FAIL', c.get('name'))
+          if not specs:
+              raise SystemExit('NodeConformance ran no specs')
           raise SystemExit(bool(bad))
           EOPY
       - uses: actions/upload-artifact@v4
