@@ -163,9 +163,15 @@ check "terminationMessagePath content in status" bash -c "[[ \"\$($KC -n $NS get
 check "activeDeadlineSeconds fails the pod with DeadlineExceeded" bash -c "
   for _ in \$(seq 30); do [[ \"\$($KC -n $NS get pod p-deadline -o jsonpath='{.status.phase}')\" == Failed ]] && break; sleep 2; done
   [[ \"\$($KC -n $NS get pod p-deadline -o jsonpath='{.status.reason}')\" == DeadlineExceeded ]]"
-check "memory limit kills the container with OOMKilled" bash -c "
-  for _ in \$(seq 40); do [[ \"\$($KC -n $NS get pod p-oom -o jsonpath='{.status.phase}')\" == Failed ]] && break; sleep 2; done
-  [[ \"\$($KC -n $NS get pod p-oom -o jsonpath='{.status.containerStatuses[0].state.terminated.reason}')\" == OOMKilled ]]"
+reports_oom_killed() {
+  if until_true 80 phase_is p-oom Failed &&
+     [[ "$(jp p-oom '{.status.containerStatuses[0].state.terminated.reason}')" == OOMKilled ]]; then
+    return 0
+  fi
+  printf 'OOM pod status: %s\n' "$(jp p-oom '{.status.phase}{" "}{.status.containerStatuses[0].state}')" | tee -a "$RESULTS"
+  return 1
+}
+check "memory limit kills the container with OOMKilled" reports_oom_killed
 until_true 60 phase_is p-user Succeeded
 USR=$(kc -n $NS logs p-user 2>/dev/null)
 check "runAsUser and readOnlyRootFilesystem" bash -c "grep -q '^1234' <<<'$USR' && grep -qi 'read-only' <<<'$USR'"

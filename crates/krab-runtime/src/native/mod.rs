@@ -768,10 +768,12 @@ impl Native {
             });
         }
         if let Some(x) = early {
+            let oom = x.code == 137 && oom_killed(&id);
             let mut g = self.lock();
             if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
                 e.meta.state = "exited".into();
                 e.meta.exit_code = x.code;
+                e.meta.oom_killed = oom;
                 e.meta.started_at = logfile::now_ts();
                 e.meta.finished_at = x.finished_at;
                 e.meta.pid = 0;
@@ -810,7 +812,7 @@ impl Native {
             finished_at: logfile::now_ts(),
         });
         let code = x.code;
-        let oom = oom_killed(&id);
+        let oom = code == 137 && oom_killed(&id);
         let delay = {
             let mut g = self.lock();
             let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) else {
@@ -818,7 +820,7 @@ impl Native {
             };
             e.meta.state = "exited".into();
             e.meta.exit_code = code;
-            e.meta.oom_killed = oom && code == 137;
+            e.meta.oom_killed = oom;
             e.meta.finished_at = x.finished_at;
             e.meta.pid = 0;
             let _ = self.persist(&e.meta);
