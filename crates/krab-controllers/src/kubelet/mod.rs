@@ -865,15 +865,25 @@ mod tests {
                 "p",
                 "u-sc",
                 json!({
-                    "initContainers": [{
-                        "name": "sc", "image": "side:1", "restartPolicy": "Always"
-                    }],
+                    "initContainers": [
+                        {
+                            "name": "sc", "image": "side:1", "restartPolicy": "Always"
+                        },
+                        {
+                            "name": "sc2", "image": "side:1", "restartPolicy": "Always"
+                        }
+                    ],
                     "containers": [{"name": "c", "image": "app:1"}]
                 }),
             ),
         );
         wait(|| {
             rt.by_name("krab_default_p_sc")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        wait(|| {
+            rt.by_name("krab_default_p_sc2")
                 .is_some_and(|c| c.state == "running")
         })
         .await;
