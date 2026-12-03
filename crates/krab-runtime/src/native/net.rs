@@ -423,6 +423,45 @@ pub fn policy_table(bridge: &str) -> String {
     }
 }
 
+pub fn dial_netns(key: &str, port: u16, fallback: &str) -> io::Result<std::net::TcpStream> {
+    dial_netns_inner(key, port, fallback)
+}
+
+#[cfg(target_os = "linux")]
+fn dial_netns_inner(key: &str, port: u16, fallback: &str) -> io::Result<std::net::TcpStream> {
+    let ns = fs::File::open(netns_path(key))?;
+    let local: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+    let alt: Option<SocketAddr> = fallback
+        .parse::<Ipv4Addr>()
+        .ok()
+        .map(|ip| (ip, port).into());
+    std::thread::spawn(move || {
+        if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let t = std::time::Duration::from_secs(5);
+        let s = match std::net::TcpStream::connect_timeout(&local, t) {
+            Ok(s) => s,
+            Err(e1) => match alt {
+                Some(a) => std::net::TcpStream::connect_timeout(&a, t).map_err(|_| e1)?,
+                None => return Err(e1),
+            },
+        };
+        s.set_nonblocking(true)?;
+        Ok(s)
+    })
+    .join()
+    .map_err(|_| io::Error::other("netns dial thread panicked"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+fn dial_netns_inner(_key: &str, _port: u16, _fallback: &str) -> io::Result<std::net::TcpStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "netns dialing requires linux",
+    ))
+}
+
 pub fn netns_path(key: &str) -> PathBuf {
     Path::new(NETNS_DIR).join(netns_name(key))
 }

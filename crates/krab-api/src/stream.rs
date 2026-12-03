@@ -6,7 +6,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::Incoming as IncomingBody;
 use hyper::{Request, Response, StatusCode};
-use krab_runtime::{ExecHandle, ExecOpts, Runtime};
+use krab_runtime::{ContainerInfo, ExecHandle, ExecOpts, Runtime};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, Receiver};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -123,20 +122,7 @@ pub async fn handle<R: Runtime>(
             "too many concurrent stream sessions",
         );
     };
-    let declared: Vec<u16> = v
-        .pointer("/spec/containers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .flat_map(|c| {
-            c.get("ports")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .filter_map(|p| p.get("containerPort")?.as_u64()?.try_into().ok())
-        .collect();
-    let (cid, pod_ip) = (info.id, info.ip);
+    let cid = info.id.clone();
     if ws {
         let pf = sub == "portforward";
         if !pf && sub != "exec" && sub != "attach" {
@@ -180,7 +166,7 @@ pub async fn handle<R: Runtime>(
             };
             let _seat = seat;
             if pf {
-                ws_portforward(io, pod, pod_ip, p.ports, declared, b64).await;
+                ws_portforward(app, io, pod, info, p.ports, b64).await;
             } else {
                 ws_session(app, io, sub, cid, p).await;
             }
@@ -205,9 +191,7 @@ pub async fn handle<R: Runtime>(
         let io = hyper_util::rt::TokioIo::new(io);
         let (sess, accept, dead) = Session::new(io);
         match sub.as_str() {
-            "portforward" => {
-                portforward(sess.clone(), accept, dead, pod_ip, p.ports, declared).await
-            }
+            "portforward" => portforward(sess.clone(), accept, dead, app, info, p.ports).await,
             "attach" => attach(sess.clone(), accept, dead).await,
             _ => exec(app, sess.clone(), accept, dead, cid, p).await,
         }
@@ -749,12 +733,12 @@ async fn attach(sess: Session, mut accept: Receiver<Incoming>, mut dead: Receive
     }
 }
 
-async fn ws_portforward(
+async fn ws_portforward<R: Runtime>(
+    app: Arc<App<R>>,
     io: hyper::upgrade::Upgraded,
     pod: String,
-    pod_ip: String,
+    info: ContainerInfo,
     ports: Vec<u16>,
-    declared: Vec<u16>,
     b64: bool,
 ) {
     let cfg = WebSocketConfig::default()
@@ -820,11 +804,10 @@ async fn ws_portforward(
     });
     let mut handles = Vec::new();
     for (i, rrx) in receivers.into_iter().enumerate() {
-        let (tx, pod, pod_ip, declared) =
-            (tx.clone(), pod.clone(), pod_ip.clone(), declared.clone());
+        let (tx, app, pod, info) = (tx.clone(), app.clone(), pod.clone(), info.clone());
         let port = ports[i];
         handles.push(tokio::spawn(async move {
-            pf_ws_pair(tx, rrx, pod, pod_ip, port, i, declared.contains(&port)).await;
+            pf_ws_pair(app, tx, rrx, pod, info, port, i).await;
         }));
     }
     for h in handles {
@@ -835,27 +818,18 @@ async fn ws_portforward(
     reader.abort();
 }
 
-async fn pf_ws_pair(
+async fn pf_ws_pair<R: Runtime>(
+    app: Arc<App<R>>,
     tx: mpsc::Sender<Out>,
     mut rx: mpsc::Receiver<Bytes>,
     pod: String,
-    pod_ip: String,
+    info: ContainerInfo,
     port: u16,
     idx: usize,
-    declared: bool,
 ) {
     let ech = (idx as u8) * 2 + 1;
     let dch = (idx as u8) * 2;
-    let tcp = if !declared {
-        Err(std::io::Error::other(
-            "port is not declared in the pod spec (containerPort)",
-        ))
-    } else if pod_ip.is_empty() {
-        Err(std::io::Error::other("pod has no IP"))
-    } else {
-        TcpStream::connect((pod_ip.as_str(), port)).await
-    };
-    let tcp = match tcp {
+    let tcp = match app.rt.pod_dial(&info, port).await {
         Ok(t) => t,
         Err(e) => {
             let msg = format!("error forwarding port {port} to pod {pod}: {e}");
@@ -865,7 +839,7 @@ async fn pf_ws_pair(
             return;
         }
     };
-    let (mut tr, mut tw) = tcp.into_split();
+    let (mut tr, mut tw) = tokio::io::split(tcp);
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         tokio::select! {
@@ -897,13 +871,13 @@ struct PfPair {
     port: u16,
 }
 
-async fn portforward(
+async fn portforward<R: Runtime>(
     sess: Session,
     mut accept: Receiver<Incoming>,
     mut dead: Receiver<()>,
-    pod_ip: String,
+    app: Arc<App<R>>,
+    info: ContainerInfo,
     ports: Vec<u16>,
-    declared: Vec<u16>,
 ) {
     let mut pairs: HashMap<String, PfPair> = HashMap::new();
     loop {
@@ -941,9 +915,9 @@ async fn portforward(
                         err_id,
                         data_id,
                         dr,
-                        pod_ip.clone(),
+                        app.clone(),
+                        info.clone(),
                         port,
-                        declared.contains(&port),
                     ));
                 }
             }
@@ -952,26 +926,17 @@ async fn portforward(
     }
 }
 
-async fn pf_conn(
+async fn pf_conn<R: Runtime>(
     sess: Session,
     err_id: u32,
     data_id: u32,
     mut dr: DataReader,
-    pod_ip: String,
+    app: Arc<App<R>>,
+    info: ContainerInfo,
     port: u16,
-    declared: bool,
 ) {
     let finned = Arc::new(AtomicBool::new(false));
-    let addr = if !declared {
-        Err(std::io::Error::other(
-            "port is not declared in the pod spec (containerPort)",
-        ))
-    } else if pod_ip.is_empty() {
-        Err(std::io::Error::other("pod has no IP"))
-    } else {
-        TcpStream::connect((pod_ip.as_str(), port)).await
-    };
-    let tcp = match addr {
+    let tcp = match app.rt.pod_dial(&info, port).await {
         Ok(t) => t,
         Err(e) => {
             sess.data(
@@ -985,7 +950,7 @@ async fn pf_conn(
         }
     };
     sess.fin(err_id).await;
-    let (mut tr, mut tw) = tcp.into_split();
+    let (mut tr, mut tw) = tokio::io::split(tcp);
     let up_f = finned.clone();
     let up = tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
@@ -1034,7 +999,7 @@ mod tests {
     use std::sync::Mutex;
     use std::task::{Context, Poll};
     use tokio::io::AsyncWrite;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::{MaybeTlsStream, connect_async};
 
     struct ChanWrite(mpsc::Sender<Bytes>);
@@ -1502,7 +1467,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ws_portforward_reports_undeclared_port_on_the_error_channel() {
+    async fn ws_portforward_reports_connect_failure_on_the_error_channel() {
         let base = ws_server(app_pf(18080), "portforward").await;
         let (mut ws, _) = dial(&base, "ports=18081", "v4.channel.k8s.io").await;
         let a = pf_msg(&mut ws).await;
@@ -1514,9 +1479,50 @@ mod tests {
         assert_eq!(e[0], 1);
         let msg = String::from_utf8_lossy(&e[1..]);
         assert!(
-            msg.contains("error forwarding port 18081 to pod d/p") && msg.contains("not declared"),
+            msg.contains("error forwarding port 18081 to pod d/p")
+                && msg.to_lowercase().contains("connection refused"),
             "{msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn ws_portforward_forwards_port_without_container_port_decl() {
+        let store = MemStore::new(1 << 20, 64);
+        let pod = json!({
+            "metadata": {"name": "p", "namespace": "d", "uid": "u1"},
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]}
+        });
+        store.put("pods/d/p", |_| {
+            Bytes::from(serde_json::to_vec(&pod).unwrap())
+        });
+        let app = App::new(
+            Config::default(),
+            Echo {
+                ip: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+            store,
+        );
+        let (port, pod) = fake_pod().await;
+        let base = ws_server(app, "portforward").await;
+        let q = format!("ports={port}");
+        let (mut ws, _) = dial(&base, &q, "v4.channel.k8s.io").await;
+        pf_msg(&mut ws).await;
+        pf_msg(&mut ws).await;
+        ws.send(Message::Binary(Bytes::from_static(&[0, b'd', b'e', b'f'])))
+            .await
+            .unwrap();
+        let mut data = Vec::new();
+        while data.len() < 100 {
+            let m = ws.next().await.unwrap().unwrap();
+            if let Message::Binary(b) = m {
+                let (ch, rest) = b.split_first().unwrap();
+                assert_eq!(*ch, 0);
+                data.extend_from_slice(rest);
+            }
+        }
+        assert_eq!(data, vec![b'x'; 100]);
+        pod.abort();
     }
 
     #[tokio::test]

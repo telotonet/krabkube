@@ -9,7 +9,11 @@ use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+
+pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContainerInfo {
@@ -243,6 +247,20 @@ pub trait Runtime: Send + Sync + 'static {
         _assigned: BTreeMap<String, String>,
     ) -> impl Future<Output = ()> + Send {
         async {}
+    }
+    fn pod_dial(
+        &self,
+        info: &ContainerInfo,
+        port: u16,
+    ) -> impl Future<Output = io::Result<Box<dyn Duplex>>> + Send {
+        let ip = info.ip.clone();
+        async move {
+            if ip.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "pod has no IP"));
+            }
+            let s = tokio::net::TcpStream::connect((ip.as_str(), port)).await?;
+            Ok(Box::new(s) as Box<dyn Duplex>)
+        }
     }
     fn gc_images(
         &self,

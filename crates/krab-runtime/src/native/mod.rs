@@ -1539,6 +1539,34 @@ impl Runtime for Native {
         }
     }
 
+    async fn pod_dial(
+        &self,
+        info: &ContainerInfo,
+        port: u16,
+    ) -> io::Result<Box<dyn crate::Duplex>> {
+        let key = self
+            .lock()
+            .get(&info.id)
+            .filter(|e| e.meta.host_ip.is_none())
+            .and_then(|e| pod_key(&e.meta.labels).ok())
+            .filter(|k| net::netns_path(k).exists());
+        if let Some(key) = key {
+            let ip = info.ip.clone();
+            let s = tokio::task::spawn_blocking(move || net::dial_netns(&key, port, &ip))
+                .await
+                .map_err(io::Error::other)??;
+            return Ok(Box::new(tokio::net::TcpStream::from_std(s)?) as Box<dyn crate::Duplex>);
+        }
+        if info.ip.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container has no pod IP",
+            ));
+        }
+        let s = tokio::net::TcpStream::connect((info.ip.as_str(), port)).await?;
+        Ok(Box::new(s) as Box<dyn crate::Duplex>)
+    }
+
     async fn ensure_network(&self, _name: &str) -> io::Result<()> {
         Ok(())
     }
