@@ -337,32 +337,30 @@ impl State {
         }
     }
 
-    fn forget_key(&mut self, key: &str, uid: &str) -> bool {
-        let hit = self
-            .pods
+    fn can_forget(&self, key: &str, uid: &str) -> bool {
+        self.pods
             .get(key)
-            .is_some_and(|p| !uid.is_empty() && p.uid == uid && p.members.is_empty());
-        if hit {
-            self.pods.remove(key);
-        }
-        hit
+            .is_some_and(|p| !uid.is_empty() && p.uid == uid && p.members.is_empty())
     }
 
-    fn reconcile(&mut self, assigned: &BTreeMap<String, String>) -> Vec<String> {
-        let stale: Vec<String> = self
-            .pods
+    fn forget_key(&mut self, key: &str, uid: &str) -> Option<PodNet> {
+        if self.can_forget(key, uid) {
+            self.pods.remove(key)
+        } else {
+            None
+        }
+    }
+
+    fn stale_reservations(&self, assigned: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        self.pods
             .iter()
             .filter(|(k, p)| {
                 p.members.is_empty()
                     && !p.uid.is_empty()
                     && assigned.get(*k).is_none_or(|u| u != &p.uid)
             })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in &stale {
-            self.pods.remove(k);
-        }
-        stale
+            .map(|(k, p)| (k.clone(), p.uid.clone()))
+            .collect()
     }
 
     fn all_ports(&self) -> Vec<HostPort> {
@@ -1179,14 +1177,20 @@ impl Net {
         Ok(())
     }
 
-    fn delete_pod_links(&self, key: &str) {
-        let _ = self.ip(&["netns", "del", &netns_name(key)]);
-        let _ = self.ip(&["link", "del", &veth_name(key)]);
+    fn delete_pod_links(&self, key: &str) -> io::Result<()> {
+        if netns_path(key).try_exists()? {
+            self.ip(&["netns", "del", &netns_name(key)])?;
+        }
+        let link = veth_name(key);
+        if Path::new("/sys/class/net").join(&link).try_exists()? {
+            self.ip(&["link", "del", &link])?;
+        }
+        Ok(())
     }
 
     fn setup_pod(&self, key: &str, ip: Ipv4Addr) -> io::Result<()> {
         let (ns, v) = (netns_name(key), veth_name(key));
-        self.delete_pod_links(key);
+        self.delete_pod_links(key)?;
         let addr = format!("{ip}/{}", self.cfg.subnet.prefix);
         let gw = self.cfg.subnet.gateway().to_string();
         self.ip(&["netns", "add", &ns])?;
@@ -1230,7 +1234,7 @@ impl Net {
         self.holds().clear();
         let keys: Vec<String> = self.st().pods.keys().cloned().collect();
         for k in &keys {
-            self.delete_pod_links(k);
+            self.delete_pod_links(k)?;
         }
         if bridge_owned {
             self.ip(&["link", "del", &self.cfg.bridge])?;
@@ -1290,7 +1294,7 @@ impl Net {
                 .cloned()
                 .collect();
             for k in &gone {
-                self.delete_pod_links(k);
+                self.delete_pod_links(k)?;
             }
         }
         let br = self.cfg.bridge.clone();
@@ -1446,7 +1450,7 @@ impl Net {
                 gone
             };
             if gone {
-                self.delete_pod_links(key);
+                let _ = self.delete_pod_links(key);
             }
             return Err(e);
         }
@@ -1552,7 +1556,7 @@ impl Net {
         };
         self.holds().remove(id);
         if let Some(k) = gone {
-            self.delete_pod_links(&k);
+            self.delete_pod_links(&k)?;
         }
         if had_ports {
             self.apply_rules()?;
@@ -1562,32 +1566,34 @@ impl Net {
 
     pub fn forget(&self, key: &str, uid: &str) -> io::Result<()> {
         let _op = self.op();
-        let gone = {
-            let mut st = self.st();
-            let gone = st.forget_key(key, uid);
-            self.persist(&st)?;
-            gone
-        };
-        if gone {
-            self.delete_pod_links(key);
+        self.forget_locked(key, uid)
+    }
+
+    fn forget_locked(&self, key: &str, uid: &str) -> io::Result<()> {
+        if !self.st().can_forget(key, uid) {
+            return Ok(());
+        }
+        self.delete_pod_links(key)?;
+        let mut st = self.st();
+        if let Some(saved) = st.forget_key(key, uid)
+            && let Err(e) = self.persist(&st)
+        {
+            st.pods.insert(key.to_string(), saved);
+            return Err(e);
         }
         Ok(())
     }
 
     pub fn reconcile(&self, assigned: &BTreeMap<String, String>) -> io::Result<()> {
         let _op = self.op();
-        let stale = {
-            let mut st = self.st();
-            let stale = st.reconcile(assigned);
-            if !stale.is_empty() {
-                self.persist(&st)?;
+        let stale = self.st().stale_reservations(assigned);
+        let mut result = Ok(());
+        for (key, uid) in stale {
+            if let Err(e) = self.forget_locked(&key, &uid) {
+                result = Err(e);
             }
-            stale
-        };
-        for k in &stale {
-            self.delete_pod_links(k);
         }
-        Ok(())
+        result
     }
 }
 
@@ -1738,7 +1744,7 @@ unreachable 10.88.7.0/24\n",
         assert_eq!(st.dial_ip("ns/p", "other-id", "u1"), None);
 
         assert!(!st.drop_member("ns/p", "shared-id"));
-        assert!(st.forget_key("ns/p", "u1"));
+        assert!(st.forget_key("ns/p", "u1").is_some());
         let new_ip = st.reserve("ns/p", "shared-id", "u2", &net).unwrap();
         assert_ne!(new_ip, ip);
         assert_eq!(st.dial_ip("ns/p", "shared-id", "u1"), None);
@@ -1761,12 +1767,12 @@ unreachable 10.88.7.0/24\n",
         let net = cfg().subnet;
         st.reserve("ns/p", "old", "u1", &net).unwrap();
         st.drop_member("ns/p", "old");
-        assert!(!st.forget_key("ns/p", "u2"));
+        assert!(st.forget_key("ns/p", "u2").is_none());
         assert!(st.pods.contains_key("ns/p"));
-        assert!(st.forget_key("ns/p", "u1"));
+        assert!(st.forget_key("ns/p", "u1").is_some());
         assert!(!st.pods.contains_key("ns/p"));
         let ip = st.reserve("ns/q", "c1", "u1", &net).unwrap();
-        assert!(!st.forget_key("ns/q", "u1"));
+        assert!(st.forget_key("ns/q", "u1").is_none());
         assert_eq!(st.pods["ns/q"].ip, Some(ip));
     }
 
@@ -1780,10 +1786,15 @@ unreachable 10.88.7.0/24\n",
         st.drop_member("ns/q", "old2");
         let mut assigned = BTreeMap::new();
         assigned.insert("ns/q".to_string(), "u2".to_string());
-        assert_eq!(st.reconcile(&assigned), vec!["ns/p".to_string()]);
+        let stale = st.stale_reservations(&assigned);
+        assert_eq!(stale, vec![("ns/p".to_string(), "u1".to_string())]);
+        assert!(st.forget_key(&stale[0].0, &stale[0].1).is_some());
         assert!(st.pods.contains_key("ns/q"));
         assigned.insert("ns/q".to_string(), "u3".to_string());
-        assert_eq!(st.reconcile(&assigned), vec!["ns/q".to_string()]);
+        assert_eq!(
+            st.stale_reservations(&assigned),
+            vec![("ns/q".to_string(), "u2".to_string())]
+        );
     }
 
     #[test]

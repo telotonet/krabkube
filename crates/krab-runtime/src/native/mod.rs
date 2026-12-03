@@ -1573,13 +1573,21 @@ impl Runtime for Native {
     async fn net_forget(&self, key: &str, uid: &str) {
         if let Some(n) = self.inner.net.clone() {
             let (k, u) = (key.to_string(), uid.to_string());
-            let _ = tokio::task::spawn_blocking(move || n.forget(&k, &u)).await;
+            match tokio::task::spawn_blocking(move || n.forget(&k, &u)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("krab: pod network cleanup for {key}: {e}"),
+                Err(e) => eprintln!("krab: pod network cleanup task: {e}"),
+            }
         }
     }
 
     async fn net_reconcile(&self, assigned: BTreeMap<String, String>) {
         if let Some(n) = self.inner.net.clone() {
-            let _ = tokio::task::spawn_blocking(move || n.reconcile(&assigned)).await;
+            match tokio::task::spawn_blocking(move || n.reconcile(&assigned)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("krab: pod network reconciliation: {e}"),
+                Err(e) => eprintln!("krab: pod network reconciliation task: {e}"),
+            }
         }
     }
 
