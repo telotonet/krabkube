@@ -1524,9 +1524,18 @@ impl Net {
             .collect::<io::Result<Vec<_>>>()?;
         {
             let mut st = self.st();
-            st.parked.remove(id);
-            st.ports.insert(id.to_string(), rules.clone());
-            self.persist(&st)?;
+            let parked = st.parked.remove(id);
+            let active = st.ports.insert(id.to_string(), rules.clone());
+            if let Err(e) = self.persist(&st) {
+                st.ports.remove(id);
+                if let Some(active) = active {
+                    st.ports.insert(id.to_string(), active);
+                }
+                if let Some(parked) = parked {
+                    st.parked.insert(id.to_string(), parked);
+                }
+                return Err(e);
+            }
         }
         self.holds().insert(id.to_string(), held);
         if let Err(e) = self.apply_rules() {
@@ -1546,43 +1555,81 @@ impl Net {
             Some(r) => r.clone(),
             None => return Ok(()),
         };
+        self.finish_retiring_ports(id)?;
         self.activate(id, rules)
     }
 
     pub fn suspend(&self, id: &str) -> io::Result<()> {
         let _op = self.op();
+        self.retire_ports(id, true)
+    }
+
+    fn retire_ports(&self, id: &str, park: bool) -> io::Result<()> {
         {
             let mut st = self.st();
-            let Some(r) = st.ports.remove(id) else {
-                return Ok(());
-            };
-            st.parked.insert(id.to_string(), r);
-            self.persist(&st)?;
+            if let Some(active) = st.ports.remove(id) {
+                let previous = if park {
+                    st.parked.insert(id.to_string(), active.clone())
+                } else {
+                    None
+                };
+                if let Err(e) = self.persist(&st) {
+                    if park {
+                        st.parked.remove(id);
+                        if let Some(previous) = previous {
+                            st.parked.insert(id.to_string(), previous);
+                        }
+                    }
+                    st.ports.insert(id.to_string(), active);
+                    return Err(e);
+                }
+            }
         }
-        self.holds().remove(id);
-        self.apply_rules()
+        self.finish_retiring_ports(id)
+    }
+
+    fn finish_retiring_ports(&self, id: &str) -> io::Result<()> {
+        let held = self.holds().contains_key(id);
+        if held {
+            self.apply_rules()?;
+            self.holds().remove(id);
+        }
+        Ok(())
     }
 
     pub fn release(&self, id: &str) -> io::Result<()> {
         let _op = self.op();
-        let (gone, had_ports) = {
-            let mut st = self.st();
-            st.parked.remove(id);
-            let had_ports = st.ports.remove(id).is_some_and(|v| !v.is_empty());
-            let gone = match st.pod_of(id) {
-                Some(k) if st.drop_member(&k, id) => Some(k),
-                _ => None,
-            };
-            self.persist(&st)?;
-            (gone, had_ports)
+        self.retire_ports(id, false)?;
+        let (key, previous) = {
+            let st = self.st();
+            let key = st.pod_of(id);
+            let previous = key.as_ref().and_then(|k| st.pods.get(k)).cloned();
+            (key, previous)
         };
-        self.holds().remove(id);
-        if let Some(k) = gone {
-            self.delete_pod_links(&k)?;
-            self.clear_pending_setup(&k)?;
+        if let (Some(key), Some(pod)) = (&key, &previous)
+            && pod.uid.is_empty()
+            && pod.members.len() == 1
+        {
+            self.delete_pod_links(key)?;
         }
-        if had_ports {
-            self.apply_rules()?;
+        let mut st = self.st();
+        let parked = st.parked.remove(id);
+        let pending = key
+            .as_ref()
+            .is_some_and(|k| st.drop_member(k, id) && st.pending_setup.remove(k));
+        if (key.is_some() || parked.is_some())
+            && let Err(e) = self.persist(&st)
+        {
+            if let (Some(key), Some(pod)) = (key, previous) {
+                if pending {
+                    st.pending_setup.insert(key.clone());
+                }
+                st.pods.insert(key, pod);
+            }
+            if let Some(parked) = parked {
+                st.parked.insert(id.to_string(), parked);
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -2393,7 +2440,7 @@ table inet x {
             .ok()
             .and_then(|p| p.parse().ok())
             .unwrap_or(16590);
-        let net = Net::open(&dir, NetConfig::new(&bridge, &subnet).unwrap()).unwrap();
+        let mut net = Net::open(&dir, NetConfig::new(&bridge, &subnet).unwrap()).unwrap();
         net.start(&BTreeSet::new(), &BTreeSet::new()).unwrap();
         let a = net
             .attach(
@@ -2446,6 +2493,18 @@ table inet x {
             get(SocketAddr::from(([127, 0, 0, 1], port + 2))).unwrap_or_default(),
             "ok"
         );
+        let state_path = std::mem::replace(&mut net.state_path, dir.join("missing/state"));
+        assert!(net.suspend("krab_t_a_c").is_err());
+        assert!(net.st().ports.contains_key("krab_t_a_c"));
+        assert!(!net.st().parked.contains_key("krab_t_a_c"));
+        net.state_path = state_path;
+
+        let nft = std::mem::replace(&mut net.nft_bin, "/bin/false".into());
+        assert!(net.suspend("krab_t_a_c").is_err());
+        assert!(net.holds().contains_key("krab_t_a_c"));
+        assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
+        net.nft_bin = nft;
+
         net.suspend("krab_t_a_c").unwrap();
         assert!(get(SocketAddr::from(([127, 0, 0, 1], port))).is_err());
         drop(TcpListener::bind(("127.0.0.1", port)).unwrap());
