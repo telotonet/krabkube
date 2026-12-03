@@ -16,7 +16,7 @@ permissions:
   contents: read
 jobs:
   vm:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.port_forward && 70 || (inputs.candidate && 55 || 35) }}
     strategy:
       fail-fast: false
@@ -39,7 +39,8 @@ jobs:
         run: |
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
           sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install -y qemu-system-x86 qemu-utils cloud-image-utils
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils seabios ipxe-qemu cloud-image-utils genisoimage
           sudo modprobe br_netfilter
           test -e /dev/kvm
       - name: Measure the released krab binary
