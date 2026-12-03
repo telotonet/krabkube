@@ -1135,18 +1135,16 @@ pub(crate) async fn pod_container<R: Runtime>(
         .and_then(Value::as_str)
         .unwrap_or("");
     let cname = want.unwrap_or(first);
+    let matches_pod = |c: &ContainerInfo| {
+        is_managed(c)
+            && !uid.is_empty()
+            && c.labels.get("krab.io/uid").map(String::as_str) == Some(uid)
+            && c.labels.get("krab.io/container").map(String::as_str) == Some(cname)
+    };
     let list = app.rt.list().await.map_err(|e| e.to_string())?;
-    let mut info = list
-        .into_iter()
-        .find(|c| {
-            is_managed(c)
-                && !uid.is_empty()
-                && c.labels.get("krab.io/uid").map(String::as_str) == Some(uid)
-                && c.labels.get("krab.io/container").map(String::as_str) == Some(cname)
-        })
-        .ok_or_else(not_running)?;
+    let mut info = list.into_iter().find(matches_pod).ok_or_else(not_running)?;
     app.rt.inspect(&mut info).await.map_err(|_| not_running())?;
-    if !is_managed(&info) {
+    if !matches_pod(&info) {
         return Err(not_running());
     }
     Ok((info, true))

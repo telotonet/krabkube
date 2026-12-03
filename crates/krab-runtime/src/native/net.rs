@@ -277,6 +277,16 @@ impl State {
     }
 
     fn reserve(&mut self, key: &str, id: &str, uid: &str, net: &Subnet) -> io::Result<Ipv4Addr> {
+        if self
+            .pods
+            .get(key)
+            .is_some_and(|p| p.uid != uid && (!p.uid.is_empty() || !p.members.is_empty()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "previous pod still owns the network reservation",
+            ));
+        }
         let ip = match self.pods.get(key).and_then(|p| p.ip) {
             Some(ip) => ip,
             None => self.allocate(net)?,
@@ -288,6 +298,28 @@ impl State {
         }
         p.members.insert(id.to_string());
         Ok(ip)
+    }
+
+    fn dial_ip(&self, key: &str, id: &str, uid: &str) -> Option<Ipv4Addr> {
+        self.pods
+            .get(key)
+            .filter(|p| p.uid == uid && p.members.contains(id))?
+            .ip
+    }
+
+    fn restore_owners(&mut self, owners: &BTreeMap<String, String>) -> io::Result<()> {
+        for p in self.pods.values_mut() {
+            for uid in p.members.iter().filter_map(|id| owners.get(id)) {
+                if p.uid.is_empty() {
+                    p.uid.clone_from(uid);
+                } else if p.uid != *uid {
+                    return Err(io::Error::other(
+                        "pod network has inconsistent container owners",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn drop_member(&mut self, key: &str, id: &str) -> bool {
@@ -423,39 +455,36 @@ pub fn policy_table(bridge: &str) -> String {
     }
 }
 
-pub fn dial_netns(key: &str, port: u16, fallback: &str) -> io::Result<std::net::TcpStream> {
-    dial_netns_inner(key, port, fallback)
-}
-
 #[cfg(target_os = "linux")]
-fn dial_netns_inner(key: &str, port: u16, fallback: &str) -> io::Result<std::net::TcpStream> {
-    let ns = fs::File::open(netns_path(key))?;
+fn dial_netns(ns: fs::File, port: u16, fallback: Ipv4Addr) -> io::Result<std::net::TcpStream> {
     let local: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
-    let alt: Option<SocketAddr> = fallback
-        .parse::<Ipv4Addr>()
-        .ok()
-        .map(|ip| (ip, port).into());
-    std::thread::spawn(move || {
-        if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let t = std::time::Duration::from_secs(5);
-        let s = match std::net::TcpStream::connect_timeout(&local, t) {
-            Ok(s) => s,
-            Err(e1) => match alt {
-                Some(a) => std::net::TcpStream::connect_timeout(&a, t).map_err(|_| e1)?,
-                None => return Err(e1),
-            },
-        };
-        s.set_nonblocking(true)?;
-        Ok(s)
-    })
-    .join()
-    .map_err(|_| io::Error::other("netns dial thread panicked"))?
+    let alt: SocketAddr = (fallback, port).into();
+    std::thread::Builder::new()
+        .spawn(move || {
+            if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let t = std::time::Duration::from_secs(5);
+            let start = std::time::Instant::now();
+            let s = match std::net::TcpStream::connect_timeout(&local, t) {
+                Ok(s) => s,
+                Err(e) => {
+                    let remaining = t.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Err(e);
+                    }
+                    std::net::TcpStream::connect_timeout(&alt, remaining)?
+                }
+            };
+            s.set_nonblocking(true)?;
+            Ok(s)
+        })?
+        .join()
+        .map_err(|_| io::Error::other("netns dial thread panicked"))?
 }
 
 #[cfg(not(target_os = "linux"))]
-fn dial_netns_inner(_key: &str, _port: u16, _fallback: &str) -> io::Result<std::net::TcpStream> {
+fn dial_netns(_ns: fs::File, _port: u16, _fallback: Ipv4Addr) -> io::Result<std::net::TcpStream> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "netns dialing requires linux",
@@ -1371,6 +1400,27 @@ impl Net {
         let _ = self.clean_host();
     }
 
+    pub(super) fn restore_owners(&self, owners: &BTreeMap<String, String>) -> io::Result<()> {
+        self.st().restore_owners(owners)
+    }
+
+    pub fn dial(
+        &self,
+        key: &str,
+        id: &str,
+        uid: &str,
+        port: u16,
+    ) -> io::Result<std::net::TcpStream> {
+        let (ns, ip) = {
+            let _op = self.op();
+            let ip = self.st().dial_ip(key, id, uid).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "pod no longer owns the network")
+            })?;
+            (fs::File::open(netns_path(key))?, ip)
+        };
+        dial_netns(ns, port, ip)
+    }
+
     pub fn attach(&self, key: &str, id: &str, uid: &str, ports: &[PortSpec]) -> io::Result<Attach> {
         let _op = self.op();
         let ip = {
@@ -1674,6 +1724,35 @@ unreachable 10.88.7.0/24\n",
         assert!(st.pods["ns/p"].members.is_empty());
         assert_eq!(st.reserve("ns/p", "new", "u1", &net).unwrap(), ip);
         assert_eq!(st.pods["ns/p"].members.len(), 1);
+    }
+
+    #[test]
+    fn a_new_pod_cannot_inherit_a_live_network_by_name() {
+        let mut st = State::default();
+        let net = cfg().subnet;
+        let ip = st.reserve("ns/p", "shared-id", "u1", &net).unwrap();
+        let err = st.reserve("ns/p", "other-id", "u2", &net).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(st.dial_ip("ns/p", "shared-id", "u1"), Some(ip));
+        assert_eq!(st.dial_ip("ns/p", "shared-id", "u2"), None);
+        assert_eq!(st.dial_ip("ns/p", "other-id", "u1"), None);
+
+        assert!(!st.drop_member("ns/p", "shared-id"));
+        assert!(st.forget_key("ns/p", "u1"));
+        let new_ip = st.reserve("ns/p", "shared-id", "u2", &net).unwrap();
+        assert_ne!(new_ip, ip);
+        assert_eq!(st.dial_ip("ns/p", "shared-id", "u1"), None);
+        assert_eq!(st.dial_ip("ns/p", "shared-id", "u2"), Some(new_ip));
+    }
+
+    #[test]
+    fn legacy_state_recovers_ownership_from_loaded_containers() {
+        let mut st = State::default();
+        let ip = st.reserve("ns/p", "c1", "", &cfg().subnet).unwrap();
+        st.restore_owners(&BTreeMap::from([("c1".to_string(), "u1".to_string())]))
+            .unwrap();
+        assert_eq!(st.dial_ip("ns/p", "c1", "u1"), Some(ip));
+        assert_eq!(st.dial_ip("ns/p", "c1", ""), None);
     }
 
     #[test]

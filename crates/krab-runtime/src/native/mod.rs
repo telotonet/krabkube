@@ -346,7 +346,7 @@ impl Native {
         };
         me.load();
         if let Some(n) = &me.inner.net {
-            let (live, running): (BTreeSet<String>, BTreeSet<String>) = {
+            let (live, running, owners) = {
                 let g = me.lock();
                 (
                     g.keys().cloned().collect(),
@@ -354,8 +354,15 @@ impl Native {
                         .filter(|e| e.meta.state == "running")
                         .map(|e| e.meta.id.clone())
                         .collect(),
+                    g.iter()
+                        .filter_map(|(id, e)| {
+                            let uid = e.meta.labels.get("krab.io/uid").filter(|u| !u.is_empty())?;
+                            Some((id.clone(), uid.clone()))
+                        })
+                        .collect(),
                 )
             };
+            n.restore_owners(&owners)?;
             n.start(&live, &running)?;
             me.rewrite_hosts();
         }
@@ -1544,26 +1551,37 @@ impl Runtime for Native {
         info: &ContainerInfo,
         port: u16,
     ) -> io::Result<Box<dyn crate::Duplex>> {
-        let key = self
-            .lock()
-            .get(&info.id)
-            .filter(|e| e.meta.host_ip.is_none())
-            .and_then(|e| pod_key(&e.meta.labels).ok())
-            .filter(|k| net::netns_path(k).exists());
-        if let Some(key) = key {
-            let ip = info.ip.clone();
-            let s = tokio::task::spawn_blocking(move || net::dial_netns(&key, port, &ip))
+        let (network, direct_ip) = {
+            let entries = self.lock();
+            let meta = &entries
+                .get(&info.id)
+                .filter(|e| e.meta.labels == info.labels)
+                .ok_or_else(|| not_found(&info.id))?
+                .meta;
+            match (&self.inner.net, &meta.host_ip) {
+                (Some(n), None) => {
+                    let key = pod_key(&meta.labels)?;
+                    let uid = meta.labels.get("krab.io/uid").cloned().unwrap_or_default();
+                    (Some((n.clone(), key, uid)), String::new())
+                }
+                (_, Some(ip)) => (None, ip.clone()),
+                (None, None) => (None, POD_IP.to_string()),
+            }
+        };
+        if let Some((net, key, uid)) = network {
+            let id = info.id.clone();
+            let s = tokio::task::spawn_blocking(move || net.dial(&key, &id, &uid, port))
                 .await
                 .map_err(io::Error::other)??;
             return Ok(Box::new(tokio::net::TcpStream::from_std(s)?) as Box<dyn crate::Duplex>);
         }
-        if info.ip.is_empty() {
+        if direct_ip.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "container has no pod IP",
             ));
         }
-        let s = tokio::net::TcpStream::connect((info.ip.as_str(), port)).await?;
+        let s = tokio::net::TcpStream::connect((direct_ip.as_str(), port)).await?;
         Ok(Box::new(s) as Box<dyn crate::Duplex>)
     }
 
