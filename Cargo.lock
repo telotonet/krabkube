@@ -589,6 +589,7 @@ dependencies = [
  "bytes",
  "krab-runtime",
  "krab-store",
+ "krab-tls",
  "serde_json",
  "tokio",
 ]

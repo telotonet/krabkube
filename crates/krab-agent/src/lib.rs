@@ -47,6 +47,7 @@ pub struct Options {
     pub allow_host_network: bool,
     pub allow_caps: Vec<String>,
     pub allow_privileged: bool,
+    pub probe_hosts: Option<krab_runtime::native::net::Subnet>,
     pub kubelet_bind: Option<SocketAddr>,
     pub serving_dir: PathBuf,
     pub client_ca: Option<PathBuf>,
@@ -137,6 +138,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     cfg.allow_host_network = opts.allow_host_network;
     cfg.allow_caps = opts.allow_caps;
     cfg.allow_privileged = opts.allow_privileged;
+    cfg.probe_hosts = opts.probe_hosts;
     let starting = opts
         .cluster
         .as_ref()

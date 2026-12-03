@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--allow-probe-host`: probes and lifecycle hooks may set `host`, limited to
+  pod addresses inside `--cluster-cidr`.
+- NodeConformance workflow (`.github/workflows/conformance.yml`).
+
+### Changed
+
+- A `host` in a probe or hook that the node does not allow now fails the probe
+  with a message. It used to be ignored and the pod's own address was probed.
+- A pod with a sysctl outside the safe list now fails with reason
+  `SysctlForbidden`, as with kubelet.
+
+### Fixed
+
+- HTTPS probes and hooks only opened a TCP connection and never sent the
+  request. They now do a TLS request and check the status (the certificate is
+  not verified, as with kubelet).
+
 ## [0.2.8] - 2026-12-03
 
 ### Added

@@ -1,7 +1,8 @@
 use super::Shared;
 use super::probe::{self, Kind};
 use super::spec::{
-    Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, prepare_volumes, spec_hash,
+    Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, forbidden_sysctl, prepare_volumes,
+    spec_hash,
 };
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
@@ -470,6 +471,26 @@ impl<R: Runtime> Worker<R> {
         true
     }
 
+    async fn forbidden(&mut self) -> bool {
+        let Some(name) = forbidden_sysctl(&self.pod) else {
+            return false;
+        };
+        let msg = format!("forbidden sysctl: {name:?} is not in the safe list of this node");
+        self.event("SysctlForbidden", &msg, true);
+        let uid = self.uid.clone();
+        util::update(&self.sh.store, &self.key, |p| {
+            if util::uid(p) != uid {
+                return false;
+            }
+            p["status"]["phase"] = json!("Failed");
+            p["status"]["reason"] = json!("SysctlForbidden");
+            p["status"]["message"] = json!(msg);
+            true
+        });
+        self.terminal = true;
+        true
+    }
+
     async fn evicted(&mut self) -> bool {
         let msg = s(&self.pod, "/metadata/annotations/krab.io~1evict").to_string();
         if msg.is_empty() {
@@ -550,6 +571,9 @@ impl<R: Runtime> Worker<R> {
 
     async fn sync(&mut self) {
         if self.terminal {
+            return;
+        }
+        if self.forbidden().await {
             return;
         }
         self.refresh_volumes().await;
@@ -928,7 +952,7 @@ impl<R: Runtime> Worker<R> {
         }
         hook["timeoutSeconds"] = json!(HOOK_TIMEOUT);
         let (id, spec) = (c.id.clone().unwrap_or_default(), c.spec.clone());
-        let ip = self.pod_ip();
+        let ip = probe::target(&hook, &self.pod_ip(), self.sh.cfg.probe_hosts)?;
         probe::run(&*self.sh.rt, &id, &spec, &hook, &ip).await
     }
 
@@ -1147,8 +1171,10 @@ impl<R: Runtime> Worker<R> {
         }
         let id = c.id.clone().unwrap_or_default();
         let spec = c.spec.clone();
-        let ip = self.pod_ip();
-        let res = probe::run(&*self.sh.rt, &id, &spec, &p, &ip).await;
+        let res = match probe::target(&p, &self.pod_ip(), self.sh.cfg.probe_hosts) {
+            Ok(ip) => probe::run(&*self.sh.rt, &id, &spec, &p, &ip).await,
+            Err(e) => Err(e),
+        };
         self.main[i].next_probe[kind as usize] =
             Some(Instant::now() + Duration::from_secs(prm.period));
         Some(res)

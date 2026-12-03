@@ -701,6 +701,15 @@ const SAFE_SYSCTLS: &[&str] = &[
     "net.ipv4.tcp_keepalive_probes",
 ];
 
+pub fn forbidden_sysctl(pod: &Value) -> Option<String> {
+    pod["spec"]["securityContext"]["sysctls"]
+        .as_array()?
+        .iter()
+        .map(|x| s(x, "/name"))
+        .find(|n| !SAFE_SYSCTLS.contains(&n.replace('/', ".").as_str()))
+        .map(str::to_string)
+}
+
 fn sysctls(pod: &Value) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for x in pod["spec"]["securityContext"]["sysctls"]

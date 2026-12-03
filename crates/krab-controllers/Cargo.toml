@@ -12,6 +12,7 @@ description = "Scheduler, kubelet and controllers for krabkube"
 [dependencies]
 krab-store.workspace = true
 krab-runtime.workspace = true
+krab-tls.workspace = true
 bytes.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

@@ -27,6 +27,7 @@ pub struct Config {
     pub allow_host_network: bool,
     pub allow_caps: Vec<String>,
     pub allow_privileged: bool,
+    pub probe_hosts: Option<krab_runtime::native::net::Subnet>,
     pub gate: Option<PodGate>,
 }
 
@@ -43,6 +44,7 @@ impl Config {
             allow_host_network: false,
             allow_caps: Vec::new(),
             allow_privileged: false,
+            probe_hosts: None,
             gate: None,
         }
     }
@@ -445,6 +447,85 @@ mod tests {
             status(&st, "pods/default/p")["containerStatuses"][0]["lastState"]["terminated"]
                 .is_object()
         );
+    }
+
+    #[test]
+    fn probe_host_needs_opt_in_and_a_pod_address() {
+        let net = krab_runtime::native::net::Subnet::parse("10.42.0.0/16").unwrap();
+        let get = |h: &str| json!({"httpGet": {"port": 80, "host": h}});
+        let at = |h: &str, n| probe::target(&get(h), "10.42.1.5", n);
+        assert_eq!(at("", None).unwrap(), "10.42.1.5");
+        assert_eq!(at("10.42.1.5", None).unwrap(), "10.42.1.5");
+        assert!(at("10.42.2.9", None).is_err());
+        assert_eq!(at("10.42.2.9", Some(net)).unwrap(), "10.42.2.9");
+        for bad in ["127.0.0.1", "169.254.169.254", "10.43.0.1", "example.com"] {
+            assert!(at(bad, Some(net)).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn https_probe_reads_the_status_over_tls() {
+        let dir = std::env::temp_dir().join(format!("krab-probe-tls-{}", util::rand_suffix(6)));
+        let pki = krab_tls::pki::ensure(&dir, "127.0.0.1", &[]).unwrap();
+        let acceptor = krab_tls::tls::acceptor_for(
+            &pki.server_cert_pem,
+            &pki.server_key_pem,
+            &pki.ca_cert_pem,
+        )
+        .unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                let Ok(mut s) = acceptor.accept(s).await else {
+                    continue;
+                };
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap();
+                let code = if buf[..n].starts_with(b"GET /ok ") {
+                    "200 OK"
+                } else {
+                    "503 Down"
+                };
+                let reply = format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\n\r\n");
+                s.write_all(reply.as_bytes()).await.unwrap();
+                s.shutdown().await.unwrap();
+            }
+        });
+        let rt = Fake::default();
+        let c = json!({});
+        let get = |path: &str| json!({"httpGet": {"path": path, "port": port, "scheme": "HTTPS"}});
+        assert_eq!(
+            probe::run(&rt, "x", &c, &get("/ok"), "127.0.0.1").await,
+            Ok(())
+        );
+        let down = probe::run(&rt, "x", &c, &get("/down"), "127.0.0.1").await;
+        assert!(down.unwrap_err().contains("503"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsafe_sysctl_fails_the_pod() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("sysctl"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-sys",
+                json!({"securityContext": {"sysctls": [{"name": "kernel.msgmax", "value": "1"}]},
+                    "containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            let p = util::get(&st, "pods/default/p").unwrap();
+            p["status"]["phase"] == "Failed" && p["status"]["reason"] == "SysctlForbidden"
+        })
+        .await;
+        assert!(reasons(&st).contains(&"SysctlForbidden".to_string()));
     }
 
     #[tokio::test(start_paused = true)]

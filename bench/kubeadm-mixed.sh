@@ -175,7 +175,7 @@ docker run -d --name "$KN" --privileged --cgroupns=private --network "$NET" --ip
   krab agent join --server "https://$SUBNET.2:6443" --token-file /cfg/token --ca-hash "$HASH" --data-dir /data/agent \
   --node-name krab1 --runtime native --youki /usr/local/bin/youki --native-root /data/native --volume-root /data/volumes \
   --serving-dir /data/serving --native-allow-cidr "$SUBNET.2/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 \
-  --service-proxy --cluster-dns --allow-host-network --allow-privileged --network-policy "${seccomp_args[@]}" >/dev/null
+  --service-proxy --cluster-dns --allow-host-network --allow-privileged --allow-probe-host --network-policy "${seccomp_args[@]}" >/dev/null
 
 node_ready() { [[ "$(kc get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == True ]]; }
 wait_until node_ready w1

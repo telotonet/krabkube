@@ -28,7 +28,7 @@ fn usage() -> ! {
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy]\n\
-         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR)\n\
+         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR)\n\
          \x20  krab agent join --server https://HOST:PORT --token-file FILE --ca-hash sha256:HEX [--data-dir DIR]\n\
          \x20            [--node-name NAME] ...agent flags above\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
@@ -245,6 +245,7 @@ fn agent(args: &[String]) {
     let mut allow_host_network = false;
     let mut allow_caps = Vec::new();
     let mut allow_privileged = false;
+    let mut allow_probe_host = false;
     let mut network_policy = false;
     let mut cluster_dns = false;
     let mut cluster_domain = "cluster.local".to_string();
@@ -283,6 +284,7 @@ fn agent(args: &[String]) {
             "--teardown-on-exit" => teardown_on_exit = true,
             "--allow-host-network" => allow_host_network = true,
             "--allow-privileged" => allow_privileged = true,
+            "--allow-probe-host" => allow_probe_host = true,
             "--network-policy" => network_policy = true,
             "--allow-capability" => {
                 let cap = next_val(&mut rest, &name).to_ascii_uppercase();
@@ -355,6 +357,7 @@ fn agent(args: &[String]) {
         allow_host_network,
         allow_caps,
         allow_privileged,
+        probe_hosts: None,
         kubelet_bind,
         serving_dir: serving_dir.map(PathBuf::from).unwrap_or_else(|| {
             let home = agent_home();
@@ -365,8 +368,12 @@ fn agent(args: &[String]) {
         rotate_dir,
         teardown_on_exit,
     };
-    let wants_cluster =
-        wireguard || service_proxy || cluster_dns || network_policy || cluster_cidr.is_some();
+    let wants_cluster = wireguard
+        || service_proxy
+        || cluster_dns
+        || network_policy
+        || allow_probe_host
+        || cluster_cidr.is_some();
     if wants_cluster && runtime != "native" {
         eprintln!("krab agent: cluster networking flags require --runtime native");
         std::process::exit(2);
@@ -422,6 +429,7 @@ fn agent(args: &[String]) {
                 net = net
                     .with_cluster(cidr, &ingress, cluster_dns)
                     .unwrap_or_else(|e| fail("--cluster-cidr", e));
+                opts.probe_hosts = allow_probe_host.then(|| net.cluster[0]);
                 opts.cluster = Some(krab_agent::Cluster {
                     wireguard: wireguard.then(|| krab_agent::WireGuard {
                         cluster_subnet: net.cluster[0],

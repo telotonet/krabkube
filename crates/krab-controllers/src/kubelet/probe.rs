@@ -1,6 +1,8 @@
 use crate::util::s;
 use krab_runtime::Runtime;
+use krab_runtime::native::net::Subnet;
 use serde_json::Value;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -66,6 +68,61 @@ fn resolve_port(c: &Value, port: &Value) -> Option<u16> {
     }
 }
 
+async fn exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    mut stream: S,
+    req: &str,
+) -> Result<(), String> {
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 64];
+    let mut got = 0;
+    while got < 12 {
+        let n = stream
+            .read(&mut buf[got..])
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    let line = String::from_utf8_lossy(&buf[..got]);
+    let code: u16 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or("malformed HTTP response")?;
+    if (200..400).contains(&code) {
+        Ok(())
+    } else {
+        Err(format!("HTTP probe failed with statuscode: {code}"))
+    }
+}
+
+pub fn target(p: &Value, pod_ip: &str, allowed: Option<Subnet>) -> Result<String, String> {
+    let host = ["/httpGet/host", "/tcpSocket/host"]
+        .iter()
+        .map(|k| s(p, k))
+        .find(|h| !h.is_empty());
+    let Some(host) = host.filter(|h| *h != pod_ip) else {
+        return Ok(pod_ip.to_string());
+    };
+    let inside = allowed.is_some_and(|net| {
+        host.parse::<Ipv4Addr>()
+            .is_ok_and(|ip| Subnet::parse(&format!("{ip}/{}", net.prefix)).ok() == Some(net))
+    });
+    if inside {
+        Ok(host.to_string())
+    } else {
+        Err(format!(
+            "host {host:?} is not allowed: only pod addresses, with --allow-probe-host"
+        ))
+    }
+}
+
 pub async fn run<R: Runtime>(
     rt: &R,
     id: &str,
@@ -126,10 +183,10 @@ pub async fn run<R: Runtime>(
     }
     let addr = format!("{host}:{port}");
     let fut = async {
-        let mut stream = TcpStream::connect(&addr)
+        let stream = TcpStream::connect(&addr)
             .await
             .map_err(|e| format!("dial tcp {addr}: {e}"))?;
-        if !http || s(section, "/scheme").eq_ignore_ascii_case("https") {
+        if !http {
             return Ok(());
         }
         let mut req = format!(
@@ -139,32 +196,13 @@ pub async fn run<R: Runtime>(
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut buf = [0u8; 64];
-        let mut got = 0;
-        while got < 12 {
-            let n = stream
-                .read(&mut buf[got..])
+        if s(section, "/scheme").eq_ignore_ascii_case("https") {
+            let tls = krab_tls::tls::connect_probe(stream)
                 .await
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            got += n;
-        }
-        let line = String::from_utf8_lossy(&buf[..got]);
-        let code: u16 = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .ok_or("malformed HTTP response")?;
-        if (200..400).contains(&code) {
-            Ok(())
+                .map_err(|e| format!("tls handshake with {addr}: {e}"))?;
+            exchange(tls, &req).await
         } else {
-            Err(format!("HTTP probe failed with statuscode: {code}"))
+            exchange(stream, &req).await
         }
     };
     match timeout(limit, fut).await {
