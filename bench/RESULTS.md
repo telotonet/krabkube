@@ -185,13 +185,14 @@ After the emptyDir mount and cleanup hardening (`497eba4`), a repeat of all 166 
 
 ## Full NodeConformance on GitHub Actions (2026-12-03)
 
-The three runs used kubeadm v1.34.0, four Ginkgo workers and a native krab worker. The conformance fixture allowed `/tmp` and `/etc` as hostPath prefixes, alongside the runtime's protected path checks.
+The runs used kubeadm v1.34.0, four Ginkgo workers and a native krab worker. The conformance fixture allowed `/tmp` and `/etc` as hostPath prefixes, alongside the runtime's protected path checks.
 
 | Commit | Specs passed | Specs failed | Ginkgo duration | Agent RSS at end |
 | --- | ---: | ---: | ---: | ---: |
 | [`1d638cf`](https://github.com/telotonet/krabkube/actions/runs/47103735521) | 156/166 | 10 | 2188.404 s | 10900 KiB |
 | [`6311029`](https://github.com/telotonet/krabkube/actions/runs/47104075061) | 163/166 | 3 | 2171.134 s | 11016 KiB |
 | [`b024e84`](https://github.com/telotonet/krabkube/actions/runs/47111496009) | 164/166 | 2 | 2052.817 s | 11096 KiB |
+| [`26b03f0`](https://github.com/telotonet/krabkube/actions/runs/47181622734) | 164/166 | 2 | 1805.491 s | 11256 KiB |
 
 ![Full NodeConformance pass counts on kubeadm 1.34](../docs/assets/media/en/conformance.png)
 
@@ -208,7 +209,10 @@ All four HTTP and HTTPS lifecycle specs passed again after probe host
 validation and HTTP request hardening on [`d382eb7`](https://github.com/telotonet/krabkube/actions/runs/47117217156).
 
 The RSS figures are single end-of-run samples from the conformance fixture.
-The separate 20-pod VM comparison is recorded above.
+The separate 20-pod VM comparison is recorded above. The repeat on `26b03f0`
+covered the pod-UID port-forward binding, partial netns rebuild and pending
+connection cancellation added since `b024e84`: the same two denied specs and
+no new failures.
 
 ## k3s control-plane failover (2026-12-03)
 
