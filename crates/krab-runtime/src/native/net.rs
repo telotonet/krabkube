@@ -2485,12 +2485,26 @@ table inet x {
                 s.write_all(b"ok").unwrap();
             }
         });
-        let get = |addr: SocketAddr| -> io::Result<[u8; 2]> {
+        fn get_once(addr: SocketAddr) -> io::Result<[u8; 2]> {
             let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
             s.set_read_timeout(Some(Duration::from_secs(5)))?;
             let mut out = [0; 2];
             s.read_exact(&mut out)?;
             Ok(out)
+        }
+        let get = |addr: SocketAddr| -> io::Result<[u8; 2]> {
+            let started = std::time::Instant::now();
+            loop {
+                match get_once(addr) {
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && started.elapsed() < Duration::from_secs(4) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    other => return other,
+                }
+            }
         };
         assert_eq!(get(SocketAddr::from((a.ip, 80))).unwrap(), *b"ok");
         assert_eq!(
