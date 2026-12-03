@@ -71,6 +71,54 @@ fn detect_ip(server: &str) -> Option<String> {
 const IMAGE_GC_LOW: u64 = 15;
 const IMAGE_GC_HIGH: u64 = 25;
 
+fn assigned_ipv4_cidr(node: &serde_json::Value) -> Result<Option<&str>, String> {
+    let spec = &node["spec"];
+    let legacy = match &spec["podCIDR"] {
+        serde_json::Value::Null => "",
+        serde_json::Value::String(cidr) => cidr.as_str(),
+        _ => return Err("node spec.podCIDR must be a string".into()),
+    };
+    let list = match &spec["podCIDRs"] {
+        serde_json::Value::Null => &[][..],
+        serde_json::Value::Array(list) if list.len() <= 2 => list.as_slice(),
+        _ => return Err("node spec.podCIDRs must hold at most one CIDR per family".into()),
+    };
+    let Some(primary) = list
+        .first()
+        .map(|v| v.as_str().ok_or("node primary pod CIDR must be a string"))
+        .transpose()?
+        .or_else(|| (!legacy.is_empty()).then_some(legacy))
+    else {
+        return Ok(None);
+    };
+    if !legacy.is_empty() && legacy != primary {
+        return Err("node spec.podCIDR disagrees with spec.podCIDRs[0]".into());
+    }
+    if primary.contains(':') {
+        return Err("IPv6-primary pod CIDRs are not supported".into());
+    }
+    krab_runtime::native::net::Subnet::parse_pod(primary).map_err(|e| e.to_string())?;
+    if let Some(secondary) = list.get(1) {
+        let network = secondary
+            .as_str()
+            .and_then(|v| v.split_once('/'))
+            .and_then(|(ip, bits)| {
+                Some((
+                    ip.parse::<std::net::Ipv6Addr>().ok()?,
+                    bits.parse::<u32>().ok()?,
+                ))
+            });
+        if !network.is_some_and(|(ip, bits)| {
+            bits <= 128
+                && ip.to_ipv4_mapped().is_none()
+                && u128::from(ip) & u128::MAX.checked_shr(bits).unwrap_or(0) == 0
+        }) {
+            return Err("node secondary pod CIDR must be an IPv6 network address".into());
+        }
+    }
+    Ok(Some(primary))
+}
+
 pub async fn wait_pod_cidr(
     kubeconfig: &std::path::Path,
     node_name: &str,
@@ -84,8 +132,7 @@ pub async fn wait_pod_cidr(
     for _ in 0..60 {
         match node::register(&client, node_name, &ip, 0, &node::runtime_version(runtime)).await {
             Ok(n) => {
-                let cidr = n["spec"]["podCIDR"].as_str().unwrap_or("");
-                if !cidr.is_empty() {
+                if let Some(cidr) = assigned_ipv4_cidr(&n)? {
                     return Ok(cidr.to_string());
                 }
             }
@@ -93,7 +140,10 @@ pub async fn wait_pod_cidr(
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    Err("node has no spec.podCIDR (kube-controller-manager needs --allocate-node-cidrs)".into())
+    Err(
+        "node has no assigned pod CIDRs (kube-controller-manager needs --allocate-node-cidrs)"
+            .into(),
+    )
 }
 
 pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), String> {
@@ -278,4 +328,39 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     }
     rt.shutdown().await;
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assigned_ipv4_cidr;
+    use serde_json::json;
+
+    #[test]
+    fn pod_cidr_uses_primary_with_legacy_fallback() {
+        for spec in [
+            json!({"podCIDR": "10.42.1.0/24", "podCIDRs": []}),
+            json!({"podCIDRs": ["10.42.1.0/24"]}),
+            json!({"podCIDR": "10.42.1.0/24", "podCIDRs": ["10.42.1.0/24", "fd00:42:1::/64"]}),
+        ] {
+            assert_eq!(
+                assigned_ipv4_cidr(&json!({"spec": spec})).unwrap(),
+                Some("10.42.1.0/24")
+            );
+        }
+        assert_eq!(assigned_ipv4_cidr(&json!({"spec": {}})).unwrap(), None);
+    }
+
+    #[test]
+    fn pod_cidr_rejects_unsupported_and_inconsistent_assignments() {
+        for spec in [
+            json!({"podCIDR": "10.42.1.0/24", "podCIDRs": ["10.42.2.0/24"]}),
+            json!({"podCIDR": false, "podCIDRs": ["10.42.1.0/24"]}),
+            json!({"podCIDRs": ["fd00:42:1::/64", "10.42.1.0/24"]}),
+            json!({"podCIDRs": ["10.42.1.0/24", "10.42.2.0/24"]}),
+            json!({"podCIDRs": ["10.42.1.0/24", "fd00:42:1::1/64"]}),
+            json!({"podCIDRs": ["10.42.1.0/24", "fd00:42:1::/129"]}),
+        ] {
+            assert!(assigned_ipv4_cidr(&json!({"spec": spec})).is_err());
+        }
+    }
 }
