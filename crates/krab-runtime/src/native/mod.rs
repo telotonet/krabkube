@@ -1309,9 +1309,10 @@ impl Runtime for Native {
         let attach = match pod_net {
             Some(n) => {
                 let key = pod_key(&spec.labels)?;
+                let uid = spec.labels.get("krab.io/uid").cloned().unwrap_or_default();
                 let (aid, ports) = (id.clone(), spec.ports.clone());
                 Some(
-                    tokio::task::spawn_blocking(move || n.attach(&key, &aid, &ports))
+                    tokio::task::spawn_blocking(move || n.attach(&key, &aid, &uid, &ports))
                         .await
                         .map_err(io::Error::other)??,
                 )
@@ -1523,6 +1524,19 @@ impl Runtime for Native {
         }
         self.rewrite_hosts();
         Ok(())
+    }
+
+    async fn net_forget(&self, key: &str, uid: &str) {
+        if let Some(n) = self.inner.net.clone() {
+            let (k, u) = (key.to_string(), uid.to_string());
+            let _ = tokio::task::spawn_blocking(move || n.forget(&k, &u)).await;
+        }
+    }
+
+    async fn net_reconcile(&self, assigned: BTreeMap<String, String>) {
+        if let Some(n) = self.inner.net.clone() {
+            let _ = tokio::task::spawn_blocking(move || n.reconcile(&assigned)).await;
+        }
     }
 
     async fn ensure_network(&self, _name: &str) -> io::Result<()> {

@@ -222,6 +222,8 @@ impl Default for NetConfig {
 struct PodNet {
     ip: Option<Ipv4Addr>,
     members: BTreeSet<String>,
+    #[serde(default)]
+    uid: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +274,63 @@ impl State {
             .iter()
             .find(|(_, p)| p.members.contains(id))
             .map(|(k, _)| k.clone())
+    }
+
+    fn reserve(&mut self, key: &str, id: &str, uid: &str, net: &Subnet) -> io::Result<Ipv4Addr> {
+        let ip = match self.pods.get(key).and_then(|p| p.ip) {
+            Some(ip) => ip,
+            None => self.allocate(net)?,
+        };
+        let p = self.pods.entry(key.to_string()).or_default();
+        p.ip = Some(ip);
+        if !uid.is_empty() {
+            p.uid = uid.to_string();
+        }
+        p.members.insert(id.to_string());
+        Ok(ip)
+    }
+
+    fn drop_member(&mut self, key: &str, id: &str) -> bool {
+        match self.pods.get_mut(key) {
+            Some(p) => {
+                p.members.remove(id);
+                if p.members.is_empty() && p.uid.is_empty() {
+                    self.pods.remove(key);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+
+    fn forget_key(&mut self, key: &str, uid: &str) -> bool {
+        let hit = self
+            .pods
+            .get(key)
+            .is_some_and(|p| !uid.is_empty() && p.uid == uid && p.members.is_empty());
+        if hit {
+            self.pods.remove(key);
+        }
+        hit
+    }
+
+    fn reconcile(&mut self, assigned: &BTreeMap<String, String>) -> Vec<String> {
+        let stale: Vec<String> = self
+            .pods
+            .iter()
+            .filter(|(k, p)| {
+                p.members.is_empty()
+                    && !p.uid.is_empty()
+                    && assigned.get(*k).is_none_or(|u| u != &p.uid)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &stale {
+            self.pods.remove(k);
+        }
+        stale
     }
 
     fn all_ports(&self) -> Vec<HostPort> {
@@ -1138,7 +1197,16 @@ impl Net {
         Self::need_root()?;
         let _op = self.op();
         let keep = if self.bridge_owned()? {
-            kept_pods(&self.st().pods, running)
+            let st = self.st();
+            let mut keep = kept_pods(&st.pods, running);
+            keep.extend(
+                st.pods
+                    .iter()
+                    .filter(|(_, p)| p.members.is_empty() && !p.uid.is_empty())
+                    .filter(|(k, _)| netns_path(k).exists())
+                    .map(|(k, _)| k.clone()),
+            );
+            keep
         } else {
             BTreeSet::new()
         };
@@ -1208,7 +1276,8 @@ impl Net {
             for p in st.pods.values_mut() {
                 p.members.retain(|m| live.contains(m));
             }
-            st.pods.retain(|_, p| !p.members.is_empty());
+            st.pods
+                .retain(|_, p| !p.members.is_empty() || !p.uid.is_empty());
             let active = std::mem::take(&mut st.ports);
             st.parked.extend(active);
             st.parked.retain(|id, _| live.contains(id));
@@ -1263,20 +1332,13 @@ impl Net {
         let _ = self.clean_host();
     }
 
-    pub fn attach(&self, key: &str, id: &str, ports: &[PortSpec]) -> io::Result<Attach> {
+    pub fn attach(&self, key: &str, id: &str, uid: &str, ports: &[PortSpec]) -> io::Result<Attach> {
         let _op = self.op();
-        let (ip, fresh) = {
+        let ip = {
             let mut st = self.st();
-            let fresh = !st.pods.contains_key(key);
-            let ip = match st.pods.get(key).and_then(|p| p.ip) {
-                Some(ip) => ip,
-                None => st.allocate(&self.cfg.subnet)?,
-            };
-            let p = st.pods.entry(key.to_string()).or_default();
-            p.ip = Some(ip);
-            p.members.insert(id.to_string());
+            let ip = st.reserve(key, id, uid, &self.cfg.subnet)?;
             self.persist(&st)?;
-            (ip, fresh)
+            ip
         };
         let res = (|| -> io::Result<()> {
             if !netns_path(key).exists() {
@@ -1290,16 +1352,7 @@ impl Net {
                 let mut st = self.st();
                 st.ports.remove(id);
                 st.parked.remove(id);
-                let gone = match st.pods.get_mut(key) {
-                    Some(p) => {
-                        p.members.remove(id);
-                        p.members.is_empty() || fresh
-                    }
-                    None => false,
-                };
-                if gone {
-                    st.pods.remove(key);
-                }
+                let gone = st.drop_member(key, id);
                 let _ = self.persist(&st);
                 gone
             };
@@ -1402,19 +1455,8 @@ impl Net {
             st.parked.remove(id);
             let had_ports = st.ports.remove(id).is_some_and(|v| !v.is_empty());
             let gone = match st.pod_of(id) {
-                Some(k) => {
-                    let p = st.pods.get_mut(&k).map(|p| {
-                        p.members.remove(id);
-                        p.members.is_empty()
-                    });
-                    if p == Some(true) {
-                        st.pods.remove(&k);
-                        Some(k)
-                    } else {
-                        None
-                    }
-                }
-                None => None,
+                Some(k) if st.drop_member(&k, id) => Some(k),
+                _ => None,
             };
             self.persist(&st)?;
             (gone, had_ports)
@@ -1425,6 +1467,36 @@ impl Net {
         }
         if had_ports {
             self.apply_rules()?;
+        }
+        Ok(())
+    }
+
+    pub fn forget(&self, key: &str, uid: &str) -> io::Result<()> {
+        let _op = self.op();
+        let gone = {
+            let mut st = self.st();
+            let gone = st.forget_key(key, uid);
+            self.persist(&st)?;
+            gone
+        };
+        if gone {
+            self.delete_pod_links(key);
+        }
+        Ok(())
+    }
+
+    pub fn reconcile(&self, assigned: &BTreeMap<String, String>) -> io::Result<()> {
+        let _op = self.op();
+        let stale = {
+            let mut st = self.st();
+            let stale = st.reconcile(assigned);
+            if !stale.is_empty() {
+                self.persist(&st)?;
+            }
+            stale
+        };
+        for k in &stale {
+            self.delete_pod_links(k);
         }
         Ok(())
     }
@@ -1503,6 +1575,7 @@ unreachable 10.88.7.0/24\n",
                 PodNet {
                     ip: Some(ip),
                     members: BTreeSet::from([format!("c{i}")]),
+                    uid: String::new(),
                 },
             );
             got.push(ip.to_string());
@@ -1540,6 +1613,7 @@ unreachable 10.88.7.0/24\n",
             PodNet {
                 ip: Some(a),
                 members: BTreeSet::new(),
+                uid: String::new(),
             },
         );
         let mut back: State = serde_json::from_slice(&serde_json::to_vec(&st).unwrap()).unwrap();
@@ -1549,6 +1623,49 @@ unreachable 10.88.7.0/24\n",
         let c = back.allocate(&net).unwrap();
         assert_ne!(c, a);
         assert_ne!(c, b);
+    }
+
+    #[test]
+    fn reservation_survives_container_replacement() {
+        let mut st = State::default();
+        let net = cfg().subnet;
+        let ip = st.reserve("ns/p", "old", "u1", &net).unwrap();
+        assert!(!st.drop_member("ns/p", "old"));
+        assert_eq!(st.pods["ns/p"].ip, Some(ip));
+        assert!(st.pods["ns/p"].members.is_empty());
+        assert_eq!(st.reserve("ns/p", "new", "u1", &net).unwrap(), ip);
+        assert_eq!(st.pods["ns/p"].members.len(), 1);
+    }
+
+    #[test]
+    fn reservation_released_only_by_matching_uid() {
+        let mut st = State::default();
+        let net = cfg().subnet;
+        st.reserve("ns/p", "old", "u1", &net).unwrap();
+        st.drop_member("ns/p", "old");
+        assert!(!st.forget_key("ns/p", "u2"));
+        assert!(st.pods.contains_key("ns/p"));
+        assert!(st.forget_key("ns/p", "u1"));
+        assert!(!st.pods.contains_key("ns/p"));
+        let ip = st.reserve("ns/q", "c1", "u1", &net).unwrap();
+        assert!(!st.forget_key("ns/q", "u1"));
+        assert_eq!(st.pods["ns/q"].ip, Some(ip));
+    }
+
+    #[test]
+    fn reconcile_drops_reservations_of_replaced_pods() {
+        let mut st = State::default();
+        let net = cfg().subnet;
+        st.reserve("ns/p", "old", "u1", &net).unwrap();
+        st.drop_member("ns/p", "old");
+        st.reserve("ns/q", "old2", "u2", &net).unwrap();
+        st.drop_member("ns/q", "old2");
+        let mut assigned = BTreeMap::new();
+        assigned.insert("ns/q".to_string(), "u2".to_string());
+        assert_eq!(st.reconcile(&assigned), vec!["ns/p".to_string()]);
+        assert!(st.pods.contains_key("ns/q"));
+        assigned.insert("ns/q".to_string(), "u3".to_string());
+        assert_eq!(st.reconcile(&assigned), vec!["ns/q".to_string()]);
     }
 
     #[test]
@@ -2064,6 +2181,7 @@ table inet x {
         let pod = |m: &[&str]| PodNet {
             ip: Some(Ipv4Addr::new(10, 88, 0, 2)),
             members: m.iter().map(|x| x.to_string()).collect(),
+            uid: String::new(),
         };
         pods.insert("ns/a".to_string(), pod(&["a1", "a2"]));
         pods.insert("ns/b".to_string(), pod(&["b1"]));
@@ -2112,16 +2230,17 @@ table inet x {
             .attach(
                 "t/a",
                 "krab_t_a_c",
+                "",
                 &[
                     spec(80, port, "TCP", Some("127.0.0.1")),
                     spec(80, port + 2, "TCP", None),
                 ],
             )
             .unwrap();
-        let b = net.attach("t/b", "krab_t_b_c", &[]).unwrap();
+        let b = net.attach("t/b", "krab_t_b_c", "", &[]).unwrap();
         assert_ne!(a.ip, b.ip);
         assert!(a.netns.exists() && b.netns.exists());
-        let busy = net.attach("t/c", "krab_t_c_c", &[spec(80, port, "TCP", None)]);
+        let busy = net.attach("t/c", "krab_t_c_c", "", &[spec(80, port, "TCP", None)]);
         assert!(busy.is_err());
         assert!(!netns_path("t/c").exists());
         let l = in_netns("t/a", || TcpListener::bind("0.0.0.0:80").unwrap());
@@ -2182,8 +2301,19 @@ table inet x {
             });
             assert!(out.is_ok(), "egress: {out:?}");
         }
-        net.release("krab_t_a_c").unwrap();
+        let c2 = net.attach("t/b", "krab_t_b_c2", "ub", &[]).unwrap();
+        assert_eq!(c2.ip, b.ip);
         net.release("krab_t_b_c").unwrap();
+        assert!(netns_path("t/b").exists());
+        net.release("krab_t_b_c2").unwrap();
+        assert!(netns_path("t/b").exists());
+        assert!(net.pod_ip("t/b").is_some());
+        net.forget("t/b", "other").unwrap();
+        assert!(netns_path("t/b").exists());
+        net.forget("t/b", "ub").unwrap();
+        assert!(!netns_path("t/b").exists());
+        assert!(net.pod_ip("t/b").is_none());
+        net.release("krab_t_a_c").unwrap();
         assert!(!netns_path("t/a").exists() && !netns_path("t/b").exists());
         assert!(net.pod_ip("t/a").is_none());
         net.shutdown();

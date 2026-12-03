@@ -235,6 +235,15 @@ pub trait Runtime: Send + Sync + 'static {
     fn remove(&self, _id: &str, _force: bool) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(unsupported()) }
     }
+    fn net_forget(&self, _key: &str, _uid: &str) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+    fn net_reconcile(
+        &self,
+        _assigned: BTreeMap<String, String>,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     fn gc_images(
         &self,
         _low_free_percent: u64,

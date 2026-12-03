@@ -6,7 +6,7 @@ use crate::util::{self, Recorder, s, uid};
 use krab_runtime::{Runtime, is_managed};
 use krab_store::{Event, EventKind, MemStore};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,12 +160,20 @@ async fn resync<R: Runtime>(
 ) {
     workers.retain(|_, h| !h.task.is_finished());
     let mut live: HashSet<String> = workers.keys().cloned().collect();
+    let mut assigned: BTreeMap<String, String> = BTreeMap::new();
     for (key, pod) in util::list(&sh.store, "pods/") {
         live.insert(uid(&pod).to_string());
-        if mine(&sh.cfg, &pod) && !workers.contains_key(uid(&pod)) {
-            spawn(sh, workers, &key, &pod);
+        if mine(&sh.cfg, &pod) {
+            assigned.insert(
+                key.trim_start_matches("pods/").to_string(),
+                uid(&pod).to_string(),
+            );
+            if !workers.contains_key(uid(&pod)) {
+                spawn(sh, workers, &key, &pod);
+            }
         }
     }
+    sh.rt.net_reconcile(assigned).await;
     if !sweeping.swap(true, Ordering::Relaxed) {
         let root = sh.cfg.volume_root.clone();
         let flag = sweeping.clone();

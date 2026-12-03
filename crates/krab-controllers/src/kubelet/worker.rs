@@ -261,11 +261,13 @@ impl<R: Runtime> Worker<R> {
             match util::get(&self.sh.store, &self.key).filter(|p| uid(p) == self.uid) {
                 None => {
                     self.teardown(false).await;
+                    self.net_forget().await;
                     return;
                 }
                 Some(p) if terminating(&p) => {
                     self.pod = p;
                     self.teardown(true).await;
+                    self.net_forget().await;
                     return;
                 }
                 Some(p) => {
@@ -278,6 +280,13 @@ impl<R: Runtime> Worker<R> {
                 _ = tokio::time::sleep(self.sh.cfg.sync_period) => {}
             }
         }
+    }
+
+    async fn net_forget(&self) {
+        self.sh
+            .rt
+            .net_forget(self.key.trim_start_matches("pods/"), &self.uid)
+            .await;
     }
 
     fn event(&self, reason: &str, msg: &str, warn: bool) {
