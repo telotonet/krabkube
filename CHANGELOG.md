@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-03
+
 ### Added
 
 - `--allow-probe-host`: probes and lifecycle hooks may set `host`, limited to
@@ -25,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTPS probes and hooks only opened a TCP connection and never sent the
   request. They now do a TLS request and check the status (the certificate is
   not verified, as with kubelet).
+- A pod container's updated image replaces the old container and resets the
+  restart back-off.
+- The NodeConformance workflow fails when Ginkgo fails or no specs run and
+  retains the JUnit report for inspection.
 
 ## [0.2.8] - 2026-12-03
 

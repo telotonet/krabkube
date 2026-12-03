@@ -538,7 +538,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "krab-agent"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "krab-api"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "krab-controllers"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "bytes",
  "krab-runtime",
@@ -596,21 +596,21 @@ dependencies = [
 
 [[package]]
 name = "krab-crypt"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "krab-dns"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "krab-runtime"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "bytes",
  "flate2",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "krab-store"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "bytes",
  "libc",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "krab-tls"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "rcgen",
  "ring",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "krabkube"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "krab-agent",
  "krab-api",
