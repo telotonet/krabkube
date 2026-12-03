@@ -464,6 +464,7 @@ pub async fn run<R: Runtime>(
                     return;
                 }
             }
+            let _ = tx.send((kind, Msg::Stale)).await;
         });
     }
     let mut policies = BTreeMap::new();
@@ -476,29 +477,43 @@ pub async fn run<R: Runtime>(
     let mut applied = String::new();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {
+        let mut command = None;
         let mut next = tokio::select! {
             m = rx.recv() => match m { Some(m) => Some(m), None => return Ok(()) },
             _ = tick.tick() => {
                 applied.clear();
                 None
             }
-            Some(command) = commands.recv() => {
-                match command {
-                    PodGateRequest::Start { pod, done } => {
-                        if let Some(p) = pod_ref(&pod).filter(|p| p.node == node && !p.uid.is_empty()) {
-                            let k = format!("{}/{}", ns(&pod), name(&pod));
-                            waiting.push((k.clone(), p.uid.clone(), p.ip, done));
-                            pending.insert(k, p);
-                        }
-                    }
-                    PodGateRequest::ProbeOverride { source_uid, target_uid, target_ip, done } => {
-                        probe_requests.push((source_uid, target_uid, target_ip, done));
-                    }
-                }
+            _ = tokio::time::sleep(Duration::from_secs(1)),
+                if synced == [true; 3] && (!waiting.is_empty() || !probe_requests.is_empty()) => None,
+            Some(request) = commands.recv() => {
+                command = Some(request);
                 None
             }
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..=commands.max_capacity() {
+            let Some(request) = command.take().or_else(|| commands.try_recv().ok()) else {
+                break;
+            };
+            match request {
+                PodGateRequest::Start { pod, done } => {
+                    if let Some(p) = pod_ref(&pod).filter(|p| p.node == node && !p.uid.is_empty()) {
+                        let k = format!("{}/{}", ns(&pod), name(&pod));
+                        waiting.push((k.clone(), p.uid.clone(), p.ip, done));
+                        pending.insert(k, p);
+                    }
+                }
+                PodGateRequest::ProbeOverride {
+                    source_uid,
+                    target_uid,
+                    target_ip,
+                    done,
+                } => {
+                    probe_requests.push((source_uid, target_uid, target_ip, done));
+                }
+            }
+        }
         while let Some((kind, msg)) = next {
             match &msg {
                 Msg::Reset(_) => synced[kind] = true,
