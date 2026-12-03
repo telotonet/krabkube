@@ -51,7 +51,7 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 
 ## Limitations
 
-Beta. Not CNCF-certified. On kubeadm 1.34, 152 of 166 `[NodeConformance]` specs passed; the failures are deliberate restrictions (host-targeting lifecycle hooks, privileged pods, hostPath without opt-in, unsafe sysctls) and a few unsupported behaviours, listed in [bench/RESULTS.md](bench/RESULTS.md). Worker role only, Linux, IPv4. No CSI; NetworkPolicy, `hostNetwork` and privileged pods are opt-in per node. The `kubelet-serving` CSR needs an admin approval, as with kubelet `serverTLSBootstrap`. No HA control plane tests. No third-party security audit.
+Beta. On kubeadm 1.34, 163 of 166 `[NodeConformance]` specs passed at commit `6311029`. The remaining specs cover an image-update back-off bug, a host `/etc/hosts` mount and implicit privilege escalation. See [benchmark results](bench/RESULTS.md) for run details. The project has no CNCF certification or third-party security audit. The agent supports Linux IPv4 workers. NetworkPolicy, `hostNetwork` and privileged pods are opt-in per node. The `kubelet-serving` CSR requires admin approval, as with kubelet `serverTLSBootstrap`. CSI and HA control plane tests are pending.
 
 ## Standalone mode
 

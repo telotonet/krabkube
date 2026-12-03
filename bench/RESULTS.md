@@ -99,6 +99,23 @@ The four previously open functional specs all passed: expected status of a conta
 
 After the emptyDir mount and cleanup hardening (`497eba4`), a repeat of all 166 specs gave 152 passes and the same 14 failures by JUnit test name. The run took 42m46s and ended at 9356 KiB worker agent RSS. The separate systemd fixture passed service restart, shared read-only and `subPath` access, the 4096 KiB volume limit, and mount cleanup. The mount had `nosuid,nodev,noexec`, and execution from the volume was denied. Fixture RSS was 7084 KiB.
 
+## Full NodeConformance on GitHub Actions (2026-12-03)
+
+Both runs used kubeadm v1.34.0, four Ginkgo workers and a native krab worker. The conformance fixture allowed `/tmp` and `/etc` as hostPath prefixes, alongside the runtime's protected path checks.
+
+| Commit | Specs passed | Specs failed | Ginkgo duration | Agent RSS at end |
+| --- | ---: | ---: | ---: | ---: |
+| [`1d638cf`](https://github.com/telotonet/krabkube/actions/runs/47103735521) | 156/166 | 10 | 2188.404 s | 10900 KiB |
+| [`6311029`](https://github.com/telotonet/krabkube/actions/runs/47104075061) | 163/166 | 3 | 2171.134 s | 11016 KiB |
+
+![Full NodeConformance pass counts on kubeadm 1.34](../docs/assets/media/en/conformance.png)
+
+With `--allow-probe-host` enabled on the fixture, all four HTTP and HTTPS lifecycle hook specs passed on `6311029`. The unsafe sysctl spec passed after the agent reported `SysctlForbidden`. The projected ConfigMap and Secret specs also passed in the second run. They failed in the first run with missing projected files. The cause of the difference remains open.
+
+Three specs failed in both runs. The protected host `/etc/hosts` mount was refused. An unprivileged process did not gain privileges with an omitted `allowPrivilegeEscalation` field. The worker did not reset the restart back-off when the pod's image changed. Ginkgo totals agree with the JUnit spec records after excluding suite hooks. The CI logs also show temporary report cleanup errors in both runs.
+
+The two RSS values are single end-of-run samples from the conformance fixture. A repeat of the 20-pod VM measurement is needed for the memory regression check.
+
 ## Two-hour churn soak (commit 8107ecc, 2026-12-02)
 
 The k3s benchmark used the verified emptyDir candidate binary (musl sha1 `80a62cee1604c3a461121048f920b93f243a7d70`, Docker runtime). Two BusyBox replicas underwent approximately one deployment rollout per minute for two hours (`SOAK=7200 SOAK_CHURN=1 PODS=20 RUNS=1`). The script scaled to 20 replicas after the soak. It recorded 118 RSS samples and exited 0. Agent RSS ranged from 4716 to 7048 KiB with a high-water mark of 7988 KiB. RSS settled around 5.0–5.3 MiB after roughly 60 minutes. The available side samples showed zero container restarts and OOM kills. Teardown reported `leftover containers after delete: 0`.
