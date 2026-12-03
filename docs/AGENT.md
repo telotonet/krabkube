@@ -31,7 +31,7 @@ openssl x509 -in ca.crt -pubkey -noout | openssl pkey -pubin -outform der | open
 ```
 On the machine, from a checkout (downloads the release, verifies sha256, pinned youki for x86_64):
 ```
-sudo KRAB_VERSION=v0.2.1 sh deploy/install.sh
+sudo KRAB_VERSION=v0.2.8 sh deploy/install.sh
 ```
 or with binaries you already have: `sudo sh deploy/install-agent.sh ./krab ./youki`. Then:
 ```
