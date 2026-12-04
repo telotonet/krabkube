@@ -112,6 +112,24 @@ that require attachment, credentials, volume attributes, mount options,
 or pod information are outside this prototype. Test mount propagation
 with the service configuration on the target worker.
 
+## Experimental graceful node shutdown
+
+Build on Linux with `cargo build --locked --release -p krabkube --features logind`
+and run the worker with `--shutdown-grace SECONDS`. The agent holds a logind
+`shutdown` delay inhibitor while it runs. On `PrepareForShutdown` it closes pod
+admission, reports `Ready=False` with reason `NodeShutdownInProgress`, and stops
+running pods with their preStop hooks within their termination grace periods:
+regular pods first, then `system-cluster-critical` and `system-node-critical`
+pods once no regular pod still runs a container or the regular phase ends. Two
+thirds of the budget goes to regular pods and the remaining third to critical
+pods. Pods assigned to the node while admission is closed do not start. The
+agent releases the inhibitor when every pod reaches a terminal status or the
+budget expires. On a cancelled shutdown the agent reacquires the inhibitor
+before reopening admission. logind `InhibitDelayMaxSec` must leave 3 s for
+publishing pod statuses; the agent caps a larger budget and says so in the log.
+An ordinary `systemctl restart krab-agent` does not stop pods: the adoption
+path stays in use.
+
 ## Limitations
 - Linux and IPv4 only. No Windows, IPv6 or in-tree cloud volumes.
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
