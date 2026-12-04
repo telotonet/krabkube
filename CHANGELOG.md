@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The built-in API server serves the `pods/ephemeralcontainers` subresource
+  (GET and PUT, add-only validation, listed in API discovery for pods), the
+  API half of `kubectl debug` on native clusters.
+
 ### Fixed
 
 - An image update replaces an unfinished init container and resets its

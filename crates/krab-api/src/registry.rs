@@ -65,7 +65,14 @@ pub static RESOURCES: &[ResDef] = &[
     ResDef {
         short: &["po"],
         categories: ALL,
-        subresources: &["status", "log", "exec", "attach", "portforward"],
+        subresources: &[
+            "status",
+            "log",
+            "exec",
+            "attach",
+            "portforward",
+            "ephemeralcontainers",
+        ],
         ..res("", "v1", "pods", "pod", "Pod", true)
     },
     ResDef {
@@ -237,6 +244,7 @@ impl ResDef {
     pub fn sub_kind(&self, sub: &str) -> (&'static str, &'static str, &'static str) {
         match sub {
             "scale" => ("autoscaling", "v1", "Scale"),
+            "ephemeralcontainers" => ("", "v1", "EphemeralContainers"),
             _ => (self.group, self.version, self.kind),
         }
     }
@@ -247,6 +255,7 @@ impl ResDef {
             "finalize" => &["update"],
             "attach" => &["get"],
             "exec" | "portforward" => &["create", "get"],
+            "ephemeralcontainers" => &["get", "update"],
             _ => &["get", "patch", "update"],
         }
     }

@@ -22,6 +22,7 @@ pub enum Sub {
     Main,
     Status,
     Scale,
+    Ephemeral,
 }
 
 impl Sub {
@@ -29,6 +30,7 @@ impl Sub {
         match s {
             Some("status") => Sub::Status,
             Some("scale") => Sub::Scale,
+            Some("ephemeralcontainers") => Sub::Ephemeral,
             _ => Sub::Main,
         }
     }
@@ -741,6 +743,67 @@ fn compose(
             }
             Ok(res)
         }
+        Sub::Ephemeral => {
+            let field = "spec.ephemeralContainers";
+            let bad = |msg: String| invalid(def, name, vec![(field.into(), msg)]);
+            let want = new
+                .get("ephemeralContainers")
+                .or_else(|| new.pointer("/spec/ephemeralContainers"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let Some(want) = want.as_array() else {
+                return Err(bad("Invalid value: must be an array".into()));
+            };
+            let cur = old
+                .pointer("/spec/ephemeralContainers")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut taken: Vec<String> = ["containers", "initContainers"]
+                .iter()
+                .flat_map(|f| old.pointer(&format!("/spec/{f}")))
+                .filter_map(Value::as_array)
+                .flatten()
+                .map(|c| s(c, "/name").to_string())
+                .collect();
+            taken.extend(cur.iter().map(|c| s(c, "/name").to_string()));
+            for prev in &cur {
+                let cn = s(prev, "/name");
+                let Some(now) = want.iter().find(|x| s(x, "/name") == cn) else {
+                    return Err(bad(format!(
+                        "Invalid value: \"{cn}\": ephemeral containers may not be removed after creation"
+                    )));
+                };
+                if now != prev {
+                    return Err(bad(format!(
+                        "Invalid value: \"{cn}\": ephemeral containers may not be updated after creation"
+                    )));
+                }
+            }
+            for c in want {
+                let cn = s(c, "/name");
+                if cn.is_empty() {
+                    return Err(bad("spec.ephemeralContainers[].name: required value".into()));
+                }
+                if cur.iter().any(|p| s(p, "/name") == cn) {
+                    continue;
+                }
+                if taken.iter().any(|t| t == cn) {
+                    return Err(bad(format!(
+                        "Invalid value: \"{cn}\": container name conflicts with an existing container in this pod"
+                    )));
+                }
+                taken.push(cn.to_string());
+                if s(c, "/image").is_empty() {
+                    return Err(bad(format!(
+                        "Invalid value: \"{cn}\": image: required value"
+                    )));
+                }
+            }
+            let mut res = old.clone();
+            res["spec"]["ephemeralContainers"] = json!(want);
+            Ok(res)
+        }
         Sub::Main => {
             check_type(def, &mut new)?;
             let m = meta(&mut new);
@@ -828,12 +891,24 @@ pub fn scale_view(o: &Value) -> Value {
     })
 }
 
+pub fn ephemeral_view(o: &Value) -> Value {
+    let m = &o["metadata"];
+    json!({
+        "kind": "EphemeralContainers",
+        "apiVersion": "v1",
+        "metadata": {"name": m["name"], "namespace": m["namespace"], "uid": m["uid"], "resourceVersion": m["resourceVersion"], "creationTimestamp": m["creationTimestamp"]},
+        "ephemeralContainers": o.pointer("/spec/ephemeralContainers").cloned().unwrap_or_else(|| json!([]))
+    })
+}
+
 fn finish(sub: Sub, b: Bytes) -> Bytes {
-    if sub != Sub::Scale {
-        return b;
-    }
+    let view = match sub {
+        Sub::Scale => scale_view,
+        Sub::Ephemeral => ephemeral_view,
+        _ => return b,
+    };
     serde_json::from_slice::<Value>(&b)
-        .map(|v| to_bytes(&scale_view(&v)))
+        .map(|v| to_bytes(&view(&v)))
         .unwrap_or(b)
 }
 
@@ -1482,6 +1557,135 @@ mod tests {
         assert_eq!(v["spec"]["ipFamilyPolicy"], "SingleStack");
         let o = json!({"metadata": {"name": "t"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "PreferDualStack", "clusterIPs": ["fd00:10:96::beef"]}});
         create(&st, d, Some("d"), o, &dual_opts()).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_subresource_adds_once_and_views() {
+        let st = store();
+        let d = find("", "v1", "pods").unwrap();
+        let o = json!({"metadata": {"name": "p"}, "spec": {"containers": [{"name": "c", "image": "app:1"}]}});
+        create(&st, d, Some("d"), o, &Opts::default()).unwrap();
+        let dbg = json!({"name": "dbg", "image": "dbg:1", "stdin": true, "tty": true});
+        let body = json!({"kind": "EphemeralContainers", "apiVersion": "v1", "ephemeralContainers": [dbg]});
+        let (_, b) = update(
+            &st,
+            d,
+            Some("d"),
+            "p",
+            Sub::Ephemeral,
+            body,
+            &Opts::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["kind"], "EphemeralContainers");
+        assert_eq!(v["apiVersion"], "v1");
+        assert_eq!(v["metadata"]["name"], "p");
+        assert_eq!(v["metadata"]["namespace"], "d");
+        assert_eq!(v["ephemeralContainers"][0]["name"], "dbg");
+        let pod: Value = serde_json::from_slice(&st.get(&d.key(Some("d"), "p")).unwrap()).unwrap();
+        assert_eq!(pod["spec"]["ephemeralContainers"][0]["name"], "dbg");
+        assert_eq!(pod["spec"]["containers"].as_array().unwrap().len(), 1);
+
+        let (_, b) = update(
+            &st,
+            d,
+            Some("d"),
+            "p",
+            Sub::Ephemeral,
+            json!({"ephemeralContainers": [dbg]}),
+            &Opts::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["ephemeralContainers"].as_array().unwrap().len(), 1);
+
+        let two = json!({"ephemeralContainers": [dbg.clone(), {"name": "dbg2", "image": "dbg:2"}]});
+        let (_, b) = update(
+            &st,
+            d,
+            Some("d"),
+            "p",
+            Sub::Ephemeral,
+            two,
+            &Opts::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["ephemeralContainers"].as_array().unwrap().len(), 2);
+
+        let mut prev = dbg.clone();
+        prev["tty"] = json!(false);
+        assert_eq!(
+            update(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Ephemeral,
+                json!({"ephemeralContainers": [prev, {"name": "dbg2", "image": "dbg:2"}]}),
+                &Opts::default(),
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
+        assert_eq!(
+            update(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Ephemeral,
+                json!({"ephemeralContainers": [dbg.clone()]}),
+                &Opts::default(),
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
+        assert_eq!(
+            update(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Ephemeral,
+                json!({"ephemeralContainers": [dbg.clone(), {"name": "c", "image": "x:1"}]}),
+                &Opts::default(),
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
+        assert_eq!(
+            update(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Ephemeral,
+                json!({"ephemeralContainers": [dbg.clone(), {"name": "", "image": "x:1"}]}),
+                &Opts::default(),
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
+        assert_eq!(
+            update(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Ephemeral,
+                json!({"ephemeralContainers": [dbg.clone(), {"name": "noimg"}]}),
+                &Opts::default(),
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
     }
 
     #[test]

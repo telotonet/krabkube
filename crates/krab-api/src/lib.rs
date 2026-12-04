@@ -740,19 +740,28 @@ async fn resource<R: Runtime>(
             }
             None => Err(status::not_found(def, n)),
         },
+        (&Method::GET, Some(n), Some("ephemeralcontainers")) => match store.get(&def.key(ns, n)) {
+            Some(b) => {
+                let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                return json_ok(&write::ephemeral_view(&v));
+            }
+            None => Err(status::not_found(def, n)),
+        },
         (&Method::POST, None, None) if def.can("create") => match read_body(req).await {
             Ok(b) => parse_body(&ctype, &b)
                 .and_then(|v| write::create(store, def, ns, v, &q.opts(&app.cfg))),
             Err(e) => Err(e),
         },
-        (&Method::PUT, Some(n), None | Some("status") | Some("scale")) if def.can("update") => {
-            match read_body(req).await {
-                Ok(b) => parse_body(&ctype, &b).and_then(|v| {
-                    write::update(store, def, ns, n, Sub::from(sub), v, &q.opts(&app.cfg))
-                }),
-                Err(e) => Err(e),
-            }
-        }
+        (
+            &Method::PUT,
+            Some(n),
+            None | Some("status") | Some("scale") | Some("ephemeralcontainers"),
+        ) if def.can("update") => match read_body(req).await {
+            Ok(b) => parse_body(&ctype, &b).and_then(|v| {
+                write::update(store, def, ns, n, Sub::from(sub), v, &q.opts(&app.cfg))
+            }),
+            Err(e) => Err(e),
+        },
         (&Method::PATCH, Some(n), None | Some("status") | Some("scale")) if def.can("patch") => {
             match read_body(req).await {
                 Ok(b) => write::patch(
