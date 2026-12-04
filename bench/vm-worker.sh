@@ -61,7 +61,7 @@ NETGW=172.32.89.1
 POD_SUBNET=10.244.0.0/16
 SERVICE_SUBNET=10.96.0.0/12
 if [[ $DUAL_STACK == 1 ]]; then
-  POD_SUBNET=10.244.0.0/16,fd00:10:244::/64
+  POD_SUBNET=10.244.0.0/16,fd00:10:244::/63
   SERVICE_SUBNET=10.96.0.0/12,fd00:10:96::/112
 fi
 TMP=$(mktemp -d)
@@ -306,7 +306,13 @@ EOY
   a6=$(kc get pod p6a -o jsonpath='{.status.podIPs[1].ip}')
   b6=$(kc get pod p6b -o jsonpath='{.status.podIPs[1].ip}')
   [[ $a4 == 10.244.* ]] || { echo "podIP lost the v4 primary: $a4" >&2; return 1; }
-  [[ $a6 == fd00:10:244:* && $b6 == fd00:10:244:* && $a6 != "$b6" ]] ||
+  local p6net
+  p6net=$(kc get node "$NODE" -o jsonpath='{.spec.podCIDRs[1]}')
+  for x in "$a6" "$b6"; do
+    python3 -c 'import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]) else 1)' "$x" "$p6net" ||
+      { echo "pod v6 $x outside the node podCIDRs[1] $p6net" >&2; return 1; }
+  done
+  [[ $a6 != "$b6" ]] ||
     { echo "podIPs missing distinct v6 addresses from the pod CIDR: $a6 $b6" >&2; return 1; }
   echo 'Passed dual-stack kubeadm assigns podCIDRs[1] to the agent and publishes podIPs with a v4 primary'
   local p6gw_hex
