@@ -244,7 +244,6 @@ impl ResDef {
     pub fn sub_kind(&self, sub: &str) -> (&'static str, &'static str, &'static str) {
         match sub {
             "scale" => ("autoscaling", "v1", "Scale"),
-            "ephemeralcontainers" => ("", "v1", "EphemeralContainers"),
             _ => (self.group, self.version, self.kind),
         }
     }
@@ -255,7 +254,7 @@ impl ResDef {
             "finalize" => &["update"],
             "attach" => &["get"],
             "exec" | "portforward" => &["create", "get"],
-            "ephemeralcontainers" => &["get", "update"],
+            "ephemeralcontainers" => &["get", "update", "patch"],
             _ => &["get", "patch", "update"],
         }
     }

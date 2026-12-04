@@ -891,24 +891,12 @@ pub fn scale_view(o: &Value) -> Value {
     })
 }
 
-pub fn ephemeral_view(o: &Value) -> Value {
-    let m = &o["metadata"];
-    json!({
-        "kind": "EphemeralContainers",
-        "apiVersion": "v1",
-        "metadata": {"name": m["name"], "namespace": m["namespace"], "uid": m["uid"], "resourceVersion": m["resourceVersion"], "creationTimestamp": m["creationTimestamp"]},
-        "ephemeralContainers": o.pointer("/spec/ephemeralContainers").cloned().unwrap_or_else(|| json!([]))
-    })
-}
-
 fn finish(sub: Sub, b: Bytes) -> Bytes {
-    let view = match sub {
-        Sub::Scale => scale_view,
-        Sub::Ephemeral => ephemeral_view,
-        _ => return b,
-    };
+    if sub != Sub::Scale {
+        return b;
+    }
     serde_json::from_slice::<Value>(&b)
-        .map(|v| to_bytes(&view(&v)))
+        .map(|v| to_bytes(&scale_view(&v)))
         .unwrap_or(b)
 }
 
@@ -1003,6 +991,14 @@ pub fn update(
             }
             Ok(b)
         });
+    }
+    if sub == Sub::Ephemeral {
+        let k = s(&body, "/kind");
+        if !k.is_empty() && !matches!(k, "Pod" | "EphemeralContainers") {
+            return Err(ApiError::bad_request(format!(
+                "the kind in the data ({k}) does not match the expected kind (Pod)"
+            )));
+        }
     }
     update_with(store, def, ns, name, sub, opts, move |_| Ok(body))
 }
@@ -1578,11 +1574,11 @@ mod tests {
         )
         .unwrap();
         let v: Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(v["kind"], "EphemeralContainers");
+        assert_eq!(v["kind"], "Pod");
         assert_eq!(v["apiVersion"], "v1");
         assert_eq!(v["metadata"]["name"], "p");
         assert_eq!(v["metadata"]["namespace"], "d");
-        assert_eq!(v["ephemeralContainers"][0]["name"], "dbg");
+        assert_eq!(v["spec"]["ephemeralContainers"][0]["name"], "dbg");
         let pod: Value = serde_json::from_slice(&st.get(&d.key(Some("d"), "p")).unwrap()).unwrap();
         assert_eq!(pod["spec"]["ephemeralContainers"][0]["name"], "dbg");
         assert_eq!(pod["spec"]["containers"].as_array().unwrap().len(), 1);
@@ -1598,7 +1594,10 @@ mod tests {
         )
         .unwrap();
         let v: Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(v["ephemeralContainers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            v["spec"]["ephemeralContainers"].as_array().unwrap().len(),
+            1
+        );
 
         let two = json!({"ephemeralContainers": [dbg.clone(), {"name": "dbg2", "image": "dbg:2"}]});
         let (_, b) = update(
@@ -1612,7 +1611,10 @@ mod tests {
         )
         .unwrap();
         let v: Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(v["ephemeralContainers"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            v["spec"]["ephemeralContainers"].as_array().unwrap().len(),
+            2
+        );
 
         let mut prev = dbg.clone();
         prev["tty"] = json!(false);
@@ -1685,6 +1687,103 @@ mod tests {
             .unwrap_err()
             .code,
             422
+        );
+    }
+
+    #[test]
+    fn ephemeral_subresource_strategic_patch_matches_kubectl_debug() {
+        let st = store();
+        let d = find("", "v1", "pods").unwrap();
+        let o = json!({"metadata": {"name": "p"}, "spec": {"containers": [{"name": "c", "image": "app:1"}]}});
+        create(&st, d, Some("d"), o, &Opts::default()).unwrap();
+        let dbg = json!({"name": "dbg", "image": "dbg:1", "stdin": true, "tty": true});
+        let smp = json!({"spec": {"ephemeralContainers": [dbg.clone()]}});
+        let (_, b) = patch(
+            &st,
+            d,
+            Some("d"),
+            "p",
+            Sub::Ephemeral,
+            "application/strategic-merge-patch+json",
+            smp.to_string().as_bytes(),
+            &Opts::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["kind"], "Pod");
+        assert_eq!(v["spec"]["ephemeralContainers"][0]["name"], "dbg");
+
+        let (_, b) = patch(
+            &st,
+            d,
+            Some("d"),
+            "p",
+            Sub::Ephemeral,
+            "application/strategic-merge-patch+json",
+            json!({"spec": {"ephemeralContainers": [{"name": "dbg2", "image": "dbg:2"}]}})
+                .to_string()
+                .as_bytes(),
+            &Opts::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(
+            v["spec"]["ephemeralContainers"].as_array().unwrap().len(),
+            2
+        );
+
+        assert_eq!(
+            patch(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Ephemeral,
+                "application/strategic-merge-patch+json",
+                json!({"spec": {"ephemeralContainers": [{"name": "dbg", "image": "dbg:2"}]}})
+                    .to_string()
+                    .as_bytes(),
+                &Opts::default(),
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
+        assert_eq!(
+            patch(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Ephemeral,
+                "application/strategic-merge-patch+json",
+                json!({"spec": {"ephemeralContainers": [{"name": "dbg", "$patch": "delete"}]}})
+                    .to_string()
+                    .as_bytes(),
+                &Opts::default(),
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
+
+        let (_, b) = patch(
+            &st,
+            d,
+            Some("d"),
+            "p",
+            Sub::Ephemeral,
+            "application/strategic-merge-patch+json",
+            json!({"spec": {"ephemeralContainers": [dbg.clone()]}})
+                .to_string()
+                .as_bytes(),
+            &Opts::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(
+            v["spec"]["ephemeralContainers"].as_array().unwrap().len(),
+            2
         );
     }
 

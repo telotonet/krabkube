@@ -10,8 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The built-in API server serves the `pods/ephemeralcontainers` subresource
-  (GET and PUT, add-only validation, listed in API discovery for pods), the
-  API half of `kubectl debug` on native clusters.
+  (GET, PUT and strategic-merge PATCH — the verbs `kubectl debug` uses — with
+  add-only validation and the Pod object as the response, like upstream
+  kube-apiserver; listed in API discovery for pods), the API half of
+  `kubectl debug` on native clusters.
 
 ### Fixed
 

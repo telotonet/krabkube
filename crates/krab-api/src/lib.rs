@@ -727,7 +727,11 @@ async fn resource<R: Runtime>(
             }
             return list_or_watch(app, def, ns, q, table);
         }
-        (&Method::GET | &Method::HEAD, Some(n), None | Some("status")) => {
+        (
+            &Method::GET | &Method::HEAD,
+            Some(n),
+            None | Some("status") | Some("ephemeralcontainers"),
+        ) => {
             return get_one(app, def, ns, n, table);
         }
         (&Method::GET, Some(n), Some("log")) => {
@@ -737,13 +741,6 @@ async fn resource<R: Runtime>(
             Some(b) => {
                 let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
                 return json_ok(&write::scale_view(&v));
-            }
-            None => Err(status::not_found(def, n)),
-        },
-        (&Method::GET, Some(n), Some("ephemeralcontainers")) => match store.get(&def.key(ns, n)) {
-            Some(b) => {
-                let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
-                return json_ok(&write::ephemeral_view(&v));
             }
             None => Err(status::not_found(def, n)),
         },
@@ -762,21 +759,23 @@ async fn resource<R: Runtime>(
             }),
             Err(e) => Err(e),
         },
-        (&Method::PATCH, Some(n), None | Some("status") | Some("scale")) if def.can("patch") => {
-            match read_body(req).await {
-                Ok(b) => write::patch(
-                    store,
-                    def,
-                    ns,
-                    n,
-                    Sub::from(sub),
-                    &ctype,
-                    &b,
-                    &q.opts(&app.cfg),
-                ),
-                Err(e) => Err(e),
-            }
-        }
+        (
+            &Method::PATCH,
+            Some(n),
+            None | Some("status") | Some("scale") | Some("ephemeralcontainers"),
+        ) if def.can("patch") => match read_body(req).await {
+            Ok(b) => write::patch(
+                store,
+                def,
+                ns,
+                n,
+                Sub::from(sub),
+                &ctype,
+                &b,
+                &q.opts(&app.cfg),
+            ),
+            Err(e) => Err(e),
+        },
         (&Method::DELETE, Some(n), None) if def.can("delete") => match read_body(req).await {
             Ok(b) => {
                 let mut opts = q.opts(&app.cfg);
