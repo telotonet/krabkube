@@ -16,7 +16,7 @@ const NODE_PUBLISH_PATH: &str = "http://localhost/csi.v1.Node/NodePublishVolume"
 const NODE_UNPUBLISH_PATH: &str = "http://localhost/csi.v1.Node/NodeUnpublishVolume";
 const PAYLOAD_LIMIT: usize = 16 << 10;
 const NODE_ID_LIMIT: usize = 256;
-const VOLUME_ID_LIMIT: usize = 256;
+const CSI_STRING_LIMIT: usize = 128;
 const PATH_LIMIT: usize = 4096;
 const MOUNT_FLAGS_LIMIT: usize = 4096;
 
@@ -307,6 +307,10 @@ fn check_limited(value: &str, limit: usize, name: &str) -> Result<(), CsiError> 
     if value.is_empty() {
         return Err(CsiError::Invalid(format!("{name} is required")));
     }
+    check_max_len(value, limit, name)
+}
+
+fn check_max_len(value: &str, limit: usize, name: &str) -> Result<(), CsiError> {
     if value.len() > limit {
         return Err(CsiError::Invalid(format!("{name} exceeds {limit} bytes")));
     }
@@ -326,6 +330,7 @@ fn check_path(path: &str, name: &str) -> Result<(), CsiError> {
 fn mount_capability_payload(capability: &MountCapability<'_>) -> Result<Vec<u8>, CsiError> {
     let mut mount = Vec::new();
     if let Some(fs) = capability.fs_type {
+        check_max_len(fs, CSI_STRING_LIMIT, "fs_type")?;
         put_field(&mut mount, 1, fs.as_bytes());
     }
     let mut flags_len = 0;
@@ -340,6 +345,7 @@ fn mount_capability_payload(capability: &MountCapability<'_>) -> Result<Vec<u8>,
         put_field(&mut mount, 2, flag.as_bytes());
     }
     if let Some(group) = capability.volume_mount_group {
+        check_max_len(group, CSI_STRING_LIMIT, "volume_mount_group")?;
         put_field(&mut mount, 3, group.as_bytes());
     }
     let mut payload = Vec::new();
@@ -352,7 +358,7 @@ fn mount_capability_payload(capability: &MountCapability<'_>) -> Result<Vec<u8>,
 }
 
 fn stage_payload(request: &StageRequest<'_>) -> Result<Vec<u8>, CsiError> {
-    check_limited(request.volume_id, VOLUME_ID_LIMIT, "volume_id")?;
+    check_limited(request.volume_id, CSI_STRING_LIMIT, "volume_id")?;
     check_path(request.staging_target_path, "staging_target_path")?;
     let capability = mount_capability_payload(&request.capability)?;
     let mut payload = Vec::new();
@@ -363,7 +369,7 @@ fn stage_payload(request: &StageRequest<'_>) -> Result<Vec<u8>, CsiError> {
 }
 
 fn publish_payload(request: &PublishRequest<'_>) -> Result<Vec<u8>, CsiError> {
-    check_limited(request.volume_id, VOLUME_ID_LIMIT, "volume_id")?;
+    check_limited(request.volume_id, CSI_STRING_LIMIT, "volume_id")?;
     check_path(request.target_path, "target_path")?;
     let capability = mount_capability_payload(&request.capability)?;
     let mut payload = Vec::new();
@@ -386,7 +392,7 @@ fn remove_target_payload(
     path: &str,
     path_field: &str,
 ) -> Result<Vec<u8>, CsiError> {
-    check_limited(volume_id, VOLUME_ID_LIMIT, "volume_id")?;
+    check_limited(volume_id, CSI_STRING_LIMIT, "volume_id")?;
     check_path(path, path_field)?;
     let mut payload = Vec::new();
     put_field(&mut payload, 1, volume_id.as_bytes());
@@ -1225,6 +1231,97 @@ mod tests {
                     "staging_target_path must be an absolute path without NUL".into()
                 ))
             );
+        }
+    }
+
+    #[test]
+    fn volume_requests_bound_volume_id_in_bytes() {
+        let max_id = "é".repeat(64);
+        let oversize_id = format!("{max_id}x");
+        let path = format!("/{}", "p".repeat(PATH_LIMIT - 1));
+        let flag = "x".repeat(MOUNT_FLAGS_LIMIT);
+
+        for (volume_id, expected_error) in [
+            (max_id.as_str(), None),
+            (oversize_id.as_str(), Some("volume_id exceeds 128 bytes")),
+            ("", Some("volume_id is required")),
+        ] {
+            let stage = StageRequest {
+                volume_id,
+                staging_target_path: &path,
+                capability: MountCapability {
+                    mount_flags: &[&flag],
+                    ..publish_request().capability
+                },
+            };
+            let publish = PublishRequest {
+                volume_id,
+                staging_target_path: Some(&path),
+                target_path: &path,
+                capability: MountCapability {
+                    mount_flags: &[&flag],
+                    ..publish_request().capability
+                },
+                ..publish_request()
+            };
+
+            for result in [
+                stage_payload(&stage),
+                publish_payload(&publish),
+                remove_target_payload(volume_id, &path, "staging_target_path"),
+                remove_target_payload(volume_id, &path, "target_path"),
+            ] {
+                assert_eq!(
+                    result.err(),
+                    expected_error.map(|message| CsiError::Invalid(message.into()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stage_and_publish_bound_optional_mount_strings_in_bytes() {
+        let max = "é".repeat(64);
+        let oversize = format!("{max}x");
+
+        for (fs_type, volume_mount_group, expected_error) in [
+            (Some(max.as_str()), Some(max.as_str()), None),
+            (Some(""), Some(""), None),
+            (
+                Some(oversize.as_str()),
+                None,
+                Some("fs_type exceeds 128 bytes"),
+            ),
+            (
+                None,
+                Some(oversize.as_str()),
+                Some("volume_mount_group exceeds 128 bytes"),
+            ),
+        ] {
+            let stage = StageRequest {
+                volume_id: "pvc-42",
+                staging_target_path: "/worker/stage/42",
+                capability: MountCapability {
+                    fs_type,
+                    volume_mount_group,
+                    ..publish_request().capability
+                },
+            };
+            let publish = PublishRequest {
+                capability: MountCapability {
+                    fs_type,
+                    volume_mount_group,
+                    ..publish_request().capability
+                },
+                ..publish_request()
+            };
+
+            for result in [stage_payload(&stage), publish_payload(&publish)] {
+                assert_eq!(
+                    result.err(),
+                    expected_error.map(|message| CsiError::Invalid(message.into()))
+                );
+            }
         }
     }
 
