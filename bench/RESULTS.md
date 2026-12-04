@@ -289,6 +289,13 @@ active CSI and 20 CSI-mounted pods 6732 and 9488. The budget (10240 idle, 15360 
 holds in all three phases. The external driver process is not part of the agent budget:
 12900 idle and 18056 with 20 pods.
 
+The installed-service check on an Ubuntu VM with kubeadm 1.34.0 used
+`krab-agent.service` with `PrivateTmp=yes`. The publish mount was visible to
+the host, driver and worker, and the Pod could read and write it. The same
+container process and data survived an agent restart. Pod deletion cleared the
+publish mount and the driver's staging record. Agent RSS with one CSI Pod was
+7280 KiB. [CSI systemd run](https://github.com/telotonet/krabkube/actions/runs/47335226612)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
