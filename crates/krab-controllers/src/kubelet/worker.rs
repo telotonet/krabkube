@@ -3,7 +3,7 @@ use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, forbidden_sysctl,
     prepare_volume_sources, pull_credentials, spec_hash,
 };
-use super::{PodGateRequest, Shared};
+use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
 use krab_runtime::{ContainerInfo, LogOpts, RestartPolicy, Runtime, is_managed};
@@ -215,6 +215,7 @@ pub struct Worker<R> {
     terminal: bool,
     init_failed: bool,
     vols_synced: Instant,
+    running_guard: Option<RunningRegular>,
 }
 
 impl<R: Runtime> Worker<R> {
@@ -253,6 +254,7 @@ impl<R: Runtime> Worker<R> {
             terminal,
             init_failed: false,
             vols_synced: Instant::now(),
+            running_guard: None,
         }
     }
 
@@ -272,13 +274,22 @@ impl<R: Runtime> Worker<R> {
                 }
                 Some(p) => {
                     self.pod = p;
+                    self.track_running();
                     if !self.terminal && !self.sh.cfg.accepts_pods() {
                         let started = self
                             .main
                             .iter()
                             .chain(self.init.iter())
                             .any(|c| c.id.is_some());
-                        if started {
+                        if started
+                            && (!critical_pod(&self.pod)
+                                || self
+                                    .sh
+                                    .cfg
+                                    .shutdown
+                                    .as_ref()
+                                    .is_none_or(|s| s.regular_phase_over()))
+                        {
                             self.shutdown_stop().await;
                             self.net_forget().await;
                             return;
@@ -1749,7 +1760,27 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
+    fn track_running(&mut self) {
+        let started = self
+            .main
+            .iter()
+            .chain(self.init.iter())
+            .chain(self.ephemeral.iter())
+            .any(|c| c.id.is_some());
+        if started && !critical_pod(&self.pod) && self.running_guard.is_none() {
+            self.running_guard = self
+                .sh
+                .cfg
+                .shutdown
+                .as_ref()
+                .map(|s| s.begin_running_regular());
+        } else if !started && self.running_guard.is_some() {
+            self.running_guard = None;
+        }
+    }
+
     async fn shutdown_stop(&mut self) {
+        let critical = critical_pod(&self.pod);
         let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
             .as_u64()
             .unwrap_or(30)
@@ -1759,7 +1790,7 @@ impl<R: Runtime> Worker<R> {
             .cfg
             .shutdown
             .as_ref()
-            .and_then(|s| s.remaining())
+            .and_then(|s| s.phase_remaining(critical))
             .unwrap_or_default();
         let mut left = shared_left.min(Duration::from_secs(grace));
         let rt = self.sh.rt.clone();
@@ -1819,7 +1850,7 @@ impl<R: Runtime> Worker<R> {
                 .cfg
                 .shutdown
                 .as_ref()
-                .and_then(|s| s.remaining())
+                .and_then(|s| s.phase_remaining(critical))
                 .unwrap_or_default()
                 .min(Duration::from_secs(grace));
         }

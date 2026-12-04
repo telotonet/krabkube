@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
@@ -90,8 +90,27 @@ impl Config {
 pub struct ShutdownState {
     pending: AtomicBool,
     budget: Duration,
+    critical_reserved: Duration,
     deadline: std::sync::Mutex<Option<tokio::time::Instant>>,
+    regular_end: std::sync::Mutex<Option<tokio::time::Instant>>,
+    regular_active: AtomicUsize,
     wake: Arc<Notify>,
+}
+
+pub struct RunningRegular(Arc<ShutdownState>);
+
+impl Drop for RunningRegular {
+    fn drop(&mut self) {
+        self.0.regular_active.fetch_sub(1, Ordering::AcqRel);
+        self.0.wake.notify_waiters();
+    }
+}
+
+pub(crate) fn critical_pod(pod: &Value) -> bool {
+    pod["spec"]["priorityClassName"]
+        .as_str()
+        .is_some_and(|p| p == "system-cluster-critical" || p == "system-node-critical")
+        || pod["metadata"]["namespace"] == "kube-system"
 }
 
 impl ShutdownState {
@@ -99,15 +118,25 @@ impl ShutdownState {
         Self {
             pending: AtomicBool::new(false),
             budget,
+            critical_reserved: budget / 3,
             deadline: std::sync::Mutex::new(None),
+            regular_end: std::sync::Mutex::new(None),
+            regular_active: AtomicUsize::new(0),
             wake: Arc::new(Notify::new()),
         }
+    }
+
+    fn begin_running_regular(self: &Arc<Self>) -> RunningRegular {
+        self.regular_active.fetch_add(1, Ordering::AcqRel);
+        RunningRegular(self.clone())
     }
 
     pub fn trigger(&self) {
         let mut deadline = self.deadline.lock().unwrap();
         if deadline.is_none() {
-            *deadline = Some(tokio::time::Instant::now() + self.budget);
+            let now = tokio::time::Instant::now();
+            *deadline = Some(now + self.budget);
+            *self.regular_end.lock().unwrap() = Some(now + self.budget - self.critical_reserved);
         }
         drop(deadline);
         self.pending.store(true, Ordering::Release);
@@ -116,6 +145,7 @@ impl ShutdownState {
 
     pub fn cancel(&self) {
         *self.deadline.lock().unwrap() = None;
+        *self.regular_end.lock().unwrap() = None;
         self.pending.store(false, Ordering::Release);
         self.wake.notify_waiters();
     }
@@ -131,6 +161,29 @@ impl ShutdownState {
     pub fn remaining(&self) -> Option<Duration> {
         (*self.deadline.lock().unwrap())
             .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+    }
+
+    pub fn phase_remaining(&self, critical: bool) -> Option<Duration> {
+        let total = self.remaining()?;
+        if critical {
+            return Some(total);
+        }
+        Some(
+            (*self.regular_end.lock().unwrap())
+                .map(|e| e.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or(total)
+                .min(total),
+        )
+    }
+
+    pub fn regular_phase_over(&self) -> bool {
+        !self.pending.load(Ordering::Acquire)
+            || self.regular_active.load(Ordering::Acquire) == 0
+            || self
+                .regular_end
+                .lock()
+                .unwrap()
+                .is_none_or(|e| tokio::time::Instant::now() >= e)
     }
 
     fn accepts_pods(&self) -> bool {
@@ -951,7 +1004,52 @@ mod tests {
         wait(|| rt.running().len() == 1).await;
         shutdown.trigger();
         wait(|| rt.count("stop") == 1).await;
-        assert_eq!(rt.st.lock().unwrap().stop_timeouts[0].1, 5);
+        assert_eq!(rt.st.lock().unwrap().stop_timeouts[0].1, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_critical_pods_after_regular_ones() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let shutdown = Arc::new(ShutdownState::new(Duration::from_secs(30)));
+        let mut c = cfg("shutdown-order");
+        c.shutdown = Some(shutdown.clone());
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/regular",
+            pod(
+                "regular",
+                "u-regular",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        util::create(
+            &st,
+            "pods/default/critical",
+            pod(
+                "critical",
+                "u-critical",
+                json!({
+                    "priorityClassName": "system-node-critical",
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| rt.running().len() == 2).await;
+        let regular_id = rt.by_name("krab_default_regular_c").unwrap().id;
+        let critical_id = rt.by_name("krab_default_critical_c").unwrap().id;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        shutdown.trigger();
+        wait(|| rt.count("stop") == 2).await;
+        let timeouts = rt.st.lock().unwrap().stop_timeouts.clone();
+        assert_eq!(
+            timeouts,
+            vec![(regular_id.clone(), 20), (critical_id.clone(), 30),]
+        );
+        wait(|| status(&st, "pods/default/regular")["phase"] == "Failed").await;
+        wait(|| status(&st, "pods/default/critical")["phase"] == "Failed").await;
+        assert!(rt.running().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
