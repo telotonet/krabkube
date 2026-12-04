@@ -367,7 +367,8 @@ EOY
   gw6=$(next_ip "$(kc get node "$NODE" -o jsonpath='{.spec.podCIDRs[1]}')")
   echo "dual service clusterIPs: $vip4 $vip6; pod gateways: $v4gw $gw6"
   resolv=$(kc exec p6b -- cat /etc/resolv.conf)
-  [[ "$resolv" == "nameserver $v4gw
+  nameservers=$(printf '%s\n' "$resolv" | grep '^nameserver' || true)
+  [[ "$nameservers" == "nameserver $v4gw
 nameserver $gw6" ]] ||
     { echo "pod resolv.conf must list the v4 then the v6 cluster DNS, got: $resolv" >&2; return 1; }
   svc_hit() {
