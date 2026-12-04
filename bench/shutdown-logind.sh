@@ -1,8 +1,10 @@
 #!/bin/bash
 
 install_logind_shutdown() {
-  # The Ubuntu default InhibitDelayMaxSec is too small for the configured budget.
-  vm "sudo mkdir -p /etc/systemd/logind.conf.d && printf '[Login]\nInhibitDelayMaxSec=%s\n' $SHUTDOWN_INHIBIT_MAX | sudo tee /etc/systemd/logind.conf.d/99-krab.conf >/dev/null"
+  # systemd 255 on Ubuntu 24.04 ignores logind.conf.d, so the main file is edited directly.
+  vm "sudo sed -i 's/^#\?InhibitDelayMaxSec=.*/InhibitDelayMaxSec=$SHUTDOWN_INHIBIT_MAX/' /etc/systemd/logind.conf"
+  vm 'sudo grep -q "^InhibitDelayMaxSec=" /etc/systemd/logind.conf' ||
+    vm "printf 'InhibitDelayMaxSec=%s\n' $SHUTDOWN_INHIBIT_MAX | sudo tee -a /etc/systemd/logind.conf >/dev/null"
   local want="t $((SHUTDOWN_INHIBIT_MAX * 1000000))" got=
   for _ in 1 2 3 4 5; do
     vm 'sudo systemctl restart systemd-logind' || true
