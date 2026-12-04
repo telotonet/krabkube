@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "StoredCidr")]
-struct Cidr {
+pub(super) struct Cidr {
     network: Ipv6Addr,
     prefix: u8,
 }
@@ -38,7 +38,7 @@ impl TryFrom<StoredCidr> for Cidr {
 }
 
 impl Cidr {
-    fn parse(value: &str) -> io::Result<Self> {
+    pub(super) fn parse(value: &str) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv6 pod CIDR");
         let (address, prefix) = value.split_once('/').ok_or_else(invalid)?;
         Self::try_from(StoredCidr {
@@ -59,9 +59,9 @@ impl Cidr {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "StoredAllocations")]
-struct Allocations {
+pub(super) struct Allocations {
     cidr: Cidr,
     cursor: Option<Ipv6Addr>,
     addresses: BTreeMap<String, Ipv6Addr>,
@@ -114,6 +114,10 @@ impl Allocations {
         }
     }
 
+    pub(super) fn remove(&mut self, key: &str) -> Option<Ipv6Addr> {
+        self.addresses.remove(key)
+    }
+
     fn candidate(&self, key: &str) -> io::Result<Ipv6Addr> {
         if let Some(ip) = self.addresses.get(key) {
             return Ok(*ip);
@@ -154,11 +158,47 @@ impl Allocations {
         }
         Ok((ip4, ip6))
     }
+}
 
-    fn forget(&mut self, state: &mut State, key: &str, uid: &str) {
-        if state.forget_key(key, uid).is_some() {
-            self.addresses.remove(key);
+pub(super) fn adopt(state: &mut State, want: Option<&str>) -> io::Result<()> {
+    match want.map(Cidr::parse).transpose()? {
+        Some(cidr) if state.ipam6.as_ref().is_some_and(|a| a.cidr == cidr) => Ok(()),
+        Some(cidr) => {
+            state.ipam6 = Some(Allocations::new(cidr));
+            Ok(())
         }
+        None => {
+            state.ipam6 = None;
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn reserve(
+    state: &mut State,
+    key: &str,
+    id: &str,
+    uid: &str,
+    ipv4: &Subnet,
+) -> io::Result<Option<(Ipv4Addr, Ipv6Addr)>> {
+    let Some(mut allocations) = state.ipam6.take() else {
+        return Ok(None);
+    };
+    let result = allocations.reserve(state, key, id, uid, ipv4);
+    state.ipam6 = Some(allocations);
+    result.map(Some)
+}
+
+pub(super) fn address_of(state: &State, key: &str) -> Option<Ipv6Addr> {
+    state
+        .ipam6
+        .as_ref()
+        .and_then(|a| a.addresses.get(key).copied())
+}
+
+pub(super) fn restore_address(state: &mut State, key: &str, ip: Ipv6Addr) {
+    if let Some(allocations) = state.ipam6.as_mut() {
+        allocations.addresses.insert(key.to_string(), ip);
     }
 }
 
@@ -181,30 +221,25 @@ fn accepts_usable_cidrs_and_preserves_gateway() {
 
 #[test]
 fn allocates_after_the_gateway_and_survives_reload() {
-    let mut allocation = Allocations::new(Cidr::parse("fd00::/126").unwrap());
     let mut state: State =
         serde_json::from_slice(br#"{"subnet":"10.88.0.0/16","last":0,"pods":{}}"#).unwrap();
+    adopt(&mut state, Some("fd00::/126")).unwrap();
     let subnet = Subnet::parse_pod(&state.subnet).unwrap();
-    let (a4, a6) = allocation
-        .reserve(&mut state, "ns/a", "a", "u1", &subnet)
+    let (a4, a6) = reserve(&mut state, "ns/a", "a", "u1", &subnet)
+        .unwrap()
         .unwrap();
     assert_eq!(a4, Ipv4Addr::new(10, 88, 0, 2));
     assert_eq!(a6, "fd00::2".parse::<Ipv6Addr>().unwrap());
-    let mut reloaded: Allocations =
-        serde_json::from_slice(&serde_json::to_vec(&allocation).unwrap()).unwrap();
-    let (_, b6) = reloaded
-        .reserve(&mut state, "ns/b", "b", "u2", &subnet)
+    let mut reloaded: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    let (_, b6) = reserve(&mut reloaded, "ns/b", "b", "u2", &subnet)
+        .unwrap()
         .unwrap();
     assert_eq!(b6, "fd00::3".parse::<Ipv6Addr>().unwrap());
-    assert!(
-        reloaded
-            .reserve(&mut state, "ns/c", "c", "u3", &subnet)
-            .is_err()
-    );
-    assert!(!state.pods.contains_key("ns/c"));
+    assert!(reserve(&mut reloaded, "ns/c", "c", "u3", &subnet).is_err());
+    assert!(!reloaded.pods.contains_key("ns/c"));
     assert_eq!(
-        reloaded
-            .reserve(&mut state, "ns/a", "a2", "u1", &subnet)
+        reserve(&mut reloaded, "ns/a", "a2", "u1", &subnet)
+            .unwrap()
             .unwrap(),
         (a4, a6)
     );
@@ -213,36 +248,75 @@ fn allocates_after_the_gateway_and_survives_reload() {
 #[test]
 fn rejects_stored_allocations_that_cannot_be_adopted() {
     for s in [
-        r#"{"cidr":{"network":"fd00::","prefix":129},"cursor":null,"addresses":{}}"#,
-        r#"{"cidr":{"network":"fd00::","prefix":64},"cursor":null,"addresses":{"a":"fd00::1"}}"#,
-        r#"{"cidr":{"network":"fd00::","prefix":64},"cursor":null,"addresses":{"a":"fd00::2","b":"fd00::2"}}"#,
+        r#"{"subnet":"10.88.0.0/16","last":0,"pods":{},"ipam6":{"cidr":{"network":"fd00::","prefix":129},"cursor":null,"addresses":{}}}"#,
+        r#"{"subnet":"10.88.0.0/16","last":0,"pods":{},"ipam6":{"cidr":{"network":"fd00::","prefix":64},"cursor":null,"addresses":{"a":"fd00::1"}}}"#,
+        r#"{"subnet":"10.88.0.0/16","last":0,"pods":{},"ipam6":{"cidr":{"network":"fd00::","prefix":64},"cursor":null,"addresses":{"a":"fd00::2","b":"fd00::2"}}}"#,
     ] {
-        assert!(serde_json::from_str::<Allocations>(s).is_err());
+        assert!(serde_json::from_str::<State>(s).is_err());
     }
 }
 
 #[test]
 fn retains_both_addresses_until_the_old_owner_is_forgotten() {
-    let mut allocation = Allocations::new(Cidr::parse("fd00::/64").unwrap());
     let mut state = State::default();
-    let subnet = Subnet::parse_pod("10.88.0.0/16").unwrap();
-    let pair = allocation
-        .reserve(&mut state, "ns/p", "a", "u1", &subnet)
+    adopt(&mut state, Some("fd00::/64")).unwrap();
+    let net = Subnet::parse_pod("10.88.0.0/16").unwrap();
+    let pair = reserve(&mut state, "ns/p", "a", "u1", &net)
+        .unwrap()
         .unwrap();
     assert!(!state.drop_member("ns/p", "a"));
-    allocation.forget(&mut state, "ns/p", "u2");
+    assert!(state.forget_key("ns/p", "u2").is_none());
     assert_eq!(
-        allocation
-            .reserve(&mut state, "ns/p", "b", "u2", &subnet)
+        reserve(&mut state, "ns/p", "b", "u2", &net)
             .unwrap_err()
             .kind(),
         io::ErrorKind::AlreadyExists
     );
-    allocation.forget(&mut state, "ns/p", "u1");
-    assert!(!allocation.addresses.contains_key("ns/p"));
-    let replacement = allocation
-        .reserve(&mut state, "ns/p", "b", "u2", &subnet)
+    assert!(state.forget_key("ns/p", "u1").is_some());
+    let replacement = reserve(&mut state, "ns/p", "b", "u2", &net)
+        .unwrap()
         .unwrap();
     assert_ne!(replacement.0, pair.0);
     assert_ne!(replacement.1, pair.1);
+}
+
+#[test]
+fn reconfiguring_the_cidr_replaces_allocations() {
+    let mut state = State::default();
+    assert!(adopt(&mut state, Some("fe80::/64")).is_err());
+    adopt(&mut state, Some("fd00::/64")).unwrap();
+    let net = Subnet::parse_pod("10.88.0.0/16").unwrap();
+    let pair = reserve(&mut state, "ns/p", "a", "u1", &net)
+        .unwrap()
+        .unwrap();
+    adopt(&mut state, Some("fd00::/64")).unwrap();
+    assert_eq!(
+        reserve(&mut state, "ns/p", "a", "u1", &net)
+            .unwrap()
+            .unwrap(),
+        pair
+    );
+    adopt(&mut state, Some("fd01::/64")).unwrap();
+    assert_eq!(
+        state.ipam6.as_ref().unwrap().cidr,
+        Cidr::parse("fd01::/64").unwrap()
+    );
+    assert!(state.ipam6.as_ref().unwrap().addresses.is_empty());
+    adopt(&mut state, None).unwrap();
+    assert!(state.ipam6.is_none());
+}
+
+#[test]
+fn ipv4_only_state_files_carry_no_ipv6_map() {
+    let mut state: State = serde_json::from_slice(
+        br#"{"subnet":"10.88.0.0/16","last":2,"pods":{"ns/p":{"ip":"10.88.0.2","members":["c"],"uid":"u1"}},"ports":{},"parked":{}}"#,
+    )
+    .unwrap();
+    assert!(state.ipam6.is_none());
+    let net = Subnet::parse_pod(&state.subnet).unwrap();
+    assert_eq!(reserve(&mut state, "ns/q", "c2", "u2", &net).unwrap(), None);
+    assert!(!state.pods.contains_key("ns/q"));
+    let saved = serde_json::to_vec(&state).unwrap();
+    assert!(!saved.windows(5).any(|w| w == b"ipam6"));
+    assert_eq!(state, serde_json::from_slice(&saved).unwrap());
 }

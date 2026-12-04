@@ -1,4 +1,3 @@
-#[cfg(test)]
 #[path = "ipam6.rs"]
 mod ipam6;
 
@@ -8,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -100,6 +99,7 @@ impl fmt::Display for Subnet {
 pub struct NetConfig {
     pub bridge: String,
     pub subnet: Subnet,
+    pub pod6: Option<String>,
     pub allow: Vec<Subnet>,
     pub cluster: Vec<Subnet>,
     pub ingress: Vec<String>,
@@ -125,6 +125,7 @@ impl NetConfig {
         Ok(Self {
             bridge: bridge.into(),
             subnet: Subnet::parse_pod(subnet)?,
+            pod6: None,
             allow: Vec::new(),
             cluster: Vec::new(),
             ingress: Vec::new(),
@@ -137,6 +138,12 @@ impl NetConfig {
     pub fn with_host_ports(mut self, ports: &[u16]) -> Self {
         self.host_ports = ports.to_vec();
         self
+    }
+
+    pub fn with_pod6(mut self, cidr: &str) -> io::Result<Self> {
+        ipam6::Cidr::parse(cidr)?;
+        self.pod6 = Some(cidr.to_string());
+        Ok(self)
     }
 
     pub fn with_trust(mut self, cidrs: &[String]) -> io::Result<Self> {
@@ -250,6 +257,8 @@ struct State {
     pending_setup: BTreeSet<String>,
     ports: BTreeMap<String, Vec<HostPort>>,
     parked: BTreeMap<String, Vec<HostPort>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipam6: Option<ipam6::Allocations>,
 }
 
 impl State {
@@ -332,7 +341,7 @@ impl State {
     }
 
     fn drop_member(&mut self, key: &str, id: &str) -> bool {
-        match self.pods.get_mut(key) {
+        let gone = match self.pods.get_mut(key) {
             Some(p) => {
                 p.members.remove(id);
                 if p.members.is_empty() && p.uid.is_empty() {
@@ -343,7 +352,11 @@ impl State {
                 }
             }
             None => false,
+        };
+        if gone && let Some(a) = self.ipam6.as_mut() {
+            a.remove(key);
         }
+        gone
     }
 
     fn can_forget(&self, key: &str, uid: &str) -> bool {
@@ -353,11 +366,13 @@ impl State {
     }
 
     fn forget_key(&mut self, key: &str, uid: &str) -> Option<PodNet> {
-        if self.can_forget(key, uid) {
-            self.pods.remove(key)
-        } else {
-            None
+        if !self.can_forget(key, uid) {
+            return None;
         }
+        if let Some(a) = self.ipam6.as_mut() {
+            a.remove(key);
+        }
+        self.pods.remove(key)
     }
 
     fn stale_reservations(&self, assigned: &BTreeMap<String, String>) -> Vec<(String, String)> {
@@ -1030,7 +1045,9 @@ impl Net {
             st.parked.clear();
             st.subnet = net;
             st.last = 0;
+            st.ipam6 = None;
         }
+        ipam6::adopt(&mut st, cfg.pod6.as_deref())?;
         let owner = format!("krab:{}", hash10(&fs::canonicalize(dir)?.to_string_lossy()));
         Ok(Self {
             cfg,
@@ -1444,6 +1461,21 @@ impl Net {
         }
     }
 
+    pub fn reserve_ipv6(
+        &self,
+        key: &str,
+        id: &str,
+        uid: &str,
+    ) -> io::Result<Option<(Ipv4Addr, Ipv6Addr)>> {
+        let _op = self.op();
+        let mut st = self.st();
+        let pair = ipam6::reserve(&mut st, key, id, uid, &self.cfg.subnet)?;
+        if pair.is_some() {
+            self.persist(&st)?;
+        }
+        Ok(pair)
+    }
+
     pub fn attach(&self, key: &str, id: &str, uid: &str, ports: &[PortSpec]) -> io::Result<Attach> {
         let _op = self.op();
         let ip = {
@@ -1656,10 +1688,14 @@ impl Net {
         }
         self.delete_pod_links(key)?;
         let mut st = self.st();
+        let addr6 = ipam6::address_of(&st, key);
         if let Some(saved) = st.forget_key(key, uid) {
             let pending = st.pending_setup.remove(key);
             if let Err(e) = self.persist(&st) {
                 st.pods.insert(key.to_string(), saved);
+                if let Some(ip6) = addr6 {
+                    ipam6::restore_address(&mut st, key, ip6);
+                }
                 if pending {
                     st.pending_setup.insert(key.to_string());
                 }
