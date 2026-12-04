@@ -632,6 +632,10 @@ spec:
 EOY
   kc rollout status deployment/rss --timeout=240s
   record_rss "$RSS_PODS pods" 15360
+  for sample in 1 2 3; do
+    sleep 15
+    record_rss "$RSS_PODS pods sample $sample" 15360
+  done
 fi
 
 if [[ "${SECURITY_CASES:-0}" == 1 ]]; then
