@@ -1,0 +1,65 @@
+name: CSI worker
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'ci/csi-hostpath']
+    paths:
+      - '.github/workflows/csi.yml'
+      - 'bench/cluster-net.sh'
+      - 'bench/csi-agent.sh'
+      - 'crates/krab-agent/src/csi*'
+      - 'crates/krab-agent/src/csi/**'
+      - 'crates/krab-controllers/src/kubelet/**'
+      - 'crates/krab/src/main.rs'
+permissions:
+  contents: read
+jobs:
+  csi-worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: csi-worker
+      - name: Build default and CSI binaries
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
+          cp target/x86_64-unknown-linux-musl/release/krab "$RUNNER_TEMP/krab-default"
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube --features csi
+          cp target/x86_64-unknown-linux-musl/release/krab "$RUNNER_TEMP/krab-csi"
+      - name: Prepare native worker and CSI fixture
+        env:
+          CSI_IMAGE: registry.k8s.io/sig-storage/hostpathplugin@sha256:63e3f4fb8133fe05921d0a5b9e619fdfbbcb71ecf07f5b4a8f1143b6f9d60225
+        run: |
+          set -euo pipefail
+          sudo modprobe wireguard
+          archive="$RUNNER_TEMP/youki.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/youki-dev/youki/releases/download/v0.8.0/youki-0.8.0-x86_64-musl.tar.gz \
+            --output "$archive"
+          echo "e3ec521c90b4885b8e9a32494d98cf95e742957a6f010bccac78090ed69186ca  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" youki
+          container=$(docker create "$CSI_IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/hostpathplugin" "$RUNNER_TEMP/hostpathplugin"
+      - name: Compare worker RSS and exercise CSI with kubectl
+        env:
+          NODEAUTH: '1'
+        run: |
+          set -euo pipefail
+          export YOUKI="$RUNNER_TEMP/youki"
+          export CSI_DRIVER_BINARY="$RUNNER_TEMP/hostpathplugin"
+          CSI_BENCH=plain KRAB="$RUNNER_TEMP/krab-default" bash bench/cluster-net.sh 2>&1 | tee csi-baseline.log
+          CSI_BENCH=plain KRAB="$RUNNER_TEMP/krab-csi" bash bench/cluster-net.sh 2>&1 | tee csi-disabled.log
+          CSI_BENCH=mounted KRAB="$RUNNER_TEMP/krab-csi" bash bench/cluster-net.sh 2>&1 | tee csi-mounted.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csi-worker-rss
+          path: csi-*.log

@@ -14,6 +14,7 @@ NODEAUTH=${NODEAUTH:-0}
 JOIN=${JOIN:-0}
 TOP=${TOP:-0}
 HA=${HA:-0}
+CSI_BENCH=${CSI_BENCH:-}
 [[ "$RSS_PODS" =~ ^(0|[1-9][0-9]?)$ ]]
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
@@ -52,6 +53,11 @@ cleanup() {
         docker logs --tail 40 "${NODE}-$n" >&2 || true
       fi
     done
+    if [[ "$CSI_BENCH" == mounted ]]; then
+      docker exec "${NODE}-a" cat /data/csi-fixture/driver.log >&2 || true
+      kc get pvc,pv,pods -o wide >&2 || true
+      kc get events --field-selector reason=FailedMount >&2 || true
+    fi
     if docker inspect --type container "$HAP" >/dev/null 2>&1; then
       echo "haproxy log" >&2
       docker logs --tail 40 "$HAP" >&2 || true
@@ -69,9 +75,11 @@ trap 'exit 130' INT TERM HUP
 mkdir -p "$TMP"
 chmod 700 "$TMP"
 
+csi_packages=
+[[ "$CSI_BENCH" == mounted ]] && csi_packages="mount umount"
 docker build -q -t krab-node:dev - >/dev/null <<EOD
 FROM alpine:latest
-RUN apk add --no-cache nftables iproute2 wireguard-tools ca-certificates
+RUN apk add --no-cache nftables iproute2 wireguard-tools ca-certificates $csi_packages
 EOD
 net_args=()
 [[ "$TOP" == 1 ]] && net_args=(--subnet 172.31.77.0/24)
@@ -277,12 +285,18 @@ for n in a b; do
     done
     top_args+=(--native-pod-host-port 10250 --native-allow-cidr 172.31.77.3/32 --native-allow-cidr 172.31.77.4/32)
   fi
+  csi_mount=()
+  csi_args=()
+  if [[ "$CSI_BENCH" == mounted && "$n" == a ]]; then
+    csi_mount=(-v "${CSI_DRIVER_BINARY:?path to CSI hostpathplugin}:/usr/local/bin/hostpathplugin:ro")
+    csi_args=(--csi-driver hostpath.csi.k8s.io --csi-socket /data/csi-fixture/driver.sock)
+  fi
   docker run -d --name ${NODE}-$n --privileged --cgroupns=private --network $NETWORK --hostname node-$n --label krab.io/bench=1 \
-    -v "$cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data krab-node:dev \
+    -v "$cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data "${csi_mount[@]}" krab-node:dev \
     sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
     krab agent "${mode_args[@]}" --node-name node-$n --runtime native --youki /usr/local/bin/youki \
     --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving "${auth_args[@]}" \
-    "${control_args[@]}" "${top_args[@]}" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
+    "${control_args[@]}" "${top_args[@]}" "${csi_args[@]}" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
 done
 node_registered() { kc get node "$1" >/dev/null 2>&1; }
 for n in a b; do
@@ -309,13 +323,19 @@ for n in a b; do
   fi
 done
 kc get nodes -o custom-columns=NAME:.metadata.name,CIDR:.spec.podCIDR,IP:.status.addresses[0].address
-record_rss idle 10240
+if [[ -z "$CSI_BENCH" ]]; then
+  record_rss idle 10240
+fi
 configz_ready() {
   local output
   output=$(kc get --raw /api/v1/nodes/node-a/proxy/configz 2>/dev/null) || return 1
   [[ "$output" == *'"kind":"KubeletConfiguration"'* && "$output" == *'"mode":"Webhook"'* ]]
 }
 wait_until configz_ready
+if [[ -n "$CSI_BENCH" ]]; then
+  source ./csi-agent.sh
+  exit
+fi
 
 kci apply -f - >/dev/null <<EOY
 apiVersion: v1
