@@ -1,0 +1,118 @@
+#![cfg(all(target_os = "linux", feature = "csi"))]
+
+use krab_agent::csi::{
+    AccessMode, MountCapability, PublishRequest, RuntimeCapability, StageRequest, VolumePaths,
+    node_get_capabilities, node_get_info, node_publish_volume, node_stage_volume,
+    node_unpublish_volume, node_unstage_volume,
+};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::time::Duration;
+use tokio::net::UnixStream;
+
+const DEADLINE: Duration = Duration::from_secs(10);
+const DRIVER: &str = "hostpath.csi.k8s.io";
+const VOLUME: &str = "fixture-volume";
+
+fn mount_capability() -> MountCapability<'static> {
+    MountCapability {
+        fs_type: None,
+        volume_mount_group: None,
+        mount_flags: &[],
+        access_mode: AccessMode::SingleNodeWriter,
+    }
+}
+
+async fn connect(socket: &Path) -> UnixStream {
+    UnixStream::connect(socket)
+        .await
+        .expect("connect to CSI driver")
+}
+
+#[tokio::test]
+#[ignore = "requires the Linux CSI hostpath fixture"]
+async fn hostpath_shared_stage_and_two_publications() {
+    let dir = std::env::var_os("KRAB_CSI_FIXTURE").expect("CSI fixture directory");
+    let dir = Path::new(&dir);
+    let socket = dir.join("driver.sock");
+    let root = dir.join("agent-volumes");
+    let writer = VolumePaths::new(&root, DRIVER, VOLUME, "writer").unwrap();
+    let reader = VolumePaths::new(&root, DRIVER, VOLUME, "reader").unwrap();
+    let staging = writer.staging_target();
+    assert_eq!(staging, reader.staging_target());
+    assert!(staging.len() > 128);
+    std::fs::create_dir_all(staging).unwrap();
+    assert_eq!(
+        node_get_info(connect(&socket).await, DEADLINE)
+            .await
+            .unwrap()
+            .node_id,
+        "krab-csi-fixture",
+    );
+    let capabilities = node_get_capabilities(connect(&socket).await, DEADLINE)
+        .await
+        .unwrap();
+    assert!(capabilities.contains(&RuntimeCapability::StageTargetPath));
+
+    let stage = StageRequest {
+        volume_id: VOLUME,
+        staging_target_path: staging,
+        capability: mount_capability(),
+    };
+    for _ in 0..2 {
+        node_stage_volume(connect(&socket).await, DEADLINE, &stage)
+            .await
+            .unwrap();
+    }
+
+    for (paths, readonly) in [(&writer, false), (&reader, true)] {
+        let target = Path::new(paths.publish_target());
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let request = PublishRequest {
+            volume_id: VOLUME,
+            target_path: paths.publish_target(),
+            staging_target_path: Some(staging),
+            capability: mount_capability(),
+            readonly,
+        };
+        node_publish_volume(connect(&socket).await, DEADLINE, &request)
+            .await
+            .unwrap();
+    }
+
+    let writer_file = Path::new(writer.publish_target()).join("from-writer");
+    let reader_file = Path::new(reader.publish_target()).join("from-writer");
+    std::fs::write(&writer_file, "persistent data").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&reader_file).unwrap(),
+        "persistent data"
+    );
+    let write_error = std::fs::write(&reader_file, "should fail").unwrap_err();
+    assert_eq!(write_error.kind(), ErrorKind::ReadOnlyFilesystem);
+
+    node_unpublish_volume(
+        connect(&socket).await,
+        DEADLINE,
+        VOLUME,
+        writer.publish_target(),
+    )
+    .await
+    .unwrap();
+    assert!(!Path::new(writer.publish_target()).exists());
+    assert_eq!(
+        std::fs::read_to_string(&reader_file).unwrap(),
+        "persistent data"
+    );
+    node_unpublish_volume(
+        connect(&socket).await,
+        DEADLINE,
+        VOLUME,
+        reader.publish_target(),
+    )
+    .await
+    .unwrap();
+    assert!(!Path::new(reader.publish_target()).exists());
+    node_unstage_volume(connect(&socket).await, DEADLINE, VOLUME, staging)
+        .await
+        .unwrap();
+}

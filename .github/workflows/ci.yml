@@ -42,3 +42,36 @@ jobs:
           path: |
             target/x86_64-unknown-linux-musl/release/krab
             rss.md
+  csi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: csi
+      - run: cargo clippy --locked -p krab-agent --all-targets --features csi -- -D warnings
+      - run: cargo test --locked -p krab-agent --features csi
+      - name: CSI hostpath Node RPC integration
+        env:
+          CSI_IMAGE: registry.k8s.io/sig-storage/hostpathplugin@sha256:63e3f4fb8133fe05921d0a5b9e619fdfbbcb71ecf07f5b4a8f1143b6f9d60225
+        run: |
+          set -euo pipefail
+          binary=$(cargo test --locked -p krab-agent --features csi --test csi_hostpath --no-run --message-format=json |
+            jq -r 'select(.target.name == "csi_hostpath" and .executable != null) | .executable')
+          test -x "$binary"
+          fixture=$(mktemp -d /tmp/krab-csi.XXXXXX)
+          container=
+          cleanup() {
+            if [[ -n "$container" ]]; then
+              docker rm "$container" >/dev/null || true
+            fi
+            sudo rm -rf -- "$fixture"
+          }
+          trap cleanup EXIT
+          container=$(docker create "$CSI_IMAGE")
+          docker cp "$container:/hostpathplugin" "$fixture/hostpathplugin"
+          sudo unshare --mount --propagation private bash bench/csi-hostpath.sh "$fixture" "$binary"

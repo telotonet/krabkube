@@ -21,7 +21,8 @@ const NODE_UNPUBLISH_PATH: &str = "http://localhost/csi.v1.Node/NodeUnpublishVol
 const PAYLOAD_LIMIT: usize = 16 << 10;
 const NODE_ID_LIMIT: usize = 256;
 const CSI_STRING_LIMIT: usize = 128;
-const PATH_LIMIT: usize = 4096;
+const PATH_LIMIT: usize = 4095;
+const PATH_COMPONENT_LIMIT: usize = 255;
 const MOUNT_FLAGS_LIMIT: usize = 4096;
 
 #[derive(Debug, PartialEq)]
@@ -326,6 +327,14 @@ fn check_path(path: &str, name: &str) -> Result<(), CsiError> {
     if !std::path::Path::new(path).is_absolute() || path.contains('\0') {
         return Err(CsiError::Invalid(format!(
             "{name} must be an absolute path without NUL"
+        )));
+    }
+    if path
+        .split('/')
+        .any(|part| part.len() > PATH_COMPONENT_LIMIT)
+    {
+        return Err(CsiError::Invalid(format!(
+            "{name} contains a component exceeding {PATH_COMPONENT_LIMIT} bytes"
         )));
     }
     Ok(())
@@ -1242,7 +1251,11 @@ mod tests {
     fn volume_requests_bound_volume_id_in_bytes() {
         let max_id = "é".repeat(64);
         let oversize_id = format!("{max_id}x");
-        let path = format!("/{}", "p".repeat(PATH_LIMIT - 1));
+        let path = format!(
+            "{}/{}",
+            format!("/{}", "p".repeat(255)).repeat(15),
+            "p".repeat(254)
+        );
         let flag = "x".repeat(MOUNT_FLAGS_LIMIT);
 
         for (volume_id, expected_error) in [
@@ -1417,7 +1430,7 @@ mod tests {
         );
         let (stream, peer) = UnixStream::pair().unwrap();
         drop(peer);
-        let long = "x".repeat(PATH_LIMIT + 1);
+        let long = format!("/{}", "x".repeat(PATH_COMPONENT_LIMIT)).repeat(16);
         let request = PublishRequest {
             target_path: &long,
             ..publish_request()
