@@ -8,6 +8,8 @@ if [[ "$CSI_BENCH" == mounted ]]; then
   start_driver() {
     docker exec -d "${NODE}-a" sh -ec '
       umask 077
+      mkdir -p /sys/fs/cgroup/csi-driver
+      printf "%s\n" "$$" > /sys/fs/cgroup/csi-driver/cgroup.procs
       dir=/data/csi-fixture
       exec hostpathplugin --endpoint="unix://$dir/driver.sock" --statedir="$dir/state" --nodeid=node-a >> "$dir/driver.log" 2>&1
     '
