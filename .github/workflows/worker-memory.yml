@@ -18,6 +18,10 @@ on:
         description: Verify --native-pod6-cidr auto on a dual-stack kubeadm control plane
         type: boolean
         default: false
+      dual_rss:
+        description: Verify dual-stack ClusterIP DNAT and DNS with RSS against the v4-only worker on the same runner
+        type: boolean
+        default: false
   push:
     branches: ['bench/**']
 permissions:
@@ -25,19 +29,19 @@ permissions:
 jobs:
   vm:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.port_forward && 70 || ((inputs.candidate || inputs.pod6 || inputs.dual_stack) && 55 || 35) }}
+    timeout-minutes: ${{ inputs.port_forward && 70 || ((inputs.candidate || inputs.pod6 || inputs.dual_stack || inputs.dual_rss) && 55 || 35) }}
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
+        variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        if: inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack
+        if: inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss
         with:
           targets: x86_64-unknown-linux-musl
       - name: Build krab candidate
-        if: inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack
+        if: inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss
         run: |
           sudo apt-get update && sudo apt-get install -y musl-tools
           cargo build --locked --release -p krabkube --target x86_64-unknown-linux-musl
@@ -79,6 +83,14 @@ jobs:
           DUAL_STACK: '1'
           OUT: ${{ github.workspace }}/bench/vm-krab-dual.txt
         run: bash bench/vm-worker.sh
+      - name: Measure the dual-stack worker with v6 services and DNS
+        if: inputs.dual_rss
+        env:
+          VARIANT: krab
+          DUAL_STACK: '1'
+          DUAL_SVC: '1'
+          OUT: ${{ github.workspace }}/bench/vm-krab-dual-svc.txt
+        run: bash bench/vm-worker.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -94,6 +106,11 @@ jobs:
         with:
           name: worker-krab-dual
           path: bench/vm-krab-dual.txt
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.dual_rss
+        with:
+          name: worker-krab-dual-svc
+          path: bench/vm-krab-dual-svc.txt
       - uses: actions/upload-artifact@v4
         if: always() && (inputs.candidate || inputs.port_forward)
         with:

@@ -44,7 +44,10 @@ fi
 if [[ -n $POD6_CIDR ]]; then
   [[ $VARIANT == krab ]] || { echo "POD6_CIDR is only supported for the krab variant" >&2; exit 1; }
 fi
+DUAL_SVC=${DUAL_SVC:-0}
 if [[ $DUAL_STACK != [01] ]]; then echo "DUAL_STACK must be 0 or 1" >&2; exit 1; fi
+if [[ $DUAL_SVC != [01] ]]; then echo "DUAL_SVC must be 0 or 1" >&2; exit 1; fi
+if [[ $DUAL_SVC == 1 && $DUAL_STACK != 1 ]]; then echo "DUAL_SVC requires DUAL_STACK" >&2; exit 1; fi
 if [[ $DUAL_STACK == 1 ]]; then
   [[ $VARIANT == krab && -n $KRAB && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 ]] ||
     { echo "DUAL_STACK requires a candidate KRAB for the krab variant and no other feature toggles" >&2; exit 1; }
@@ -133,6 +136,7 @@ sleep "$SETTLE"
 : > "$OUT"
 [[ -z $POD6_CIDR ]] || printf '### pod6 %s\n' "$POD6_CIDR" >> "$OUT"
 [[ $DUAL_STACK == 0 ]] || echo '### dual-stack' >> "$OUT"
+[[ $DUAL_SVC == 0 ]] || echo '### dual-stack services and DNS' >> "$OUT"
 show() { printf '$ %s\n' "$1" >> "$OUT"; vm "$1" >> "$OUT"; echo >> "$OUT"; }
 snapshot() {
   echo "### $1" >> "$OUT"
@@ -326,9 +330,75 @@ EOY
   vm 'sudo cat /var/lib/krab-agent/native/net/ipam.json' || true
   vm 'sudo journalctl --no-pager -u krab-agent' || true
 }
+run_dual_service() {
+  kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: p6c, labels: {dual-target: "1"}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $NODE}
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: c
+    image: busybox:1.37
+    command: ["sh", "-c", "while :; do nc -l -p 8080 -e sh -c 'printf svc-hit'; done"]
+    ports: [{containerPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dual}
+spec:
+  ipFamilyPolicy: PreferDualStack
+  selector: {dual-target: "1"}
+  ports: [{name: http, protocol: TCP, port: 8080, targetPort: 8080}]
+EOY
+  dual_ready() {
+    [[ "$(kc get pod p6c -o jsonpath='{.status.phase}')" == Running ]] &&
+      [[ -n "$(kc get svc dual -o jsonpath='{.spec.clusterIPs[1]}')" ]]
+  }
+  WAIT=120 wait_until dual_ready
+  local vip4 vip6 v4gw gw6
+  vip4=$(kc get svc dual -o jsonpath='{.spec.clusterIP}')
+  vip6=$(kc get svc dual -o jsonpath='{.spec.clusterIPs[1]}')
+  next_ip() {
+    python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.argv[1]).network_address + 1)' "$1"
+  }
+  v4gw=$(next_ip "$(kc get node "$NODE" -o jsonpath='{.spec.podCIDR}')")
+  gw6=$(next_ip "$(kc get node "$NODE" -o jsonpath='{.spec.podCIDRs[1]}')")
+  echo "dual service clusterIPs: $vip4 $vip6; pod gateways: $v4gw $gw6"
+  resolv=$(kc exec p6b -- cat /etc/resolv.conf)
+  [[ "$resolv" == "nameserver $v4gw
+nameserver $gw6" ]] ||
+    { echo "pod resolv.conf must list the v4 then the v6 cluster DNS, got: $resolv" >&2; return 1; }
+  svc_hit() {
+    local out
+    out=$(kc exec p6b -- sh -c "nc -w 2 $1 8080" 2>/dev/null || true)
+    [[ $out == *svc-hit* ]]
+  }
+  WAIT=120 wait_until svc_hit "$vip4"
+  echo "Passed the IPv4 ClusterIP DNATs to the ready endpoint ($vip4:8080 -> the Pod)"
+  WAIT=120 wait_until svc_hit "$vip6"
+  echo "Passed the IPv6 ClusterIP DNATs to the ready endpoint ($vip6:8080 -> the Pod)"
+  dns_answer() {
+    local out
+    out=$(kc exec p6b -- nslookup "-type=$2" dual.default.svc.cluster.local "$1" 2>/dev/null || true)
+    [[ $out == *"$3"* ]]
+  }
+  WAIT=60 wait_until dns_answer "$v4gw" a "$vip4"
+  echo "Passed the v4 cluster DNS answers A for the dual service"
+  WAIT=60 wait_until dns_answer "$gw6" a "$vip4"
+  WAIT=60 wait_until dns_answer "$gw6" aaaa "$vip6"
+  echo "Passed the v6 gateway DNS answers AAAA for the dual service"
+}
 if [[ $DUAL_STACK == 1 ]]; then
   run_pod6_dual | tee -a "$OUT"
-  exit
+  if [[ $DUAL_SVC == 1 ]]; then
+    run_dual_service | tee -a "$OUT"
+    sleep "$SETTLE"
+    snapshot idle-proxy
+  else
+    exit
+  fi
 fi
 
 pod_workload='command: ["sleep", "infinity"]'
