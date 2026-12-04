@@ -209,6 +209,17 @@ pub fn nft_script(rules: &[Rule]) -> String {
     out
 }
 
+fn script_with_cleanup(prev: &str, script: String) -> String {
+    let mark = format!("table ip6 {TABLE}");
+    if prev.contains(&mark) && !script.contains(&mark) {
+        let mut out = format!("destroy table ip6 {TABLE}\n");
+        out.push_str(&script);
+        out
+    } else {
+        script
+    }
+}
+
 pub fn dns_records(
     services: &BTreeMap<String, Value>,
     slices: &BTreeMap<String, Value>,
@@ -364,7 +375,8 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
         }
         sync_store(&store, &services);
         if o.proxy {
-            let script = nft_script(&build_rules(&services, &slices));
+            let script =
+                script_with_cleanup(&last_script, nft_script(&build_rules(&services, &slices)));
             if script != last_script {
                 match crate::wg::run_cmd("nft", &["-f", "-"], Some(script.as_bytes())).await {
                     Ok(_) => last_script = script,
@@ -581,6 +593,44 @@ mod tests {
         let r = build_rules(&sv, &sl);
         assert!(r.iter().all(|x| !is_v6(&x.ip)));
         assert!(!nft_script(&r).contains("ip6"));
+    }
+
+    #[test]
+    fn losing_all_v6_rules_destroys_the_ip6_table() {
+        let v4 = Rule {
+            ip: IpAddr::from(Ipv4Addr::new(10, 43, 0, 1)),
+            proto: "tcp",
+            port: 80,
+            eps: vec![(IpAddr::from(Ipv4Addr::new(10, 42, 0, 2)), 80)],
+        };
+        let v6 = Rule {
+            ip: IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 1)),
+            proto: "tcp",
+            port: 80,
+            eps: vec![(
+                IpAddr::from(Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 2)),
+                80,
+            )],
+        };
+        let with_v6 = nft_script(&[v4.clone(), v6]);
+        let without = nft_script(&[v4]);
+        let s = script_with_cleanup(&with_v6, without.clone());
+        assert_eq!(
+            s,
+            format!("destroy table ip6 {TABLE}\n{without}"),
+            "the ip6 table must be dropped in the same transaction"
+        );
+        assert_eq!(script_with_cleanup("", without.clone()), without);
+        assert_eq!(
+            script_with_cleanup(&without, without.clone()),
+            without,
+            "no destroy line while no ip6 table was ever applied"
+        );
+        assert_eq!(
+            script_with_cleanup(&with_v6, with_v6.clone()),
+            with_v6,
+            "no destroy line while v6 rules remain"
+        );
     }
 
     #[test]
