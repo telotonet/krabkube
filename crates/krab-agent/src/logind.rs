@@ -73,51 +73,63 @@ async fn monitor(
     bus: Option<String>,
     mut manager: ManagerProxy<'static>,
     mut inhibitor: Option<zbus::OwnedFd>,
+    ready: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) {
+    let mut ready = Some(ready);
     loop {
         match manager.receive_prepare_for_shutdown().await {
             Err(e) => {
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(Err(format!("logind signals: {e}")));
+                }
                 eprintln!("krab-agent: logind signals: {e}");
                 inhibitor = None;
             }
-            Ok(mut signals) => loop {
-                tokio::select! {
-                    signal = signals.next() => match signal {
-                        None => {
-                            eprintln!("krab-agent: logind signal stream ended");
-                            inhibitor = None;
-                            break;
-                        }
-                        Some(signal) => match signal.args() {
-                            Err(e) => eprintln!("krab-agent: unreadable PrepareForShutdown signal: {e}"),
-                            Ok(args) => {
-                                if args.start {
-                                    eprintln!("krab-agent: logind is preparing for shutdown, stopping Pods");
-                                    state.trigger();
-                                } else {
-                                    eprintln!(
-                                        "krab-agent: shutdown was cancelled, reacquiring the inhibitor"
-                                    );
-                                    drop(inhibitor.take());
-                                    match acquire(&manager).await {
-                                        Ok(fd) => inhibitor = Some(fd),
-                                        Err(e) => {
-                                            eprintln!("krab-agent: {e}");
-                                            break;
-                                        }
-                                    }
-                                    state.cancel();
-                                }
+            Ok(mut signals) => {
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(Ok(()));
+                }
+                loop {
+                    tokio::select! {
+                        signal = signals.next() => match signal {
+                            None => {
+                                eprintln!("krab-agent: logind signal stream ended");
+                                inhibitor = None;
+                                break;
                             }
+                            Some(signal) => match signal.args() {
+                                Err(e) => eprintln!("krab-agent: unreadable PrepareForShutdown signal: {e}"),
+                                Ok(args) => {
+                                    if args.start {
+                                        eprintln!("krab-agent: logind is preparing for shutdown, stopping Pods");
+                                        state.trigger();
+                                    } else {
+                                        eprintln!(
+                                            "krab-agent: shutdown was cancelled, reacquiring the inhibitor"
+                                        );
+                                        drop(inhibitor.take());
+                                        match acquire(&manager).await {
+                                            Ok(fd) => inhibitor = Some(fd),
+                                            Err(e) => {
+                                                eprintln!("krab-agent: {e}");
+                                                break;
+                                            }
+                                        }
+                                        state.cancel();
+                                    }
+                                }
+                            },
                         },
-                    },
-                    _ = hold_until_done(&state) => {
-                        if inhibitor.take().is_some() {
-                            eprintln!("krab-agent: shutdown budget exhausted, releasing the logind inhibitor");
+                        _ = hold_until_done(&state) => {
+                            if inhibitor.take().is_some() {
+                                eprintln!(
+                                    "krab-agent: shutdown budget exhausted, releasing the logind inhibitor"
+                                );
+                            }
                         }
                     }
                 }
-            },
+            }
         }
         tokio::time::sleep(RETRY).await;
         loop {
@@ -203,11 +215,16 @@ pub async fn start(budget: Duration, bus: Option<&str>) -> Result<Arc<ShutdownSt
         Err(e) => return Err(format!("logind preparing state: {e}")),
     }
     let inhibitor = acquire(&manager).await?;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(monitor(
         state.clone(),
         bus.map(str::to_string),
         manager,
         Some(inhibitor),
+        ready_tx,
     ));
+    ready_rx
+        .await
+        .map_err(|_| "the logind monitor stopped".to_string())??;
     Ok(state)
 }
