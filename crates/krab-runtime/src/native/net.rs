@@ -2995,7 +2995,7 @@ table inet x {
             "krab-ext6",
         ])
         .unwrap();
-        net.ip(&["-6", "addr", "add", "fd00:ff::1/64", "dev", "krabx0"])
+        net.ip(&["-6", "addr", "add", "2001:db8:ff::1/64", "dev", "krabx0"])
             .unwrap();
         net.ip(&["link", "set", "krabx0", "up"]).unwrap();
         net.ip(&["-n", "krab-ext6", "link", "set", "eth0", "up"])
@@ -3006,7 +3006,7 @@ table inet x {
             "-6",
             "addr",
             "add",
-            "fd00:ff::2/64",
+            "2001:db8:ff::2/64",
             "dev",
             "eth0",
         ])
@@ -3019,7 +3019,7 @@ table inet x {
             "add",
             "default",
             "via",
-            "fd00:ff::1",
+            "2001:db8:ff::1",
         ])
         .unwrap();
         let ext = std::thread::spawn(move || {
@@ -3051,7 +3051,7 @@ table inet x {
             let started = std::time::Instant::now();
             loop {
                 match TcpStream::connect_timeout(
-                    &SocketAddr::from(("fd00:ff::2".parse::<Ipv6Addr>().unwrap(), port + 3)),
+                    &SocketAddr::from(("2001:db8:ff::2".parse::<Ipv6Addr>().unwrap(), port + 3)),
                     Duration::from_secs(2),
                 )
                 .and_then(|mut s| {
@@ -3071,7 +3071,7 @@ table inet x {
         });
         assert_eq!(nat66.unwrap(), *b"v6");
         let peer = ext.join().unwrap().map(|p| p.ip());
-        let host_addrs = ["fd00:ee::1", "fd00:ff::1"];
+        let host_addrs = ["fd00:ee::1", "2001:db8:ff::1"];
         assert!(
             peer.is_some_and(|ip| host_addrs.contains(&ip.to_string().as_str())),
             "pod egress must arrive with one of the node addresses {host_addrs:?}, got {peer:?}"
