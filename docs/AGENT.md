@@ -75,6 +75,13 @@ Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/
 - The kubelet API accepts at most 16 connections per IP and 64 in total.
 - The kubelet-serving certificate is renewed at 80% of its lifetime with a new CSR that an admin must approve again.
 
+## Private images
+
+The native runtime reads `.dockerconfigjson` from the pod's `imagePullSecrets`.
+For authenticated pulls, use a registry with Basic authentication or a Bearer
+issuer on the same HTTPS host and port. Docker Hub also supports its separate
+issuer at `https://auth.docker.io/token`.
+
 ## Experimental CSI filesystem claims
 
 Build on Linux with `cargo build --locked --release -p krabkube --features csi`.

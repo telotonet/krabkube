@@ -252,10 +252,25 @@ struct Url {
     path: String,
 }
 
+impl Url {
+    fn same_origin(&self, other: &Self) -> bool {
+        self.port == other.port && self.host.eq_ignore_ascii_case(&other.host)
+    }
+
+    fn trusts_token_issuer(&self, realm: &Self) -> bool {
+        self.same_origin(realm)
+            || (self.port == 443
+                && self.host.eq_ignore_ascii_case("registry-1.docker.io")
+                && realm.port == 443
+                && realm.host.eq_ignore_ascii_case("auth.docker.io")
+                && realm.path.split('?').next() == Some("/token"))
+    }
+}
+
 fn parse_url(s: &str) -> io::Result<Url> {
     let rest = s
         .strip_prefix("https://")
-        .ok_or_else(|| bad(format!("only https URLs are allowed: {s}")))?;
+        .ok_or_else(|| bad("only https URLs are allowed"))?;
     let (auth, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -361,23 +376,23 @@ async fn send(url: &Url, headers: &[(&str, String)]) -> io::Result<Response<Inco
 }
 
 async fn get(
-    url: &str,
+    origin: &Url,
     auth: Option<&str>,
     accept: Option<&str>,
-) -> io::Result<Response<Incoming>> {
-    let mut cur = parse_url(url)?;
-    let origin = cur.host.clone();
+) -> io::Result<(Response<Incoming>, bool)> {
+    let mut cur = origin.clone();
     for _ in 0..6 {
         let mut h: Vec<(&str, String)> = Vec::new();
         if let Some(a) = accept {
             h.push(("Accept", a.to_string()));
         }
-        if let Some(a) = auth.filter(|_| cur.host == origin) {
+        let same_origin = cur.same_origin(origin);
+        if let Some(a) = auth.filter(|_| same_origin) {
             h.push(("Authorization", a.to_string()));
         }
         let resp = send(&cur, &h).await?;
         if !resp.status().is_redirection() {
-            return Ok(resp);
+            return Ok((resp, same_origin));
         }
         let loc = resp
             .headers()
@@ -385,7 +400,7 @@ async fn get(
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| bad("redirect without location"))?
             .to_string();
-        cur = if loc.starts_with('/') {
+        cur = if loc.starts_with('/') && !loc.starts_with("//") {
             Url { path: loc, ..cur }
         } else {
             parse_url(&loc)?
@@ -589,18 +604,26 @@ impl Session {
         )
     }
 
-    async fn authorize(&mut self, challenge: &str) -> io::Result<()> {
+    async fn authorize(&mut self, origin: &Url, challenge: &str) -> io::Result<()> {
         let (realm, service, scope) =
             parse_challenge(challenge).ok_or_else(|| bad("unsupported registry auth challenge"))?;
-        let scope = scope.unwrap_or_else(|| format!("repository:{}:pull", self.r.repo));
-        let mut url = realm.clone();
-        url.push(if realm.contains('?') { '&' } else { '?' });
-        if let Some(s) = service {
-            url.push_str(&format!("service={}&", enc(&s)));
+        let mut realm = parse_url(&realm)?;
+        if self.credentials.is_some() && !origin.trusts_token_issuer(&realm) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "registry token issuer is not trusted with image pull credentials",
+            ));
         }
-        url.push_str(&format!("scope={}", enc(&scope)));
+        let scope = scope.unwrap_or_else(|| format!("repository:{}:pull", self.r.repo));
+        realm
+            .path
+            .push(if realm.path.contains('?') { '&' } else { '?' });
+        if let Some(s) = service {
+            realm.path.push_str(&format!("service={}&", enc(&s)));
+        }
+        realm.path.push_str(&format!("scope={}", enc(&scope)));
         let auth = self.credentials.as_ref().map(Credentials::basic);
-        let resp = get(&url, auth.as_deref(), None).await?;
+        let (resp, _) = get(&realm, auth.as_deref(), None).await?;
         if !resp.status().is_success() {
             return Err(status_err("token", resp.status()));
         }
@@ -616,6 +639,7 @@ impl Session {
     }
 
     async fn fetch(&mut self, url: &str, accept: Option<&str>) -> io::Result<Response<Incoming>> {
+        let origin = parse_url(url)?;
         let mut retried = false;
         loop {
             let auth = match (&self.token, self.basic) {
@@ -623,8 +647,8 @@ impl Session {
                 (None, true) => self.credentials.as_ref().map(Credentials::basic),
                 (None, false) => None,
             };
-            let resp = get(url, auth.as_deref(), accept).await?;
-            if resp.status() == StatusCode::UNAUTHORIZED && !retried {
+            let (resp, same_origin) = get(&origin, auth.as_deref(), accept).await?;
+            if resp.status() == StatusCode::UNAUTHORIZED && same_origin && !retried {
                 retried = true;
                 let ch = resp
                     .headers()
@@ -633,7 +657,7 @@ impl Session {
                     .unwrap_or_default()
                     .to_string();
                 match auth_retry(&ch, self.credentials.is_some()) {
-                    AuthRetry::Token => self.authorize(&ch).await?,
+                    AuthRetry::Token => self.authorize(&origin, &ch).await?,
                     AuthRetry::Basic => self.basic = true,
                     AuthRetry::Reject => {
                         return Err(bad("unsupported registry auth challenge"));
@@ -870,6 +894,36 @@ mod tests {
         assert!(parse_url("http://r.io/").is_err());
         assert!(parse_url("https://user@r.io/").is_err());
         assert!(digest_hex("sha256:ABC").is_err());
+    }
+
+    #[test]
+    fn credentials_are_scoped_to_https_origins() {
+        let registry = parse_url("https://registry.example:5000/v2/image").unwrap();
+        let same = parse_url("https://REGISTRY.example:5000/auth").unwrap();
+        let other_port = parse_url("https://registry.example/auth").unwrap();
+        let other_host = parse_url("https://token.example:5000/auth").unwrap();
+        assert!(registry.same_origin(&same));
+        assert!(registry.trusts_token_issuer(&same));
+        for other in [&other_port, &other_host] {
+            assert!(!registry.same_origin(other));
+            assert!(!registry.trusts_token_issuer(other));
+        }
+    }
+
+    #[test]
+    fn docker_hub_credentials_allow_the_official_token_endpoint() {
+        let hub = parse_url("https://registry-1.docker.io:443/v2/image").unwrap();
+        let auth = parse_url("https://auth.docker.io/token?client_id=krab").unwrap();
+        let other_host = parse_url("https://auth.docker.io.example/token").unwrap();
+        let other_port = parse_url("https://auth.docker.io:444/token").unwrap();
+        let other_path = parse_url("https://auth.docker.io/other").unwrap();
+        let proxy = parse_url("https://registry-1.docker.io:444/v2/image").unwrap();
+        assert!(!hub.same_origin(&auth));
+        assert!(hub.trusts_token_issuer(&auth));
+        for other in [&other_host, &other_port, &other_path] {
+            assert!(!hub.trusts_token_issuer(other));
+        }
+        assert!(!proxy.trusts_token_issuer(&auth));
     }
 
     #[test]
