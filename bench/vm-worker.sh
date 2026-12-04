@@ -12,6 +12,8 @@ SETTLE=${SETTLE:-180}
 PF_RSS=${PF_RSS:-0}
 PF_CONNECTIONS=12
 CSI_SYSTEMD_DRIVER=${CSI_SYSTEMD_DRIVER:-}
+SHUTDOWN_LOGIND=${SHUTDOWN_LOGIND:-0}
+SHUTDOWN_GRACE=${SHUTDOWN_GRACE:-40}
 KRAB=${KRAB:-}
 if [[ -n $KRAB ]]; then
   [[ $VARIANT == krab ]] || { echo "KRAB is only supported for the krab variant" >&2; exit 1; }
@@ -28,8 +30,17 @@ if [[ -n $CSI_SYSTEMD_DRIVER ]]; then
     { echo "CSI_SYSTEMD_DRIVER requires a CSI-enabled KRAB, an absolute driver executable path, and PF_RSS=0" >&2; exit 1; }
   source ./csi-systemd.sh
 fi
+if [[ $SHUTDOWN_LOGIND != [01] ]]; then echo "SHUTDOWN_LOGIND must be 0 or 1" >&2; exit 1; fi
+if [[ $SHUTDOWN_LOGIND == 1 ]]; then
+  [[ $VARIANT == krab && -n $KRAB && $PF_RSS == 0 && -z $CSI_SYSTEMD_DRIVER ]] ||
+    { echo "SHUTDOWN_LOGIND requires a logind-enabled KRAB, no CSI_SYSTEMD_DRIVER, and PF_RSS=0" >&2; exit 1; }
+  [[ $SHUTDOWN_GRACE =~ ^[0-9]+$ && $SHUTDOWN_GRACE -ge 30 ]] ||
+    { echo "SHUTDOWN_GRACE must be a whole number of seconds of at least 30" >&2; exit 1; }
+  SHUTDOWN_INHIBIT_MAX=$((SHUTDOWN_GRACE * 2))
+  source ./shutdown-logind.sh
+fi
 KUBELET_PROXY=0
-if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER ]]; then KUBELET_PROXY=1; fi
+if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER || $SHUTDOWN_LOGIND == 1 ]]; then KUBELET_PROXY=1; fi
 VM_MEM=${VM_MEM:-1024}
 OUT=${OUT:-$PWD/vm-$VARIANT.txt}
 NODE=worker-1gb
@@ -53,6 +64,9 @@ cleanup() {
     vm 'sudo journalctl --no-pager -n 60 -u kubelet -u k3s-agent -u krab-agent' >&2 || true
     if [[ -n $CSI_SYSTEMD_DRIVER ]]; then
       vm 'sudo journalctl --no-pager -n 40 -u krab-csi-fixture' >&2 || true
+    fi
+    if [[ $SHUTDOWN_LOGIND == 1 ]]; then
+      vm 'sudo journalctl --no-pager -n 40 -u systemd-logind -u krab-agent' >&2 || true
     fi
     tail -30 "$TMP/serial.log" >&2 || true
   fi
@@ -185,6 +199,10 @@ EOY
       install_csi_systemd_driver
       krab_args+=" --csi-driver hostpath.csi.k8s.io --csi-socket /var/lib/krab-csi-fixture/driver.sock"
     fi
+    if [[ $SHUTDOWN_LOGIND == 1 ]]; then
+      install_logind_shutdown
+      krab_args+=" --shutdown-grace $SHUTDOWN_GRACE"
+    fi
     printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32%s\n' "$CPIP" "$HASH" "$NODE" "$CPIP" "$krab_args" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
     printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'
     if [[ -n $KRAB ]]; then
@@ -212,6 +230,10 @@ sleep "$SETTLE"
 snapshot idle
 if [[ -n $CSI_SYSTEMD_DRIVER ]]; then
   run_csi_systemd | tee -a "$OUT"
+  exit
+fi
+if [[ $SHUTDOWN_LOGIND == 1 ]]; then
+  run_shutdown_logind | tee -a "$OUT"
   exit
 fi
 

@@ -1,0 +1,70 @@
+name: Graceful shutdown worker
+on:
+  workflow_dispatch:
+    inputs:
+      grace:
+        description: Shutdown grace budget in seconds
+        type: string
+        default: '40'
+  push:
+    branches: [main, 'ci/shutdown-admission']
+    paths:
+      - '.github/workflows/shutdown.yml'
+      - 'bench/shutdown-logind.sh'
+      - 'bench/vm-worker.sh'
+      - 'crates/krab-agent/src/logind.rs'
+      - 'crates/krab-agent/src/node.rs'
+      - 'crates/krab-controllers/src/kubelet/**'
+      - 'crates/krab/src/main.rs'
+permissions:
+  contents: read
+jobs:
+  graceful-shutdown:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: shutdown-worker
+      - name: Build default and logind binaries
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
+          cp target/x86_64-unknown-linux-musl/release/krab "$RUNNER_TEMP/krab-default"
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube --features logind
+          cp target/x86_64-unknown-linux-musl/release/krab "$RUNNER_TEMP/krab-logind"
+      - name: Prepare QEMU
+        run: |
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils seabios ipxe-qemu cloud-image-utils genisoimage
+          sudo modprobe br_netfilter
+          test -e /dev/kvm
+      - name: Measure release RSS in a VM
+        run: |
+          set -o pipefail
+          VARIANT=krab SETTLE=0 OUT=vm-release.txt bash bench/vm-worker.sh 2>&1 | tee vm-release.log
+      - name: Measure candidate RSS in a VM
+        run: |
+          set -o pipefail
+          VARIANT=krab SETTLE=0 KRAB="$RUNNER_TEMP/krab-default" OUT=vm-default.txt \
+            bash bench/vm-worker.sh 2>&1 | tee vm-default.log
+      - name: Verify planned shutdown in a VM and measure logind RSS
+        run: |
+          set -o pipefail
+          VARIANT=krab SETTLE=0 KRAB="$RUNNER_TEMP/krab-logind" SHUTDOWN_LOGIND=1 \
+            SHUTDOWN_GRACE="${{ inputs.grace || '40' }}" OUT=vm-logind.txt \
+            bash bench/vm-worker.sh 2>&1 | tee vm-logind.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: graceful-shutdown-vm
+          path: |
+            vm-*.txt
+            vm-*.log
