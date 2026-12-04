@@ -123,12 +123,13 @@ regular pods first, then `system-cluster-critical` and `system-node-critical`
 pods once no regular pod still runs a container or the regular phase ends. Two
 thirds of the budget goes to regular pods and the remaining third to critical
 pods. Pods assigned to the node while admission is closed do not start. The
-agent releases the inhibitor when every pod reaches a terminal status or the
-budget expires. On a cancelled shutdown the agent reacquires the inhibitor
-before reopening admission. logind `InhibitDelayMaxSec` must leave 3 s for
-publishing pod statuses; the agent caps a larger budget and says so in the log.
-An ordinary `systemctl restart krab-agent` does not stop pods: the adoption
-path stays in use.
+agent keeps the inhibitor until it exits: the node proceeds with the reboot
+when the logind delay window expires, releasing the lock earlier does not
+speed it up. On a cancelled shutdown the agent reacquires the inhibitor before
+reopening admission. logind `InhibitDelayMaxSec` must leave 3 s for publishing
+pod statuses; the agent caps a larger budget and says so in the log. An
+ordinary `systemctl restart krab-agent` does not stop pods: the adoption path
+stays in use.
 
 ## Limitations
 - Linux and IPv4 only. No Windows, IPv6 or in-tree cloud volumes.
