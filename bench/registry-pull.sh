@@ -11,13 +11,17 @@ setup_registry() {
   REG_IP=$REG_BASE.250
   REG_PASS=$(openssl rand -hex 12)
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "$TMP/reg-tls.key" -out "$TMP/reg-ca.pem" -days 2 \
-    -subj "/CN=krab-bench-registry" \
-    -addext "subjectAltName=IP:$REG_IP,DNS:localhost" \
+    -keyout "$TMP/reg-ca.key" -out "$TMP/reg-ca.pem" -days 2 \
+    -subj "/CN=krab bench registry CA" \
     -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$TMP/reg-tls.key" -out "$TMP/reg-csr.pem" -subj "/CN=krab-bench-registry" >/dev/null 2>&1
+  openssl x509 -req -in "$TMP/reg-csr.pem" -CA "$TMP/reg-ca.pem" -CAkey "$TMP/reg-ca.key" \
+    -set_serial 1 -days 2 -extfile <(printf 'subjectAltName=IP:%s\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n' "$REG_IP") \
+    -out "$TMP/reg-tls.crt" >/dev/null 2>&1
   docker run --rm --entrypoint htpasswd "${REGISTRY_TOOLS_IMAGE:-httpd:2}" -Bbn krabuser "$REG_PASS" >"$TMP/reg-htpasswd"
   docker run -d --name "$REG" --network $NETWORK --ip "$REG_IP" --label krab.io/bench=1 \
-    -v "$TMP/reg-ca.pem:/certs/tls.crt:ro" -v "$TMP/reg-tls.key:/certs/tls.key:ro" \
+    -v "$TMP/reg-tls.crt:/certs/tls.crt:ro" -v "$TMP/reg-tls.key:/certs/tls.key:ro" \
     -v "$TMP/reg-htpasswd:/auth/htpasswd:ro" \
     -e REGISTRY_HTTP_ADDR=0.0.0.0:5000 \
     -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/tls.crt \
