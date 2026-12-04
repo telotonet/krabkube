@@ -330,9 +330,18 @@ inhibitor, a reboot stopped running Pods with reason `NodeShutdown` while a Pod
 assigned during shutdown stayed closed until the node returned Ready=True, and
 preStop markers confirmed regular Pods stopped before the critical Pod. Agent
 RSS in the VM: release v0.2.9 5764 KiB idle and 8760 KiB with 20 Pods,
-candidate default 5868 and 8896 KiB; the logind-enabled pair follows in
-[the post-merge run](https://github.com/telotonet/krabkube/actions/runs/47383944987).
+candidate default 5868 and 8896 KiB.
 [Graceful shutdown worker run](https://github.com/telotonet/krabkube/actions/runs/47380232457)
+
+The post-merge run repeated all five checks and the artifact fix kept the RSS
+triples: on one runner release v0.2.9 measured 5748 idle and 8740 KiB with 20
+Pods, the candidate default 5860 and 8892 KiB, and the logind-enabled agent
+7112 idle and 9616 KiB, inside the same budget (10240 idle, 15360 with 20
+Pods). The +1252/+724 KiB belongs to the opt-in feature only: the statically
+linked D-Bus client, the subscription and the held inhibitor; the default
+build has no `logind` code. The logind "pods" snapshot is taken after the
+reboot scenario with the 20 busybox Pods running.
+[Post-merge graceful shutdown run](https://github.com/telotonet/krabkube/actions/runs/47383944987)
 
 ## Not comparable
 
