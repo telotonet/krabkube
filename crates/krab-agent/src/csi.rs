@@ -1,3 +1,7 @@
+mod paths;
+
+pub use paths::VolumePaths;
+
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2;
