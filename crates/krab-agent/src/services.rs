@@ -21,10 +21,14 @@ pub struct Opts {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Rule {
-    pub ip: Ipv4Addr,
+    pub ip: IpAddr,
     pub proto: &'static str,
     pub port: u16,
-    pub eps: Vec<(Ipv4Addr, u16)>,
+    pub eps: Vec<(IpAddr, u16)>,
+}
+
+fn is_v6(ip: &IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(_))
 }
 
 fn key(o: &Value) -> String {
@@ -81,20 +85,34 @@ pub fn build_rules(
 ) -> Vec<Rule> {
     let mut rules = Vec::new();
     for svc in services.values() {
-        let Ok(cip) = s(svc, "/spec/clusterIP").parse::<Ipv4Addr>() else {
-            continue;
+        let mut vips: Vec<IpAddr> = match svc["spec"]["clusterIPs"].as_array() {
+            Some(list) => list
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|a| a.parse::<IpAddr>().ok())
+                .collect(),
+            None => s(svc, "/spec/clusterIP")
+                .parse::<IpAddr>()
+                .ok()
+                .into_iter()
+                .collect(),
         };
+        vips.sort();
+        vips.dedup();
+        if vips.is_empty() {
+            continue;
+        }
         if s(svc, "/spec/type") == "ExternalName" {
             continue;
         }
-        let addrs: Vec<(Ipv4Addr, Vec<SlicePort>)> =
-            ready_addrs(slices, ns(svc), name(svc), "IPv4")
-                .into_iter()
-                .filter_map(|(ip, ports)| match ip {
-                    IpAddr::V4(ip) => Some((ip, ports)),
-                    IpAddr::V6(_) => None,
-                })
-                .collect();
+        let v4: Vec<(IpAddr, Vec<SlicePort>)> = ready_addrs(slices, ns(svc), name(svc), "IPv4")
+            .into_iter()
+            .filter(|(ip, _)| !is_v6(ip))
+            .collect();
+        let v6: Vec<(IpAddr, Vec<SlicePort>)> = ready_addrs(slices, ns(svc), name(svc), "IPv6")
+            .into_iter()
+            .filter(|(ip, _)| is_v6(ip))
+            .collect();
         for sp in svc["spec"]["ports"].as_array().into_iter().flatten() {
             let proto = match sp["protocol"].as_str().unwrap_or("TCP") {
                 "TCP" => "tcp",
@@ -106,24 +124,27 @@ pub fn build_rules(
             };
             let pname = sp["name"].as_str().unwrap_or("");
             let want_proto = proto.to_uppercase();
-            let mut eps: Vec<(Ipv4Addr, u16)> = addrs
-                .iter()
-                .filter_map(|(ip, ports)| {
-                    ports
-                        .iter()
-                        .find(|(n, _, p)| n == pname && *p == want_proto)
-                        .map(|(_, tp, _)| (*ip, *tp))
-                })
-                .collect();
-            eps.sort();
-            eps.dedup();
-            if !eps.is_empty() {
-                rules.push(Rule {
-                    ip: cip,
-                    proto,
-                    port,
-                    eps,
-                });
+            for vip in &vips {
+                let addrs = if is_v6(vip) { &v6 } else { &v4 };
+                let mut eps: Vec<(IpAddr, u16)> = addrs
+                    .iter()
+                    .filter_map(|(ip, ports)| {
+                        ports
+                            .iter()
+                            .find(|(n, _, p)| n == pname && *p == want_proto)
+                            .map(|(_, tp, _)| (*ip, *tp))
+                    })
+                    .collect();
+                eps.sort();
+                eps.dedup();
+                if !eps.is_empty() {
+                    rules.push(Rule {
+                        ip: *vip,
+                        proto,
+                        port,
+                        eps,
+                    });
+                }
             }
         }
     }
@@ -131,32 +152,61 @@ pub fn build_rules(
     rules
 }
 
-pub fn nft_script(rules: &[Rule]) -> String {
+fn target(eps: &[(IpAddr, u16)], v6: bool) -> String {
+    if eps.len() == 1 {
+        let (ip, port) = &eps[0];
+        return if v6 {
+            format!("dnat to [{ip}]:{port}")
+        } else {
+            format!("dnat to {ip}:{port}")
+        };
+    }
+    let map: Vec<String> = eps
+        .iter()
+        .enumerate()
+        .map(|(i, (ip, p))| format!("{i} : {ip} . {p}"))
+        .collect();
+    if v6 {
+        format!(
+            "dnat ip6 addr . port to numgen random mod {} map {{ {} }}",
+            eps.len(),
+            map.join(", ")
+        )
+    } else {
+        format!(
+            "dnat to numgen random mod {} map {{ {} }}",
+            eps.len(),
+            map.join(", ")
+        )
+    }
+}
+
+fn table_script(family: &str, rules: &[&Rule]) -> String {
+    let v6 = family == "ip6";
+    let key = if v6 { "ip6 daddr" } else { "ip daddr" };
     let mut body = String::new();
     for r in rules {
-        let target = if r.eps.len() == 1 {
-            format!("dnat to {}:{}", r.eps[0].0, r.eps[0].1)
-        } else {
-            let map: Vec<String> = r
-                .eps
-                .iter()
-                .enumerate()
-                .map(|(i, (ip, p))| format!("{i} : {ip} . {p}"))
-                .collect();
-            format!(
-                "dnat to numgen random mod {} map {{ {} }}",
-                r.eps.len(),
-                map.join(", ")
-            )
-        };
         body.push_str(&format!(
-            "\t\tip daddr {} {} dport {} {target}\n",
-            r.ip, r.proto, r.port
+            "\t\t{key} {} {} dport {} {}\n",
+            r.ip,
+            r.proto,
+            r.port,
+            target(&r.eps, v6)
         ));
     }
     format!(
-        "table ip {TABLE} {{}}\ndelete table ip {TABLE}\ntable ip {TABLE} {{\n\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{body}\t}}\n\tchain output {{\n\t\ttype nat hook output priority -100; policy accept;\n{body}\t}}\n}}\n"
+        "table {family} {TABLE} {{}}\ndelete table {family} {TABLE}\ntable {family} {TABLE} {{\n\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{body}\t}}\n\tchain output {{\n\t\ttype nat hook output priority -100; policy accept;\n{body}\t}}\n}}\n"
     )
+}
+
+pub fn nft_script(rules: &[Rule]) -> String {
+    let v4: Vec<&Rule> = rules.iter().filter(|r| !is_v6(&r.ip)).collect();
+    let mut out = table_script("ip", &v4);
+    let v6: Vec<&Rule> = rules.iter().filter(|r| is_v6(&r.ip)).collect();
+    if !v6.is_empty() {
+        out.push_str(&table_script("ip6", &v6));
+    }
+    out
 }
 
 pub fn dns_records(
@@ -339,6 +389,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
 
 pub async fn teardown() {
     let _ = crate::wg::run_cmd("nft", &["delete", "table", "ip", TABLE], None).await;
+    let _ = crate::wg::run_cmd("nft", &["delete", "table", "ip6", TABLE], None).await;
 }
 
 #[cfg(test)]
@@ -405,25 +456,131 @@ mod tests {
         assert_eq!(
             r[0].eps,
             vec![
-                (Ipv4Addr::new(10, 42, 1, 3), 8080),
-                (Ipv4Addr::new(10, 42, 2, 4), 8080)
+                (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080),
+                (IpAddr::from(Ipv4Addr::new(10, 42, 2, 4)), 8080)
             ]
         );
         let s = nft_script(&r);
         assert!(s.contains("ip daddr 10.43.0.5 tcp dport 80 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }"));
         assert!(s.starts_with("table ip krab_svc {}\ndelete table ip krab_svc\n"));
         assert_eq!(s.matches("dnat to numgen").count(), 2);
+        assert!(!s.contains("ip6"));
     }
 
     #[test]
     fn single_endpoint_is_plain_dnat() {
         let s = nft_script(&[Rule {
-            ip: Ipv4Addr::new(10, 43, 0, 1),
+            ip: IpAddr::from(Ipv4Addr::new(10, 43, 0, 1)),
             proto: "udp",
             port: 53,
-            eps: vec![(Ipv4Addr::new(10, 42, 0, 2), 53)],
+            eps: vec![(IpAddr::from(Ipv4Addr::new(10, 42, 0, 2)), 53)],
         }]);
         assert!(s.contains("ip daddr 10.43.0.1 udp dport 53 dnat to 10.42.0.2:53\n"));
+    }
+
+    #[test]
+    fn v6_single_endpoint_uses_brackets() {
+        let s = nft_script(&[Rule {
+            ip: IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 5)),
+            proto: "udp",
+            port: 53,
+            eps: vec![(
+                IpAddr::from(Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 2)),
+                5353,
+            )],
+        }]);
+        assert!(s.contains("ip6 daddr fd00:96::5 udp dport 53 dnat to [fd00:42::2]:5353\n"));
+        assert!(s.contains("table ip6 krab_svc {}\ndelete table ip6 krab_svc\n"));
+        assert!(s.starts_with("table ip krab_svc"));
+    }
+
+    #[test]
+    fn dual_stack_services_dnat_both_families() {
+        let (mut sv, mut sl) = maps();
+        sv.insert(
+            "d/dual".into(),
+            json!({"metadata": {"name": "dual", "namespace": "d"},
+                "spec": {"clusterIP": "10.43.0.7",
+                    "clusterIPs": ["10.43.0.7", "fd00:96::7"],
+                    "ipFamilies": ["IPv4", "IPv6"],
+                    "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}),
+        );
+        sl.insert(
+            "d/dual-b".into(),
+            json!({"metadata": {"name": "dual-b", "namespace": "d",
+                    "labels": {"kubernetes.io/service-name": "dual"}},
+                "addressType": "IPv6",
+                "endpoints": [
+                    {"addresses": ["fd00:10:244::2"], "conditions": {"ready": true}},
+                    {"addresses": ["fd00:10:244::1"], "conditions": {"ready": true}}
+                ],
+                "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}]}),
+        );
+        sl.insert(
+            "d/dual-a".into(),
+            slice(
+                "dual-a",
+                "dual",
+                json!([{"addresses": ["10.42.1.8"], "conditions": {"ready": true}}]),
+                json!([{"name": "http", "port": 8080, "protocol": "TCP"}]),
+            ),
+        );
+        let r = build_rules(&sv, &sl);
+        let v4_ip = IpAddr::from(Ipv4Addr::new(10, 43, 0, 7));
+        let v6_ip = IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 7));
+        let dual: Vec<&Rule> = r
+            .iter()
+            .filter(|x| x.port == 80 && x.proto == "tcp" && (x.ip == v4_ip || x.ip == v6_ip))
+            .collect();
+        assert_eq!(dual.len(), 2);
+        assert_eq!(
+            dual[0],
+            &Rule {
+                ip: IpAddr::from(Ipv4Addr::new(10, 43, 0, 7)),
+                proto: "tcp",
+                port: 80,
+                eps: vec![(IpAddr::from(Ipv4Addr::new(10, 42, 1, 8)), 8080)],
+            }
+        );
+        assert_eq!(
+            dual[1],
+            &Rule {
+                ip: IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 7)),
+                proto: "tcp",
+                port: 80,
+                eps: vec![
+                    (
+                        IpAddr::from(Ipv6Addr::new(0xfd00, 0x10, 0x244, 0, 0, 0, 0, 1)),
+                        8080
+                    ),
+                    (
+                        IpAddr::from(Ipv6Addr::new(0xfd00, 0x10, 0x244, 0, 0, 0, 0, 2)),
+                        8080
+                    ),
+                ],
+            }
+        );
+        let s = nft_script(&r);
+        let ip6_at = s.find("table ip6 krab_svc").expect("ip6 table appended");
+        assert!(s.find("table ip krab_svc").unwrap() < ip6_at);
+        assert!(s.contains("ip6 daddr fd00:96::7 tcp dport 80 dnat ip6 addr . port to numgen random mod 2 map { 0 : fd00:10:244::1 . 8080, 1 : fd00:10:244::2 . 8080 }"));
+        assert!(s.matches("dnat ip6 addr . port").count() == 2);
+    }
+
+    #[test]
+    fn v6_without_endpoints_builds_no_rule() {
+        let (mut sv, sl) = maps();
+        sv.insert(
+            "d/v6only".into(),
+            json!({"metadata": {"name": "v6only", "namespace": "d"},
+                "spec": {"clusterIP": "fd00:96::8",
+                    "clusterIPs": ["fd00:96::8"],
+                    "ipFamilies": ["IPv6"],
+                    "ports": [{"port": 80}]}}),
+        );
+        let r = build_rules(&sv, &sl);
+        assert!(r.iter().all(|x| !is_v6(&x.ip)));
+        assert!(!nft_script(&r).contains("ip6"));
     }
 
     #[test]
