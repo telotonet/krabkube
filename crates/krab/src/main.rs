@@ -506,6 +506,7 @@ fn agent(args: &[String]) {
                     service_proxy,
                     network_policy: network_policy.then(|| native_bridge.clone()),
                     dns: net.dns_ip().map(|ip| (ip, cluster_domain.clone())),
+                    dns6: net.dns6_ip(),
                 });
             }
             let net = Some(net);

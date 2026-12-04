@@ -197,6 +197,12 @@ impl NetConfig {
         self.dns.then(|| self.subnet.gateway())
     }
 
+    pub fn dns6_ip(&self) -> Option<Ipv6Addr> {
+        self.dns
+            .then(|| self.pod6.as_deref().and_then(ipam6::gateway_of))
+            .flatten()
+    }
+
     pub fn with_allow(mut self, cidrs: &[String]) -> io::Result<Self> {
         for c in cidrs {
             let n = Subnet::parse(c)?;
@@ -937,6 +943,13 @@ pub fn nft_script(
                 "\t\tiifname \"{br}\" ip daddr {gw} {proto} dport 53 accept\n"
             ));
         }
+        if let Some(gw6) = cfg.pod6.as_deref().and_then(ipam6::gateway_of) {
+            for proto in ["udp", "tcp"] {
+                dns.push_str(&format!(
+                    "\t\tiifname \"{br}\" meta nfproto ipv6 ip6 daddr {gw6} {proto} dport 53 accept\n"
+                ));
+            }
+        }
     }
     for p in &cfg.host_ports {
         dns.push_str(&format!("\t\tiifname \"{br}\" tcp dport {p} accept\n"));
@@ -1021,13 +1034,14 @@ table inet {table} {{\n\
 }
 
 pub fn pod_resolv_with(
-    dns: Option<Ipv4Addr>,
+    dns: Option<(Ipv4Addr, Option<Ipv6Addr>)>,
     host: &str,
     alt: &str,
     reach: impl Fn(Ipv4Addr) -> bool,
 ) -> String {
     match dns {
-        Some(ip) => format!("nameserver {ip}\n"),
+        Some((v4, Some(v6))) => format!("nameserver {v4}\nnameserver {v6}\n"),
+        Some((v4, None)) => format!("nameserver {v4}\n"),
         None => pod_resolv(host, alt, reach),
     }
 }
@@ -1157,6 +1171,10 @@ impl Net {
 
     pub fn dns(&self) -> Option<Ipv4Addr> {
         self.cfg.dns_ip()
+    }
+
+    pub fn dns6(&self) -> Option<Ipv6Addr> {
+        self.cfg.dns6_ip()
     }
 
     pub fn may_reach(&self, ip: Ipv4Addr) -> bool {
@@ -2511,6 +2529,55 @@ table inet x {
     }
 
     #[test]
+    fn cluster_dns_is_reachable_over_gw6_with_pod6() {
+        let c = NetConfig::new("krab1", "10.42.1.0/24")
+            .unwrap()
+            .with_cluster("10.42.0.0/16", &[], true)
+            .unwrap()
+            .with_pod6("fd00:10:244::/64")
+            .unwrap();
+        let s = nft_script(&c, &[], &[], &[]);
+        let input = &s[s.find("chain input {").unwrap()..s.find("chain forward {").unwrap()];
+        let idx = |p: &str| input.find(p).unwrap();
+        assert!(input.contains(
+            "iifname \"krab1\" meta nfproto ipv6 ip6 daddr fd00:10:244::1 udp dport 53 accept\n"
+        ));
+        assert!(input.contains(
+            "iifname \"krab1\" meta nfproto ipv6 ip6 daddr fd00:10:244::1 tcp dport 53 accept\n"
+        ));
+        assert!(
+            idx("ip6 saddr != fd00:10:244::/64 drop")
+                < idx("meta nfproto ipv6 ip6 daddr fd00:10:244::1 udp dport 53 accept"),
+            "the anti-spoof guard must run before the dns accept"
+        );
+        assert!(
+            idx("ip6 daddr fd00:10:244::1 tcp dport 53 accept") < idx("iifname \"krab1\" drop")
+        );
+        let no6 = nft_script(
+            &NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_cluster("10.42.0.0/16", &[], true)
+                .unwrap(),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!no6.contains("nfproto ipv6 ip6 daddr"));
+        let no_dns = nft_script(
+            &NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_cluster("10.42.0.0/16", &[], false)
+                .unwrap()
+                .with_pod6("fd00:10:244::/64")
+                .unwrap(),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!no_dns.contains("dport 53"));
+    }
+
+    #[test]
     fn trusted_sources_may_open_connections_to_pods() {
         let c = NetConfig::new("krab1", "10.42.1.0/24")
             .unwrap()
@@ -2560,12 +2627,22 @@ table inet x {
     #[test]
     fn cluster_dns_overrides_host_resolver() {
         let ns = pod_resolv_with(
-            Some(Ipv4Addr::new(10, 42, 1, 1)),
+            Some((Ipv4Addr::new(10, 42, 1, 1), None)),
             "nameserver 8.8.4.4\n",
             "",
             |_| true,
         );
         assert_eq!(ns, "nameserver 10.42.1.1\n");
+        let dual = pod_resolv_with(
+            Some((
+                Ipv4Addr::new(10, 42, 1, 1),
+                Some(Ipv6Addr::new(0xfd00, 0x10, 0x244, 0, 0, 0, 0, 1)),
+            )),
+            "nameserver 8.8.4.4\n",
+            "",
+            |_| true,
+        );
+        assert_eq!(dual, "nameserver 10.42.1.1\nnameserver fd00:10:244::1\n");
         let host = pod_resolv_with(None, "nameserver 8.8.4.4\n", "", |_| true);
         assert_eq!(host, "nameserver 8.8.4.4\n");
     }

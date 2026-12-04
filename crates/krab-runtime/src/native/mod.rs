@@ -1427,7 +1427,7 @@ impl Runtime for Native {
                 attach.is_some() || (spec.host_network.is_some() && !spec.dns_search.is_empty());
             let resolv = match (cluster_dns, &self.inner.net) {
                 (true, Some(n)) => net::pod_resolv_with(
-                    n.dns(),
+                    n.dns().map(|v4| (v4, n.dns6())),
                     &host_resolv(),
                     &fs::read_to_string("/run/systemd/resolve/resolv.conf").unwrap_or_default(),
                     |ip| n.may_reach(ip),

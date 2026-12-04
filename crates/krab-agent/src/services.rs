@@ -5,7 +5,7 @@ use krab_dns::{Config as DnsConfig, Records};
 use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -17,6 +17,7 @@ pub const TABLE: &str = "krab_svc";
 pub struct Opts {
     pub proxy: bool,
     pub dns: Option<(Ipv4Addr, String)>,
+    pub dns6: Option<Ipv6Addr>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -279,9 +280,9 @@ fn upstream() -> SocketAddr {
         .map_or(([1, 1, 1, 1], 53).into(), |a| (a, 53).into())
 }
 
-async fn serve_dns(bind: Ipv4Addr, domain: String, records: Records) {
+async fn serve_dns(bind: IpAddr, domain: String, records: Records) {
     let sock = loop {
-        match UdpSocket::bind((bind, 53)).await {
+        match UdpSocket::bind(SocketAddr::new(bind, 53)).await {
             Ok(s) => break s,
             Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
         }
@@ -355,7 +356,10 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let records = Records::new();
     let domain = o.dns.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
     if let Some((bind, d)) = &o.dns {
-        tokio::spawn(serve_dns(*bind, d.clone(), records.clone()));
+        tokio::spawn(serve_dns(IpAddr::V4(*bind), d.clone(), records.clone()));
+    }
+    if let (Some((_, d)), Some(gw6)) = (&o.dns, &o.dns6) {
+        tokio::spawn(serve_dns(IpAddr::V6(*gw6), d.clone(), records.clone()));
     }
     let mut services: BTreeMap<String, Value> = BTreeMap::new();
     let mut slices: BTreeMap<String, Value> = BTreeMap::new();

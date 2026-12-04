@@ -200,6 +200,10 @@ pub(super) fn gateway(state: &State) -> Option<(Ipv6Addr, u8)> {
         .map(|a| (a.cidr.gateway(), a.cidr.prefix))
 }
 
+pub(super) fn gateway_of(cidr: &str) -> Option<Ipv6Addr> {
+    Cidr::parse(cidr).ok().map(|c| c.gateway())
+}
+
 pub(super) fn address_of(state: &State, key: &str) -> Option<Ipv6Addr> {
     state
         .ipam6

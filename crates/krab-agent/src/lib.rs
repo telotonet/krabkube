@@ -39,6 +39,7 @@ pub struct Cluster {
     pub service_proxy: bool,
     pub network_policy: Option<String>,
     pub dns: Option<(std::net::Ipv4Addr, String)>,
+    pub dns6: Option<std::net::Ipv6Addr>,
 }
 
 #[cfg(all(feature = "csi", target_os = "linux"))]
@@ -303,6 +304,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             services::Opts {
                 proxy: cl.service_proxy,
                 dns: cl.dns.clone(),
+                dns6: cl.dns6,
             },
         ));
     }
