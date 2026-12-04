@@ -18,7 +18,8 @@ trait Manager {
     #[zbus(property)]
     fn preparing_for_shutdown(&self) -> zbus::Result<bool>;
 
-    #[zbus(property = "InhibitDelayMaxUSec")]
+    #[zbus(name = "InhibitDelayMaxUSec")]
+    #[zbus(property)]
     fn inhibit_delay_max_usec(&self) -> zbus::Result<u64>;
 
     #[zbus(signal)]
@@ -28,7 +29,6 @@ trait Manager {
 async fn connect(bus: Option<&str>) -> Result<zbus::Connection, String> {
     match bus {
         Some(addr) => zbus::connection::Builder::address(addr)
-            .map_err(|e| format!("logind bus address: {e}"))?
             .build()
             .await
             .map_err(|e| format!("connect logind bus: {e}")),
@@ -88,23 +88,28 @@ async fn monitor(
                             inhibitor = None;
                             break;
                         }
-                        Some(signal) => {
-                            if signal.args().start {
-                                eprintln!("krab-agent: logind is preparing for shutdown, stopping Pods");
-                                state.trigger();
-                            } else {
-                                eprintln!("krab-agent: shutdown was cancelled, reacquiring the inhibitor");
-                                drop(inhibitor.take());
-                                match acquire(&manager).await {
-                                    Ok(fd) => inhibitor = Some(fd),
-                                    Err(e) => {
-                                        eprintln!("krab-agent: {e}");
-                                        break;
+                        Some(signal) => match signal.args() {
+                            Err(e) => eprintln!("krab-agent: unreadable PrepareForShutdown signal: {e}"),
+                            Ok(args) => {
+                                if args.start {
+                                    eprintln!("krab-agent: logind is preparing for shutdown, stopping Pods");
+                                    state.trigger();
+                                } else {
+                                    eprintln!(
+                                        "krab-agent: shutdown was cancelled, reacquiring the inhibitor"
+                                    );
+                                    drop(inhibitor.take());
+                                    match acquire(&manager).await {
+                                        Ok(fd) => inhibitor = Some(fd),
+                                        Err(e) => {
+                                            eprintln!("krab-agent: {e}");
+                                            break;
+                                        }
                                     }
+                                    state.cancel();
                                 }
-                                state.cancel();
                             }
-                        }
+                        },
                     },
                     _ = hold_until_done(&state) => {
                         if inhibitor.take().is_some() {

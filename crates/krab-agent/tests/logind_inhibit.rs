@@ -24,7 +24,7 @@ impl Login {
         _who: &str,
         _why: &str,
         mode: &str,
-    ) -> zbus::Result<zbus::OwnedFd> {
+    ) -> zbus::fdo::Result<zbus::OwnedFd> {
         assert_eq!((what, mode), ("shutdown", "delay"));
         self.inhibits.fetch_add(1, Ordering::SeqCst);
         let file = tempfile::tempfile().map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
@@ -32,12 +32,13 @@ impl Login {
     }
 
     #[zbus(property)]
-    async fn preparing_for_shutdown(&self) -> zbus::Result<bool> {
+    async fn preparing_for_shutdown(&self) -> zbus::fdo::Result<bool> {
         Ok(self.preparing)
     }
 
-    #[zbus(property = "InhibitDelayMaxUSec")]
-    async fn inhibit_delay_max_usec(&self) -> zbus::Result<u64> {
+    #[zbus(name = "InhibitDelayMaxUSec")]
+    #[zbus(property)]
+    async fn inhibit_delay_max_usec(&self) -> zbus::fdo::Result<u64> {
         Ok(self.max_usec)
     }
 }
@@ -60,11 +61,8 @@ fn spawn_bus() -> (Child, String) {
 
 async fn serve_fake(addr: &str, login: Login) -> Connection {
     zbus::connection::Builder::address(addr)
-        .unwrap()
         .name("org.freedesktop.login1")
-        .unwrap()
         .serve_at("/org/freedesktop/login1", login)
-        .unwrap()
         .build()
         .await
         .unwrap()
