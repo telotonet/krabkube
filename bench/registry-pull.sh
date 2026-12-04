@@ -7,14 +7,16 @@
 
 setup_registry() {
   REG=${NODE}-reg
+  REG_BASE=$(docker network inspect "$NETWORK" -f "{{(index .IPAM.Config 0).Subnet}}" | sed 's#/[0-9]*$##' | cut -d. -f1-3)
+  REG_IP=$REG_BASE.250
   REG_PASS=$(openssl rand -hex 12)
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$TMP/reg-tls.key" -out "$TMP/reg-ca.pem" -days 2 \
-    -subj "/CN=$REG" \
-    -addext "subjectAltName=DNS:$REG,DNS:localhost" \
+    -subj "/CN=krab-bench-registry" \
+    -addext "subjectAltName=IP:$REG_IP,DNS:localhost" \
     -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1
   docker run --rm --entrypoint htpasswd "${REGISTRY_TOOLS_IMAGE:-httpd:2}" -Bbn krabuser "$REG_PASS" >"$TMP/reg-htpasswd"
-  docker run -d --name "$REG" --network $NETWORK --label krab.io/bench=1 \
+  docker run -d --name "$REG" --network $NETWORK --ip "$REG_IP" --label krab.io/bench=1 \
     -v "$TMP/reg-ca.pem:/certs/tls.crt:ro" -v "$TMP/reg-tls.key:/certs/tls.key:ro" \
     -v "$TMP/reg-htpasswd:/auth/htpasswd:ro" \
     -e REGISTRY_HTTP_ADDR=0.0.0.0:5000 \
@@ -24,22 +26,19 @@ setup_registry() {
     -e REGISTRY_AUTH_HTPASSWD_REALM='krab bench' \
     -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd \
     "${REGISTRY_IMAGE:-registry:2}" >/dev/null
-  REG_IP=$(docker inspect "$REG" -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")
-  [ -n "$REG_IP" ]
-  echo "$REG_IP $REG" | sudo tee -a /etc/hosts >/dev/null
   reg_auth_only() {
     [[ "$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' --cacert "$TMP/reg-ca.pem" \
-      --resolve "$REG:5000:$REG_IP" "https://$REG:5000/v2/")" == 401 ]]
+      "https://$REG_IP:5000/v2/")" == 401 ]]
   }
   wait_until reg_auth_only
-  sudo mkdir -p "/etc/docker/certs.d/$REG:5000"
-  sudo cp "$TMP/reg-ca.pem" "/etc/docker/certs.d/$REG:5000/ca.crt"
+  sudo mkdir -p "/etc/docker/certs.d/$REG_IP:5000"
+  sudo cp "$TMP/reg-ca.pem" "/etc/docker/certs.d/$REG_IP:5000/ca.crt"
   docker pull "$BB" >/dev/null
-  docker tag "$BB" "$REG:5000/krab/busybox:t48"
-  docker tag "$BB" "$REG:5000/krab/busybox:t48-late"
-  docker push "$REG:5000/krab/busybox:t48" >/dev/null
-  docker push "$REG:5000/krab/busybox:t48-late" >/dev/null
-  echo "Bench private registry $REG:5000 serves two tags behind htpasswd auth"
+  docker tag "$BB" "$REG_IP:5000/krab/busybox:t48"
+  docker tag "$BB" "$REG_IP:5000/krab/busybox:t48-late"
+  docker push "$REG_IP:5000/krab/busybox:t48" >/dev/null
+  docker push "$REG_IP:5000/krab/busybox:t48-late" >/dev/null
+  echo "Bench private registry $REG_IP:5000 serves two tags behind htpasswd auth"
 }
 
 run_registry_cases() {
@@ -52,7 +51,7 @@ spec:
   nodeSelector: {kubernetes.io/hostname: node-a}
   containers:
   - name: c
-    image: $REG:5000/krab/busybox:t48
+    image: $REG_IP:5000/krab/busybox:t48
     command: ["sleep", "3600"]
 EOY
   anon_rejected() {
@@ -64,7 +63,7 @@ EOY
   echo "Passed anonymous pull refused with a clear ErrImagePull"
   kc delete pod anon --timeout=60s >/dev/null
 
-  kci create secret docker-registry regcred --docker-server="$REG:5000" \
+  kci create secret docker-registry regcred --docker-server="$REG_IP:5000" \
     --docker-username=krabuser --docker-password="$REG_PASS" >/dev/null
   kci apply -f - >/dev/null <<EOY
 apiVersion: v1
@@ -75,7 +74,7 @@ spec:
   imagePullSecrets: [{name: regcred}]
   containers:
   - name: c
-    image: $REG:5000/krab/busybox:t48
+    image: $REG_IP:5000/krab/busybox:t48
     command: ["sleep", "3600"]
 EOY
   kc wait --for=condition=Ready pod/priv --timeout=240s
@@ -90,7 +89,7 @@ spec:
   imagePullSecrets: [{name: late-cred}]
   containers:
   - name: c
-    image: $REG:5000/krab/busybox:t48-late
+    image: $REG_IP:5000/krab/busybox:t48-late
     command: ["sleep", "3600"]
 EOY
   late_rejected() {
@@ -99,7 +98,7 @@ EOY
     [[ "$waiting" == *'"reason":"ErrImagePull"'* ]]
   }
   wait_until late_rejected
-  kci create secret docker-registry late-cred --docker-server="$REG:5000" \
+  kci create secret docker-registry late-cred --docker-server="$REG_IP:5000" \
     --docker-username=krabuser --docker-password="$REG_PASS" >/dev/null
   kc wait --for=condition=Ready pod/late --timeout=240s
   echo "Passed pull after the imagePullSecrets Secret appeared later"
