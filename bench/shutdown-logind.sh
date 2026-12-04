@@ -112,7 +112,15 @@ YAML
   shutdown_inhibitor_held || { echo "the restarted agent must reacquire the inhibitor" >&2; return 1; }
   echo 'Passed a plain krab-agent.service restart adopts the live Pods and reacquires the inhibitor'
 
-  kci apply -f - >/dev/null <<YAML
+  vm 'sudo systemctl reboot' >/dev/null 2>&1 || true
+
+  local i status reason phase saw_reason=0 saw_terminal=0 late_applied=0
+  for ((i = 0; i < 150; i++)); do
+    read -r status reason <<<"$(kc get node "$NODE" \
+      -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.conditions[?(@.type=="Ready")].reason}' 2>/dev/null || true)"
+    if [[ $status == False && $reason == NodeShutdownInProgress ]] && (( ! late_applied )); then
+      saw_reason=1
+      kci apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
 metadata: {name: sd-late, namespace: kube-system}
@@ -121,27 +129,30 @@ spec:
   containers:
   - name: c
     image: busybox:1.37
-    command: [sleep, "3600"]
+    command: ["sleep", "3600"]
 YAML
-  vm 'sudo systemctl reboot' >/dev/null 2>&1 || true
-
-  local i status reason phase saw_reason=0 saw_terminal=0
-  for ((i = 0; i < 45; i++)); do
-    read -r status reason <<<"$(kc get node "$NODE" \
-      -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.conditions[?(@.type=="Ready")].reason}' 2>/dev/null || true)"
-    [[ $status == False && $reason == NodeShutdownInProgress ]] && saw_reason=1
+      late_applied=1
+    fi
     phase=$(kc get pod sd-reg-1 -o jsonpath='{.status.phase}' 2>/dev/null || true)
     [[ $phase == Failed ]] && saw_terminal=1
-    phase=$(kc get pod sd-late -n kube-system -o jsonpath='{.status.phase}' 2>/dev/null || true)
-    if [[ $phase == Running && $status != True ]]; then
-      echo "the Pod assigned during shutdown started while the node was not Ready" >&2
-      return 1
+    if (( late_applied )); then
+      phase=$(kc get pod sd-late -n kube-system -o jsonpath='{.status.phase}' 2>/dev/null || true)
+      if [[ $phase == Running ]]; then
+        echo "the Pod assigned during shutdown started before the node came back Ready" >&2
+        return 1
+      fi
     fi
-    ((saw_reason && saw_terminal)) && break
+    if (( saw_reason && saw_terminal )) && ! vm true; then
+      break
+    fi
     sleep 1
   done
   [[ $saw_reason == 1 ]] || { echo "node Ready never reported NodeShutdownInProgress" >&2; return 1; }
   [[ $saw_terminal == 1 ]] || { echo "sd-reg-1 never reached phase Failed" >&2; return 1; }
+  [[ $late_applied == 1 ]] || {
+    echo "sd-late was never assigned while the node reported NodeShutdownInProgress" >&2
+    return 1
+  }
   reason=$(kc get pod sd-reg-1 -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}' 2>/dev/null || true)
   [[ $reason == NodeShutdown ]] || { echo "sd-reg-1 Ready reason is $reason, expected NodeShutdown" >&2; return 1; }
   echo 'Passed shutdown stops running Pods with reason NodeShutdown and keeps admission closed for a newly assigned Pod'
