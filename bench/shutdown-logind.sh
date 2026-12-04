@@ -24,6 +24,15 @@ shutdown_inhibitor_held() {
     grep -q 'krab agent.*shutdown.*stopping Pods on a planned node shutdown'
 }
 
+# While the guest is off, the QEMU hostfwd still accepts the connect and the ssh banner wait hangs
+# until sshd is back, so a bare `vm true` survives the whole reboot with exit 0 and the loop below
+# never observes the node going down. The break needs a deadline: without it the loop is still
+# running when the agent after the reboot starts sd-late, seconds before the node reports Ready.
+vm_reachable() {
+  timeout 8 ssh -q -i "$TMP/key" -p 2222 -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 ubuntu@127.0.0.1 true
+}
+
 shutdown_markers_ordered() {
   vm 'sudo cat /var/lib/krab-shutdown/seq.log' | awk '
     { count++ }
@@ -142,7 +151,7 @@ YAML
         return 1
       fi
     fi
-    if (( saw_reason && saw_terminal )) && ! vm true; then
+    if (( saw_reason && saw_terminal )) && ! vm_reachable; then
       break
     fi
     sleep 1
