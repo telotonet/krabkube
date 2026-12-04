@@ -31,7 +31,13 @@ KUBECTL_SERVER=$SERVER
 kube_args=()
 kc() { docker exec "$KUBECTL_SERVER" kubectl "${kube_args[@]}" "$@"; }
 kci() { docker exec -i "$KUBECTL_SERVER" kubectl "${kube_args[@]}" "$@"; }
-rss() { docker exec "$1" awk '$1 == "VmRSS:" { print $2 }' /proc/1/status; }
+rss() {
+  local pid=1
+  if [[ -n "$CSI_BENCH" && "$1" == "${NODE}-a" ]]; then
+    pid=$(docker exec "$1" cat /data/agent-fixture.pid)
+  fi
+  docker exec "$1" awk '$1 == "VmRSS:" { print $2 }' "/proc/$pid/status"
+}
 record_rss() {
   local phase=$1 limit=$2 value
   value=$(rss "${NODE}-a")
@@ -291,9 +297,22 @@ for n in a b; do
     csi_mount=(-v "${CSI_DRIVER_BINARY:?path to CSI hostpathplugin}:/usr/local/bin/hostpathplugin:ro")
     csi_args=(--csi-driver hostpath.csi.k8s.io --csi-socket /data/csi-fixture/driver.sock)
   fi
+  agent_entry='mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"'
+  if [[ -n "$CSI_BENCH" && "$n" == a ]]; then
+    agent_entry='
+      mkdir /sys/fs/cgroup/agent
+      echo "$$" > /sys/fs/cgroup/agent/cgroup.procs
+      while :; do
+        "$@" &
+        agent=$!
+        echo "$agent" > /data/agent-fixture.pid
+        wait "$agent"
+      done
+    '
+  fi
   docker run -d --name ${NODE}-$n --privileged --cgroupns=private --network $NETWORK --hostname node-$n --label krab.io/bench=1 \
     -v "$cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data "${csi_mount[@]}" krab-node:dev \
-    sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
+    sh -ec "$agent_entry" sh \
     krab agent "${mode_args[@]}" --node-name node-$n --runtime native --youki /usr/local/bin/youki \
     --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving "${auth_args[@]}" \
     "${control_args[@]}" "${top_args[@]}" "${csi_args[@]}" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
