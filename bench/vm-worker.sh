@@ -50,7 +50,7 @@ if [[ $DUAL_STACK == 1 ]]; then
     { echo "DUAL_STACK requires a candidate KRAB for the krab variant and no other feature toggles" >&2; exit 1; }
 fi
 KUBELET_PROXY=0
-if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER || $SHUTDOWN_LOGIND == 1 ]]; then KUBELET_PROXY=1; fi
+if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER || $SHUTDOWN_LOGIND == 1 || $DUAL_STACK == 1 ]]; then KUBELET_PROXY=1; fi
 VM_MEM=${VM_MEM:-1024}
 OUT=${OUT:-$PWD/vm-$VARIANT.txt}
 NODE=worker-1gb
