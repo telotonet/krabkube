@@ -2887,7 +2887,7 @@ table inet x {
             "fd00:ff::1",
         ])
         .unwrap();
-        let ext = std::thread::spawn(|| {
+        let ext = std::thread::spawn(move || {
             let fd = fs::File::open(format!("{NETNS_DIR}/krab-ext6")).unwrap();
             assert_eq!(
                 unsafe { libc::setns(fd.as_raw_fd(), libc::CLONE_NEWNET) },
@@ -2912,7 +2912,7 @@ table inet x {
                 }
             }
         });
-        let nat66 = in_netns("t/b", || {
+        let nat66 = in_netns("t/b", move || {
             let started = std::time::Instant::now();
             loop {
                 match TcpStream::connect_timeout(
