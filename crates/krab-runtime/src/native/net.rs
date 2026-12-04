@@ -932,8 +932,15 @@ pub fn nft_script(
             "\t\tiifname \"{br}\" oifname \"{br}\" ip saddr {net} ip daddr {net} ct status dnat masquerade\n"
         )
     };
+    let guard6 = match &cfg.pod6 {
+        Some(cidr) => format!(
+            "\t\tiifname \"{br}\" meta nfproto ipv6 icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert }} ip6 saddr fe80::/10 accept\n\
+\t\tiifname \"{br}\" meta nfproto ipv6 ip6 saddr != {cidr} drop\n"
+        ),
+        None => format!("\t\tiifname \"{br}\" meta nfproto ipv6 drop\n"),
+    };
     let guard = format!(
-        "\t\tiifname \"{br}\" meta nfproto ipv6 drop\n\
+        "{guard6}\
 \t\tiifname \"{br}\" ip saddr != {net} drop\n\
 \t\tiifname \"{br}\" ct state invalid drop\n",
         net = cfg.subnet
@@ -2260,6 +2267,37 @@ table inet x {
         let bare = nft_script(&cfg(), &[], &[], &[]);
         assert!(!bare.contains("dnat ip to"));
         assert!(!bare.contains("ens3"));
+    }
+
+    #[test]
+    fn pod6_guard_replaces_blanket_drop_with_anti_spoof() {
+        let c = cfg().with_pod6("fd00:ee::/64").unwrap();
+        let s = nft_script(&c, &[], &[], &[]);
+        for chain in ["chain input {", "chain forward {"] {
+            let body = &s[s.find(chain).unwrap()..];
+            let mut rules = body.lines().skip(2).map(str::trim);
+            assert_eq!(
+                rules.next(),
+                Some(
+                    "iifname \"krab0\" meta nfproto ipv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert } ip6 saddr fe80::/10 accept"
+                )
+            );
+            assert_eq!(
+                rules.next(),
+                Some("iifname \"krab0\" meta nfproto ipv6 ip6 saddr != fd00:ee::/64 drop")
+            );
+            assert_eq!(
+                rules.next(),
+                Some("iifname \"krab0\" ip saddr != 10.88.0.0/16 drop")
+            );
+            assert_eq!(
+                rules.next(),
+                Some("iifname \"krab0\" ct state invalid drop")
+            );
+        }
+        assert!(!s.contains("meta nfproto ipv6 drop\n"));
+        assert!(s.contains("iifname \"krab0\" oifname \"krab0\" accept"));
+        assert!(s.contains("oifname \"krab0\" drop"));
     }
 
     #[test]
