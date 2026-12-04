@@ -1,11 +1,17 @@
+#[cfg(any(target_os = "linux", test))]
+mod claims;
 #[cfg(target_os = "linux")]
 mod directories;
+#[cfg(target_os = "linux")]
+mod kubelet;
 #[cfg(target_os = "linux")]
 mod lifecycle;
 mod paths;
 
 #[cfg(target_os = "linux")]
 pub use directories::{MountIdentity, connect_driver};
+#[cfg(target_os = "linux")]
+pub(crate) use kubelet::Claims;
 #[cfg(target_os = "linux")]
 pub use lifecycle::NodeVolumes;
 pub use paths::VolumePaths;

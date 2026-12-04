@@ -39,11 +39,19 @@ pub struct Cluster {
     pub dns: Option<(std::net::Ipv4Addr, String)>,
 }
 
+#[cfg(all(feature = "csi", target_os = "linux"))]
+pub struct CsiDriver {
+    pub name: String,
+    pub socket: PathBuf,
+}
+
 pub struct Options {
     pub kubeconfig: PathBuf,
     pub node_name: String,
     pub node_ip: Option<String>,
     pub volume_root: Option<PathBuf>,
+    #[cfg(all(feature = "csi", target_os = "linux"))]
+    pub csi: Option<CsiDriver>,
     pub network: Option<String>,
     pub allow_host_paths: Vec<PathBuf>,
     pub allow_host_network: bool,
@@ -183,6 +191,17 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     cfg.local_persistent_volumes = false;
     if let Some(v) = opts.volume_root {
         cfg.volume_root = v;
+    }
+    #[cfg(all(feature = "csi", target_os = "linux"))]
+    if let Some(driver) = opts.csi {
+        if rt.name() != "native" {
+            return Err("CSI requires the native runtime".into());
+        }
+        cfg.csi = Some(Arc::new(csi::Claims::new(
+            client.clone(),
+            cfg.volume_root.clone(),
+            driver,
+        )?));
     }
     if let Some(n) = opts.network {
         cfg.network = n;

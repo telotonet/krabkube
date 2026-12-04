@@ -33,4 +33,4 @@ rustls-pki-types = { version = "1", default-features = false, features = ["std"]
 tempfile = "3"
 
 [features]
-csi = ["dep:libc", "dep:serde"]
+csi = ["dep:libc", "dep:serde", "krab-controllers/csi"]

@@ -1,7 +1,7 @@
 use super::probe::{self, Kind};
 use super::spec::{
-    Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, forbidden_sysctl, prepare_volumes,
-    spec_hash,
+    Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, forbidden_sysctl,
+    prepare_volume_sources, spec_hash,
 };
 use super::{PodGateRequest, Shared};
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
@@ -530,8 +530,25 @@ impl<R: Runtime> Worker<R> {
         true
     }
 
-    async fn prepare_volumes(&self) -> Result<HashMap<String, VolSrc>, String> {
+    async fn claim_mounts(&self) -> Result<HashMap<String, VolSrc>, String> {
         let sh = &self.sh;
+        #[cfg(all(feature = "csi", target_os = "linux"))]
+        if let Some(csi) = &sh.cfg.csi {
+            let mut out = HashMap::new();
+            for volume in self.pod["spec"]["volumes"].as_array().into_iter().flatten() {
+                let source = &volume["persistentVolumeClaim"];
+                if !source.is_object() {
+                    continue;
+                }
+                let name = s(volume, "/name");
+                let mount = csi
+                    .mount(&self.pod, source)
+                    .await
+                    .map_err(|error| format!("volume {name}: {error}"))?;
+                out.insert(name.to_string(), mount);
+            }
+            return Ok(out);
+        }
         if !sh.cfg.local_persistent_volumes
             && let Some(volume) = self.pod["spec"]["volumes"]
                 .as_array()
@@ -544,6 +561,12 @@ impl<R: Runtime> Worker<R> {
                 s(volume, "/name")
             ));
         }
+        Ok(HashMap::new())
+    }
+
+    async fn prepare_volumes(&self) -> Result<HashMap<String, VolSrc>, String> {
+        let sh = &self.sh;
+        let claims = self.claim_mounts().await?;
         if self.shared_tmpfs
             && krab_runtime::subpath::systemd_empty_dir()
             && self.pod["spec"]["volumes"]
@@ -553,23 +576,25 @@ impl<R: Runtime> Worker<R> {
             let sh = sh.clone();
             let pod = self.pod.clone();
             return tokio::task::spawn_blocking(move || {
-                prepare_volumes(
+                prepare_volume_sources(
                     &sh.store,
                     &pod,
                     &sh.cfg.volume_root,
                     &sh.cfg.allow_host_paths,
                     true,
+                    claims,
                 )
             })
             .await
             .map_err(|e| e.to_string())?;
         }
-        prepare_volumes(
+        prepare_volume_sources(
             &sh.store,
             &self.pod,
             &sh.cfg.volume_root,
             &sh.cfg.allow_host_paths,
             self.shared_tmpfs,
+            claims,
         )
     }
 
@@ -983,6 +1008,25 @@ impl<R: Runtime> Worker<R> {
     }
 
     async fn admit_start(&mut self, role: Role, i: usize, id: &str) -> bool {
+        #[cfg(all(feature = "csi", target_os = "linux"))]
+        if self.sh.cfg.csi.is_some() {
+            let error = match self.claim_mounts().await {
+                Err(error) => Some(error),
+                Ok(mounts)
+                    if mounts.iter().any(|(name, mount)| {
+                        self.vols.as_ref().and_then(|vols| vols.get(name)) != Some(mount)
+                    }) =>
+                {
+                    Some("CSI volume source changed".into())
+                }
+                Ok(_) => None,
+            };
+            if let Some(error) = error {
+                self.event("FailedMount", &error, true);
+                self.fail_create(role, i, "FailedMount", error);
+                return false;
+            }
+        }
         match self.admit(id).await {
             Ok(()) => true,
             Err(e) => {

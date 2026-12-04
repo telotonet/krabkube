@@ -23,3 +23,6 @@ krab-controllers.workspace = true
 krab-tls.workspace = true
 krab-agent.workspace = true
 tokio.workspace = true
+
+[features]
+csi = ["krab-agent/csi"]

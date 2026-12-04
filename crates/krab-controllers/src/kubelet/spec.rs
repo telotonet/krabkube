@@ -143,6 +143,7 @@ fn real_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg_attr(all(feature = "csi", target_os = "linux"), derive(PartialEq, Eq))]
 pub enum VolSrc {
     Bind(String),
     ReadOnly(String),
@@ -216,6 +217,17 @@ pub fn prepare_volumes(
     allow: &[PathBuf],
     native_tmpfs: bool,
 ) -> Result<HashMap<String, VolSrc>, String> {
+    prepare_volume_sources(store, pod, root, allow, native_tmpfs, HashMap::new())
+}
+
+pub(super) fn prepare_volume_sources(
+    store: &MemStore,
+    pod: &Value,
+    root: &Path,
+    allow: &[PathBuf],
+    native_tmpfs: bool,
+    mut claims: HashMap<String, VolSrc>,
+) -> Result<HashMap<String, VolSrc>, String> {
     let mut out = HashMap::new();
     let namespace = ns(pod);
     if !uid_ok(uid(pod)) {
@@ -227,7 +239,9 @@ pub fn prepare_volumes(
         if !dns_label(&vname) {
             return Err(format!("invalid volume name {vname:?}"));
         }
-        let src = if v["emptyDir"].is_object() {
+        let src = if let Some(claim) = claims.remove(&vname) {
+            claim
+        } else if v["emptyDir"].is_object() {
             if s(v, "/emptyDir/medium") == "Memory" {
                 if native_tmpfs {
                     real_dir(&pod_dir)?;

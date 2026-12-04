@@ -53,8 +53,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: csi
-      - run: cargo clippy --locked -p krab-agent --all-targets --features csi -- -D warnings
-      - run: cargo test --locked -p krab-agent --features csi
+      - run: cargo clippy --locked --workspace --all-targets --features krabkube/csi -- -D warnings
+      - run: cargo test --locked --workspace --features krabkube/csi
       - name: CSI hostpath Node RPC integration
         env:
           CSI_IMAGE: registry.k8s.io/sig-storage/hostpathplugin@sha256:63e3f4fb8133fe05921d0a5b9e619fdfbbcb71ecf07f5b4a8f1143b6f9d60225

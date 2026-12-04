@@ -253,6 +253,10 @@ fn agent(args: &[String]) {
     let mut serving_dir: Option<String> = None;
     let mut client_ca: Option<String> = None;
     let mut sock = "/var/run/docker.sock".to_string();
+    #[cfg(all(feature = "csi", target_os = "linux"))]
+    let mut csi_driver = None;
+    #[cfg(all(feature = "csi", target_os = "linux"))]
+    let mut csi_socket = None;
     let mut vol_root: Option<String> = None;
     let mut network: Option<String> = None;
     let mut allow_host: Vec<PathBuf> = Vec::new();
@@ -296,6 +300,10 @@ fn agent(args: &[String]) {
             "--serving-dir" => serving_dir = Some(next_val(&mut rest, &name)),
             "--client-ca" => client_ca = Some(next_val(&mut rest, &name)),
             "--docker-sock" => sock = next_val(&mut rest, &name),
+            #[cfg(all(feature = "csi", target_os = "linux"))]
+            "--csi-driver" => csi_driver = Some(next_val(&mut rest, &name)),
+            #[cfg(all(feature = "csi", target_os = "linux"))]
+            "--csi-socket" => csi_socket = Some(next_val(&mut rest, &name)),
             "--volume-root" => vol_root = Some(next_val(&mut rest, &name)),
             "--network" => network = Some(next_val(&mut rest, &name)),
             "--runtime" => runtime = next_val(&mut rest, &name),
@@ -345,6 +353,18 @@ fn agent(args: &[String]) {
         .or_else(|| std::env::var("KRAB_NODE_NAME").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| host_info().hostname);
+    #[cfg(all(feature = "csi", target_os = "linux"))]
+    let csi = match (csi_driver, csi_socket) {
+        (None, None) => None,
+        (Some(name), Some(socket)) if runtime == "native" => Some(krab_agent::CsiDriver {
+            name,
+            socket: PathBuf::from(socket),
+        }),
+        _ => fail(
+            "CSI",
+            "--csi-driver and --csi-socket require --runtime native and must be specified together",
+        ),
+    };
     let opts = krab_agent::Options {
         kubeconfig: kubeconfig.into(),
         node_name,
@@ -352,6 +372,8 @@ fn agent(args: &[String]) {
             .or_else(|| std::env::var("KRAB_NODE_IP").ok())
             .filter(|s| !s.is_empty()),
         volume_root: vol_root.map(PathBuf::from),
+        #[cfg(all(feature = "csi", target_os = "linux"))]
+        csi,
         network,
         allow_host_paths: allow_host,
         allow_host_network,

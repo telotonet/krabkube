@@ -30,11 +30,23 @@ pub enum PodGateRequest {
     },
 }
 
+#[cfg(all(feature = "csi", target_os = "linux"))]
+pub type ClaimFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
+#[cfg(all(feature = "csi", target_os = "linux"))]
+pub trait ClaimMounter: Send + Sync {
+    fn mount<'a>(&'a self, pod: &'a Value, source: &'a Value) -> ClaimFuture<'a, spec::VolSrc>;
+    fn retain<'a>(&'a self, live: &'a HashSet<String>) -> ClaimFuture<'a, ()>;
+}
+
 pub struct Config {
     pub node_name: String,
     pub network: String,
     pub volume_root: PathBuf,
     pub local_persistent_volumes: bool,
+    #[cfg(all(feature = "csi", target_os = "linux"))]
+    pub csi: Option<Arc<dyn ClaimMounter>>,
     pub sync_period: Duration,
     pub resync: Duration,
     pub allow_host_paths: Vec<PathBuf>,
@@ -53,6 +65,8 @@ impl Config {
             network: "krab".into(),
             volume_root: PathBuf::from(home).join(".krab/volumes"),
             local_persistent_volumes: true,
+            #[cfg(all(feature = "csi", target_os = "linux"))]
+            csi: None,
             sync_period: Duration::from_secs(1),
             resync: Duration::from_secs(10),
             allow_host_paths: Vec::new(),
@@ -203,6 +217,17 @@ async fn resync<R: Runtime>(
         let _ = sh.rt.stop(&c.id, 10).await;
         if sh.rt.remove(&c.id, true).await.is_err() {
             left += 1;
+        }
+    }
+    #[cfg(all(feature = "csi", target_os = "linux"))]
+    if let Some(csi) = &sh.cfg.csi {
+        live.extend(
+            list.iter()
+                .filter(|c| is_managed(c))
+                .filter_map(|c| c.labels.get("krab.io/uid").cloned()),
+        );
+        if let Err(e) = csi.retain(&live).await {
+            eprintln!("krab: CSI volume cleanup: {e}");
         }
     }
     if workers.is_empty() && left == 0 {
