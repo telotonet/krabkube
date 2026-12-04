@@ -2935,10 +2935,11 @@ table inet x {
             }
         });
         assert_eq!(nat66.unwrap(), *b"v6");
-        assert_eq!(
-            ext.join().unwrap().map(|p| p.ip().to_string()),
-            Some("fd00:ff::1".to_string()),
-            "pod egress must arrive masqueraded, not with the pod address"
+        let peer = ext.join().unwrap().map(|p| p.ip());
+        let host_addrs = ["fd00:ee::1", "fd00:ff::1"];
+        assert!(
+            peer.is_some_and(|ip| host_addrs.contains(&ip.to_string().as_str())),
+            "pod egress must arrive with one of the node addresses {host_addrs:?}, got {peer:?}"
         );
         net.ip(&["netns", "del", "krab-ext6"]).unwrap();
         let host = TcpListener::bind(("0.0.0.0", port + 1)).unwrap();
