@@ -362,7 +362,7 @@ async fn send(url: &Url, headers: &[(&str, String)]) -> io::Result<Response<Inco
 
 async fn get(
     url: &str,
-    token: Option<&str>,
+    auth: Option<&str>,
     accept: Option<&str>,
 ) -> io::Result<Response<Incoming>> {
     let mut cur = parse_url(url)?;
@@ -372,8 +372,8 @@ async fn get(
         if let Some(a) = accept {
             h.push(("Accept", a.to_string()));
         }
-        if let Some(t) = token.filter(|_| cur.host == origin) {
-            h.push(("Authorization", format!("Bearer {t}")));
+        if let Some(a) = auth.filter(|_| cur.host == origin) {
+            h.push(("Authorization", a.to_string()));
         }
         let resp = send(&cur, &h).await?;
         if !resp.status().is_redirection() {
@@ -435,12 +435,151 @@ fn status_err(what: &str, s: StatusCode) -> io::Error {
 
 pub struct Session {
     pub r: Reference,
+    credentials: Option<Credentials>,
     token: Option<String>,
+    basic: bool,
+}
+
+#[derive(Clone)]
+pub struct Credentials {
+    pub username: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Credentials {
+    fn basic(&self) -> String {
+        format!(
+            "Basic {}",
+            b64(format!("{}:{}", self.username, self.secret).as_bytes())
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AuthRetry {
+    Token,
+    Basic,
+    Reject,
+}
+
+fn auth_retry(challenge: &str, has_credentials: bool) -> AuthRetry {
+    let scheme = challenge.trim().to_ascii_lowercase();
+    if scheme.starts_with("bearer ") {
+        AuthRetry::Token
+    } else if has_credentials && scheme.starts_with("basic") {
+        AuthRetry::Basic
+    } else {
+        AuthRetry::Reject
+    }
+}
+
+fn normalize_docker_host(key: &str) -> Option<String> {
+    let key = key.trim();
+    let key = key
+        .strip_prefix("https://")
+        .or_else(|| key.strip_prefix("http://"))
+        .unwrap_or(key);
+    let authority = key.split('/').next().filter(|a| !a.is_empty())?;
+    Some(match authority.to_ascii_lowercase().as_str() {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => {
+            "registry-1.docker.io".to_string()
+        }
+        host => host.to_ascii_lowercase(),
+    })
+}
+
+pub fn docker_config_lookup(config: &Value, registry: &str) -> Option<Credentials> {
+    let want = normalize_docker_host(registry)?;
+    let entry = config
+        .get("auths")?
+        .as_object()?
+        .iter()
+        .find(|(key, _)| normalize_docker_host(key).as_deref() == Some(want.as_str()))?
+        .1;
+    let decoded = entry
+        .get("auth")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .and_then(|a| String::from_utf8(b64_decode(a)?).ok())
+        .and_then(|pair| {
+            let (user, pass) = pair.split_once(':')?;
+            Some((user.to_string(), pass.to_string()))
+        });
+    let user_pass = decoded.or_else(|| {
+        Some((
+            entry.get("username")?.as_str()?.to_string(),
+            entry.get("password")?.as_str()?.to_string(),
+        ))
+    })?;
+    (!user_pass.0.is_empty() || !user_pass.1.is_empty()).then_some(Credentials {
+        username: user_pass.0,
+        secret: user_pass.1,
+    })
+}
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut a = [0u8; 3];
+        a[..chunk.len()].copy_from_slice(chunk);
+        let n = u32::from(a[0]) << 16 | u32::from(a[1]) << 8 | u32::from(a[2]);
+        out.push(B64_ALPHABET[(n >> 18 & 63) as usize] as char);
+        out.push(B64_ALPHABET[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64_ALPHABET[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ALPHABET[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for (i, c) in s.bytes().enumerate() {
+        if c == b'=' {
+            return if s.len() - i <= 2 { Some(out) } else { None };
+        }
+        let v = B64_ALPHABET.iter().position(|&x| x == c)? as u32;
+        acc = acc << 6 | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 impl Session {
-    pub fn new(r: Reference) -> Self {
-        Self { r, token: None }
+    pub fn new(r: Reference, credentials: Option<Credentials>) -> Self {
+        Self {
+            r,
+            credentials,
+            token: None,
+            basic: false,
+        }
     }
 
     fn url(&self, kind: &str, reference: &str) -> String {
@@ -460,7 +599,8 @@ impl Session {
             url.push_str(&format!("service={}&", enc(&s)));
         }
         url.push_str(&format!("scope={}", enc(&scope)));
-        let resp = get(&url, None, None).await?;
+        let auth = self.credentials.as_ref().map(Credentials::basic);
+        let resp = get(&url, auth.as_deref(), None).await?;
         if !resp.status().is_success() {
             return Err(status_err("token", resp.status()));
         }
@@ -478,16 +618,27 @@ impl Session {
     async fn fetch(&mut self, url: &str, accept: Option<&str>) -> io::Result<Response<Incoming>> {
         let mut retried = false;
         loop {
-            let resp = get(url, self.token.as_deref(), accept).await?;
+            let auth = match (&self.token, self.basic) {
+                (Some(t), _) => Some(format!("Bearer {t}")),
+                (None, true) => self.credentials.as_ref().map(Credentials::basic),
+                (None, false) => None,
+            };
+            let resp = get(url, auth.as_deref(), accept).await?;
             if resp.status() == StatusCode::UNAUTHORIZED && !retried {
+                retried = true;
                 let ch = resp
                     .headers()
                     .get("www-authenticate")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default()
                     .to_string();
-                self.authorize(&ch).await?;
-                retried = true;
+                match auth_retry(&ch, self.credentials.is_some()) {
+                    AuthRetry::Token => self.authorize(&ch).await?,
+                    AuthRetry::Basic => self.basic = true,
+                    AuthRetry::Reject => {
+                        return Err(bad("unsupported registry auth challenge"));
+                    }
+                }
                 continue;
             }
             if !resp.status().is_success() {
@@ -727,5 +878,101 @@ mod tests {
             .unwrap();
         assert_eq!(c.cmd, Some(vec!["sh".to_string()]));
         assert!(image_config(br#"{"os":"windows","config":{}}"#).is_err());
+    }
+
+    #[test]
+    fn base64_roundtrip_and_known_vectors() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foo"), "Zm9v");
+        assert_eq!(b64(b"foob"), "Zm9vYg==");
+        assert_eq!(b64_decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(b64_decode("Zg==").unwrap(), b"f");
+        assert_eq!(b64_decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(b64_decode("Zm9vYg==").unwrap(), b"foob");
+        assert!(b64_decode("Zg=").is_none());
+        assert!(b64_decode("!!!=").is_none());
+        assert!(b64_decode("Zm9vY").is_none());
+    }
+
+    #[test]
+    fn credentials_basic_header_hides_secret_in_debug() {
+        let c = Credentials {
+            username: "alice".into(),
+            secret: "s/ret:x".into(),
+        };
+        assert_eq!(c.basic(), format!("Basic {}", b64(b"alice:s/ret:x")));
+        let shown = format!("{c:?}");
+        assert!(shown.contains("alice"));
+        assert!(!shown.contains("s/ret"));
+    }
+
+    #[test]
+    fn docker_host_keys_are_normalized() {
+        for key in [
+            "docker.io",
+            "index.docker.io",
+            "registry-1.docker.io",
+            "https://index.docker.io/v1/",
+            "REGISTRY-1.DOCKER.IO",
+        ] {
+            assert_eq!(
+                normalize_docker_host(key).as_deref(),
+                Some("registry-1.docker.io")
+            );
+        }
+        assert_eq!(
+            normalize_docker_host("https://Harbor.Example.COM:8443/project").as_deref(),
+            Some("harbor.example.com:8443")
+        );
+        assert_eq!(
+            normalize_docker_host("localhost:5000").as_deref(),
+            Some("localhost:5000")
+        );
+        assert_eq!(normalize_docker_host("https:///x"), None);
+    }
+
+    #[test]
+    fn docker_config_selects_credentials_by_registry() {
+        let cfg: serde_json::Value = serde_json::from_str(
+            r#"{"auths":{
+                "https://index.docker.io/v1/":{"auth":"Zm9vOmJhcg=="},
+                "harbor.example.com:8443":{"username":"bob","password":"pw"},
+                "empty.example.com":{"auth":"OnB3"},
+                "broken.example.com":{"username":"onlyname"}
+            }}"#,
+        )
+        .unwrap();
+        let hub = docker_config_lookup(&cfg, "registry-1.docker.io").unwrap();
+        assert_eq!((hub.username.as_str(), hub.secret.as_str()), ("foo", "bar"));
+        let harbor = docker_config_lookup(&cfg, "harbor.example.com:8443").unwrap();
+        assert_eq!(
+            (harbor.username.as_str(), harbor.secret.as_str()),
+            ("bob", "pw")
+        );
+        let empty_user = docker_config_lookup(&cfg, "empty.example.com").unwrap();
+        assert_eq!(
+            (empty_user.username.as_str(), empty_user.secret.as_str()),
+            ("", "pw")
+        );
+        assert!(docker_config_lookup(&cfg, "ghcr.io").is_none());
+        assert!(docker_config_lookup(&cfg, "unknown.example.com").is_none());
+        assert!(docker_config_lookup(&cfg, "broken.example.com").is_none());
+        let empty_auth: serde_json::Value =
+            serde_json::from_str(r#"{"auths":{"x.example.com":{"auth":""}}}"#).unwrap();
+        assert!(docker_config_lookup(&empty_auth, "x.example.com").is_none());
+        assert!(docker_config_lookup(&serde_json::json!({}), "registry-1.docker.io").is_none());
+    }
+
+    #[test]
+    fn auth_retry_guards_basic_behind_credentials() {
+        use AuthRetry::*;
+        assert_eq!(auth_retry("Bearer realm=\"r\"", false), Token);
+        assert_eq!(auth_retry("bearer realm=\"r\"", true), Token);
+        assert_eq!(auth_retry("Basic realm=\"r\"", true), Basic);
+        assert_eq!(auth_retry("Basic realm=\"r\"", false), Reject);
+        assert_eq!(auth_retry("", false), Reject);
+        assert_eq!(auth_retry("Negotiate", true), Reject);
     }
 }

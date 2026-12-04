@@ -905,7 +905,7 @@ impl Native {
     async fn pull_inner(&self, image: &str, until: Instant) -> io::Result<()> {
         let r = registry::parse_reference(image)?;
         let reference = r.reference.clone();
-        let mut s = Session::new(r);
+        let mut s = Session::new(r, None);
         let (mut digest, mut m) = s.manifest(&reference).await?;
         if let Manifest::Index(list) = &m {
             let d = registry::pick_platform(list, registry::host_arch())
