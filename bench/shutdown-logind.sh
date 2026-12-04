@@ -112,7 +112,7 @@ spec:
     image: busybox:1.37
     command: [sleep, "3600"]
 YAML
-  timeout 20 vm 'sudo systemctl reboot' >/dev/null 2>&1 || true
+  vm 'sudo systemctl reboot' >/dev/null 2>&1 || true
 
   local i status reason phase saw_reason=0 saw_terminal=0
   for ((i = 0; i < 45; i++)); do
