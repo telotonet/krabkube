@@ -39,6 +39,10 @@ fn usage() -> ! {
     );
     #[cfg(all(feature = "csi", target_os = "linux"))]
     eprintln!("  krab agent --runtime native --csi-driver NAME --csi-socket PATH (experimental)");
+    #[cfg(all(feature = "logind", target_os = "linux"))]
+    eprintln!(
+        "  krab agent --shutdown-grace SECONDS (stop Pods on a planned node shutdown, experimental)"
+    );
     std::process::exit(2);
 }
 
@@ -259,6 +263,8 @@ fn agent(args: &[String]) {
     let mut csi_driver = None;
     #[cfg(all(feature = "csi", target_os = "linux"))]
     let mut csi_socket = None;
+    #[cfg(all(feature = "logind", target_os = "linux"))]
+    let mut shutdown_grace: Option<u64> = None;
     let mut vol_root: Option<String> = None;
     let mut network: Option<String> = None;
     let mut allow_host: Vec<PathBuf> = Vec::new();
@@ -306,6 +312,14 @@ fn agent(args: &[String]) {
             "--csi-driver" => csi_driver = Some(next_val(&mut rest, &name)),
             #[cfg(all(feature = "csi", target_os = "linux"))]
             "--csi-socket" => csi_socket = Some(next_val(&mut rest, &name)),
+            #[cfg(all(feature = "logind", target_os = "linux"))]
+            "--shutdown-grace" => {
+                shutdown_grace = Some(
+                    next_val(&mut rest, &name)
+                        .parse()
+                        .unwrap_or_else(|e| fail("--shutdown-grace", e)),
+                )
+            }
             "--volume-root" => vol_root = Some(next_val(&mut rest, &name)),
             "--network" => network = Some(next_val(&mut rest, &name)),
             "--runtime" => runtime = next_val(&mut rest, &name),
@@ -367,6 +381,15 @@ fn agent(args: &[String]) {
             "--csi-driver and --csi-socket require --runtime native and must be specified together",
         ),
     };
+    #[cfg(all(feature = "logind", target_os = "linux"))]
+    let shutdown_grace = match shutdown_grace {
+        Some(secs) if secs > 0 => Some(std::time::Duration::from_secs(secs)),
+        Some(_) => fail(
+            "shutdown-grace",
+            "--shutdown-grace must be a positive number of seconds",
+        ),
+        None => None,
+    };
     let opts = krab_agent::Options {
         kubeconfig: kubeconfig.into(),
         node_name,
@@ -376,6 +399,8 @@ fn agent(args: &[String]) {
         volume_root: vol_root.map(PathBuf::from),
         #[cfg(all(feature = "csi", target_os = "linux"))]
         csi,
+        #[cfg(all(feature = "logind", target_os = "linux"))]
+        shutdown_grace,
         network,
         allow_host_paths: allow_host,
         allow_host_network,

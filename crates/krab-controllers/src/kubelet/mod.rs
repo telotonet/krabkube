@@ -120,13 +120,21 @@ impl ShutdownState {
         self.wake.notify_waiters();
     }
 
-    fn accepts_pods(&self) -> bool {
-        !self.pending.load(Ordering::Acquire)
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
     }
 
-    fn remaining(&self) -> Option<Duration> {
+    pub fn wake(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+
+    pub fn remaining(&self) -> Option<Duration> {
         (*self.deadline.lock().unwrap())
             .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+    }
+
+    fn accepts_pods(&self) -> bool {
+        !self.pending.load(Ordering::Acquire)
     }
 }
 

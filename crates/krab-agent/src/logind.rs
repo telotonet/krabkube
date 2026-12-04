@@ -1,0 +1,208 @@
+use futures_util::stream::StreamExt;
+use krab_controllers::kubelet::ShutdownState;
+use std::sync::Arc;
+use std::time::Duration;
+
+const PUBLISH_MARGIN: Duration = Duration::from_secs(3);
+const RETRY: Duration = Duration::from_secs(1);
+const HOLD_TICK: Duration = Duration::from_secs(1);
+
+#[zbus::proxy(
+    interface = "org.freedesktop.login1.Manager",
+    default_service = "org.freedesktop.login1",
+    default_path = "/org/freedesktop/login1"
+)]
+trait Manager {
+    fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<zbus::OwnedFd>;
+
+    #[zbus(property)]
+    fn preparing_for_shutdown(&self) -> zbus::Result<bool>;
+
+    #[zbus(property = "InhibitDelayMaxUSec")]
+    fn inhibit_delay_max_usec(&self) -> zbus::Result<u64>;
+
+    #[zbus(signal)]
+    fn prepare_for_shutdown(&self, start: bool) -> zbus::Result<()>;
+}
+
+async fn connect(bus: Option<&str>) -> Result<zbus::Connection, String> {
+    match bus {
+        Some(addr) => zbus::connection::Builder::address(addr)
+            .map_err(|e| format!("logind bus address: {e}"))?
+            .build()
+            .await
+            .map_err(|e| format!("connect logind bus: {e}")),
+        None => zbus::Connection::system()
+            .await
+            .map_err(|e| format!("connect to the logind system bus: {e}")),
+    }
+}
+
+async fn acquire(manager: &ManagerProxy<'_>) -> Result<zbus::OwnedFd, String> {
+    manager
+        .inhibit(
+            "shutdown",
+            "krab agent",
+            "stopping Pods on a planned node shutdown",
+            "delay",
+        )
+        .await
+        .map_err(|e| format!("logind Inhibit: {e}"))
+}
+
+async fn hold_until_done(state: &ShutdownState) {
+    let wake = state.wake();
+    loop {
+        match state.remaining() {
+            None => wake.notified().await,
+            Some(remaining) if remaining.is_zero() => {
+                wake.notified().await;
+            }
+            Some(remaining) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining.min(HOLD_TICK)) => {}
+                    _ = wake.notified() => {}
+                }
+            }
+        }
+    }
+}
+
+async fn monitor(
+    state: Arc<ShutdownState>,
+    bus: Option<String>,
+    mut manager: ManagerProxy<'static>,
+    mut inhibitor: Option<zbus::OwnedFd>,
+) {
+    loop {
+        match manager.receive_prepare_for_shutdown().await {
+            Err(e) => {
+                eprintln!("krab-agent: logind signals: {e}");
+                inhibitor = None;
+            }
+            Ok(mut signals) => loop {
+                tokio::select! {
+                    signal = signals.next() => match signal {
+                        None => {
+                            eprintln!("krab-agent: logind signal stream ended");
+                            inhibitor = None;
+                            break;
+                        }
+                        Some(signal) => {
+                            if signal.args().start {
+                                eprintln!("krab-agent: logind is preparing for shutdown, stopping Pods");
+                                state.trigger();
+                            } else {
+                                eprintln!("krab-agent: shutdown was cancelled, reacquiring the inhibitor");
+                                drop(inhibitor.take());
+                                match acquire(&manager).await {
+                                    Ok(fd) => inhibitor = Some(fd),
+                                    Err(e) => {
+                                        eprintln!("krab-agent: {e}");
+                                        break;
+                                    }
+                                }
+                                state.cancel();
+                            }
+                        }
+                    },
+                    _ = hold_until_done(&state) => {
+                        if inhibitor.take().is_some() {
+                            eprintln!("krab-agent: shutdown budget exhausted, releasing the logind inhibitor");
+                        }
+                    }
+                }
+            },
+        }
+        tokio::time::sleep(RETRY).await;
+        loop {
+            let reconnected = async {
+                let conn = connect(bus.as_deref()).await?;
+                ManagerProxy::new(&conn).await.map_err(|e| e.to_string())
+            }
+            .await;
+            manager = match reconnected {
+                Ok(manager) => manager,
+                Err(e) => {
+                    eprintln!("krab-agent: logind reconnect: {e}");
+                    tokio::time::sleep(RETRY).await;
+                    continue;
+                }
+            };
+            if inhibitor.is_none() {
+                match acquire(&manager).await {
+                    Ok(fd) => inhibitor = Some(fd),
+                    Err(e) => {
+                        eprintln!("krab-agent: logind reconnect: {e}");
+                        tokio::time::sleep(RETRY).await;
+                        continue;
+                    }
+                }
+            }
+            match manager.preparing_for_shutdown().await {
+                Ok(true) => {
+                    eprintln!("krab-agent: logind is already preparing for shutdown");
+                    state.trigger();
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("krab-agent: logind preparing state: {e}");
+                    inhibitor = None;
+                    tokio::time::sleep(RETRY).await;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+}
+
+pub async fn start(budget: Duration, bus: Option<&str>) -> Result<Arc<ShutdownState>, String> {
+    if budget.is_zero() {
+        return Err("--shutdown-grace must be a positive number of seconds".into());
+    }
+    let conn = connect(bus).await?;
+    let manager = ManagerProxy::new(&conn)
+        .await
+        .map_err(|e| format!("connect to logind: {e}"))?;
+    let max = Duration::from_micros(
+        manager
+            .inhibit_delay_max_usec()
+            .await
+            .map_err(|e| format!("logind InhibitDelayMaxUSec: {e}"))?,
+    );
+    if max <= PUBLISH_MARGIN {
+        return Err(format!(
+            "logind InhibitDelayMaxUSec is {max:?}, it must leave {}s to publish Pod status",
+            PUBLISH_MARGIN.as_secs()
+        ));
+    }
+    let budget = if budget + PUBLISH_MARGIN > max {
+        let capped = max - PUBLISH_MARGIN;
+        eprintln!(
+            "krab-agent: shutdown budget {budget:?} exceeds the logind delay {max:?}, using {capped:?}"
+        );
+        capped
+    } else {
+        budget
+    };
+    let state = Arc::new(ShutdownState::new(budget));
+    match manager.preparing_for_shutdown().await {
+        Ok(true) => {
+            eprintln!(
+                "krab-agent: logind is already preparing for shutdown, keeping Pod admission closed"
+            );
+            state.trigger();
+        }
+        Ok(false) => {}
+        Err(e) => return Err(format!("logind preparing state: {e}")),
+    }
+    let inhibitor = acquire(&manager).await?;
+    tokio::spawn(monitor(
+        state.clone(),
+        bus.map(str::to_string),
+        manager,
+        Some(inhibitor),
+    ));
+    Ok(state)
+}

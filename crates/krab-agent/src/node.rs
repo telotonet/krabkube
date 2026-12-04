@@ -1,9 +1,11 @@
 use crate::client::Client;
+use krab_controllers::kubelet::ShutdownState;
 use krab_controllers::util::{now_micro, now_rfc, s};
 use krab_runtime::Runtime;
 use krab_runtime::host::{HostInfo, disk_free_percent, host_info, meminfo, threads_used_percent};
 use serde_json::{Value, json};
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const LEASE_NS: &str = "kube-node-lease";
@@ -50,16 +52,39 @@ fn pressure_cond(
     json!({"type": kind, "status": if on { "True" } else { "False" }, "lastHeartbeatTime": now, "lastTransitionTime": since, "reason": reason, "message": msg})
 }
 
-fn conditions(ready: bool, since: &str, p: Pressure) -> Value {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Ready,
+    NotReady,
+    Shutdown,
+}
+
+impl Phase {
+    fn of(ready: bool, shutdown: bool) -> Self {
+        if shutdown {
+            Phase::Shutdown
+        } else if ready {
+            Phase::Ready
+        } else {
+            Phase::NotReady
+        }
+    }
+}
+
+fn conditions(phase: Phase, since: &str, p: Pressure) -> Value {
     let now = now_rfc();
-    let (st, reason, msg) = if ready {
-        ("True", "KubeletReady", "krab agent is posting ready status")
-    } else {
-        (
+    let (st, reason, msg) = match phase {
+        Phase::Shutdown => (
+            "False",
+            "NodeShutdownInProgress",
+            "Node is shutting down in progress",
+        ),
+        Phase::Ready => ("True", "KubeletReady", "krab agent is posting ready status"),
+        Phase::NotReady => (
             "False",
             "KubeletNotReady",
             "container runtime is unreachable",
-        )
+        ),
     };
     json!([
         {"type": "Ready", "status": st, "lastHeartbeatTime": now, "lastTransitionTime": since, "reason": reason, "message": msg},
@@ -74,7 +99,7 @@ fn status(
     node: &str,
     (ip, kport): (&str, u16),
     runtime: &str,
-    ready: bool,
+    phase: Phase,
     since: &str,
     p: Pressure,
 ) -> Value {
@@ -86,7 +111,7 @@ fn status(
     json!({
         "capacity": {"cpu": host.cpus.to_string(), "memory": mem, "pods": "110"},
         "allocatable": {"cpu": host.cpus.to_string(), "memory": alloc, "pods": "110"},
-        "conditions": conditions(ready, since, p),
+        "conditions": conditions(phase, since, p),
         "addresses": [{"type": "InternalIP", "address": ip}, {"type": "Hostname", "address": node}],
         "daemonEndpoints": {"kubeletEndpoint": {"Port": if kport == 0 { 10250 } else { kport }}},
         "nodeInfo": {
@@ -129,7 +154,15 @@ pub async fn register(
 ) -> io::Result<Value> {
     let host = host_info();
     let now = now_rfc();
-    let st = status(&host, node, (ip, kport), runtime, true, &now, pressure());
+    let st = status(
+        &host,
+        node,
+        (ip, kport),
+        runtime,
+        Phase::Ready,
+        &now,
+        pressure(),
+    );
     let (code, existing) = c.get(&node_path(node)).await?;
     if code == 404 {
         let body = json!({
@@ -206,31 +239,34 @@ pub async fn run<R: Runtime>(
     kport: u16,
     rt: &R,
     mut node_obj: Value,
+    shutdown: Option<Arc<ShutdownState>>,
 ) {
     let host = host_info();
     let runtime = runtime_version(rt.name());
     let mut since = now_rfc();
-    let mut last_ready = true;
+    let mut last_phase = Phase::Ready;
     let mut last_pressure = Pressure::default();
     let mut tick = tokio::time::interval(HEARTBEAT);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let wake = shutdown.as_ref().map(|s| s.wake());
     let mut n = 0u32;
     loop {
-        tick.tick().await;
         let ready = tokio::time::timeout(Duration::from_secs(8), rt.list())
             .await
             .is_ok_and(|r| r.is_ok());
+        let shutting_down = shutdown.as_ref().is_some_and(|s| s.is_pending());
         let uid = s(&node_obj, "/metadata/uid").to_string();
         if let Err(e) = renew_lease(c, node, &uid).await {
             eprintln!("krab-agent: {e}");
         }
         n += 1;
         let pr = pressure();
-        if ready != last_ready || pr != last_pressure || n >= STATUS_EVERY {
-            if ready != last_ready || pr != last_pressure {
+        let phase = Phase::of(ready, shutting_down);
+        if phase != last_phase || pr != last_pressure || n >= STATUS_EVERY {
+            if phase != last_phase {
                 since = now_rfc();
             }
-            let st = status(&host, node, (ip, kport), &runtime, ready, &since, pr);
+            let st = status(&host, node, (ip, kport), &runtime, phase, &since, pr);
             match c
                 .patch(
                     &format!("{}/status", node_path(node)),
@@ -241,20 +277,29 @@ pub async fn run<R: Runtime>(
             {
                 Ok((200, out)) => {
                     node_obj = out;
-                    last_ready = ready;
+                    last_phase = phase;
                     last_pressure = pr;
                     n = 0;
                 }
                 Ok((404, _)) => {
                     if let Ok(out) = register(c, node, ip, kport, &runtime).await {
                         node_obj = out;
-                        last_ready = ready;
+                        last_phase = phase;
                         last_pressure = pr;
                         n = 0;
                     }
                 }
                 Ok((code, out)) => eprintln!("krab-agent: {}", bad("node status", code, &out)),
                 Err(e) => eprintln!("krab-agent: node status: {e}"),
+            }
+        }
+        match &wake {
+            Some(w) => tokio::select! {
+                _ = tick.tick() => {}
+                _ = w.notified() => {}
+            },
+            None => {
+                tick.tick().await;
             }
         }
     }
@@ -291,7 +336,7 @@ mod pressure_tests {
     #[test]
     fn conditions_report_pressure_with_reasons() {
         let c = conditions(
-            true,
+            Phase::Ready,
             "t",
             Pressure {
                 memory: true,
@@ -314,5 +359,36 @@ mod pressure_tests {
             .find(|x| x["type"] == "DiskPressure")
             .unwrap();
         assert_eq!(disk["status"], "False");
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_marks_ready_false_with_reason() {
+        let c = conditions(Phase::Shutdown, "t", Pressure::default());
+        let ready = c
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "Ready")
+            .unwrap();
+        assert_eq!(ready["status"], "False");
+        assert_eq!(ready["reason"], "NodeShutdownInProgress");
+    }
+
+    #[test]
+    fn ready_recovers_after_shutdown_flag_clears() {
+        let c = conditions(Phase::Ready, "t", Pressure::default());
+        let ready = c
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "Ready")
+            .unwrap();
+        assert_eq!(ready["status"], "True");
+        assert_eq!(ready["reason"], "KubeletReady");
     }
 }

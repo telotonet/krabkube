@@ -4,6 +4,8 @@ pub mod csi;
 pub mod evict;
 pub mod join;
 pub mod kubelet_api;
+#[cfg(all(feature = "logind", target_os = "linux"))]
+pub mod logind;
 pub mod mirror;
 pub mod netpol;
 pub mod node;
@@ -52,6 +54,8 @@ pub struct Options {
     pub volume_root: Option<PathBuf>,
     #[cfg(all(feature = "csi", target_os = "linux"))]
     pub csi: Option<CsiDriver>,
+    #[cfg(all(feature = "logind", target_os = "linux"))]
+    pub shutdown_grace: Option<Duration>,
     pub network: Option<String>,
     pub allow_host_paths: Vec<PathBuf>,
     pub allow_host_network: bool,
@@ -211,6 +215,15 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     cfg.allow_caps = opts.allow_caps;
     cfg.allow_privileged = opts.allow_privileged;
     cfg.probe_hosts = opts.probe_hosts;
+    #[cfg(all(feature = "logind", target_os = "linux"))]
+    let node_shutdown = match opts.shutdown_grace {
+        Some(budget) => Some(logind::start(budget, None).await?),
+        None => None,
+    };
+    #[cfg(all(feature = "logind", target_os = "linux"))]
+    if let Some(state) = &node_shutdown {
+        cfg.shutdown = Some(state.clone());
+    }
     let starting = opts
         .cluster
         .as_ref()
@@ -310,7 +323,13 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     }
     {
         let (c, rt, name) = (client.clone(), rt.clone(), opts.node_name.clone());
-        tasks.spawn(async move { node::run(&c, &name, &ip, kport, &*rt, node_obj).await });
+        #[cfg(all(feature = "logind", target_os = "linux"))]
+        let shutdown = node_shutdown.clone();
+        #[cfg(not(all(feature = "logind", target_os = "linux")))]
+        let shutdown = None;
+        tasks.spawn(async move {
+            node::run(&c, &name, &ip, kport, &*rt, node_obj, shutdown).await;
+        });
     }
     {
         let rt = rt.clone();

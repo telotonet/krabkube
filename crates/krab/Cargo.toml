@@ -26,3 +26,4 @@ tokio.workspace = true
 
 [features]
 csi = ["krab-agent/csi"]
+logind = ["krab-agent/logind"]
