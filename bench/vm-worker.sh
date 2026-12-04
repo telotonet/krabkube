@@ -15,6 +15,7 @@ CSI_SYSTEMD_DRIVER=${CSI_SYSTEMD_DRIVER:-}
 SHUTDOWN_LOGIND=${SHUTDOWN_LOGIND:-0}
 SHUTDOWN_GRACE=${SHUTDOWN_GRACE:-40}
 POD6_CIDR=${POD6_CIDR:-}
+DUAL_STACK=${DUAL_STACK:-0}
 KRAB=${KRAB:-}
 if [[ -n $KRAB ]]; then
   [[ $VARIANT == krab ]] || { echo "KRAB is only supported for the krab variant" >&2; exit 1; }
@@ -43,6 +44,11 @@ fi
 if [[ -n $POD6_CIDR ]]; then
   [[ $VARIANT == krab ]] || { echo "POD6_CIDR is only supported for the krab variant" >&2; exit 1; }
 fi
+if [[ $DUAL_STACK != [01] ]]; then echo "DUAL_STACK must be 0 or 1" >&2; exit 1; fi
+if [[ $DUAL_STACK == 1 ]]; then
+  [[ $VARIANT == krab && -n $KRAB && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 ]] ||
+    { echo "DUAL_STACK requires a candidate KRAB for the krab variant and no other feature toggles" >&2; exit 1; }
+fi
 KUBELET_PROXY=0
 if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER || $SHUTDOWN_LOGIND == 1 ]]; then KUBELET_PROXY=1; fi
 VM_MEM=${VM_MEM:-1024}
@@ -52,6 +58,12 @@ CP=krab-vm-cp
 NET=krab-vm-net
 CPIP=172.32.89.2
 NETGW=172.32.89.1
+POD_SUBNET=10.244.0.0/16
+SERVICE_SUBNET=10.96.0.0/12
+if [[ $DUAL_STACK == 1 ]]; then
+  POD_SUBNET=10.244.0.0/16,fd00:10:244::/64
+  SERVICE_SUBNET=10.96.0.0/12,fd00:10:96::/112
+fi
 TMP=$(mktemp -d)
 chmod 700 "$TMP"
 
@@ -120,6 +132,7 @@ sleep "$SETTLE"
 
 : > "$OUT"
 [[ -z $POD6_CIDR ]] || printf '### pod6 %s\n' "$POD6_CIDR" >> "$OUT"
+[[ $DUAL_STACK == 0 ]] || echo '### dual-stack' >> "$OUT"
 show() { printf '$ %s\n' "$1" >> "$OUT"; vm "$1" >> "$OUT"; echo >> "$OUT"; }
 snapshot() {
   echo "### $1" >> "$OUT"
@@ -170,7 +183,7 @@ localAPIEndpoint: {advertiseAddress: $CPIP, bindPort: 6443}
 ---
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: ClusterConfiguration
-networking: {podSubnet: 10.244.0.0/16, serviceSubnet: 10.96.0.0/12}
+networking: {podSubnet: $POD_SUBNET, serviceSubnet: $SERVICE_SUBNET}
 apiServer: {certSANs: ["$CPIP"]}
 ---
 apiVersion: kubelet.config.k8s.io/v1beta1
@@ -212,6 +225,9 @@ EOY
     if [[ -n $POD6_CIDR ]]; then
       krab_args+=" --native-pod6-cidr $POD6_CIDR"
     fi
+    if [[ $DUAL_STACK == 1 ]]; then
+      krab_args+=' --native-pod6-cidr auto'
+    fi
     printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32%s\n' "$CPIP" "$HASH" "$NODE" "$CPIP" "$krab_args" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
     printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'
     if [[ -n $KRAB ]]; then
@@ -243,6 +259,54 @@ if [[ -n $CSI_SYSTEMD_DRIVER ]]; then
 fi
 if [[ $SHUTDOWN_LOGIND == 1 ]]; then
   run_shutdown_logind | tee -a "$OUT"
+  exit
+fi
+
+run_pod6_dual() {
+  kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: p6a}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $NODE}
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: c
+    image: busybox:1.37
+    command: ["sh", "-c", "nc -l -p 8080 -e cat; exec sleep infinity"]
+    ports: [{containerPort: 8080}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: p6b}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $NODE}
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: c
+    image: busybox:1.37
+    command: ["sleep", "infinity"]
+EOY
+  p6_running() {
+    [[ "$(kc get pod p6a -o jsonpath='{.status.phase}')" == Running &&
+      "$(kc get pod p6b -o jsonpath='{.status.phase}')" == Running ]]
+  }
+  WAIT=420 wait_until p6_running
+  local a4 a6 b6
+  a4=$(kc get pod p6a -o jsonpath='{.status.podIP}')
+  a6=$(kc get pod p6a -o jsonpath='{.status.podIPs[1].ip}')
+  b6=$(kc get pod p6b -o jsonpath='{.status.podIPs[1].ip}')
+  [[ $a4 == 10.244.* ]] || { echo "podIP lost the v4 primary: $a4" >&2; return 1; }
+  [[ $a6 == fd00:10:244:* && $b6 == fd00:10:244:* && $a6 != "$b6" ]] ||
+    { echo "podIPs missing distinct v6 addresses from the pod CIDR: $a6 $b6" >&2; return 1; }
+  echo 'Passed dual-stack kubeadm assigns podCIDRs[1] to the agent and publishes podIPs with a v4 primary'
+  kc exec p6a -- sh -c 'grep -qi 0FD00010024400000000000000000001 /proc/net/ipv6_route' ||
+    { echo 'p6a has no default IPv6 route via fd00:10:244::1' >&2; return 1; }
+  WAIT=60 wait_until kc exec p6b -- nc -w 3 -z "$a6" 8080
+  echo 'Passed pods reach each other over IPv6 inside the node'
+}
+if [[ $DUAL_STACK == 1 ]]; then
+  run_pod6_dual | tee -a "$OUT"
   exit
 fi
 
