@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::UnixStream;
@@ -27,6 +27,7 @@ pub struct NodeVolumes {
     managed_root: PathBuf,
     socket: PathBuf,
     boot_id: String,
+    mount_namespace: u64,
     lock: Mutex<()>,
     _lease: File,
 }
@@ -54,6 +55,8 @@ struct Publication {
 #[derive(Serialize, Deserialize)]
 struct RecordedMount {
     boot_id: String,
+    #[serde(default)]
+    mount_namespace: Option<u64>,
     identity: MountIdentity,
 }
 
@@ -87,6 +90,7 @@ impl NodeVolumes {
             managed_root,
             socket,
             boot_id,
+            mount_namespace: fs::metadata("/proc/self/ns/mnt")?.ino(),
             lock: Mutex::new(()),
             _lease: lease,
         })
@@ -160,6 +164,9 @@ impl NodeVolumes {
                 write_state(dir, &state)?;
             }
         }
+        if let Some(mount) = &target_mount {
+            check_readonly(mount, readonly)?;
+        }
         let already_published =
             target_mount.is_some() && state.publications[pod_uid].mount.is_some();
         if let Some(stage) = &state.stage {
@@ -218,6 +225,7 @@ impl NodeVolumes {
         let identity = paths.publish_mount()?.ok_or_else(|| {
             io::Error::other("CSI driver returned success without a visible publish mount")
         })?;
+        check_readonly(&identity, readonly)?;
         state.publications.insert(
             pod_uid.into(),
             Publication {
@@ -327,12 +335,17 @@ impl NodeVolumes {
         recorded: Option<&RecordedMount>,
         visible: Option<&MountIdentity>,
     ) -> io::Result<()> {
-        if let (Some(recorded), Some(visible)) = (recorded, visible)
-            && (recorded.boot_id != self.boot_id || recorded.identity != *visible)
-        {
-            return Err(io::Error::other(
-                "visible CSI mount identity differs from recorded state",
-            ));
+        if let (Some(recorded), Some(visible)) = (recorded, visible) {
+            let same_namespace = recorded
+                .mount_namespace
+                .is_none_or(|id| id == self.mount_namespace);
+            if recorded.boot_id != self.boot_id
+                || !recorded.identity.matches(visible, same_namespace)
+            {
+                return Err(io::Error::other(
+                    "visible CSI mount identity differs from recorded state",
+                ));
+            }
         }
         Ok(())
     }
@@ -340,6 +353,7 @@ impl NodeVolumes {
     fn record(&self, identity: MountIdentity) -> RecordedMount {
         RecordedMount {
             boot_id: self.boot_id.clone(),
+            mount_namespace: Some(self.mount_namespace),
             identity,
         }
     }
@@ -353,6 +367,15 @@ impl NodeVolumes {
             .await
             .map_err(io::Error::other)
     }
+}
+
+fn check_readonly(mount: &MountIdentity, readonly: bool) -> io::Result<()> {
+    if mount.readonly() != readonly {
+        return Err(io::Error::other(
+            "visible CSI mount read-only mode differs from the request",
+        ));
+    }
+    Ok(())
 }
 
 fn capability(fs_type: Option<&str>) -> MountCapability<'_> {

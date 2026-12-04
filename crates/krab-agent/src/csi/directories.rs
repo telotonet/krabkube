@@ -1,6 +1,6 @@
 use super::{CsiError, VolumePaths, check_path};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, DirBuilder, Metadata, OpenOptions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -13,6 +13,23 @@ pub struct MountIdentity {
     mount_id: u64,
     device: u64,
     inode: u64,
+    #[serde(default)]
+    readonly: Option<bool>,
+}
+
+impl MountIdentity {
+    pub(super) fn matches(&self, visible: &Self, same_namespace: bool) -> bool {
+        (!same_namespace || self.mount_id == visible.mount_id)
+            && self.device == visible.device
+            && self.inode == visible.inode
+            && self
+                .readonly
+                .is_none_or(|readonly| visible.readonly == Some(readonly))
+    }
+
+    pub(super) fn readonly(&self) -> bool {
+        self.readonly == Some(true)
+    }
 }
 
 impl VolumePaths {
@@ -99,10 +116,11 @@ pub(super) fn walk_protected_dirs(
 }
 
 fn ensure_protected_dir(path: &Path, allow_sticky: bool, create: bool) -> io::Result<()> {
+    let mut created = false;
     let meta = match fs::symlink_metadata(path) {
         Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
             match DirBuilder::new().mode(0o700).create(path) {
-                Ok(()) => {}
+                Ok(()) => created = true,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
@@ -110,7 +128,11 @@ fn ensure_protected_dir(path: &Path, allow_sticky: bool, create: bool) -> io::Re
         }
         result => result?,
     };
-    check_protected_dir(path, &meta, allow_sticky)
+    check_protected_dir(path, &meta, allow_sticky)?;
+    if created {
+        File::open(parent(path)?)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn check_protected_dir(path: &Path, meta: &Metadata, allow_sticky: bool) -> io::Result<()> {
@@ -126,23 +148,29 @@ fn check_protected_dir(path: &Path, meta: &Metadata, allow_sticky: bool) -> io::
 }
 
 fn mount_at(path: &Path) -> io::Result<Option<MountIdentity>> {
-    let (mount_id, meta) = match directory_mount(path) {
+    let (fd, mount_id) = match directory_mount(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    let (parent_mount_id, _) = directory_mount(parent(path)?)?;
+    let (_, parent_mount_id) = directory_mount(parent(path)?)?;
+    let meta = fd.metadata()?;
     if mount_id == parent_mount_id {
         check_protected_dir(path, &meta, false)?;
         return Ok(None);
+    }
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(fd.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(Some(MountIdentity {
         mount_id,
         device: meta.dev(),
         inode: meta.ino(),
+        readonly: Some(unsafe { stats.assume_init() }.f_flag & libc::ST_RDONLY != 0),
     }))
 }
 
-fn directory_mount(path: &Path) -> io::Result<(u64, Metadata)> {
+fn directory_mount(path: &Path) -> io::Result<(File, u64)> {
     let fd = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -153,5 +181,5 @@ fn directory_mount(path: &Path) -> io::Result<(u64, Metadata)> {
         .find_map(|line| line.strip_prefix("mnt_id:"))
         .and_then(|id| id.trim().parse().ok())
         .ok_or_else(|| io::Error::other("mount ID missing from proc fdinfo"))?;
-    Ok((id, fd.metadata()?))
+    Ok((fd, id))
 }

@@ -188,3 +188,38 @@ async fn recovers_publications_and_cleans_up_only_inactive_pods() {
     assert!(!Path::new(&reader).exists());
     node.retain(|_| false).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires the Linux CSI hostpath fixture"]
+async fn adopts_the_same_backing_mount_in_a_new_namespace() {
+    let dir = std::env::var_os("KRAB_CSI_FIXTURE").expect("CSI fixture directory");
+    let dir = Path::new(&dir);
+    let root = dir.join("mount-ns-volumes");
+    let socket = dir.join("driver.sock");
+    let open = || NodeVolumes::new(root.clone(), DRIVER.into(), socket.clone());
+    let node = open().unwrap();
+    let target = node.publish(VOLUME, "pod", None, true).await.unwrap();
+    let Some(parent_namespace) = std::env::var_os("KRAB_CSI_PARENT_MOUNT_NS") else {
+        let namespace = std::fs::read_link("/proc/self/ns/mnt").unwrap();
+        drop(node);
+        let status = std::process::Command::new("unshare")
+            .args(["--mount", "--propagation", "private"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "adopts_the_same_backing_mount_in_a_new_namespace",
+            ])
+            .env("KRAB_CSI_PARENT_MOUNT_NS", namespace)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        open().unwrap().retain(|_| false).await.unwrap();
+        return;
+    };
+    assert_ne!(
+        std::fs::read_link("/proc/self/ns/mnt").unwrap(),
+        Path::new(&parent_namespace),
+    );
+    assert!(Path::new(&target).is_dir());
+}
