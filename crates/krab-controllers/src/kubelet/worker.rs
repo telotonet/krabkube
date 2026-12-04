@@ -625,7 +625,7 @@ impl<R: Runtime> Worker<R> {
     }
 
     async fn sync(&mut self) {
-        if self.terminal {
+        if self.terminal || !self.sh.cfg.accepts_pods() {
             return;
         }
         if self.forbidden().await {
@@ -1009,6 +1009,9 @@ impl<R: Runtime> Worker<R> {
     }
 
     async fn admit_start(&mut self, role: Role, i: usize, id: &str) -> bool {
+        if !self.sh.cfg.accepts_pods() {
+            return false;
+        }
         #[cfg(all(feature = "csi", target_os = "linux"))]
         if self.sh.cfg.csi.is_some() {
             let error = match self.claim_mounts().await {
@@ -1029,7 +1032,7 @@ impl<R: Runtime> Worker<R> {
             }
         }
         match self.admit(id).await {
-            Ok(()) => true,
+            Ok(()) => self.sh.cfg.accepts_pods(),
             Err(e) => {
                 self.fail_create(role, i, "NetworkPolicyNotReady", e);
                 false

@@ -55,6 +55,7 @@ pub struct Config {
     pub allow_privileged: bool,
     pub probe_hosts: Option<krab_runtime::native::net::Subnet>,
     pub gate: Option<PodGate>,
+    pub shutdown_pending: Option<Arc<AtomicBool>>,
 }
 
 impl Config {
@@ -75,7 +76,14 @@ impl Config {
             allow_privileged: false,
             probe_hosts: None,
             gate: None,
+            shutdown_pending: None,
         }
+    }
+
+    fn accepts_pods(&self) -> bool {
+        self.shutdown_pending
+            .as_ref()
+            .is_none_or(|pending| !pending.load(Ordering::Acquire))
     }
 }
 
@@ -751,6 +759,72 @@ mod tests {
         done.send(()).unwrap();
         wait(|| rt.count("start") == 2).await;
         assert_eq!(rt.running().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_pauses_pod_admission_until_cancelled() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let shutdown = Arc::new(AtomicBool::new(true));
+        let mut c = cfg("shutdown-admission");
+        c.shutdown_pending = Some(shutdown.clone());
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "uid-shutdown",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(rt.count("create"), 0);
+        assert_eq!(rt.count("start"), 0);
+
+        shutdown.store(false, Ordering::Release);
+        wait(|| rt.count("start") == 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_blocks_restart_after_network_admission() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let c = cfg("shutdown-during-admission");
+        let root = c.volume_root.clone();
+        let t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "uid-shutdown",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| rt.running().len() == 1).await;
+        drop(t);
+        rt.set_state("krab_default_p_c", "exited", 1);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (gate, mut recv) = tokio::sync::mpsc::channel(1);
+        let mut c = cfg("shutdown-during-admission");
+        c.volume_root = root;
+        c.gate = Some(gate);
+        c.shutdown_pending = Some(shutdown.clone());
+        let _t = start(&st, &rt, c);
+        let Some(PodGateRequest::Start { done, .. }) =
+            tokio::time::timeout(Duration::from_secs(20), recv.recv())
+                .await
+                .expect("pod did not request network policy")
+        else {
+            panic!("expected start admission");
+        };
+        shutdown.store(true, Ordering::Release);
+        done.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(rt.count("start"), 1);
+        assert!(rt.running().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
