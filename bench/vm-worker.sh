@@ -263,6 +263,15 @@ if [[ $SHUTDOWN_LOGIND == 1 ]]; then
 fi
 
 run_pod6_dual() {
+  echo '### dual-stack diagnostics'
+  kc get node cp "$NODE" -o jsonpath='{range .items[*]}{.metadata.name}: {.spec.podCIDR} {.spec.podCIDRs}{"\n"}{end}'
+  kc -n kube-system get pod kube-controller-manager-cp -o jsonpath='{.spec.containers[0].command}' |
+    tr ',' '\n' | grep -E 'cluster-cidr|allocate-node-cidrs|node-cidr-mask' || true
+  kc -n kube-system get pod kube-apiserver-cp -o jsonpath='{.spec.containers[0].command}' |
+    tr ',' '\n' | grep -E 'service-cluster-ip-range|feature-gates' || true
+  kc -n kube-system logs ds/kube-proxy --tail=8 --all-containers || true
+  kc -n kube-flannel logs ds/kube-flannel-ds --tail=8 --all-containers || true
+  vm 'sudo cat /var/lib/krab-agent/native/net/ipam.json' || true
   kci apply -f - >/dev/null <<EOY
 apiVersion: v1
 kind: Pod
@@ -300,10 +309,16 @@ EOY
   [[ $a6 == fd00:10:244:* && $b6 == fd00:10:244:* && $a6 != "$b6" ]] ||
     { echo "podIPs missing distinct v6 addresses from the pod CIDR: $a6 $b6" >&2; return 1; }
   echo 'Passed dual-stack kubeadm assigns podCIDRs[1] to the agent and publishes podIPs with a v4 primary'
-  kc exec p6a -- sh -c 'grep -qi 0FD00010024400000000000000000001 /proc/net/ipv6_route' ||
-    { echo 'p6a has no default IPv6 route via fd00:10:244::1' >&2; return 1; }
+  local p6gw_hex
+  p6gw_hex=$(kc get node "$NODE" -o jsonpath='{.spec.podCIDRs[1]}' |
+    python3 -c 'import ipaddress,sys; print(format(int(ipaddress.ip_network(sys.stdin.read()).network_address) + 1, "032x"))')
+  echo "pod gateway hex: $p6gw_hex"
+  kc exec p6a -- sh -c "grep -qi $p6gw_hex /proc/net/ipv6_route" ||
+    { echo "p6a has no IPv6 route through the pod gateway" >&2; return 1; }
   WAIT=60 wait_until kc exec p6b -- nc -w 3 -z "$a6" 8080
   echo 'Passed pods reach each other over IPv6 inside the node'
+  vm 'sudo cat /var/lib/krab-agent/native/net/ipam.json' || true
+  vm 'sudo journalctl --no-pager -u krab-agent' || true
 }
 if [[ $DUAL_STACK == 1 ]]; then
   run_pod6_dual | tee -a "$OUT"
