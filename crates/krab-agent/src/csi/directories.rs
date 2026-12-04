@@ -1,4 +1,5 @@
 use super::{CsiError, VolumePaths, check_path};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -7,7 +8,7 @@ use std::path::{Component, Path};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MountIdentity {
     mount_id: u64,
     device: u64,
@@ -77,7 +78,11 @@ fn parent(path: &Path) -> io::Result<&Path> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CSI path has no parent"))
 }
 
-fn walk_protected_dirs(path: &Path, managed_root: Option<&Path>, create: bool) -> io::Result<()> {
+pub(super) fn walk_protected_dirs(
+    path: &Path,
+    managed_root: Option<&Path>,
+    create: bool,
+) -> io::Result<()> {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

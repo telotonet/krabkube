@@ -1,9 +1,9 @@
 #![cfg(all(target_os = "linux", feature = "csi"))]
 
 use krab_agent::csi::{
-    AccessMode, MountCapability, PublishRequest, RuntimeCapability, StageRequest, VolumePaths,
-    connect_driver, node_get_capabilities, node_get_info, node_publish_volume, node_stage_volume,
-    node_unpublish_volume, node_unstage_volume,
+    AccessMode, MountCapability, NodeVolumes, PublishRequest, RuntimeCapability, StageRequest,
+    VolumePaths, connect_driver, node_get_capabilities, node_get_info, node_publish_volume,
+    node_stage_volume, node_unpublish_volume, node_unstage_volume,
 };
 use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -151,4 +151,40 @@ async fn rejects_unprotected_targets_and_socket_paths() {
     let socket_link = dir.join("driver-link.sock");
     symlink(dir.join("driver.sock"), &socket_link).unwrap();
     assert!(connect_driver(&socket_link, DEADLINE).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires the Linux CSI hostpath fixture"]
+async fn recovers_publications_and_cleans_up_only_inactive_pods() {
+    let dir = std::env::var_os("KRAB_CSI_FIXTURE").expect("CSI fixture directory");
+    let dir = Path::new(&dir);
+    let root = dir.join("managed-volumes");
+    let socket = dir.join("driver.sock");
+    let open = || NodeVolumes::new(root.clone(), DRIVER.into(), socket.clone());
+    let node = open().unwrap();
+    assert!(open().is_err());
+
+    let writer = node.publish(VOLUME, "writer", None, false).await.unwrap();
+    let reader = node.publish(VOLUME, "reader", None, true).await.unwrap();
+    std::fs::write(Path::new(&writer).join("from-writer"), "persistent data").unwrap();
+    drop(node);
+
+    let node = open().unwrap();
+    assert_eq!(
+        node.publish(VOLUME, "writer", None, false).await.unwrap(),
+        writer
+    );
+    assert!(node.publish(VOLUME, "writer", None, true).await.is_err());
+    node.retain(|pod| pod == "reader").await.unwrap();
+    assert!(!Path::new(&writer).exists());
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&reader).join("from-writer")).unwrap(),
+        "persistent data",
+    );
+    drop(node);
+
+    let node = open().unwrap();
+    node.retain(|_| false).await.unwrap();
+    assert!(!Path::new(&reader).exists());
+    node.retain(|_| false).await.unwrap();
 }

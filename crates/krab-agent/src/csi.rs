@@ -1,9 +1,13 @@
 #[cfg(target_os = "linux")]
 mod directories;
+#[cfg(target_os = "linux")]
+mod lifecycle;
 mod paths;
 
 #[cfg(target_os = "linux")]
 pub use directories::{MountIdentity, connect_driver};
+#[cfg(target_os = "linux")]
+pub use lifecycle::NodeVolumes;
 pub use paths::VolumePaths;
 
 use bytes::{Bytes, BytesMut};

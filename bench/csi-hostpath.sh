@@ -29,7 +29,7 @@ for ((attempt=0; attempt<100; attempt++)); do
     sleep 0.1
 done
 test -S "$fixture/driver.sock"
-KRAB_CSI_FIXTURE="$fixture" "$test_binary" --ignored
+KRAB_CSI_FIXTURE="$fixture" "$test_binary" --ignored --test-threads=1
 
 test "$(cat "$fixture/state/fixture-volume/from-writer")" = 'persistent data'
 jq -e '.Volumes[0] | (.Staged | length) == 0 and (.Published | length) == 0' "$fixture/state/state.json"
