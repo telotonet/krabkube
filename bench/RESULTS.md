@@ -343,6 +343,22 @@ build has no `logind` code. The logind "pods" snapshot is taken after the
 reboot scenario with the 20 busybox Pods running.
 [Post-merge graceful shutdown run](https://github.com/telotonet/krabkube/actions/runs/47383944987)
 
+## Pod IPv6 with NAT66 egress (2026-12-05)
+
+One runner, kubeadm 1.34.0 fixture, 20 Pods, candidate on main: baseline
+6116 KiB idle and 8720 KiB with 20 Pods, the same agent with
+`--native-pod6-cidr fd00:10:244::/64` measured 6100 idle and 8804 KiB. The
+opt-in flag stays inside the budget (10240 idle, 15360 with 20 Pods) and the
+delta sits in the recorded noise band; restarts 0/0. The NAT66 data plane
+itself is covered by the live netns end-to-end test in Linux CI (masqueraded
+egress away from the bridge, pod-to-pod over IPv6, gateway input closed).
+[IPv6 pod CIDR pair](https://github.com/telotonet/krabkube/actions/runs/47411033490),
+[Linux CI run](https://github.com/telotonet/krabkube/actions/runs/47409652237)
+
+Fresh release bases on the same tree after the IPv6 series: the krab VM ran
+v0.2.9 at 5864 KiB idle and 8628 KiB with 20 Pods.
+[Release matrix run](https://github.com/telotonet/krabkube/actions/runs/47410987295)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
