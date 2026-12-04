@@ -49,17 +49,17 @@ jobs:
       - name: Measure release RSS in a VM
         run: |
           set -o pipefail
-          VARIANT=krab SETTLE=0 OUT=vm-release.txt bash bench/vm-worker.sh 2>&1 | tee vm-release.log
+          VARIANT=krab SETTLE=0 OUT="$PWD/vm-release.txt" bash bench/vm-worker.sh 2>&1 | tee vm-release.log
       - name: Measure candidate RSS in a VM
         run: |
           set -o pipefail
-          VARIANT=krab SETTLE=0 KRAB="$RUNNER_TEMP/krab-default" OUT=vm-default.txt \
+          VARIANT=krab SETTLE=0 KRAB="$RUNNER_TEMP/krab-default" OUT="$PWD/vm-default.txt" \
             bash bench/vm-worker.sh 2>&1 | tee vm-default.log
       - name: Verify planned shutdown in a VM and measure logind RSS
         run: |
           set -o pipefail
           VARIANT=krab SETTLE=0 KRAB="$RUNNER_TEMP/krab-logind" SHUTDOWN_LOGIND=1 \
-            SHUTDOWN_GRACE="${{ inputs.grace || '40' }}" OUT=vm-logind.txt \
+            SHUTDOWN_GRACE="${{ inputs.grace || '40' }}" OUT="$PWD/vm-logind.txt" \
             bash bench/vm-worker.sh 2>&1 | tee vm-logind.log
       - uses: actions/upload-artifact@v4
         if: always()
