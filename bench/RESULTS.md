@@ -274,6 +274,21 @@ Live evidence on the kubeadm v1.34.0 benchmark (candidate binary, native runtime
 
 Live evidence on the merged tree (ephemeral plus restart ownership, musl build) on the kubeadm v1.34.0 benchmark: the lifecycle fixture passed end to end — one-shot exit code 17 with `restartCount` 0, the ConfigMap marker readable through `kubectl logs -c`, the main container snapshot (uid, startTime, Ready, restartCount) untouched, pod status and ephemeral logs intact across `systemctl restart` of the agent service, and pod deletion removed the container directory. Fixture worker RSS 6752 KiB. The two `[NodeConformance]` Ephemeral Containers specs plus the expected-status and WebSocket exec specs passed together: 4 Passed of 7132 in 61.98 seconds on a warm-cache stand, end-of-run worker agent RSS 7452 KiB. The Docker adoption fixture reran green on the same merged binary (engine policy `no` on adoption, exactly one kubelet-owned restart, engine `RestartCount` 0), worker RSS 6264 KiB.
 
+## CSI filesystem volumes on native workers (commit d9c1db9, 2026-12-04)
+
+Experimental CSI support (cargo feature `csi`, opt-in `--csi-driver` and `--csi-socket`,
+native runtime only) was verified against the upstream hostpath plugin v1.16.0 pinned by
+image digest. The kubectl scenario passed end to end: read-write write, read-only read with
+write rejection, shared staging between two pods, driver restart and agent restart with the
+surviving pod keeping its container ID and data, cleanup of the publish left by a pod deleted
+while the agent was down, and no CSI mount in mountinfo after the last pod was deleted.
+[CSI worker run](https://github.com/telotonet/krabkube/actions/runs/47317413568) compared
+three binaries on one runner (`VmRSS` of the agent, KiB): default build 6468 idle and 9116
+with 20 pods; the same CSI build with the flags off 6592 and 9288; the same CSI build with
+active CSI and 20 CSI-mounted pods 6732 and 9488. The budget (10240 idle, 15360 with 20 pods)
+holds in all three phases. The external driver process is not part of the agent budget:
+12900 idle and 18056 with 20 pods.
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
