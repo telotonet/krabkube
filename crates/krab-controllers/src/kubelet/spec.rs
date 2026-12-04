@@ -490,7 +490,7 @@ pub fn service_env(store: &MemStore, namespace: &str) -> Vec<(String, String)> {
         let Some(first) = ports.first() else { continue };
         let n = env_name(name(&svc));
         let routed = s(&svc, "/metadata/annotations/krab.io~1routed-clusterip") == "true";
-        let host = match s(&svc, "/spec/clusterIP").parse::<std::net::Ipv4Addr>() {
+        let host = match s(&svc, "/spec/clusterIP").parse::<std::net::IpAddr>() {
             Ok(ip) if routed => ip.to_string(),
             _ => format!(
                 "{}.{}.svc.cluster.local",
@@ -502,6 +502,11 @@ pub fn service_env(store: &MemStore, namespace: &str) -> Vec<(String, String)> {
         };
         let port = first["port"].as_i64().unwrap_or(0);
         let proto = first["protocol"].as_str().unwrap_or("TCP").to_lowercase();
+        let url_host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
         out.push((format!("{n}_SERVICE_HOST"), host.clone()));
         out.push((format!("{n}_SERVICE_PORT"), port.to_string()));
         for p in &ports {
@@ -512,12 +517,15 @@ pub fn service_env(store: &MemStore, namespace: &str) -> Vec<(String, String)> {
                 ));
             }
         }
-        out.push((format!("{n}_PORT"), format!("{proto}://{host}:{port}")));
+        out.push((format!("{n}_PORT"), format!("{proto}://{url_host}:{port}")));
         for p in &ports {
             let pp = p["port"].as_i64().unwrap_or(0);
             let pr = p["protocol"].as_str().unwrap_or("TCP");
             let base = format!("{n}_PORT_{pp}_{}", pr.to_uppercase());
-            out.push((base.clone(), format!("{}://{host}:{pp}", pr.to_lowercase())));
+            out.push((
+                base.clone(),
+                format!("{}://{url_host}:{pp}", pr.to_lowercase()),
+            ));
             out.push((format!("{base}_PROTO"), pr.to_lowercase()));
             out.push((format!("{base}_PORT"), pp.to_string()));
             out.push((format!("{base}_ADDR"), host.clone()));
@@ -1364,6 +1372,27 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn service_env_prefers_primary_ip_over_dns_when_routed() {
+        let st = MemStore::new(1 << 20, 16);
+        util::create(
+            &st,
+            "services/default/kubernetes",
+            json!({"metadata": {"name": "kubernetes", "namespace": "default", "annotations": {"krab.io/routed-clusterip": "true"}}, "spec": {"clusterIP": "fd00:96::1", "clusterIPs": ["fd00:96::1", "10.43.0.1"], "ports": [{"name": "https", "port": 443}]}}),
+        );
+        util::create(
+            &st,
+            "services/work/db",
+            json!({"metadata": {"name": "db", "namespace": "work", "annotations": {"krab.io/routed-clusterip": "true"}}, "spec": {"clusterIP": "fd00:96::9", "ports": [{"port": 5432}]}}),
+        );
+        let env: BTreeMap<String, String> = service_env(&st, "work").into_iter().collect();
+        assert_eq!(env["KUBERNETES_SERVICE_HOST"], "fd00:96::1");
+        assert_eq!(env["KUBERNETES_PORT"], "tcp://[fd00:96::1]:443");
+        assert_eq!(env["KUBERNETES_PORT_443_TCP_ADDR"], "fd00:96::1");
+        assert_eq!(env["DB_SERVICE_HOST"], "fd00:96::9");
+        assert_eq!(env["DB_PORT"], "tcp://[fd00:96::9]:5432");
     }
 
     #[test]
