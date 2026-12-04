@@ -375,6 +375,21 @@ impl State {
         self.pods.remove(key)
     }
 
+    fn prune_empty(&mut self) {
+        let dead: Vec<String> = self
+            .pods
+            .iter()
+            .filter(|(_, p)| p.members.is_empty() && p.uid.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in dead {
+            if let Some(a) = self.ipam6.as_mut() {
+                a.remove(&k);
+            }
+            self.pods.remove(&k);
+        }
+    }
+
     fn stale_reservations(&self, assigned: &BTreeMap<String, String>) -> Vec<(String, String)> {
         self.pods
             .iter()
@@ -1393,8 +1408,7 @@ impl Net {
             for p in st.pods.values_mut() {
                 p.members.retain(|m| live.contains(m));
             }
-            st.pods
-                .retain(|_, p| !p.members.is_empty() || !p.uid.is_empty());
+            st.prune_empty();
             let pending = std::mem::take(&mut st.pending_setup);
             st.pending_setup = pending
                 .into_iter()
@@ -1942,6 +1956,26 @@ unreachable 10.88.7.0/24\n",
         let ip = st.reserve("ns/q", "c1", "u1", &net).unwrap();
         assert!(st.forget_key("ns/q", "u1").is_none());
         assert_eq!(st.pods["ns/q"].ip, Some(ip));
+    }
+
+    #[test]
+    fn pruning_a_nameless_reservation_frees_ipv6_too() {
+        let mut st = State::default();
+        let net = cfg().subnet;
+        ipam6::adopt(&mut st, Some("fd00:ee::/64")).unwrap();
+        let (_, ip6) = ipam6::reserve(&mut st, "ns/p", "c1", "", &net)
+            .unwrap()
+            .unwrap();
+        st.reserve("ns/u", "c2", "u2", &net).unwrap();
+        st.pods.get_mut("ns/p").unwrap().members.clear();
+        st.prune_empty();
+        assert!(!st.pods.contains_key("ns/p"));
+        assert_eq!(ipam6::address_of(&st, "ns/p"), None);
+        assert!(st.pods.contains_key("ns/u"));
+        let (_, fresh) = ipam6::reserve(&mut st, "ns/q", "c3", "u3", &net)
+            .unwrap()
+            .unwrap();
+        assert_ne!(fresh, ip6);
     }
 
     #[test]
