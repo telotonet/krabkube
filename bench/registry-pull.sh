@@ -45,6 +45,21 @@ setup_registry() {
   docker push "$REG_IP:5000/krab/busybox:t48-late" >/dev/null
   docker logout "$REG_IP:5000" >/dev/null
   echo "Bench private registry $REG_IP:5000 serves two tags behind htpasswd auth"
+
+  REG_BEARER=${REG}-bearer
+  (umask 077; printf 'krabuser:%s' "$REG_PASS" | openssl base64 -A > "$TMP/reg-basic")
+  docker run -d --name "$REG_BEARER" --network "container:$REG" --label krab.io/bench=1 \
+    -e "REGISTRY_IP=$REG_IP" \
+    -v "$PWD/registry-bearer.py:/app/registry-bearer.py:ro" \
+    -v "$TMP/reg-ca.pem:/certs/ca.pem:ro" \
+    -v "$TMP/reg-tls.crt:/certs/tls.crt:ro" -v "$TMP/reg-tls.key:/certs/tls.key:ro" \
+    -v "$TMP/reg-basic:/certs/basic:ro" \
+    python:3.13-alpine python /app/registry-bearer.py >/dev/null
+  bearer_ready() {
+    [[ "$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' --cacert "$TMP/reg-ca.pem" \
+      "https://$REG_IP:5001/v2/")" == 401 ]]
+  }
+  wait_until bearer_ready
 }
 
 run_registry_cases() {
@@ -111,4 +126,23 @@ EOY
 
   kc get pods -o wide
   record_rss "2 private-registry pods" 15360
+
+  kci create secret docker-registry bearer-cred --docker-server="$REG_IP:5001" \
+    --docker-username=krabuser --docker-password="$REG_PASS" >/dev/null
+  kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: bearer}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-a}
+  imagePullSecrets: [{name: bearer-cred}]
+  containers:
+  - name: c
+    image: $REG_IP:5001/krab/busybox:t48
+    imagePullPolicy: Always
+    command: ["sleep", "3600"]
+EOY
+  kc wait --for=condition=Ready pod/bearer --timeout=240s
+  echo "Passed imagePullSecrets pull with a same-origin Bearer token issuer"
+  record_rss "3 private-registry pods" 15360
 }
