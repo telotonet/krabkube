@@ -32,6 +32,14 @@ jobs:
             ip link set lo up
             exec "$1" --ignored --exact native::net::tests::pod_network_end_to_end
           ' bash "$binary"
+      - name: Dual-stack service proxy nft validation
+        run: |
+          set -o pipefail
+          sudo apt-get install -y nftables
+          binary=$(cargo test --locked -p krab-agent --test services_nft_ip6 --no-run --message-format=json |
+            jq -r 'select(.profile.test and .executable != null) | .executable')
+          test -x "$binary"
+          sudo unshare --net --mount --propagation private bash -euc 'exec "$1"' bash "$binary"
       - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
       - name: RSS gate
         run: |
