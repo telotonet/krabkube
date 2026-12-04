@@ -1643,11 +1643,12 @@ impl Net {
     pub fn release(&self, id: &str) -> io::Result<()> {
         let _op = self.op();
         self.retire_ports(id, false)?;
-        let (key, previous) = {
+        let (key, previous, addr6) = {
             let st = self.st();
             let key = st.pod_of(id);
             let previous = key.as_ref().and_then(|k| st.pods.get(k)).cloned();
-            (key, previous)
+            let addr6 = key.as_ref().and_then(|k| ipam6::address_of(&st, k));
+            (key, previous, addr6)
         };
         if let (Some(key), Some(pod)) = (&key, &previous)
             && pod.uid.is_empty()
@@ -1666,6 +1667,9 @@ impl Net {
             if let (Some(key), Some(pod)) = (key, previous) {
                 if pending {
                     st.pending_setup.insert(key.clone());
+                }
+                if let Some(ip6) = addr6 {
+                    ipam6::restore_address(&mut st, &key, ip6);
                 }
                 st.pods.insert(key, pod);
             }
@@ -2487,7 +2491,14 @@ table inet x {
             .ok()
             .and_then(|p| p.parse().ok())
             .unwrap_or(16590);
-        let mut net = Net::open(&dir, NetConfig::new(&bridge, &subnet).unwrap()).unwrap();
+        let mut net = Net::open(
+            &dir,
+            NetConfig::new(&bridge, &subnet)
+                .unwrap()
+                .with_pod6("fd00:ee::/64")
+                .unwrap(),
+        )
+        .unwrap();
         net.start(&BTreeSet::new(), &BTreeSet::new()).unwrap();
         let a = net
             .attach(
@@ -2617,9 +2628,24 @@ table inet x {
         net.forget("t/b", "ub").unwrap();
         assert!(!netns_path("t/b").exists());
         assert!(net.pod_ip("t/b").is_none());
+        let pair6 = net.reserve_ipv6("t/a", "krab_t_a_c", "").unwrap();
+        assert_eq!(
+            pair6,
+            Some((a.ip, "fd00:ee::2".parse::<Ipv6Addr>().unwrap()))
+        );
+        net.suspend("krab_t_a_c").unwrap();
+        let state_path = std::mem::replace(&mut net.state_path, dir.join("missing/state"));
+        assert!(net.release("krab_t_a_c").is_err());
+        {
+            let st = net.st();
+            assert_eq!(st.pods.get("t/a").and_then(|p| p.ip), Some(a.ip));
+            assert_eq!(ipam6::address_of(&st, "t/a"), pair6.map(|p| p.1));
+        }
+        net.state_path = state_path;
         net.release("krab_t_a_c").unwrap();
-        assert!(!netns_path("t/a").exists() && !netns_path("t/b").exists());
         assert!(net.pod_ip("t/a").is_none());
+        assert!(ipam6::address_of(&net.st(), "t/a").is_none());
+        assert!(!netns_path("t/a").exists() && !netns_path("t/b").exists());
         net.shutdown();
         assert!(!Path::new("/sys/class/net").join(&bridge).exists());
         assert!(
