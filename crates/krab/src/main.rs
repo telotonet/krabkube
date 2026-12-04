@@ -21,7 +21,7 @@ fn usage() -> ! {
          \x20            [--encryption-key-file PATH]\n\
          \x20            [--allow-host-path DIR]... [--runtime docker|native]\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-hostnet]\n\
-         \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR] [--native-allow-cidr CIDR]...\n\
+         \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR] [--native-svc6-cidr CIDR] [--native-allow-cidr CIDR]...\n\
          \x20  krab agent --kubeconfig FILE --node-name NAME [--runtime docker|native] [--node-ip IP]\n\
          \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path DIR]...\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR|auto]\n\
@@ -551,6 +551,7 @@ fn serve(args: &[String]) {
     let mut native_bridge = "krab0".to_string();
     let mut native_subnet = "10.88.0.0/16".to_string();
     let mut native_pod6: Option<String> = None;
+    let mut native_svc6: Option<String> = None;
     let mut native_allow: Vec<String> = Vec::new();
     let mut key_file: Option<String> = None;
     while !rest.is_empty() {
@@ -586,6 +587,7 @@ fn serve(args: &[String]) {
             "--native-bridge" => native_bridge = next_val(&mut rest, &name),
             "--native-subnet" => native_subnet = next_val(&mut rest, &name),
             "--native-pod6-cidr" => native_pod6 = Some(next_val(&mut rest, &name)),
+            "--native-svc6-cidr" => native_svc6 = Some(next_val(&mut rest, &name)),
             "--native-allow-cidr" => native_allow.push(next_val(&mut rest, &name)),
             "--allow-host-path" => {
                 let d = next_val(&mut rest, &name);
@@ -609,6 +611,14 @@ fn serve(args: &[String]) {
     }
     if native_pod6.is_some() && runtime != "native" {
         fail("--native-pod6-cidr", "requires --runtime native");
+    }
+    if native_svc6.is_some() && runtime != "native" {
+        fail("--native-svc6-cidr", "requires --runtime native");
+    }
+    if let Some(c) = &native_svc6 {
+        cfg.svc6 = Some(Arc::new(
+            krab_api::Svc6::parse(c).unwrap_or_else(|e| fail("--native-svc6-cidr", e)),
+        ));
     }
     if cfg.token.is_none() {
         cfg.token = std::env::var("KRAB_TOKEN").ok();

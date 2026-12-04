@@ -46,6 +46,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use util::now_secs;
+pub use write::Svc6;
 use write::{Opts, Sub};
 
 const MAX_BODY: usize = 3 << 20;
@@ -62,6 +63,7 @@ pub struct Config {
     pub watch_log_bytes: usize,
     pub bookmark_interval: Duration,
     pub allow_host_paths: Arc<Vec<PathBuf>>,
+    pub svc6: Option<Arc<Svc6>>,
 }
 
 impl Default for Config {
@@ -74,6 +76,7 @@ impl Default for Config {
             watch_log_bytes: 512 * 1024,
             bookmark_interval: Duration::from_secs(60),
             allow_host_paths: Arc::default(),
+            svc6: None,
         }
     }
 }
@@ -223,13 +226,14 @@ fn parse_query(q: Option<&str>) -> Query {
 }
 
 impl Query {
-    fn opts(&self, allow_host: &Arc<Vec<PathBuf>>) -> Opts {
+    fn opts(&self, cfg: &Config) -> Opts {
         Opts {
             dry: self.dry,
             manager: self.manager.clone(),
             force: self.force,
             propagation: self.propagation.clone(),
-            allow_host: allow_host.clone(),
+            allow_host: cfg.allow_host_paths.clone(),
+            svc6: cfg.svc6.clone(),
         }
     }
 }
@@ -738,21 +742,13 @@ async fn resource<R: Runtime>(
         },
         (&Method::POST, None, None) if def.can("create") => match read_body(req).await {
             Ok(b) => parse_body(&ctype, &b)
-                .and_then(|v| write::create(store, def, ns, v, &q.opts(&app.cfg.allow_host_paths))),
+                .and_then(|v| write::create(store, def, ns, v, &q.opts(&app.cfg))),
             Err(e) => Err(e),
         },
         (&Method::PUT, Some(n), None | Some("status") | Some("scale")) if def.can("update") => {
             match read_body(req).await {
                 Ok(b) => parse_body(&ctype, &b).and_then(|v| {
-                    write::update(
-                        store,
-                        def,
-                        ns,
-                        n,
-                        Sub::from(sub),
-                        v,
-                        &q.opts(&app.cfg.allow_host_paths),
-                    )
+                    write::update(store, def, ns, n, Sub::from(sub), v, &q.opts(&app.cfg))
                 }),
                 Err(e) => Err(e),
             }
@@ -767,21 +763,21 @@ async fn resource<R: Runtime>(
                     Sub::from(sub),
                     &ctype,
                     &b,
-                    &q.opts(&app.cfg.allow_host_paths),
+                    &q.opts(&app.cfg),
                 ),
                 Err(e) => Err(e),
             }
         }
         (&Method::DELETE, Some(n), None) if def.can("delete") => match read_body(req).await {
             Ok(b) => {
-                let mut opts = q.opts(&app.cfg.allow_host_paths);
+                let mut opts = q.opts(&app.cfg);
                 let pre = write::delete_opts(&b, &mut opts);
                 write::delete(store, def, ns, n, &opts, pre)
             }
             Err(e) => Err(e),
         },
         (&Method::DELETE, None, None) if def.can("deletecollection") => {
-            let mut opts = q.opts(&app.cfg.allow_host_paths);
+            let mut opts = q.opts(&app.cfg);
             if let Ok(b) = read_body(req).await {
                 write::delete_opts(&b, &mut opts);
             }

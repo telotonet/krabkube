@@ -10,6 +10,7 @@ use bytes::Bytes;
 use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,6 +41,7 @@ pub struct Opts {
     pub force: bool,
     pub propagation: Option<String>,
     pub allow_host: Arc<Vec<PathBuf>>,
+    pub svc6: Option<Arc<Svc6>>,
 }
 
 enum Fail {
@@ -158,7 +160,76 @@ fn invalid(def: &ResDef, name: &str, causes: Vec<(String, String)>) -> ApiError 
 
 pub struct SvcUsage {
     ips: HashSet<u32>,
+    ips6: HashSet<Ipv6Addr>,
     ports: HashSet<u64>,
+}
+
+fn v6_mask(prefix: u8) -> u128 {
+    u128::MAX << (128 - prefix as u128)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Svc6 {
+    network: Ipv6Addr,
+    prefix: u8,
+}
+
+impl Svc6 {
+    pub fn parse(cidr: &str) -> Result<Svc6, String> {
+        let (addr, plen) = cidr
+            .split_once('/')
+            .ok_or_else(|| format!("invalid CIDR {cidr}: expected ADDRESS/PREFIX"))?;
+        let network: Ipv6Addr = addr
+            .parse()
+            .map_err(|_| format!("invalid CIDR {cidr}: {addr} is not an IPv6 address"))?;
+        let prefix: u8 = plen
+            .parse()
+            .map_err(|_| format!("invalid CIDR {cidr}: prefix is not a number"))?;
+        if !(64..=112).contains(&prefix) {
+            return Err(format!(
+                "invalid CIDR {cidr}: service prefix must be between 64 and 112"
+            ));
+        }
+        if network.to_bits() & v6_mask(prefix) != network.to_bits() {
+            return Err(format!("invalid CIDR {cidr}: {addr} has host bits set"));
+        }
+        let segs = network.segments();
+        if network.is_unspecified()
+            || network.is_loopback()
+            || network.is_multicast()
+            || (segs[..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff)
+            || (segs[0] & 0xffc0) == 0xfe80
+        {
+            return Err(format!(
+                "invalid CIDR {cidr}: service addresses must be globally routable unicast"
+            ));
+        }
+        Ok(Svc6 { network, prefix })
+    }
+
+    fn contains(&self, a: Ipv6Addr) -> bool {
+        a.to_bits() & v6_mask(self.prefix) == self.network.to_bits()
+    }
+
+    fn allocate(&self, used: &HashSet<Ipv6Addr>) -> Option<Ipv6Addr> {
+        let hosts = (1u128 << (128 - self.prefix as u128)).saturating_sub(2);
+        let cap = hosts.min(0xffff);
+        if cap == 0 {
+            return None;
+        }
+        let start = (rand_u64() as u128) % cap;
+        for i in 0..cap {
+            let a = Ipv6Addr::from_bits(self.network.to_bits() | (2 + (start + i) % cap));
+            if !used.contains(&a) {
+                return Some(a);
+            }
+        }
+        None
+    }
+
+    fn range(&self) -> String {
+        format!("{}/{}", self.network, self.prefix)
+    }
 }
 
 const SVC_NET: u32 = 0x0a60_0000;
@@ -184,6 +255,7 @@ fn ip_str(n: u32) -> String {
 pub fn svc_usage(store: &MemStore, exclude: &str) -> SvcUsage {
     let mut u = SvcUsage {
         ips: HashSet::new(),
+        ips6: HashSet::new(),
         ports: HashSet::new(),
     };
     for (k, b) in store.list("services/").items {
@@ -195,6 +267,16 @@ pub fn svc_usage(store: &MemStore, exclude: &str) -> SvcUsage {
         };
         if let Some(ip) = ip_u32(s(&v, "/spec/clusterIP")) {
             u.ips.insert(ip);
+        }
+        for ip in v
+            .pointer("/spec/clusterIPs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(a) = ip.as_str().and_then(|x| x.parse::<Ipv6Addr>().ok()) {
+                u.ips6.insert(a);
+            }
         }
         for p in v
             .pointer("/spec/ports")
@@ -214,11 +296,89 @@ fn svc_alloc(
     o: &mut Value,
     old: Option<&Value>,
     used: &SvcUsage,
+    net6: Option<&Svc6>,
 ) -> Result<(), Vec<(String, String)>> {
     let ty = s(o, "/spec/type").to_string();
     if ty == "ExternalName" {
         return Ok(());
     }
+    let policy = s(o, "/spec/ipFamilyPolicy").to_string();
+    if !policy.is_empty()
+        && !matches!(
+            policy.as_str(),
+            "SingleStack" | "PreferDualStack" | "RequireDualStack"
+        )
+    {
+        return Err(vec![(
+            "spec.ipFamilyPolicy".into(),
+            format!(
+                "Unsupported value: \"{policy}\": supported values: \"SingleStack\", \"PreferDualStack\", \"RequireDualStack\""
+            ),
+        )]);
+    }
+    let mut fams: Vec<&str> = Vec::new();
+    if let Some(f) = o.pointer("/spec/ipFamilies").filter(|v| !v.is_null()) {
+        let list = f.as_array().ok_or_else(|| {
+            vec![(
+                "spec.ipFamilies".to_string(),
+                "Invalid value: must be an array of IP family strings".to_string(),
+            )]
+        })?;
+        for x in list {
+            let fam = x.as_str().ok_or_else(|| {
+                vec![(
+                    "spec.ipFamilies".to_string(),
+                    format!("Invalid value: {x}: must be a string"),
+                )]
+            })?;
+            if !matches!(fam, "IPv4" | "IPv6") {
+                return Err(vec![(
+                    "spec.ipFamilies".into(),
+                    format!("Invalid value: \"{fam}\": must be \"IPv4\" or \"IPv6\""),
+                )]);
+            }
+            if fams.contains(&fam) {
+                return Err(vec![(
+                    "spec.ipFamilies".into(),
+                    format!("Duplicate value: \"{fam}\""),
+                )]);
+            }
+            fams.push(fam);
+        }
+    }
+    let mut explicit6: Option<Ipv6Addr> = None;
+    if let Some(list) = o.pointer("/spec/clusterIPs").and_then(Value::as_array) {
+        for ip in list.iter().filter_map(Value::as_str) {
+            if let Ok(a) = ip.parse::<Ipv6Addr>() {
+                explicit6 = Some(a);
+            }
+        }
+    }
+    let v6_wanted = fams.contains(&"IPv6")
+        || explicit6.is_some()
+        || matches!(policy.as_str(), "PreferDualStack" | "RequireDualStack");
+    if v6_wanted
+        && net6.is_none()
+        && (policy == "RequireDualStack" || fams.contains(&"IPv6") || explicit6.is_some())
+    {
+        return Err(vec![(
+            "spec.ipFamilies".into(),
+            "Invalid value: \"IPv6\": ipfamily IPv6 is not configured on cluster".into(),
+        )]);
+    }
+    if fams.contains(&"IPv6") && !fams.contains(&"IPv4") {
+        return Err(vec![(
+            "spec.ipFamilies".into(),
+            "Invalid value: [\"IPv6\"]: IPv4 must remain the primary IP family".into(),
+        )]);
+    }
+    if policy == "SingleStack" && fams.len() > 1 {
+        return Err(vec![(
+            "spec.ipFamilyPolicy".into(),
+            "Invalid value: \"SingleStack\": cannot be used with more than one IP family".into(),
+        )]);
+    }
+    let dual = v6_wanted && net6.is_some();
     let new_ip = s(o, "/spec/clusterIP").to_string();
     let old_ip = old.map(|v| s(v, "/spec/clusterIP").to_string());
     let ip = match (&old_ip, new_ip.as_str()) {
@@ -280,12 +440,81 @@ fn svc_alloc(
             }
         },
     };
+    let old6 = old.and_then(|v| {
+        v.pointer("/spec/clusterIPs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(|x| x.parse::<Ipv6Addr>().ok())
+    });
+    let ip6 = match (old6, dual, ip.as_str()) {
+        (Some(a), true, _) => {
+            if let Some(x) = explicit6.filter(|x| *x != a) {
+                return Err(vec![(
+                    "spec.clusterIPs[1]".into(),
+                    format!("Invalid value: []string{{\"{x}\"}}: may not change once set"),
+                )]);
+            }
+            Some(a)
+        }
+        (Some(_), false, _) => None,
+        (None, true, "None") => None,
+        (None, true, _) => {
+            let n = net6.unwrap();
+            match explicit6 {
+                Some(x) => {
+                    if !n.contains(x) {
+                        return Err(vec![(
+                            "spec.clusterIPs".into(),
+                            format!(
+                                "Invalid value: []string{{\"{x}\"}}: failed to allocate IP {x}: the provided IP ({x}) is not in the valid range. The range of valid IPs is {}",
+                                n.range()
+                            ),
+                        )]);
+                    }
+                    if used.ips6.contains(&x) {
+                        return Err(vec![(
+                            "spec.clusterIPs".into(),
+                            format!(
+                                "Invalid value: []string{{\"{x}\"}}: failed to allocate IP {x}: provided IP is already allocated"
+                            ),
+                        )]);
+                    }
+                    Some(x)
+                }
+                None => Some(n.allocate(&used.ips6).ok_or_else(|| {
+                    vec![(
+                        "spec.clusterIPs".into(),
+                        "Internal error: range is full".into(),
+                    )]
+                })?),
+            }
+        }
+        (None, false, _) => None,
+    };
     let spec = o["spec"].as_object_mut().unwrap();
     spec.insert("clusterIP".into(), json!(ip));
-    spec.insert("clusterIPs".into(), json!([ip]));
-    spec.entry("ipFamilies").or_insert_with(|| json!(["IPv4"]));
-    spec.entry("ipFamilyPolicy")
-        .or_insert_with(|| json!("SingleStack"));
+    let mut cluster_ips = vec![json!(ip)];
+    if let Some(a) = ip6 {
+        cluster_ips.push(json!(a.to_string()));
+    }
+    spec.insert("clusterIPs".into(), json!(cluster_ips));
+    if dual {
+        spec.insert("ipFamilies".into(), json!(["IPv4", "IPv6"]));
+        spec.insert(
+            "ipFamilyPolicy".into(),
+            json!(if policy.is_empty() {
+                "PreferDualStack"
+            } else {
+                policy.as_str()
+            }),
+        );
+    } else {
+        spec.entry("ipFamilies").or_insert_with(|| json!(["IPv4"]));
+        spec.entry("ipFamilyPolicy")
+            .or_insert_with(|| json!("SingleStack"));
+    }
     if ty == "NodePort" || ty == "LoadBalancer" {
         let old_ports: Vec<Value> = old
             .and_then(|v| v.pointer("/spec/ports"))
@@ -429,7 +658,8 @@ pub fn create(store: &MemStore, def: &ResDef, ns: Option<&str>, mut o: Value, op
         if !o.get("spec").is_some_and(Value::is_object) {
             o["spec"] = json!({});
         }
-        svc_alloc(&mut o, None, &svc_usage(store, &key)).map_err(|e| invalid(def, &name, e))?;
+        svc_alloc(&mut o, None, &svc_usage(store, &key), opts.svc6.as_deref())
+            .map_err(|e| invalid(def, &name, e))?;
     }
     let m = meta(&mut o);
     m.insert("uid".into(), json!(new_uid()));
@@ -650,7 +880,8 @@ fn update_with(
             if !res.get("spec").is_some_and(Value::is_object) {
                 res["spec"] = json!({});
             }
-            svc_alloc(&mut res, Some(&old), u).map_err(|e| invalid(def, name, e))?;
+            svc_alloc(&mut res, Some(&old), u, opts.svc6.as_deref())
+                .map_err(|e| invalid(def, name, e))?;
         }
         let mut cmp = res.clone();
         set_rv(&mut cmp, 0);
@@ -1065,6 +1296,192 @@ mod tests {
                 .code,
             422
         );
+    }
+
+    fn svc6() -> Arc<Svc6> {
+        Arc::new(Svc6::parse("fd00:10:96::/112").unwrap())
+    }
+
+    fn dual_opts() -> Opts {
+        Opts {
+            svc6: Some(svc6()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn svc6_parses_only_usable_service_cidrs() {
+        assert!(Svc6::parse("fd00:10:96::/112").is_ok());
+        assert!(Svc6::parse("2000::/64").is_ok());
+        assert!(Svc6::parse("fd00:10:96::").is_err());
+        assert!(Svc6::parse("10.96.0.0/16").is_err());
+        assert!(Svc6::parse("fd00:10:96::1/112").is_err());
+        assert!(Svc6::parse("fd00:10:96::/63").is_err());
+        assert!(Svc6::parse("fe80::/64").is_err());
+        assert!(Svc6::parse("ff00::/64").is_err());
+        assert!(Svc6::parse("::/64").is_err());
+        assert!(Svc6::parse("::1/126").is_err());
+        assert!(Svc6::parse("::ffff:1.2.3.4/96").is_err());
+    }
+
+    #[test]
+    fn dual_service_allocates_second_cluster_ip() {
+        let st = store();
+        let d = find("", "v1", "services").unwrap();
+        let o = json!({"metadata": {"name": "s"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "PreferDualStack"}});
+        let (_, b) = create(&st, d, Some("d"), o, &dual_opts()).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        let ips = v["spec"]["clusterIPs"].as_array().unwrap();
+        assert_eq!(ips.len(), 2);
+        assert!(ips[0].as_str().unwrap().starts_with("10.96."));
+        assert_eq!(v["spec"]["clusterIP"], ips[0]);
+        assert_eq!(v["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+        assert_eq!(v["spec"]["ipFamilyPolicy"], "PreferDualStack");
+        let net = Svc6::parse("fd00:10:96::/112").unwrap();
+        let mut sixes = HashSet::new();
+        sixes.insert(ips[1].as_str().unwrap().parse::<Ipv6Addr>().unwrap());
+        for i in 0..20 {
+            let o = json!({"metadata": {"name": format!("s{i}")}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "RequireDualStack"}});
+            let (_, b) = create(&st, d, Some("d"), o, &dual_opts()).unwrap();
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            let a: Ipv6Addr = v["spec"]["clusterIPs"][1]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(net.contains(a));
+            assert!(sixes.insert(a));
+        }
+    }
+
+    #[test]
+    fn single_stack_objects_unchanged_with_service6() {
+        let st = store();
+        let d = find("", "v1", "services").unwrap();
+        let o = json!({"metadata": {"name": "s"}, "spec": {"ports": [{"port": 80}]}});
+        let (_, b) = create(&st, d, Some("d"), o, &dual_opts()).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["spec"]["clusterIPs"].as_array().unwrap().len(), 1);
+        assert_eq!(v["spec"]["clusterIPs"][0], v["spec"]["clusterIP"]);
+        assert_eq!(v["spec"]["ipFamilies"], json!(["IPv4"]));
+        assert_eq!(v["spec"]["ipFamilyPolicy"], "SingleStack");
+    }
+
+    #[test]
+    fn v6_requests_need_the_service_range() {
+        let st = store();
+        let d = find("", "v1", "services").unwrap();
+        let fams = json!({"metadata": {"name": "a"}, "spec": {"ports": [{"port": 80}], "ipFamilies": ["IPv4", "IPv6"]}});
+        let e = create(&st, d, Some("d"), fams, &Opts::default()).unwrap_err();
+        assert_eq!(e.code, 422);
+        assert!(e.message.contains("not configured"));
+        let req = json!({"metadata": {"name": "b"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "RequireDualStack"}});
+        assert_eq!(
+            create(&st, d, Some("d"), req, &Opts::default())
+                .unwrap_err()
+                .code,
+            422
+        );
+        let pref = json!({"metadata": {"name": "c"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "PreferDualStack"}});
+        let (_, b) = create(&st, d, Some("d"), pref, &Opts::default()).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["spec"]["clusterIPs"].as_array().unwrap().len(), 1);
+        assert_eq!(v["spec"]["ipFamilyPolicy"], "PreferDualStack");
+    }
+
+    #[test]
+    fn bad_family_and_policy_values_rejected() {
+        let st = store();
+        let d = find("", "v1", "services").unwrap();
+        for (name, spec) in [
+            ("a", json!({"ports": [{"port": 80}], "ipFamilies": ["IPX"]})),
+            (
+                "b",
+                json!({"ports": [{"port": 80}], "ipFamilies": ["IPv4", "IPv4"]}),
+            ),
+            (
+                "c",
+                json!({"ports": [{"port": 80}], "ipFamilyPolicy": "DualStack"}),
+            ),
+            (
+                "d",
+                json!({"ports": [{"port": 80}], "ipFamilies": ["IPv4", "IPv6"], "ipFamilyPolicy": "SingleStack"}),
+            ),
+            (
+                "e",
+                json!({"ports": [{"port": 80}], "ipFamilies": ["IPv6"]}),
+            ),
+        ] {
+            let o = json!({"metadata": {"name": name}, "spec": spec});
+            let opts = if name == "e" {
+                dual_opts()
+            } else {
+                Opts::default()
+            };
+            assert_eq!(
+                create(&st, d, Some("d"), o, &opts).unwrap_err().code,
+                422,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_secondary_headless_and_conflicts() {
+        let st = store();
+        let d = find("", "v1", "services").unwrap();
+        let o = json!({"metadata": {"name": "a"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "PreferDualStack", "clusterIPs": ["fd00:10:96::beef"]}});
+        let (_, b) = create(&st, d, Some("d"), o, &dual_opts()).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["spec"]["clusterIPs"][1], "fd00:10:96::beef");
+        let o = json!({"metadata": {"name": "b"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "PreferDualStack", "clusterIPs": ["fd00:10:96::beef"]}});
+        assert_eq!(
+            create(&st, d, Some("d"), o, &dual_opts()).unwrap_err().code,
+            422
+        );
+        let o = json!({"metadata": {"name": "c"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "PreferDualStack", "clusterIPs": ["fd00:ff::1"]}});
+        assert_eq!(
+            create(&st, d, Some("d"), o, &dual_opts()).unwrap_err().code,
+            422
+        );
+        let o = json!({"metadata": {"name": "h"}, "spec": {"clusterIP": "None", "ipFamilyPolicy": "PreferDualStack", "selector": {"app": "x"}}});
+        let (_, b) = create(&st, d, Some("d"), o, &dual_opts()).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["spec"]["clusterIPs"], json!(["None"]));
+        assert_eq!(v["spec"]["ipFamilies"], json!(["IPv4", "IPv6"]));
+    }
+
+    #[test]
+    fn updates_keep_immutable_and_release_secondary() {
+        let st = store();
+        let d = find("", "v1", "services").unwrap();
+        let o = json!({"metadata": {"name": "s"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "PreferDualStack", "clusterIPs": ["fd00:10:96::beef"]}});
+        let (_, b) = create(&st, d, Some("d"), o, &dual_opts()).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        let mut put = v.clone();
+        put["spec"]["ports"] = json!([{"port": 8080}]);
+        let (_, b) = update(&st, d, Some("d"), "s", Sub::Main, put, &dual_opts()).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["spec"]["clusterIPs"][1], "fd00:10:96::beef");
+        let mut put = v.clone();
+        put["spec"]["clusterIPs"] = json!(["fd00:10:96::feed"]);
+        assert_eq!(
+            update(&st, d, Some("d"), "s", Sub::Main, put, &dual_opts())
+                .unwrap_err()
+                .code,
+            422
+        );
+        let mut put = v.clone();
+        let sp = put["spec"].as_object_mut().unwrap();
+        sp.remove("ipFamilyPolicy");
+        sp.remove("ipFamilies");
+        sp.remove("clusterIPs");
+        let (_, b) = update(&st, d, Some("d"), "s", Sub::Main, put, &dual_opts()).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["spec"]["clusterIPs"].as_array().unwrap().len(), 1);
+        assert_eq!(v["spec"]["ipFamilyPolicy"], "SingleStack");
+        let o = json!({"metadata": {"name": "t"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "PreferDualStack", "clusterIPs": ["fd00:10:96::beef"]}});
+        create(&st, d, Some("d"), o, &dual_opts()).unwrap();
     }
 
     #[test]
