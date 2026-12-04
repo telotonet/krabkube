@@ -296,6 +296,31 @@ container process and data survived an agent restart. Pod deletion cleared the
 publish mount and the driver's staging record. Agent RSS with one CSI Pod was
 7280 KiB. [CSI systemd run](https://github.com/telotonet/krabkube/actions/runs/47335226612)
 
+## Prometheus scrape (commit 46c7197, 2026-12-04)
+
+Prometheus scraped node, Pod and container metrics on k3s 1.34.1. The fixture
+verified `401` without credentials and `403` on `/stats/summary` with a token
+limited to `get nodes/metrics`. `kubectl top` also passed. Agent RSS was 6344
+KiB at idle and 7512 KiB after scraping two Pods.
+[Agent compatibility run](https://github.com/telotonet/krabkube/actions/runs/47333861729)
+
+The paired VM run measured 5832/8564 KiB (idle/20 Pods) for v0.2.9 and
+6112/8836 KiB for 46c7197, with zero restarts on both sides. The release
+comparison includes the binary layout shift recorded above. Against the
+change's direct parent, idle RSS was 6348/6336 KiB (parent/candidate).
+After 20 Pods settled, three readings ranged from 9384 to 9408 KiB for the
+parent and from 9284 to 9296 KiB for the candidate. File-backed RSS was equal
+in both phases. [Paired VM run](https://github.com/telotonet/krabkube/actions/runs/47333862118),
+[direct-parent run](https://github.com/telotonet/krabkube/actions/runs/47338867002)
+
+## Private registry authentication (2026-12-04)
+
+The native worker pulled a private image through a TLS registry that issued
+Bearer tokens at the registry's origin. The Basic-auth cases also passed,
+including rejection of an anonymous pull and retry after a pull secret appeared.
+Agent RSS on the k3s fixture was 6532 KiB at idle and 7432 KiB with three Pods.
+[Private registry worker run](https://github.com/telotonet/krabkube/actions/runs/47339056669)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
