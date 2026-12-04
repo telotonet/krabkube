@@ -5,7 +5,7 @@ use krab_dns::{Config as DnsConfig, Records};
 use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -37,12 +37,13 @@ fn ready_addrs(
     slices: &BTreeMap<String, Value>,
     namespace: &str,
     svc: &str,
-) -> Vec<(Ipv4Addr, Vec<SlicePort>)> {
+    address_type: &str,
+) -> Vec<(IpAddr, Vec<SlicePort>)> {
     let mut out = Vec::new();
     for sl in slices.values() {
         if ns(sl) != namespace
             || s(sl, "/metadata/labels/kubernetes.io~1service-name") != svc
-            || s(sl, "/addressType") != "IPv4"
+            || s(sl, "/addressType") != address_type
         {
             continue;
         }
@@ -64,7 +65,7 @@ fn ready_addrs(
             }
             if let Some(ip) = e["addresses"][0]
                 .as_str()
-                .and_then(|a| a.parse::<Ipv4Addr>().ok())
+                .and_then(|a| a.parse::<IpAddr>().ok())
             {
                 out.push((ip, ports.clone()));
             }
@@ -86,7 +87,14 @@ pub fn build_rules(
         if s(svc, "/spec/type") == "ExternalName" {
             continue;
         }
-        let addrs = ready_addrs(slices, ns(svc), name(svc));
+        let addrs: Vec<(Ipv4Addr, Vec<SlicePort>)> =
+            ready_addrs(slices, ns(svc), name(svc), "IPv4")
+                .into_iter()
+                .filter_map(|(ip, ports)| match ip {
+                    IpAddr::V4(ip) => Some((ip, ports)),
+                    IpAddr::V6(_) => None,
+                })
+                .collect();
         for sp in svc["spec"]["ports"].as_array().into_iter().flatten() {
             let proto = match sp["protocol"].as_str().unwrap_or("TCP") {
                 "TCP" => "tcp",
@@ -155,7 +163,7 @@ pub fn dns_records(
     services: &BTreeMap<String, Value>,
     slices: &BTreeMap<String, Value>,
     domain: &str,
-) -> BTreeMap<String, Vec<Ipv4Addr>> {
+) -> BTreeMap<String, Vec<IpAddr>> {
     let mut out = BTreeMap::new();
     for svc in services.values() {
         if s(svc, "/spec/type") == "ExternalName" {
@@ -164,19 +172,33 @@ pub fn dns_records(
         let fqdn = format!("{}.{}.svc.{domain}", name(svc), ns(svc));
         match s(svc, "/spec/clusterIP") {
             "None" => {
-                let ips: Vec<Ipv4Addr> = ready_addrs(slices, ns(svc), name(svc))
-                    .into_iter()
+                let ips: BTreeSet<IpAddr> = ["IPv4", "IPv6"]
+                    .iter()
+                    .flat_map(|t| ready_addrs(slices, ns(svc), name(svc), t))
                     .map(|(ip, _)| ip)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
                     .collect();
                 if !ips.is_empty() {
-                    out.insert(fqdn, ips);
+                    out.insert(fqdn, ips.into_iter().collect());
                 }
             }
             cip => {
-                if let Ok(ip) = cip.parse::<Ipv4Addr>() {
-                    out.insert(fqdn, vec![ip]);
+                let mut ips: BTreeSet<IpAddr> = BTreeSet::new();
+                match svc["spec"]["clusterIPs"].as_array() {
+                    Some(list) => {
+                        for a in list.iter().filter_map(Value::as_str) {
+                            if let Ok(ip) = a.parse::<IpAddr>() {
+                                ips.insert(ip);
+                            }
+                        }
+                    }
+                    None => {
+                        if let Ok(ip) = cip.parse::<IpAddr>() {
+                            ips.insert(ip);
+                        }
+                    }
+                }
+                if !ips.is_empty() {
+                    out.insert(fqdn, ips.into_iter().collect());
                 }
             }
         }
@@ -277,7 +299,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let mut services: BTreeMap<String, Value> = BTreeMap::new();
     let mut slices: BTreeMap<String, Value> = BTreeMap::new();
     let mut last_script = String::new();
-    let mut last_dns: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
+    let mut last_dns: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     loop {
         tokio::select! {
             m = srx.recv() => match m { Some(m) => apply_all(&mut services, m), None => return },
@@ -323,6 +345,7 @@ pub async fn teardown() {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::net::Ipv6Addr;
 
     fn svc(n: &str, ip: &str, ports: Value) -> Value {
         json!({"metadata": {"name": n, "namespace": "d"}, "spec": {"clusterIP": ip, "ports": ports}})
@@ -409,15 +432,51 @@ mod tests {
         let d = dns_records(&sv, &sl, "cluster.local");
         assert_eq!(
             d["web.d.svc.cluster.local"],
-            vec![Ipv4Addr::new(10, 43, 0, 5)]
+            vec![IpAddr::from(Ipv4Addr::new(10, 43, 0, 5))]
         );
         assert_eq!(
             d["hl.d.svc.cluster.local"],
-            vec![Ipv4Addr::new(10, 42, 1, 7)]
+            vec![IpAddr::from(Ipv4Addr::new(10, 42, 1, 7))]
         );
         assert_eq!(
             d["none.d.svc.cluster.local"],
-            vec![Ipv4Addr::new(10, 43, 0, 6)]
+            vec![IpAddr::from(Ipv4Addr::new(10, 43, 0, 6))]
+        );
+    }
+
+    #[test]
+    fn dns_answers_both_families_for_dual_stack() {
+        let (mut sv, mut sl) = maps();
+        sv.insert(
+            "d/dual".into(),
+            json!({"metadata": {"name": "dual", "namespace": "d"},
+                "spec": {"clusterIP": "10.43.0.7",
+                    "clusterIPs": ["10.43.0.7", "fd00:96::7"],
+                    "ipFamilies": ["IPv4", "IPv6"],
+                    "ports": [{"port": 80}]}}),
+        );
+        sv.insert("d/hl6".into(), svc("hl6", "None", json!([{"port": 80}])));
+        sl.insert(
+            "d/hl6-b".into(),
+            json!({"metadata": {"name": "hl6-b", "namespace": "d",
+                    "labels": {"kubernetes.io/service-name": "hl6"}},
+                "addressType": "IPv6",
+                "endpoints": [{"addresses": ["fd00:10:244::9"], "conditions": {"ready": true}}],
+                "ports": [{"port": 80}]}),
+        );
+        let d = dns_records(&sv, &sl, "cluster.local");
+        assert_eq!(
+            d["dual.d.svc.cluster.local"],
+            vec![
+                IpAddr::from(Ipv4Addr::new(10, 43, 0, 7)),
+                IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 7)),
+            ]
+        );
+        assert_eq!(
+            d["hl6.d.svc.cluster.local"],
+            vec![IpAddr::V6(Ipv6Addr::new(
+                0xfd00, 0x10, 0x244, 0, 0, 0, 0, 9
+            ))]
         );
     }
 

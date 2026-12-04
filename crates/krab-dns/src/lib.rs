@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,14 +63,14 @@ fn normalize(name: &str) -> String {
 }
 
 #[derive(Clone, Default)]
-pub struct Records(Arc<RwLock<HashMap<String, Vec<Ipv4Addr>>>>);
+pub struct Records(Arc<RwLock<HashMap<String, Vec<IpAddr>>>>);
 
 impl Records {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub async fn set(&self, name: &str, ips: Vec<Ipv4Addr>) {
+    pub async fn set(&self, name: &str, ips: Vec<IpAddr>) {
         self.0.write().await.insert(normalize(name), ips);
     }
 
@@ -78,7 +78,7 @@ impl Records {
         self.0.write().await.remove(&normalize(name));
     }
 
-    pub async fn get(&self, name: &str) -> Option<Vec<Ipv4Addr>> {
+    pub async fn get(&self, name: &str) -> Option<Vec<IpAddr>> {
         self.0.read().await.get(&normalize(name)).cloned()
     }
 }
@@ -187,7 +187,14 @@ fn encode_name(name: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn build_response(query: &Query, rcode: u16, answers: &[Ipv4Addr]) -> Vec<u8> {
+fn record_family(ip: &IpAddr) -> (u16, usize) {
+    match ip {
+        IpAddr::V4(_) => (TYPE_A, 4),
+        IpAddr::V6(_) => (TYPE_AAAA, 16),
+    }
+}
+
+pub fn build_response(query: &Query, rcode: u16, answers: &[IpAddr]) -> Vec<u8> {
     let encoded = match encode_name(&query.name) {
         Some(encoded) => encoded,
         None => {
@@ -198,14 +205,19 @@ pub fn build_response(query: &Query, rcode: u16, answers: &[Ipv4Addr]) -> Vec<u8
             return out;
         }
     };
-    let record_len = encoded.len() + 10;
-    let budget = MAX_PACKET.saturating_sub(HEADER_LEN + encoded.len() + 4);
-    let count = if rcode == NOERROR {
-        answers.len().min(budget / record_len)
-    } else {
-        0
-    };
-    let mut out = Vec::with_capacity(HEADER_LEN + encoded.len() + 4 + count * record_len);
+    let mut budget = MAX_PACKET.saturating_sub(HEADER_LEN + encoded.len() + 4);
+    let mut count = 0;
+    if rcode == NOERROR {
+        for ip in answers {
+            let len = encoded.len() + 10 + record_family(ip).1;
+            if len > budget {
+                break;
+            }
+            budget -= len;
+            count += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + encoded.len() + 4 + count * (encoded.len() + 26));
     out.extend_from_slice(&query.id.to_be_bytes());
     let mut flags = 0x8000 | 0x0080 | (rcode & 0x000F);
     if query.rd {
@@ -221,12 +233,16 @@ pub fn build_response(query: &Query, rcode: u16, answers: &[Ipv4Addr]) -> Vec<u8
     out.extend_from_slice(&query.qclass.to_be_bytes());
     if rcode == NOERROR {
         for ip in &answers[..count] {
+            let (rdtype, rdlen) = record_family(ip);
             out.extend_from_slice(&encoded);
-            out.extend_from_slice(&TYPE_A.to_be_bytes());
+            out.extend_from_slice(&rdtype.to_be_bytes());
             out.extend_from_slice(&CLASS_IN.to_be_bytes());
             out.extend_from_slice(&5u32.to_be_bytes());
-            out.extend_from_slice(&4u16.to_be_bytes());
-            out.extend_from_slice(&ip.octets());
+            out.extend_from_slice(&(rdlen as u16).to_be_bytes());
+            match ip {
+                IpAddr::V4(ip) => out.extend_from_slice(&ip.octets()),
+                IpAddr::V6(ip) => out.extend_from_slice(&ip.octets()),
+            }
         }
     }
     out
@@ -289,7 +305,14 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
         } else if in_zone(&query.name, &suffix, &dot_suffix) {
             let ips = records.get(&query.name).await;
             match ips {
-                Some(ips) if query.qtype == TYPE_A => build_response(&query, NOERROR, &ips),
+                Some(ips) if query.qtype == TYPE_A => {
+                    let v4: Vec<IpAddr> = ips.into_iter().filter(IpAddr::is_ipv4).collect();
+                    build_response(&query, NOERROR, &v4)
+                }
+                Some(ips) if query.qtype == TYPE_AAAA => {
+                    let v6: Vec<IpAddr> = ips.into_iter().filter(IpAddr::is_ipv6).collect();
+                    build_response(&query, NOERROR, &v6)
+                }
                 Some(_) => build_response(&query, NOERROR, &[]),
                 None => build_response(&query, NXDOMAIN, &[]),
             }
@@ -308,6 +331,7 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
         let mut v = vec![0u8; HEADER_LEN];
@@ -444,7 +468,7 @@ mod tests {
     fn builds_a_response() {
         let packet = build_query(7, "web.svc.cluster.local", TYPE_A);
         let q = parse_query(&packet).unwrap();
-        let resp = build_response(&q, NOERROR, &[Ipv4Addr::new(10, 0, 0, 5)]);
+        let resp = build_response(&q, NOERROR, &[IpAddr::from(Ipv4Addr::new(10, 0, 0, 5))]);
         assert_eq!(&resp[0..2], &7u16.to_be_bytes());
         assert_eq!(resp[2] & 0x80, 0x80);
         assert_eq!(rcode(&resp), NOERROR);
@@ -475,12 +499,12 @@ mod tests {
     #[tokio::test]
     async fn records_normalize_names() {
         let records = Records::new();
-        let ip = vec![Ipv4Addr::new(10, 244, 0, 1)];
+        let ip = vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 1))];
         records.set("Web.SVC.Cluster.Local.", ip.clone()).await;
         assert_eq!(records.get("web.svc.cluster.local").await, Some(ip));
         assert_eq!(
             records.get("WEB.SVC.CLUSTER.LOCAL").await,
-            Some(vec![Ipv4Addr::new(10, 244, 0, 1)])
+            Some(vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 1))])
         );
         records.remove("web.svc.cluster.LOCAL.").await;
         assert_eq!(records.get("web.svc.cluster.local").await, None);
@@ -519,7 +543,7 @@ mod tests {
         records
             .set(
                 "web.default.svc.cluster.local",
-                vec![Ipv4Addr::new(10, 244, 0, 5)],
+                vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 5))],
             )
             .await;
         let addr = start(records, cfg(None)).await;
@@ -554,10 +578,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serve_answers_aaaa_for_dual_names() {
+        let records = Records::new();
+        let v6 = IpAddr::V6(Ipv6Addr::new(0xfd00, 0x10, 0x244, 0, 0, 0, 0, 5));
+        records
+            .set(
+                "web.default.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 5)), v6],
+            )
+            .await;
+        records
+            .set(
+                "v6only.default.svc.cluster.local",
+                vec![IpAddr::V6(Ipv6Addr::new(
+                    0xfd00, 0x10, 0x244, 0, 0, 0, 0, 6,
+                ))],
+            )
+            .await;
+        let addr = start(records, cfg(None)).await;
+
+        let resp = ask(
+            addr,
+            &build_query(21, "web.default.svc.cluster.local", TYPE_AAAA),
+        )
+        .await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 1);
+        let off = answer_type_offset(&resp);
+        assert_eq!(&resp[off..off + 2], &TYPE_AAAA.to_be_bytes());
+        assert_eq!(&resp[off + 8..off + 10], &16u16.to_be_bytes());
+        assert_eq!(
+            &resp[off + 10..off + 26],
+            &[
+                0xfd, 0x00, 0x00, 0x10, 0x02, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5
+            ]
+        );
+
+        let resp = ask(
+            addr,
+            &build_query(22, "web.default.svc.cluster.local", TYPE_A),
+        )
+        .await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 1);
+        let off = answer_type_offset(&resp);
+        assert_eq!(&resp[off..off + 2], &TYPE_A.to_be_bytes());
+
+        let resp = ask(
+            addr,
+            &build_query(23, "v6only.default.svc.cluster.local", TYPE_A),
+        )
+        .await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 0);
+    }
+
+    #[tokio::test]
     async fn serve_survives_garbage() {
         let records = Records::new();
         records
-            .set("web.default.svc.cluster.local", vec![Ipv4Addr::LOCALHOST])
+            .set(
+                "web.default.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::LOCALHOST)],
+            )
             .await;
         let addr = start(records, cfg(None)).await;
 
