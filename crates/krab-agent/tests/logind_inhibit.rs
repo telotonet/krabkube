@@ -53,7 +53,7 @@ fn spawn_bus() -> (Child, String) {
         .expect("dbus-daemon must run the logind fixture bus");
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let addr = lines
-        .next_line()
+        .next()
         .expect("bus address line")
         .expect("valid bus address");
     (child, addr)
@@ -109,10 +109,10 @@ async fn inhibitor_follows_prepare_for_shutdown() {
     assert_eq!(inhibits.load(Ordering::SeqCst), 1);
     assert!(!state.is_pending());
 
-    emit(svc.connection(), true).await;
+    emit(&svc, true).await;
     wait_until("shutdown trigger", &mut || state.is_pending()).await;
 
-    emit(svc.connection(), false).await;
+    emit(&svc, false).await;
     wait_until("cancel with a reacquired inhibitor", &mut || {
         !state.is_pending() && inhibits.load(Ordering::SeqCst) == 2
     })
