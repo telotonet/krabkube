@@ -26,6 +26,8 @@ use std::fmt;
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+#[cfg(target_os = "linux")]
+const GET_PLUGIN_INFO_PATH: &str = "http://localhost/csi.v1.Identity/GetPluginInfo";
 const NODE_GET_INFO_PATH: &str = "http://localhost/csi.v1.Node/NodeGetInfo";
 const NODE_GET_CAPABILITIES_PATH: &str = "http://localhost/csi.v1.Node/NodeGetCapabilities";
 const NODE_STAGE_PATH: &str = "http://localhost/csi.v1.Node/NodeStageVolume";
@@ -84,6 +86,18 @@ impl fmt::Display for CsiError {
 }
 
 impl std::error::Error for CsiError {}
+
+#[cfg(target_os = "linux")]
+async fn plugin_name(stream: UnixStream, deadline: Duration) -> Result<String, CsiError> {
+    rpc(
+        stream,
+        deadline,
+        GET_PLUGIN_INFO_PATH,
+        &[],
+        decode_plugin_name,
+    )
+    .await
+}
 
 pub async fn node_get_info(stream: UnixStream, deadline: Duration) -> Result<NodeInfo, CsiError> {
     rpc(stream, deadline, NODE_GET_INFO_PATH, &[], decode_node_info).await
@@ -580,6 +594,29 @@ fn single_message(payload: &[u8]) -> Result<&[u8], CsiError> {
         ));
     }
     Ok(rest)
+}
+
+#[cfg(target_os = "linux")]
+fn decode_plugin_name(message: &[u8]) -> Result<String, CsiError> {
+    let mut name = "";
+    let mut at = 0;
+    while at < message.len() {
+        let key = varint(message, &mut at)?;
+        let wire = (key & 7) as u8;
+        if key >> 3 > (1 << 29) - 1 {
+            return Err(CsiError::Proto("field number exceeds 2^29-1".into()));
+        }
+        if key == 10 {
+            let end = take_length(message, &mut at)?;
+            name = std::str::from_utf8(&message[at..end])
+                .map_err(|_| CsiError::Proto("plugin name is not valid UTF-8".into()))?;
+            at = end;
+        } else {
+            skip_field(wire, message, &mut at)?;
+        }
+    }
+    check_limited(name, 63, "plugin name")?;
+    Ok(name.into())
 }
 
 fn decode_node_info(message: &[u8]) -> Result<NodeInfo, CsiError> {

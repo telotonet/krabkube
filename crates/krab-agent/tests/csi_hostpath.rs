@@ -223,3 +223,21 @@ async fn adopts_the_same_backing_mount_in_a_new_namespace() {
     );
     assert!(Path::new(&target).is_dir());
 }
+
+#[tokio::test]
+#[ignore = "requires the Linux CSI hostpath fixture"]
+async fn rejects_another_driver_at_the_configured_socket() {
+    let dir = std::env::var_os("KRAB_CSI_FIXTURE").expect("CSI fixture directory");
+    let dir = Path::new(&dir);
+    let node = NodeVolumes::new(
+        dir.join("other-driver-volumes"),
+        "other.csi.example".into(),
+        dir.join("driver.sock"),
+    )
+    .unwrap();
+    let error = node.publish(VOLUME, "pod", None, false).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "CSI socket reports a different driver name"
+    );
+}

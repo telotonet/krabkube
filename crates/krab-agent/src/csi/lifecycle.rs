@@ -2,7 +2,7 @@ use super::{
     AccessMode, MountCapability, MountIdentity, PublishRequest, RuntimeCapability, StageRequest,
     VolumePaths, check_max_len, connect_driver, directories::walk_protected_dirs,
     node_get_capabilities, node_publish_volume, node_stage_volume, node_unpublish_volume,
-    node_unstage_volume,
+    node_unstage_volume, plugin_name,
 };
 use krab_runtime::native::registry::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,9 @@ impl NodeVolumes {
         let dir = state_dir(&paths);
         let stage_mount = paths.staging_mount()?;
         let target_mount = paths.publish_mount()?;
-        let mut state = match read_state(dir)? {
+        let saved_state = read_state(dir)?;
+        let new_volume = saved_state.is_none();
+        let mut state = match saved_state {
             Some(state) => {
                 if state.volume_id != volume_id || state.fs_type.as_deref() != fs_type {
                     return Err(io::Error::other(
@@ -125,6 +127,7 @@ impl NodeVolumes {
                 if stage_mount.is_some() || target_mount.is_some() {
                     return Err(io::Error::other("unexpected mount at an unused CSI target"));
                 }
+                self.check_driver().await?;
                 let caps = node_get_capabilities(self.connect().await?, DEADLINE)
                     .await
                     .map_err(io::Error::other)?;
@@ -169,11 +172,15 @@ impl NodeVolumes {
         }
         let already_published =
             target_mount.is_some() && state.publications[pod_uid].mount.is_some();
+        let should_stage = state.stage.as_ref().is_some_and(|stage| {
+            !stage.ready || (stage_mount.is_none() && (!already_published || stage.mount.is_some()))
+        });
+        if !new_volume && (!already_published || should_stage) {
+            self.check_driver().await?;
+        }
         if let Some(stage) = &state.stage {
             self.verify_stage(stage, stage_mount.as_ref())?;
-            if !stage.ready
-                || (stage_mount.is_none() && (!already_published || stage.mount.is_some()))
-            {
+            if should_stage {
                 if stage.ready {
                     state.stage = Some(Stage {
                         ready: false,
@@ -267,6 +274,9 @@ impl NodeVolumes {
             .filter(|pod_uid| !is_active(pod_uid))
             .cloned()
             .collect();
+        if !inactive.is_empty() || (state.publications.is_empty() && state.stage.is_some()) {
+            self.check_driver().await?;
+        }
         for pod_uid in inactive {
             if is_active(&pod_uid) {
                 continue;
@@ -360,6 +370,18 @@ impl NodeVolumes {
 
     fn paths(&self, volume_id: &str, pod_uid: &str) -> io::Result<VolumePaths> {
         VolumePaths::new(&self.root, &self.driver, volume_id, pod_uid).map_err(io::Error::other)
+    }
+
+    async fn check_driver(&self) -> io::Result<()> {
+        let name = plugin_name(self.connect().await?, DEADLINE)
+            .await
+            .map_err(io::Error::other)?;
+        if name != self.driver {
+            return Err(io::Error::other(
+                "CSI socket reports a different driver name",
+            ));
+        }
+        Ok(())
     }
 
     async fn connect(&self) -> io::Result<UnixStream> {
