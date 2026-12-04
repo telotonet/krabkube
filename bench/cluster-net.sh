@@ -20,6 +20,7 @@ REGISTRY_BENCH=${REGISTRY_BENCH:-}
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
 NODE=krab-net-node-$$
+PROM=${NODE}-prometheus
 HAP=krab-net-ha-$$
 S2=${SERVER}-2
 S3=${SERVER}-3
@@ -79,16 +80,23 @@ cleanup() {
       echo "haproxy log" >&2
       docker logs --tail 40 "$HAP" >&2 || true
     fi
+    if [[ "$TOP" == 1 ]]; then
+      docker logs --tail 40 "$PROM" >&2 || true
+    fi
     if [[ -n "$REGISTRY_BENCH" ]] && docker inspect --type container "${REG:-none}" >/dev/null 2>&1; then
       echo "registry log" >&2
       docker logs --tail 30 "$REG" >&2 || true
+      docker logs --tail 30 "${REG_BEARER:-none}" >&2 || true
       kc get pods -o wide >&2 || true
       kc get events --sort-by .metadata.creationTimestamp | tail -20 >&2 || true
     fi
   fi
   [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
   [ -n "$KEEP" ] && return 0
-  docker rm -fv "${NODE}-a" "${NODE}-b" "$S2" "$S3" "$HAP" "$SERVER" >/dev/null 2>&1 || true
+  if [[ -n "$REGISTRY_BENCH" ]]; then
+    docker rm -fv "${REG_BEARER:-none}" "${REG:-none}" >/dev/null 2>&1 || true
+  fi
+  docker rm -fv "${NODE}-a" "${NODE}-b" "$S2" "$S3" "$HAP" "$PROM" "$SERVER" >/dev/null 2>&1 || true
   docker volume rm ${NODE}-a-data ${NODE}-b-data >/dev/null 2>&1 || true
   docker network rm $NETWORK >/dev/null 2>&1 || true
   rm -rf "$TMP"
@@ -507,6 +515,8 @@ probe APIVersions sh -ec '
 echo "Passed authenticated Kubernetes API Service check"
 
 if [[ "$TOP" == 1 ]]; then
+  source ./prometheus-scrape.sh
+  check_prometheus_scrape
   for n in a b; do
     cidr=$(kc get node "node-$n" -o jsonpath='{.spec.podCIDR}')
     nip=$(docker inspect "${NODE}-$n" -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")

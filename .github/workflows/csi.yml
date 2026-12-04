@@ -1,6 +1,11 @@
 name: CSI worker
 on:
   workflow_dispatch:
+    inputs:
+      systemd:
+        description: Check CSI mount propagation with the installed systemd service in a Linux VM
+        type: boolean
+        default: false
   push:
     branches: [main, 'ci/csi-hostpath']
     paths:
@@ -16,7 +21,7 @@ permissions:
 jobs:
   csi-worker:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.systemd && 55 || 30 }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,6 +63,22 @@ jobs:
           CSI_BENCH=plain KRAB="$RUNNER_TEMP/krab-default" bash bench/cluster-net.sh 2>&1 | tee csi-baseline.log
           CSI_BENCH=plain KRAB="$RUNNER_TEMP/krab-csi" bash bench/cluster-net.sh 2>&1 | tee csi-disabled.log
           CSI_BENCH=mounted KRAB="$RUNNER_TEMP/krab-csi" bash bench/cluster-net.sh 2>&1 | tee csi-mounted.log
+      - name: Prepare QEMU
+        if: inputs.systemd
+        timeout-minutes: 8
+        run: |
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils seabios ipxe-qemu cloud-image-utils genisoimage
+          sudo modprobe br_netfilter
+          test -e /dev/kvm
+      - name: Test CSI mounts across the installed systemd service
+        if: inputs.systemd
+        run: |
+          set -o pipefail
+          VARIANT=krab SETTLE=0 KRAB="$RUNNER_TEMP/krab-csi" CSI_SYSTEMD_DRIVER="$RUNNER_TEMP/hostpathplugin" \
+            bash bench/vm-worker.sh 2>&1 | tee csi-systemd.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
