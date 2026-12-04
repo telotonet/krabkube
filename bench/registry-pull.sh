@@ -33,11 +33,13 @@ setup_registry() {
   wait_until reg_auth_only
   sudo mkdir -p "/etc/docker/certs.d/$REG_IP:5000"
   sudo cp "$TMP/reg-ca.pem" "/etc/docker/certs.d/$REG_IP:5000/ca.crt"
+  docker login -u krabuser -p "$REG_PASS" "$REG_IP:5000" >/dev/null
   docker pull "$BB" >/dev/null
   docker tag "$BB" "$REG_IP:5000/krab/busybox:t48"
   docker tag "$BB" "$REG_IP:5000/krab/busybox:t48-late"
   docker push "$REG_IP:5000/krab/busybox:t48" >/dev/null
   docker push "$REG_IP:5000/krab/busybox:t48-late" >/dev/null
+  docker logout "$REG_IP:5000" >/dev/null
   echo "Bench private registry $REG_IP:5000 serves two tags behind htpasswd auth"
 }
 
