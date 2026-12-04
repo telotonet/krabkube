@@ -193,6 +193,13 @@ pub(super) fn prefix(state: &State) -> Option<u8> {
     state.ipam6.as_ref().map(|a| a.cidr.prefix)
 }
 
+pub(super) fn gateway(state: &State) -> Option<(Ipv6Addr, u8)> {
+    state
+        .ipam6
+        .as_ref()
+        .map(|a| (a.cidr.gateway(), a.cidr.prefix))
+}
+
 pub(super) fn address_of(state: &State, key: &str) -> Option<Ipv6Addr> {
     state
         .ipam6
@@ -228,6 +235,7 @@ fn allocates_after_the_gateway_and_survives_reload() {
     let mut state: State =
         serde_json::from_slice(br#"{"subnet":"10.88.0.0/16","last":0,"pods":{}}"#).unwrap();
     adopt(&mut state, Some("fd00::/126")).unwrap();
+    assert_eq!(gateway(&state), Some(("fd00::1".parse().unwrap(), 126)));
     let subnet = Subnet::parse_pod(&state.subnet).unwrap();
     let (a4, a6) = reserve(&mut state, "ns/a", "a", "u1", &subnet)
         .unwrap()

@@ -458,12 +458,19 @@ pub fn should_restore(current: &str) -> bool {
     current.trim() == "1"
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct V6Sysctls {
+    forwarding: BTreeMap<String, String>,
+    accept_ra: BTreeMap<String, String>,
+}
+
 pub struct Net {
     cfg: NetConfig,
     ip_bin: PathBuf,
     nft_bin: PathBuf,
     state_path: PathBuf,
     sysctl_path: PathBuf,
+    sysctl6_path: PathBuf,
     owner: String,
     st: Mutex<State>,
     op: Mutex<()>,
@@ -951,12 +958,15 @@ pub fn nft_script(
     let guard6 = match &cfg.pod6 {
         Some(cidr) => format!(
             "\t\tiifname \"{br}\" meta nfproto ipv6 icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert }} ip6 saddr fe80::/10 accept\n\
+\t\tiifname \"{br}\" meta nfproto ipv6 icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} ip6 saddr {cidr} accept\n\
 \t\tiifname \"{br}\" meta nfproto ipv6 ip6 saddr != {cidr} drop\n"
         ),
         None => format!("\t\tiifname \"{br}\" meta nfproto ipv6 drop\n"),
     };
-    let egress6 = match &cfg.pod6 {
-        Some(_) => format!("\t\tiifname \"{br}\" meta nfproto ipv6 oifname != \"{br}\" drop\n"),
+    let masq6 = match &cfg.pod6 {
+        Some(cidr) => format!(
+            "\t\tmeta nfproto ipv6 iifname \"{br}\" ip6 saddr {cidr} oifname != \"{br}\" masquerade\n"
+        ),
         None => String::new(),
     };
     let guard = format!(
@@ -980,6 +990,7 @@ table inet {table} {{\n\
 \tchain postrouting {{\n\
 \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
 {service_hairpin}\
+{masq6}\
 \t\tip saddr {net} oifname != \"{br}\"{nomasq} masquerade\n\
 \t\toifname \"{br}\" ip saddr 127.0.0.0/8 masquerade\n\
 \t}}\n\
@@ -997,7 +1008,6 @@ table inet {table} {{\n\
 \t\toifname \"{br}\" ct state invalid drop\n\
 {ingress}\
 \t\tiifname \"{br}\" oifname \"{br}\" accept\n\
-{egress6}\
 {filt}\
 \t\tiifname \"{br}\" accept\n\
 \t\toifname \"{br}\" ct state established,related accept\n\
@@ -1083,6 +1093,7 @@ impl Net {
             nft_bin,
             state_path,
             sysctl_path: dir.join("sysctl.json"),
+            sysctl6_path: dir.join("sysctl6.json"),
             owner,
             st: Mutex::new(st),
             op: Mutex::new(()),
@@ -1174,6 +1185,10 @@ impl Net {
         Path::new("/proc/sys/net/ipv4/conf").join(dev).join(key)
     }
 
+    fn sysctl6(dev: &str, key: &str) -> PathBuf {
+        Path::new("/proc/sys/net/ipv6/conf").join(dev).join(key)
+    }
+
     fn restore_sysctls(&self) {
         if let Ok(b) = fs::read(&self.sysctl_path) {
             if let Ok(m) = serde_json::from_slice::<BTreeMap<String, String>>(&b) {
@@ -1212,7 +1227,54 @@ impl Net {
         for d in saved.keys() {
             fs::write(Self::sysctl(d, "forwarding"), "1")?;
         }
-        Ok(())
+        self.enable_forwarding6()
+    }
+
+    fn enable_forwarding6(&self) -> io::Result<()> {
+        if ipam6::gateway(&self.st()).is_none() {
+            self.restore_sysctls6();
+            return Ok(());
+        }
+        let mut saved: V6Sysctls = fs::read(&self.sysctl6_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let all = Self::sysctl6("all", "forwarding");
+        if fs::read_to_string(&all)?.trim() == "0" && !saved.forwarding.contains_key("all") {
+            saved.forwarding.insert("all".to_string(), "0".to_string());
+        }
+        fs::write(&all, "1")?;
+        let br = &self.cfg.bridge;
+        let ra = Self::sysctl6(br, "accept_ra");
+        let cur = fs::read_to_string(&ra)?.trim().to_string();
+        if cur != "0" && !saved.accept_ra.contains_key(br) {
+            saved.accept_ra.insert(br.clone(), cur);
+        }
+        fs::write(&ra, "0")?;
+        write_atomic(
+            &self.sysctl6_path,
+            &serde_json::to_vec(&saved).map_err(io::Error::other)?,
+        )
+    }
+
+    fn restore_sysctls6(&self) {
+        if let Ok(b) = fs::read(&self.sysctl6_path) {
+            if let Ok(m) = serde_json::from_slice::<V6Sysctls>(&b) {
+                for (dev, v) in m.forwarding {
+                    let p = Self::sysctl6(&dev, "forwarding");
+                    if fs::read_to_string(&p).is_ok_and(|c| should_restore(&c)) {
+                        let _ = fs::write(p, v);
+                    }
+                }
+                for (dev, v) in m.accept_ra {
+                    let p = Self::sysctl6(&dev, "accept_ra");
+                    if fs::read_to_string(&p).is_ok_and(|c| c.trim() == "0") {
+                        let _ = fs::write(p, v);
+                    }
+                }
+            }
+            let _ = fs::remove_file(&self.sysctl6_path);
+        }
     }
 
     fn delete_pod_links(&self, key: &str) -> io::Result<()> {
@@ -1227,11 +1289,11 @@ impl Net {
     }
 
     fn setup_pod(&self, key: &str, ip: Ipv4Addr, ip6: Option<Ipv6Addr>) -> io::Result<()> {
-        let prefix6 = {
+        let (prefix6, gw6) = {
             let mut st = self.st();
             st.pending_setup.insert(key.to_string());
             self.persist(&st)?;
-            ipam6::prefix(&st)
+            (ipam6::prefix(&st), ipam6::gateway(&st))
         };
         let (ns, v) = (netns_name(key), veth_name(key));
         self.delete_pod_links(key)?;
@@ -1256,6 +1318,18 @@ impl Net {
                 "dev",
                 "eth0",
             ])?;
+            if let Some((gw6, _)) = gw6 {
+                self.ip(&[
+                    "-n",
+                    &ns,
+                    "-6",
+                    "route",
+                    "add",
+                    "default",
+                    "via",
+                    &gw6.to_string(),
+                ])?;
+            }
         }
         self.clear_pending_setup(key)
     }
@@ -1310,6 +1384,7 @@ impl Net {
             "table inet {t} {{}}\ndelete table inet {t}\ntable inet {p} {{}}\ndelete table inet {p}\n"
         ))?;
         self.restore_sysctls();
+        self.restore_sysctls6();
         Ok(())
     }
 
@@ -1405,6 +1480,14 @@ impl Net {
         }
         self.ip(&["link", "set", &br, "alias", &self.owner])?;
         self.ip(&["addr", "replace", &gw, "dev", &br])?;
+        match ipam6::gateway(&self.st()) {
+            Some((gw6, prefix)) => {
+                self.ip(&["addr", "replace", &format!("{gw6}/{prefix}"), "dev", &br])?;
+            }
+            None => {
+                let _ = self.ip(&["-6", "addr", "flush", "dev", &br, "scope", "global"]);
+            }
+        }
         self.ip(&["link", "set", &br, "up"])?;
         self.enable_forwarding()?;
         let pods: Vec<(String, Ipv4Addr, Option<Ipv6Addr>)> = {
@@ -2325,6 +2408,7 @@ table inet x {
                 < idx("iifname \"krab0\" ip daddr 10.0.0.0/8 drop")
         );
         assert!(idx("oifname \"krab0\" ct status dnat accept") < idx("oifname \"krab0\" drop"));
+        assert!(!s.contains("nfproto ipv6 iifname"));
         let bare = nft_script(&cfg(), &[], &[], &[]);
         assert!(!bare.contains("dnat ip to"));
         assert!(!bare.contains("ens3"));
@@ -2345,6 +2429,12 @@ table inet x {
             );
             assert_eq!(
                 rules.next(),
+                Some(
+                    "iifname \"krab0\" meta nfproto ipv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } ip6 saddr fd00:ee::/64 accept"
+                )
+            );
+            assert_eq!(
+                rules.next(),
                 Some("iifname \"krab0\" meta nfproto ipv6 ip6 saddr != fd00:ee::/64 drop")
             );
             assert_eq!(
@@ -2359,14 +2449,18 @@ table inet x {
         assert!(!s.contains("meta nfproto ipv6 drop\n"));
         assert!(s.contains("iifname \"krab0\" oifname \"krab0\" accept"));
         assert!(s.contains("oifname \"krab0\" drop"));
+        let masq = "meta nfproto ipv6 iifname \"krab0\" ip6 saddr fd00:ee::/64 oifname != \"krab0\" masquerade\n";
+        assert!(s.contains(masq));
+        let post = s.find("chain postrouting {").unwrap();
+        let input = s.find("chain input {").unwrap();
+        let at = s.find(masq).unwrap();
+        assert!(post < at && at < input);
+        assert!(!s.contains("meta nfproto ipv6 oifname != \"krab0\" drop"));
         let switch = s
             .find("iifname \"krab0\" oifname \"krab0\" accept")
             .unwrap();
-        let contain = s
-            .find("iifname \"krab0\" meta nfproto ipv6 oifname != \"krab0\" drop")
-            .unwrap();
         let v4_egress = s.find("iifname \"krab0\" accept\n").unwrap();
-        assert!(switch < contain && contain < v4_egress);
+        assert!(switch < v4_egress);
     }
 
     #[test]
@@ -2747,6 +2841,106 @@ table inet x {
         });
         assert_eq!(got6.unwrap(), *b"v6");
         v6.join().unwrap();
+        assert!(
+            net.ip(&["-n", &netns_name("t/b"), "-6", "route", "show", "default"])
+                .unwrap()
+                .contains("fd00:ee::1")
+        );
+        net.ip(&["netns", "add", "krab-ext6"]).unwrap();
+        net.ip(&[
+            "link",
+            "add",
+            "krabx0",
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "eth0",
+            "netns",
+            "krab-ext6",
+        ])
+        .unwrap();
+        net.ip(&["-6", "addr", "add", "fd00:ff::1/64", "dev", "krabx0"])
+            .unwrap();
+        net.ip(&["link", "set", "krabx0", "up"]).unwrap();
+        net.ip(&["-n", "krab-ext6", "link", "set", "eth0", "up"])
+            .unwrap();
+        net.ip(&[
+            "-n",
+            "krab-ext6",
+            "-6",
+            "addr",
+            "add",
+            "fd00:ff::2/64",
+            "dev",
+            "eth0",
+        ])
+        .unwrap();
+        net.ip(&[
+            "-n",
+            "krab-ext6",
+            "-6",
+            "route",
+            "add",
+            "default",
+            "via",
+            "fd00:ff::1",
+        ])
+        .unwrap();
+        let ext = std::thread::spawn(|| {
+            let fd = fs::File::open(format!("{NETNS_DIR}/krab-ext6")).unwrap();
+            assert_eq!(
+                unsafe { libc::setns(fd.as_raw_fd(), libc::CLONE_NEWNET) },
+                0
+            );
+            let l = TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port + 3))).unwrap();
+            l.set_nonblocking(true).unwrap();
+            let started = std::time::Instant::now();
+            loop {
+                match l.accept() {
+                    Ok((mut s, peer)) => {
+                        s.write_all(b"v6").unwrap();
+                        return Some(peer);
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && started.elapsed() < Duration::from_secs(8) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        });
+        let nat66 = in_netns("t/b", || {
+            let started = std::time::Instant::now();
+            loop {
+                match TcpStream::connect_timeout(
+                    &SocketAddr::from(("fd00:ff::2".parse::<Ipv6Addr>().unwrap(), port + 3)),
+                    Duration::from_secs(2),
+                )
+                .and_then(|mut s| {
+                    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    let mut out = [0; 2];
+                    s.read_exact(&mut out)?;
+                    Ok(out)
+                }) {
+                    Ok(out) => return Ok(out),
+                    Err(e) if started.elapsed() < Duration::from_secs(8) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let _ = e;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        });
+        assert_eq!(nat66.unwrap(), *b"v6");
+        assert_eq!(
+            ext.join().unwrap().map(|p| p.ip().to_string()),
+            Some("fd00:ff::1".to_string()),
+            "pod egress must arrive masqueraded, not with the pod address"
+        );
+        net.ip(&["netns", "del", "krab-ext6"]).unwrap();
         let host = TcpListener::bind(("0.0.0.0", port + 1)).unwrap();
         let gw = NetConfig::new(&bridge, &subnet).unwrap().subnet.gateway();
         let blocked = in_netns("t/b", move || {
