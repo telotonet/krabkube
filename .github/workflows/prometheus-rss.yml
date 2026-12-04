@@ -1,0 +1,49 @@
+name: Prometheus incremental RSS
+on:
+  push:
+    branches: ['ci/prometheus-rss']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Build matched workers
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          git worktree add --detach "$RUNNER_TEMP/baseline" c2a1bb1
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo build --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" --locked --release --target x86_64-unknown-linux-musl -p krabkube
+          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/krab" "$RUNNER_TEMP/baseline-krab"
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
+          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/krab" "$RUNNER_TEMP/candidate-krab"
+      - name: Prepare youki
+        run: |
+          sudo modprobe wireguard
+          archive="$RUNNER_TEMP/youki.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/youki-dev/youki/releases/download/v0.8.0/youki-0.8.0-x86_64-musl.tar.gz \
+            --output "$archive"
+          echo "e3ec521c90b4885b8e9a32494d98cf95e742957a6f010bccac78090ed69186ca  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" youki
+      - name: Compare worker RSS against the metrics parent
+        run: |
+          set -o pipefail
+          export YOUKI="$RUNNER_TEMP/youki" RSS_PODS=20 NODEAUTH=1
+          for variant in baseline candidate; do
+            KRAB="$RUNNER_TEMP/$variant-krab" bash bench/cluster-net.sh 2>&1 | tee "$variant-rss.log"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prometheus-incremental-rss
+          path: '*-rss.log'
