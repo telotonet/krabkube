@@ -232,9 +232,10 @@ async fn handle<R: Runtime + Clone>(
         | (Method::GET | Method::POST, ["portForward", n, p, _]) => {
             kubelet_bridge::handle(&cx.app, req, n, p, None, Op::PortForward).await
         }
-        (Method::GET, ["metrics", "resource"]) => {
-            reply("text/plain; version=0.0.4", resource_metrics(&cx).await)
-        }
+        (Method::GET, ["metrics"] | ["metrics", "resource"]) => reply(
+            "text/plain; version=0.0.4",
+            resource_metrics(&cx, segs.len() == 2).await,
+        ),
         (Method::GET, ["configz"]) => reply(
             "application/json",
             json!({"kubeletconfig": {
@@ -310,18 +311,22 @@ fn esc(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
-async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>) -> String {
-    let ts = util::now_secs() * 1000;
+async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>, with_timestamps: bool) -> String {
+    let ts = if with_timestamps {
+        format!(" {}", util::now_secs() * 1000)
+    } else {
+        String::new()
+    };
     let (cpu, mem) = node_usage();
     let mut out = format!(
-        "# TYPE node_cpu_usage_seconds_total counter\nnode_cpu_usage_seconds_total {cpu} {ts}\n# TYPE node_memory_working_set_bytes gauge\nnode_memory_working_set_bytes {mem} {ts}\n"
+        "# TYPE node_cpu_usage_seconds_total counter\nnode_cpu_usage_seconds_total {cpu}{ts}\n# TYPE node_memory_working_set_bytes gauge\nnode_memory_working_set_bytes {mem}{ts}\n"
     );
     let list = samples(cx).await;
     let mut pods: HashMap<(String, String), (u64, u64)> = HashMap::new();
     out.push_str("# TYPE container_cpu_usage_seconds_total counter\n");
     for c in &list {
         out.push_str(&format!(
-            "container_cpu_usage_seconds_total{{container=\"{}\",namespace=\"{}\",pod=\"{}\"}} {} {ts}\n",
+            "container_cpu_usage_seconds_total{{container=\"{}\",namespace=\"{}\",pod=\"{}\"}} {}{ts}\n",
             esc(&c.container),
             esc(&c.ns),
             esc(&c.pod),
@@ -334,7 +339,7 @@ async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>) -> String {
     out.push_str("# TYPE container_memory_working_set_bytes gauge\n");
     for c in &list {
         out.push_str(&format!(
-            "container_memory_working_set_bytes{{container=\"{}\",namespace=\"{}\",pod=\"{}\"}} {} {ts}\n",
+            "container_memory_working_set_bytes{{container=\"{}\",namespace=\"{}\",pod=\"{}\"}} {}{ts}\n",
             esc(&c.container),
             esc(&c.ns),
             esc(&c.pod),
@@ -354,7 +359,7 @@ async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>) -> String {
     out.push_str("# TYPE pod_cpu_usage_seconds_total counter\n");
     for ((n, p), (cpu, _)) in &pods {
         out.push_str(&format!(
-            "pod_cpu_usage_seconds_total{{namespace=\"{}\",pod=\"{}\"}} {} {ts}\n",
+            "pod_cpu_usage_seconds_total{{namespace=\"{}\",pod=\"{}\"}} {}{ts}\n",
             esc(n),
             esc(p),
             *cpu as f64 / 1e6
@@ -363,7 +368,7 @@ async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>) -> String {
     out.push_str("# TYPE pod_memory_working_set_bytes gauge\n");
     for ((n, p), (_, mem)) in &pods {
         out.push_str(&format!(
-            "pod_memory_working_set_bytes{{namespace=\"{}\",pod=\"{}\"}} {mem} {ts}\n",
+            "pod_memory_working_set_bytes{{namespace=\"{}\",pod=\"{}\"}} {mem}{ts}\n",
             esc(n),
             esc(p)
         ));
@@ -686,7 +691,14 @@ mod tests {
             assert_eq!(required_verb(p, &Method::POST), "create", "{p}");
         }
         assert_eq!(required_verb("/containerLogs/d/p/c", &Method::GET), "get");
-        assert_eq!(required_verb("/metrics/resource", &Method::GET), "get");
         assert_eq!(required_verb("/pods", &Method::DELETE), "delete");
+    }
+
+    #[test]
+    fn metrics_endpoints_use_nodes_metrics() {
+        for path in ["/metrics", "/metrics/resource"] {
+            assert_eq!(subresource(path), "metrics");
+            assert_eq!(required_verb(path, &Method::GET), "get");
+        }
     }
 }
