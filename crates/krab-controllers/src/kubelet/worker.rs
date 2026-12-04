@@ -272,11 +272,31 @@ impl<R: Runtime> Worker<R> {
                 }
                 Some(p) => {
                     self.pod = p;
-                    self.sync().await;
+                    if !self.terminal && !self.sh.cfg.accepts_pods() {
+                        let started = self
+                            .main
+                            .iter()
+                            .chain(self.init.iter())
+                            .any(|c| c.id.is_some());
+                        if started {
+                            self.shutdown_stop().await;
+                            self.net_forget().await;
+                            return;
+                        }
+                    } else {
+                        self.sync().await;
+                    }
                 }
             }
+            let wake = self.sh.cfg.shutdown.as_ref().map(|s| s.wake.clone());
             tokio::select! {
                 _ = notify.notified() => {}
+                _ = async {
+                    match &wake {
+                        Some(w) => w.notified().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 _ = tokio::time::sleep(self.sh.cfg.sync_period) => {}
             }
         }
@@ -1727,6 +1747,105 @@ impl<R: Runtime> Worker<R> {
         if updated.is_some() || matches!(phase, "Succeeded" | "Failed") {
             self.terminal = matches!(phase, "Succeeded" | "Failed");
         }
+    }
+
+    async fn shutdown_stop(&mut self) {
+        let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
+            .as_u64()
+            .unwrap_or(30)
+            .min(30);
+        let shared_left = self
+            .sh
+            .cfg
+            .shutdown
+            .as_ref()
+            .and_then(|s| s.remaining())
+            .unwrap_or_default();
+        let mut left = shared_left.min(Duration::from_secs(grace));
+        let rt = self.sh.rt.clone();
+        let mut ids: Vec<(String, String)> = self
+            .main
+            .iter()
+            .chain(self.init.iter().rev())
+            .chain(self.ephemeral.iter())
+            .filter_map(|c| Some((c.id.clone()?, c.name().to_string())))
+            .collect();
+        if let Ok(list) = rt.list().await {
+            for c in list.into_iter().filter(is_managed) {
+                if c.labels.get("krab.io/uid") == Some(&self.uid)
+                    && !ids.iter().any(|(id, _)| *id == c.id)
+                {
+                    let n = c
+                        .labels
+                        .get("krab.io/container")
+                        .cloned()
+                        .unwrap_or_default();
+                    ids.push((c.id, n));
+                }
+            }
+        }
+        for (id, cname) in ids {
+            let pos = self.main.iter().position(|c| c.name() == cname);
+            let sidecar_pos = self
+                .init
+                .iter()
+                .position(|c| c.sidecar && c.name() == cname);
+            let slot = match (pos, sidecar_pos) {
+                (Some(i), _) => Some((Role::Main, i)),
+                (None, Some(j)) => Some((Role::Init, j)),
+                _ => None,
+            };
+            if !left.is_zero()
+                && let Some((role, idx)) = slot
+                && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
+                && let Ok(Err(e)) =
+                    tokio::time::timeout(left, self.run_hook(role, idx, "preStop")).await
+            {
+                self.event(
+                    "FailedPreStopHook",
+                    &format!("PreStopHook failed: {e}"),
+                    true,
+                );
+            }
+            self.event("Killing", &format!("Stopping container {cname}"), false);
+            let _ = rt.stop(&id, left.as_secs()).await;
+            if let Some((role, idx)) = slot {
+                self.refresh(role, idx).await;
+                self.slot(role, idx).last_term = self.slot(role, idx).terminated();
+            }
+            let _ = rt.remove(&id, true).await;
+            left = self
+                .sh
+                .cfg
+                .shutdown
+                .as_ref()
+                .and_then(|s| s.remaining())
+                .unwrap_or_default()
+                .min(Duration::from_secs(grace));
+        }
+        let message = "node is shutting down";
+        util::update(&self.sh.store, &self.key, |p| {
+            if uid(p) != self.uid || s(p, "/status/phase") == "Failed" {
+                return false;
+            }
+            p["status"]["phase"] = json!("Failed");
+            set_condition(p, "Ready", false, "NodeShutdown", message);
+            set_condition(p, "ContainersReady", false, "NodeShutdown", message);
+            for c in &self.main {
+                let Some(t) = c.last_term.clone() else {
+                    continue;
+                };
+                if let Some(cs) = p["status"]["containerStatuses"]
+                    .as_array_mut()
+                    .and_then(|a| a.iter_mut().find(|cs| cs["name"] == c.name()))
+                {
+                    cs["state"] = t;
+                    cs["ready"] = json!(false);
+                    cs["started"] = json!(false);
+                }
+            }
+            true
+        });
     }
 
     async fn teardown(&mut self, finalize: bool) {

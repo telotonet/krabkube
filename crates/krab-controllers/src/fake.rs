@@ -12,6 +12,7 @@ pub struct State {
     pub pulls: Vec<String>,
     pub calls: Vec<String>,
     pub exec_code: HashMap<String, i64>,
+    pub stop_timeouts: Vec<(String, u64)>,
     pub networks: Vec<String>,
     pub aliases: HashMap<String, Vec<String>>,
     pub next: u64,
@@ -163,9 +164,10 @@ impl Runtime for Fake {
         Ok(())
     }
 
-    async fn stop(&self, id: &str, _t: u64) -> io::Result<()> {
+    async fn stop(&self, id: &str, t: u64) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
         st.calls.push(format!("stop {id}"));
+        st.stop_timeouts.push((id.to_string(), t));
         let c = st.containers.get_mut(id).ok_or_else(nf)?;
         c.state = "exited".into();
         c.exit_code = 137;

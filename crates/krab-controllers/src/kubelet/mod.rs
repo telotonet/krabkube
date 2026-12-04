@@ -55,7 +55,7 @@ pub struct Config {
     pub allow_privileged: bool,
     pub probe_hosts: Option<krab_runtime::native::net::Subnet>,
     pub gate: Option<PodGate>,
-    pub shutdown_pending: Option<Arc<AtomicBool>>,
+    pub shutdown: Option<Arc<ShutdownState>>,
 }
 
 impl Config {
@@ -76,14 +76,57 @@ impl Config {
             allow_privileged: false,
             probe_hosts: None,
             gate: None,
-            shutdown_pending: None,
+            shutdown: None,
         }
     }
 
     fn accepts_pods(&self) -> bool {
-        self.shutdown_pending
+        self.shutdown
             .as_ref()
-            .is_none_or(|pending| !pending.load(Ordering::Acquire))
+            .is_none_or(|shutdown| shutdown.accepts_pods())
+    }
+}
+
+pub struct ShutdownState {
+    pending: AtomicBool,
+    budget: Duration,
+    deadline: std::sync::Mutex<Option<tokio::time::Instant>>,
+    wake: Arc<Notify>,
+}
+
+impl ShutdownState {
+    pub fn new(budget: Duration) -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            budget,
+            deadline: std::sync::Mutex::new(None),
+            wake: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn trigger(&self) {
+        let mut deadline = self.deadline.lock().unwrap();
+        if deadline.is_none() {
+            *deadline = Some(tokio::time::Instant::now() + self.budget);
+        }
+        drop(deadline);
+        self.pending.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+
+    pub fn cancel(&self) {
+        *self.deadline.lock().unwrap() = None;
+        self.pending.store(false, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+
+    fn accepts_pods(&self) -> bool {
+        !self.pending.load(Ordering::Acquire)
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        (*self.deadline.lock().unwrap())
+            .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
     }
 }
 
@@ -765,9 +808,10 @@ mod tests {
     async fn shutdown_pauses_pod_admission_until_cancelled() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
-        let shutdown = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(ShutdownState::new(Duration::from_secs(3600)));
+        shutdown.trigger();
         let mut c = cfg("shutdown-admission");
-        c.shutdown_pending = Some(shutdown.clone());
+        c.shutdown = Some(shutdown.clone());
         let _t = start(&st, &rt, c);
         util::create(
             &st,
@@ -781,8 +825,13 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(rt.count("create"), 0);
         assert_eq!(rt.count("start"), 0);
+        assert_eq!(rt.count("stop"), 0);
+        assert_ne!(
+            util::get(&st, "pods/default/p").unwrap()["status"]["phase"],
+            "Failed"
+        );
 
-        shutdown.store(false, Ordering::Release);
+        shutdown.cancel();
         wait(|| rt.count("start") == 1).await;
     }
 
@@ -806,12 +855,12 @@ mod tests {
         drop(t);
         rt.set_state("krab_default_p_c", "exited", 1);
 
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ShutdownState::new(Duration::from_secs(3600)));
         let (gate, mut recv) = tokio::sync::mpsc::channel(1);
         let mut c = cfg("shutdown-during-admission");
         c.volume_root = root;
         c.gate = Some(gate);
-        c.shutdown_pending = Some(shutdown.clone());
+        c.shutdown = Some(shutdown.clone());
         let _t = start(&st, &rt, c);
         let Some(PodGateRequest::Start { done, .. }) =
             tokio::time::timeout(Duration::from_secs(20), recv.recv())
@@ -820,11 +869,81 @@ mod tests {
         else {
             panic!("expected start admission");
         };
-        shutdown.store(true, Ordering::Release);
+        shutdown.trigger();
         done.send(()).unwrap();
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(rt.count("start"), 1);
         assert!(rt.running().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_pods_and_publishes_terminal_status() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let shutdown = Arc::new(ShutdownState::new(Duration::from_secs(20)));
+        let mut c = cfg("shutdown-stop");
+        c.shutdown = Some(shutdown.clone());
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "uid-shutdown",
+                json!({
+                    "terminationGracePeriodSeconds": 12,
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| rt.running().len() == 1).await;
+        shutdown.trigger();
+        wait(|| status(&st, "pods/default/p")["phase"] == "Failed").await;
+        assert!(rt.running().is_empty());
+        assert_eq!(rt.count("stop"), 1);
+        assert_eq!(rt.st.lock().unwrap().stop_timeouts[0].1, 12);
+        assert_eq!(rt.count("remove"), 1);
+        let p = util::get(&st, "pods/default/p").expect("pod object must survive shutdown");
+        assert_eq!(p["status"]["phase"], "Failed");
+        let ready = p["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "Ready")
+            .unwrap();
+        assert_eq!(ready["status"], "False");
+        assert_eq!(ready["reason"], "NodeShutdown");
+        let cs = &p["status"]["containerStatuses"][0];
+        assert_eq!(cs["name"], "c");
+        assert_eq!(cs["state"]["terminated"]["exitCode"], 137);
+        assert_eq!(cs["ready"], false);
+        assert!(reasons(&st).contains(&"Killing".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_deadline_caps_container_stop_timeout() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let shutdown = Arc::new(ShutdownState::new(Duration::from_secs(5)));
+        let mut c = cfg("shutdown-deadline");
+        c.shutdown = Some(shutdown.clone());
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "uid-shutdown",
+                json!({
+                    "terminationGracePeriodSeconds": 30,
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| rt.running().len() == 1).await;
+        shutdown.trigger();
+        wait(|| rt.count("stop") == 1).await;
+        assert_eq!(rt.st.lock().unwrap().stop_timeouts[0].1, 5);
     }
 
     #[tokio::test(start_paused = true)]
