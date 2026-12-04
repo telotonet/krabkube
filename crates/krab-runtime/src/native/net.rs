@@ -26,6 +26,14 @@ const DEFAULT_BLOCK: [&str; 9] = [
     "224.0.0.0/4",
     "240.0.0.0/4",
 ];
+const DEFAULT_BLOCK6: [&str; 6] = [
+    "::/128",
+    "::1/128",
+    "100::/64",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subnet {
@@ -914,6 +922,13 @@ pub fn nft_script(
     }
     for n in block {
         filt.push_str(&format!("\t\tiifname \"{br}\" ip daddr {n} drop\n"));
+    }
+    if cfg.pod6.is_some() {
+        for n in DEFAULT_BLOCK6 {
+            filt.push_str(&format!(
+                "\t\tiifname \"{br}\" meta nfproto ipv6 ip6 daddr {n} drop\n"
+            ));
+        }
     }
     let mut up = String::new();
     for u in uplinks {
@@ -2575,6 +2590,49 @@ table inet x {
             &[],
         );
         assert!(!no_dns.contains("dport 53"));
+    }
+
+    #[test]
+    fn ipv6_egress_is_contained_like_ipv4() {
+        let c = NetConfig::new("krab1", "10.42.1.0/24")
+            .unwrap()
+            .with_cluster("10.42.0.0/16", &[], true)
+            .unwrap()
+            .with_pod6("fd00:10:244::/64")
+            .unwrap();
+        let s = nft_script(&c, &[], &[], &[]);
+        let forward = &s[s.find("chain forward {").unwrap()..];
+        for n in DEFAULT_BLOCK6 {
+            assert_eq!(
+                forward
+                    .matches(&format!(
+                        "\t\tiifname \"krab1\" meta nfproto ipv6 ip6 daddr {n} drop\n"
+                    ))
+                    .count(),
+                1,
+                "{n}"
+            );
+        }
+        assert!(
+            forward.find("iifname \"krab1\" oifname \"krab1\" accept")
+                < forward.find("meta nfproto ipv6 ip6 daddr fc00::/7 drop"),
+            "pod-to-pod traffic must bypass the containment block"
+        );
+        assert!(
+            forward.find("meta nfproto ipv6 ip6 daddr ff00::/8 drop")
+                < forward.find("\t\tiifname \"krab1\" accept\n"),
+            "the block must run before the terminal accept"
+        );
+        let no6 = nft_script(
+            &NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_cluster("10.42.0.0/16", &[], true)
+                .unwrap(),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!no6.contains("ip6 daddr"));
     }
 
     #[test]
