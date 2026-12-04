@@ -14,6 +14,7 @@ PF_CONNECTIONS=12
 CSI_SYSTEMD_DRIVER=${CSI_SYSTEMD_DRIVER:-}
 SHUTDOWN_LOGIND=${SHUTDOWN_LOGIND:-0}
 SHUTDOWN_GRACE=${SHUTDOWN_GRACE:-40}
+POD6_CIDR=${POD6_CIDR:-}
 KRAB=${KRAB:-}
 if [[ -n $KRAB ]]; then
   [[ $VARIANT == krab ]] || { echo "KRAB is only supported for the krab variant" >&2; exit 1; }
@@ -38,6 +39,9 @@ if [[ $SHUTDOWN_LOGIND == 1 ]]; then
     { echo "SHUTDOWN_GRACE must be a whole number of seconds of at least 30" >&2; exit 1; }
   SHUTDOWN_INHIBIT_MAX=$((SHUTDOWN_GRACE * 2))
   source ./shutdown-logind.sh
+fi
+if [[ -n $POD6_CIDR ]]; then
+  [[ $VARIANT == krab ]] || { echo "POD6_CIDR is only supported for the krab variant" >&2; exit 1; }
 fi
 KUBELET_PROXY=0
 if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER || $SHUTDOWN_LOGIND == 1 ]]; then KUBELET_PROXY=1; fi
@@ -115,6 +119,7 @@ vm 'sudo cloud-init status --wait' >/dev/null || true
 sleep "$SETTLE"
 
 : > "$OUT"
+[[ -z $POD6_CIDR ]] || printf '### pod6 %s\n' "$POD6_CIDR" >> "$OUT"
 show() { printf '$ %s\n' "$1" >> "$OUT"; vm "$1" >> "$OUT"; echo >> "$OUT"; }
 snapshot() {
   echo "### $1" >> "$OUT"
@@ -203,6 +208,9 @@ EOY
     if [[ $SHUTDOWN_LOGIND == 1 ]]; then
       krab_args+=" --allow-host-path /var/lib/krab-shutdown --shutdown-grace $SHUTDOWN_GRACE"
       install_logind_shutdown
+    fi
+    if [[ -n $POD6_CIDR ]]; then
+      krab_args+=" --native-pod6-cidr $POD6_CIDR"
     fi
     printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32%s\n' "$CPIP" "$HASH" "$NODE" "$CPIP" "$krab_args" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
     printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'
