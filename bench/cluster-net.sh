@@ -106,6 +106,7 @@ RUN apk add --no-cache nftables iproute2 wireguard-tools ca-certificates $csi_pa
 EOD
 net_args=()
 [[ "$TOP" == 1 ]] && net_args=(--subnet 172.31.77.0/24)
+[[ -n "$REGISTRY_BENCH" && "$TOP" != 1 ]] && net_args=(--subnet 172.31.60.0/24)
 docker network create "${net_args[@]}" $NETWORK >/dev/null
 server_args=(--disable=traefik --disable=servicelb --disable=metrics-server --disable=local-storage --disable=coredns --disable-agent --egress-selector-mode=disabled --tls-san "$SERVER" --write-kubeconfig-mode=600)
 if [[ "$HA" == 1 ]]; then
