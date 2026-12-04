@@ -321,6 +321,19 @@ including rejection of an anonymous pull and retry after a pull secret appeared.
 Agent RSS on the k3s fixture was 6532 KiB at idle and 7432 KiB with three Pods.
 [Private registry worker run](https://github.com/telotonet/krabkube/actions/runs/47339056669)
 
+## Graceful node shutdown (2026-12-05)
+
+One runner, kubeadm 1.34.0 VMs, opt-in `--features logind` with
+`--shutdown-grace 40`: the agent held the logind delay inhibitor, an ordinary
+`systemctl restart krab-agent` adopted the live Pods and reacquired the
+inhibitor, a reboot stopped running Pods with reason `NodeShutdown` while a Pod
+assigned during shutdown stayed closed until the node returned Ready=True, and
+preStop markers confirmed regular Pods stopped before the critical Pod. Agent
+RSS in the VM: release v0.2.9 5764 KiB idle and 8760 KiB with 20 Pods,
+candidate default 5868 and 8896 KiB; the logind-enabled pair follows in
+[the post-merge run](https://github.com/telotonet/krabkube/actions/runs/47383944987).
+[Graceful shutdown worker run](https://github.com/telotonet/krabkube/actions/runs/47380232457)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
