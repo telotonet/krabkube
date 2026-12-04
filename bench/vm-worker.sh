@@ -61,6 +61,7 @@ cleanup() {
   for j in $(jobs -p); do kill "$j" 2>/dev/null || true; done
   if (( status != 0 )); then
     kc get nodes,pods -A -o wide >&2 || true
+    kc get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -40 >&2 || true
     vm 'sudo journalctl --no-pager -n 60 -u kubelet -u k3s-agent -u krab-agent' >&2 || true
     if [[ -n $CSI_SYSTEMD_DRIVER ]]; then
       vm 'sudo journalctl --no-pager -n 40 -u krab-csi-fixture' >&2 || true
@@ -68,7 +69,7 @@ cleanup() {
     if [[ $SHUTDOWN_LOGIND == 1 ]]; then
       vm 'sudo journalctl --no-pager -n 40 -u systemd-logind -u krab-agent' >&2 || true
     fi
-    tail -30 "$TMP/serial.log" >&2 || true
+    sudo tail -30 "$TMP/serial.log" >&2 || true
   fi
   [ -f "$TMP/qemu.pid" ] && sudo kill "$(sudo cat "$TMP/qemu.pid")" 2>/dev/null || true
   docker rm -fv "$CP" >/dev/null 2>&1 || true
@@ -200,8 +201,8 @@ EOY
       krab_args+=" --csi-driver hostpath.csi.k8s.io --csi-socket /var/lib/krab-csi-fixture/driver.sock"
     fi
     if [[ $SHUTDOWN_LOGIND == 1 ]]; then
+      krab_args+=" --allow-host-path /var/lib/krab-shutdown --shutdown-grace $SHUTDOWN_GRACE"
       install_logind_shutdown
-      krab_args+=" --shutdown-grace $SHUTDOWN_GRACE"
     fi
     printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32%s\n' "$CPIP" "$HASH" "$NODE" "$CPIP" "$krab_args" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
     printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'

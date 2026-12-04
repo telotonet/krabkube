@@ -1,10 +1,16 @@
 #!/bin/bash
 
 install_logind_shutdown() {
-  # The Ubuntu default InhibitDelayMaxSec is 5 s, too small for the configured budget.
+  # The Ubuntu default InhibitDelayMaxSec is too small for the configured budget.
   vm "sudo mkdir -p /etc/systemd/logind.conf.d && printf '[Login]\nInhibitDelayMaxSec=%s\n' $SHUTDOWN_INHIBIT_MAX | sudo tee /etc/systemd/logind.conf.d/99-krab.conf >/dev/null"
-  vm 'sudo systemctl restart systemd-logind' || true
-  WAIT=30 wait_until vm 'test "$(sudo systemctl show -p ActiveState --value systemd-logind)" = active'
+  local want="t $((SHUTDOWN_INHIBIT_MAX * 1000000))" got=
+  for _ in 1 2 3 4 5; do
+    vm 'sudo systemctl restart systemd-logind' || true
+    WAIT=30 wait_until vm 'test "$(sudo systemctl show -p ActiveState --value systemd-logind)" = active'
+    got=$(vm 'busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager InhibitDelayMaxUSec' 2>/dev/null || true)
+    [[ $got == "$want" ]] && break
+  done
+  [[ $got == "$want" ]] || { echo "logind InhibitDelayMaxUSec is $got, want $want" >&2; return 1; }
   vm 'sudo install -d -m 0755 /var/lib/krab-shutdown && sudo rm -f /var/lib/krab-shutdown/seq.log'
 }
 
