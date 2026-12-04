@@ -66,6 +66,14 @@ kubectl top nodes                              # needs metrics-server
 ```
 Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/status`; `systemctl show krab-agent -p MemoryCurrent` includes youki and containers.
 
+### Prometheus
+
+Scrape `https://NODE_INTERNAL_IP:10250/metrics` with the CA that signed the
+node's kubelet-serving certificate. Give the scraper's service account `get`
+on the `nodes/metrics` subresource and use a service account token for
+authentication. The endpoint reports node, pod and container CPU and memory
+metrics in Prometheus text format. It collects them on each scrape.
+
 ## Behaviour worth knowing
 - Node conditions MemoryPressure (under 100 MiB available), DiskPressure (under 10% free) and PIDPressure (over 90% of threads) are real; the control plane stops scheduling. Under memory pressure the agent evicts one pod per 30 s: BestEffort first, then Burstable, newest first; Guaranteed, `kube-system` and `system-*` priority are spared.
 - Unused native images are removed when free disk drops under 15% (down to 25% free); images younger than 10 minutes are kept.
