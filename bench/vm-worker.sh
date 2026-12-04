@@ -11,6 +11,7 @@ PODS=${PODS:-20}
 SETTLE=${SETTLE:-180}
 PF_RSS=${PF_RSS:-0}
 PF_CONNECTIONS=12
+CSI_SYSTEMD_DRIVER=${CSI_SYSTEMD_DRIVER:-}
 KRAB=${KRAB:-}
 if [[ -n $KRAB ]]; then
   [[ $VARIANT == krab ]] || { echo "KRAB is only supported for the krab variant" >&2; exit 1; }
@@ -22,6 +23,13 @@ if [[ $PF_RSS == 1 ]]; then
   [[ $PODS =~ ^[1-9][0-9]*$ && $PODS -ge $PF_CONNECTIONS ]] ||
     { echo "PF_RSS requires at least $PF_CONNECTIONS pods" >&2; exit 1; }
 fi
+if [[ -n $CSI_SYSTEMD_DRIVER ]]; then
+  [[ $VARIANT == krab && -n $KRAB && $CSI_SYSTEMD_DRIVER = /* && -x $CSI_SYSTEMD_DRIVER && $PF_RSS == 0 ]] ||
+    { echo "CSI_SYSTEMD_DRIVER requires a CSI-enabled KRAB, an absolute driver executable path, and PF_RSS=0" >&2; exit 1; }
+  source ./csi-systemd.sh
+fi
+KUBELET_PROXY=0
+if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER ]]; then KUBELET_PROXY=1; fi
 VM_MEM=${VM_MEM:-1024}
 OUT=${OUT:-$PWD/vm-$VARIANT.txt}
 NODE=worker-1gb
@@ -43,6 +51,9 @@ cleanup() {
   if (( status != 0 )); then
     kc get nodes,pods -A -o wide >&2 || true
     vm 'sudo journalctl --no-pager -n 60 -u kubelet -u k3s-agent -u krab-agent' >&2 || true
+    if [[ -n $CSI_SYSTEMD_DRIVER ]]; then
+      vm 'sudo journalctl --no-pager -n 40 -u krab-csi-fixture' >&2 || true
+    fi
     tail -30 "$TMP/serial.log" >&2 || true
   fi
   [ -f "$TMP/qemu.pid" ] && sudo kill "$(sudo cat "$TMP/qemu.pid")" 2>/dev/null || true
@@ -74,11 +85,11 @@ EOC
 echo "instance-id: $NODE" > "$TMP/meta-data"
 cloud-localds "$TMP/seed.img" "$TMP/user-data" "$TMP/meta-data"
 qemu_net='user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22'
-node_ip_arg=''
-if [[ $PF_RSS == 1 ]]; then
+krab_args=''
+if [[ $KUBELET_PROXY == 1 ]]; then
   docker network create --subnet 172.32.89.0/24 --gateway "$NETGW" "$NET" >/dev/null
   qemu_net+=",hostfwd=tcp:$NETGW:10250-:10250"
-  node_ip_arg=" --node-ip $NETGW"
+  krab_args=" --node-ip $NETGW"
 fi
 sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$VM_MEM" \
   -drive "file=$TMP/disk.qcow2,if=virtio" -drive "file=$TMP/seed.img,if=virtio,format=raw" \
@@ -105,7 +116,7 @@ snapshot() {
 }
 snapshot clean
 
-if [[ $PF_RSS == 0 ]]; then
+if [[ $KUBELET_PROXY == 0 ]]; then
   docker network create --subnet 172.32.89.0/24 "$NET" >/dev/null
 fi
 node_ready() { [[ "$(kc get node "$NODE" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" == True ]]; }
@@ -170,7 +181,11 @@ EOY
     kci apply -f - >/dev/null < ../deploy/cluster/krab-agent-rbac.yaml
     tar -C .. -czf - deploy | vm 'tar -xzf -'
     vm "sudo DEBIAN_FRONTEND=noninteractive sh -c 'command -v nft >/dev/null || { apt-get update -qq && apt-get install -y -qq nftables >/dev/null; }' && sudo KRAB_VERSION=$KRAB_VERSION sh deploy/install.sh >/dev/null"
-    printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32%s\n' "$CPIP" "$HASH" "$NODE" "$CPIP" "$node_ip_arg" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
+    if [[ -n $CSI_SYSTEMD_DRIVER ]]; then
+      install_csi_systemd_driver
+      krab_args+=" --csi-driver hostpath.csi.k8s.io --csi-socket /var/lib/krab-csi-fixture/driver.sock"
+    fi
+    printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32%s\n' "$CPIP" "$HASH" "$NODE" "$CPIP" "$krab_args" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
     printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'
     if [[ -n $KRAB ]]; then
       candidate_hash=$(sha256sum < "$KRAB")
@@ -183,7 +198,7 @@ EOY
 fi
 
 WAIT=420 wait_until node_ready
-if [[ $PF_RSS == 1 ]]; then
+if [[ $KUBELET_PROXY == 1 ]]; then
   approve_serving_csr() {
     local csr
     csr=$(kc get csr --no-headers -o 'custom-columns=NAME:.metadata.name,SIGNER:.spec.signerName,USER:.spec.username' |
@@ -195,6 +210,10 @@ if [[ $PF_RSS == 1 ]]; then
 fi
 sleep "$SETTLE"
 snapshot idle
+if [[ -n $CSI_SYSTEMD_DRIVER ]]; then
+  run_csi_systemd | tee -a "$OUT"
+  exit
+fi
 
 pod_workload='command: ["sleep", "infinity"]'
 if [[ $PF_RSS == 1 ]]; then
