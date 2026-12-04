@@ -86,12 +86,16 @@ cleanup() {
     if [[ -n "$REGISTRY_BENCH" ]] && docker inspect --type container "${REG:-none}" >/dev/null 2>&1; then
       echo "registry log" >&2
       docker logs --tail 30 "$REG" >&2 || true
+      docker logs --tail 30 "${REG_BEARER:-none}" >&2 || true
       kc get pods -o wide >&2 || true
       kc get events --sort-by .metadata.creationTimestamp | tail -20 >&2 || true
     fi
   fi
   [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
   [ -n "$KEEP" ] && return 0
+  if [[ -n "$REGISTRY_BENCH" ]]; then
+    docker rm -fv "${REG_BEARER:-none}" "${REG:-none}" >/dev/null 2>&1 || true
+  fi
   docker rm -fv "${NODE}-a" "${NODE}-b" "$S2" "$S3" "$HAP" "$PROM" "$SERVER" >/dev/null 2>&1 || true
   docker volume rm ${NODE}-a-data ${NODE}-b-data >/dev/null 2>&1 || true
   docker network rm $NETWORK >/dev/null 2>&1 || true

@@ -7,6 +7,7 @@ on:
       - '.github/workflows/registry.yml'
       - 'bench/cluster-net.sh'
       - 'bench/registry-pull.sh'
+      - 'bench/registry-bearer.py'
       - 'crates/krab-agent/src/projected.rs'
       - 'crates/krab-controllers/src/kubelet/**'
       - 'crates/krab-runtime/src/native/mod.rs'
