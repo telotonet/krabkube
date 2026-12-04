@@ -190,6 +190,8 @@ async fn resync<R: Runtime>(
         }
     }
     sh.rt.net_reconcile(assigned).await;
+    #[cfg(all(feature = "csi", target_os = "linux"))]
+    let csi_live = sh.cfg.csi.as_ref().map(|_| live.clone());
     if !sweeping.swap(true, Ordering::Relaxed) {
         let root = sh.cfg.volume_root.clone();
         let flag = sweeping.clone();
@@ -220,7 +222,7 @@ async fn resync<R: Runtime>(
         }
     }
     #[cfg(all(feature = "csi", target_os = "linux"))]
-    if let Some(csi) = &sh.cfg.csi {
+    if let (Some(csi), Some(mut live)) = (&sh.cfg.csi, csi_live) {
         live.extend(
             list.iter()
                 .filter(|c| is_managed(c))
