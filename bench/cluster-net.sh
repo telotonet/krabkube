@@ -62,7 +62,17 @@ cleanup() {
     if [[ "$CSI_BENCH" == mounted ]]; then
       docker exec "${NODE}-a" cat /data/csi-fixture/driver.log >&2 || true
       kc get pvc,pv,pods -o wide >&2 || true
-      kc get events --field-selector reason=FailedMount >&2 || true
+      kc get events --sort-by .metadata.creationTimestamp | tail -25 >&2 || true
+      for pod in csi-rw csi-ro; do
+        kc logs "$pod" --tail=20 >&2 || true
+      done
+      docker exec "${NODE}-a" sh -ec '
+        for log in /data/native/logs/*csi*.log; do
+          [ -f "$log" ] || continue
+          echo "$log"
+          tail -10 "$log"
+        done
+      ' >&2 || true
     fi
     if docker inspect --type container "$HAP" >/dev/null 2>&1; then
       echo "haproxy log" >&2
