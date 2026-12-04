@@ -15,6 +15,7 @@ JOIN=${JOIN:-0}
 TOP=${TOP:-0}
 HA=${HA:-0}
 CSI_BENCH=${CSI_BENCH:-}
+REGISTRY_BENCH=${REGISTRY_BENCH:-}
 [[ "$RSS_PODS" =~ ^(0|[1-9][0-9]?)$ ]]
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
@@ -77,6 +78,12 @@ cleanup() {
     if docker inspect --type container "$HAP" >/dev/null 2>&1; then
       echo "haproxy log" >&2
       docker logs --tail 40 "$HAP" >&2 || true
+    fi
+    if [[ -n "$REGISTRY_BENCH" ]] && docker inspect --type container "${REG:-none}" >/dev/null 2>&1; then
+      echo "registry log" >&2
+      docker logs --tail 30 "$REG" >&2 || true
+      kc get pods -o wide >&2 || true
+      kc get events --sort-by .metadata.creationTimestamp | tail -20 >&2 || true
     fi
   fi
   [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
@@ -277,6 +284,11 @@ subjects:
 EOY
 fi
 
+if [[ -n "$REGISTRY_BENCH" ]]; then
+  source ./registry-pull.sh
+  setup_registry
+fi
+
 for n in a b; do
   cfg="$TMP"
   auth_args=()
@@ -307,6 +319,10 @@ for n in a b; do
     csi_mount=(-v "${CSI_DRIVER_BINARY:?path to CSI hostpathplugin}:/usr/local/bin/hostpathplugin:ro")
     csi_args=(--csi-driver hostpath.csi.k8s.io --csi-socket /data/csi-fixture/driver.sock)
   fi
+  reg_mount=()
+  if [[ -n "$REGISTRY_BENCH" && "$n" == a ]]; then
+    reg_mount=(-v "$TMP/reg-ca.pem:/data/reg-ca.pem:ro")
+  fi
   agent_entry='mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"'
   if [[ -n "$CSI_BENCH" && "$n" == a ]]; then
     agent_entry='
@@ -321,8 +337,13 @@ for n in a b; do
       done
     '
   fi
+  if [[ -n "$REGISTRY_BENCH" && "$n" == a ]]; then
+    agent_entry='cat /etc/ssl/certs/ca-certificates.crt /data/reg-ca.pem > /data/ca-bundle.pem
+export SSL_CERT_FILE=/data/ca-bundle.pem
+'"$agent_entry"
+  fi
   docker run -d --name ${NODE}-$n --privileged --cgroupns=private --network $NETWORK --hostname node-$n --label krab.io/bench=1 \
-    -v "$cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data "${csi_mount[@]}" krab-node:dev \
+    -v "$cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v ${NODE}-$n-data:/data "${csi_mount[@]}" "${reg_mount[@]}" krab-node:dev \
     sh -ec "$agent_entry" sh \
     krab agent "${mode_args[@]}" --node-name node-$n --runtime native --youki /usr/local/bin/youki \
     --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving "${auth_args[@]}" \
@@ -364,6 +385,10 @@ configz_ready() {
 wait_until configz_ready
 if [[ -n "$CSI_BENCH" ]]; then
   source ./csi-agent.sh
+  exit
+fi
+if [[ -n "$REGISTRY_BENCH" ]]; then
+  run_registry_cases
   exit
 fi
 
