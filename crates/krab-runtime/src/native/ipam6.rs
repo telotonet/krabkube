@@ -189,6 +189,10 @@ pub(super) fn reserve(
     result.map(Some)
 }
 
+pub(super) fn prefix(state: &State) -> Option<u8> {
+    state.ipam6.as_ref().map(|a| a.cidr.prefix)
+}
+
 pub(super) fn address_of(state: &State, key: &str) -> Option<Ipv6Addr> {
     state
         .ipam6

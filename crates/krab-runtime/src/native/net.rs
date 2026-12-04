@@ -394,6 +394,7 @@ impl State {
 
 pub struct Attach {
     pub ip: Ipv4Addr,
+    pub ip6: Option<Ipv6Addr>,
     pub netns: PathBuf,
 }
 
@@ -939,6 +940,10 @@ pub fn nft_script(
         ),
         None => format!("\t\tiifname \"{br}\" meta nfproto ipv6 drop\n"),
     };
+    let egress6 = match &cfg.pod6 {
+        Some(_) => format!("\t\tiifname \"{br}\" meta nfproto ipv6 oifname != \"{br}\" drop\n"),
+        None => String::new(),
+    };
     let guard = format!(
         "{guard6}\
 \t\tiifname \"{br}\" ip saddr != {net} drop\n\
@@ -977,6 +982,7 @@ table inet {table} {{\n\
 \t\toifname \"{br}\" ct state invalid drop\n\
 {ingress}\
 \t\tiifname \"{br}\" oifname \"{br}\" accept\n\
+{egress6}\
 {filt}\
 \t\tiifname \"{br}\" accept\n\
 \t\toifname \"{br}\" ct state established,related accept\n\
@@ -1201,12 +1207,13 @@ impl Net {
         Ok(())
     }
 
-    fn setup_pod(&self, key: &str, ip: Ipv4Addr) -> io::Result<()> {
-        {
+    fn setup_pod(&self, key: &str, ip: Ipv4Addr, ip6: Option<Ipv6Addr>) -> io::Result<()> {
+        let prefix6 = {
             let mut st = self.st();
             st.pending_setup.insert(key.to_string());
             self.persist(&st)?;
-        }
+            ipam6::prefix(&st)
+        };
         let (ns, v) = (netns_name(key), veth_name(key));
         self.delete_pod_links(key)?;
         let addr = format!("{ip}/{}", self.cfg.subnet.prefix);
@@ -1220,6 +1227,17 @@ impl Net {
         self.ip(&["-n", &ns, "addr", "add", &addr, "dev", "eth0"])?;
         self.ip(&["-n", &ns, "link", "set", "eth0", "up"])?;
         self.ip(&["-n", &ns, "route", "add", "default", "via", &gw])?;
+        if let (Some(ip6), Some(prefix)) = (ip6, prefix6) {
+            self.ip(&[
+                "-n",
+                &ns,
+                "addr",
+                "add",
+                &format!("{ip6}/{prefix}"),
+                "dev",
+                "eth0",
+            ])?;
+        }
         self.clear_pending_setup(key)
     }
 
@@ -1370,7 +1388,7 @@ impl Net {
         self.ip(&["addr", "replace", &gw, "dev", &br])?;
         self.ip(&["link", "set", &br, "up"])?;
         self.enable_forwarding()?;
-        let pods: Vec<(String, Ipv4Addr)> = {
+        let pods: Vec<(String, Ipv4Addr, Option<Ipv6Addr>)> = {
             let mut st = self.st();
             for p in st.pods.values_mut() {
                 p.members.retain(|m| live.contains(m));
@@ -1399,12 +1417,13 @@ impl Net {
                         i
                     }
                 };
-                out.push((k, ip));
+                let ip6 = ipam6::address_of(&st, &k);
+                out.push((k, ip, ip6));
             }
             self.persist(&st)?;
             out
         };
-        for (k, ip) in pods {
+        for (k, ip, ip6) in pods {
             let v = veth_name(&k);
             if keep.contains(&k)
                 && netns_path(&k).exists()
@@ -1413,7 +1432,7 @@ impl Net {
                 self.ip(&["link", "set", &v, "master", &br, "up"])?;
                 continue;
             }
-            self.setup_pod(&k, ip)?;
+            self.setup_pod(&k, ip, ip6)?;
         }
         self.apply_rules()?;
         let parked: Vec<(String, Vec<HostPort>)> = self
@@ -1485,16 +1504,19 @@ impl Net {
 
     pub fn attach(&self, key: &str, id: &str, uid: &str, ports: &[PortSpec]) -> io::Result<Attach> {
         let _op = self.op();
-        let ip = {
+        let (ip, ip6) = {
             let mut st = self.st();
-            let ip = st.reserve(key, id, uid, &self.cfg.subnet)?;
+            let (ip, ip6) = match ipam6::reserve(&mut st, key, id, uid, &self.cfg.subnet)? {
+                Some((ip, ip6)) => (ip, Some(ip6)),
+                None => (st.reserve(key, id, uid, &self.cfg.subnet)?, None),
+            };
             self.persist(&st)?;
-            ip
+            (ip, ip6)
         };
         let res = (|| -> io::Result<()> {
             let pending = self.st().pending_setup.contains(key);
             if pending || !netns_path(key).try_exists()? {
-                self.setup_pod(key, ip)?;
+                self.setup_pod(key, ip, ip6)?;
             }
             let rules = self.port_rules_for(id, ip, ports)?;
             self.activate(id, rules)
@@ -1521,6 +1543,7 @@ impl Net {
         }
         Ok(Attach {
             ip,
+            ip6,
             netns: netns_path(key),
         })
     }
@@ -2298,6 +2321,14 @@ table inet x {
         assert!(!s.contains("meta nfproto ipv6 drop\n"));
         assert!(s.contains("iifname \"krab0\" oifname \"krab0\" accept"));
         assert!(s.contains("oifname \"krab0\" drop"));
+        let switch = s
+            .find("iifname \"krab0\" oifname \"krab0\" accept")
+            .unwrap();
+        let contain = s
+            .find("iifname \"krab0\" meta nfproto ipv6 oifname != \"krab0\" drop")
+            .unwrap();
+        let v4_egress = s.find("iifname \"krab0\" accept\n").unwrap();
+        assert!(switch < contain && contain < v4_egress);
     }
 
     #[test]
@@ -2563,6 +2594,21 @@ table inet x {
         assert_eq!(b.ip, partial_ip);
         assert!(net.st().pending_setup.is_empty());
         assert_ne!(a.ip, b.ip);
+        let (a6, b6) = (a.ip6.unwrap(), b.ip6.unwrap());
+        assert_ne!(a6, b6);
+        assert!(
+            net.ip(&[
+                "-n",
+                &netns_name("t/a"),
+                "-6",
+                "addr",
+                "show",
+                "dev",
+                "eth0"
+            ])
+            .unwrap()
+            .contains(&a6.to_string())
+        );
         assert!(a.netns.exists() && b.netns.exists());
         let busy = net.attach("t/c", "krab_t_c_c", "", &[spec(80, port, "TCP", None)]);
         assert!(busy.is_err());
@@ -2632,6 +2678,37 @@ table inet x {
         });
         assert_eq!(pod_to_pod.unwrap(), "ok");
         srv.join().unwrap();
+        let l6 = in_netns("t/a", || {
+            TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 80))).unwrap()
+        });
+        let v6 = std::thread::spawn(move || {
+            let (mut s, _) = l6.accept().unwrap();
+            s.write_all(b"v6").unwrap();
+        });
+        let got6 = in_netns("t/b", move || {
+            let started = std::time::Instant::now();
+            loop {
+                match TcpStream::connect_timeout(
+                    &SocketAddr::from((a6, 80)),
+                    Duration::from_secs(2),
+                )
+                .and_then(|mut s| {
+                    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    let mut out = [0; 2];
+                    s.read_exact(&mut out)?;
+                    Ok(out)
+                }) {
+                    Ok(out) => return Ok(out),
+                    Err(e) if started.elapsed() < Duration::from_secs(4) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let _ = e;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        });
+        assert_eq!(got6.unwrap(), *b"v6");
+        v6.join().unwrap();
         let host = TcpListener::bind(("0.0.0.0", port + 1)).unwrap();
         let gw = NetConfig::new(&bridge, &subnet).unwrap().subnet.gateway();
         let blocked = in_netns("t/b", move || {
@@ -2639,10 +2716,11 @@ table inet x {
                 SocketAddr::from((gw, port + 1)),
                 SocketAddr::from(([169, 254, 169, 254], 80)),
                 SocketAddr::from(([127, 0, 0, 1], port + 1)),
+                SocketAddr::from(("fd00:ee::1".parse::<Ipv6Addr>().unwrap(), port + 1)),
             ]
             .map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_err())
         });
-        assert_eq!(blocked, [true, true, true]);
+        assert_eq!(blocked, [true, true, true, true]);
         drop(host);
         if std::env::var("KRAB_NET_EGRESS").is_ok() {
             let out = in_netns("t/b", || {
@@ -2656,6 +2734,7 @@ table inet x {
         }
         let c2 = net.attach("t/b", "krab_t_b_c2", "ub", &[]).unwrap();
         assert_eq!(c2.ip, b.ip);
+        assert_eq!(c2.ip6, b.ip6);
         net.release("krab_t_b_c").unwrap();
         assert!(netns_path("t/b").exists());
         net.release("krab_t_b_c2").unwrap();
