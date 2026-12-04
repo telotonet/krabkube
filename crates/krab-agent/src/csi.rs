@@ -1,5 +1,9 @@
+#[cfg(target_os = "linux")]
+mod directories;
 mod paths;
 
+#[cfg(target_os = "linux")]
+pub use directories::{MountIdentity, connect_driver};
 pub use paths::VolumePaths;
 
 use bytes::{Bytes, BytesMut};

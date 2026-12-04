@@ -2,7 +2,12 @@ use super::{CSI_STRING_LIMIT, CsiError, check_limited, check_path};
 use krab_runtime::native::registry::sha256_hex;
 use std::path::{Component, Path};
 
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+
 pub struct VolumePaths {
+    #[cfg(target_os = "linux")]
+    pub(super) managed_root: PathBuf,
     staging_target: String,
     publish_target: String,
 }
@@ -39,6 +44,8 @@ impl VolumePaths {
         check_path(&staging_target, "staging_target_path")?;
         check_path(&publish_target, "target_path")?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            managed_root: volume_root.join(".csi"),
             staging_target,
             publish_target,
         })

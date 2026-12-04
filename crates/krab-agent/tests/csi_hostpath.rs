@@ -2,10 +2,11 @@
 
 use krab_agent::csi::{
     AccessMode, MountCapability, PublishRequest, RuntimeCapability, StageRequest, VolumePaths,
-    node_get_capabilities, node_get_info, node_publish_volume, node_stage_volume,
+    connect_driver, node_get_capabilities, node_get_info, node_publish_volume, node_stage_volume,
     node_unpublish_volume, node_unstage_volume,
 };
 use std::io::ErrorKind;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::time::Duration;
 use tokio::net::UnixStream;
@@ -24,7 +25,7 @@ fn mount_capability() -> MountCapability<'static> {
 }
 
 async fn connect(socket: &Path) -> UnixStream {
-    UnixStream::connect(socket)
+    connect_driver(socket, DEADLINE)
         .await
         .expect("connect to CSI driver")
 }
@@ -41,7 +42,10 @@ async fn hostpath_shared_stage_and_two_publications() {
     let staging = writer.staging_target();
     assert_eq!(staging, reader.staging_target());
     assert!(staging.len() > 128);
-    std::fs::create_dir_all(staging).unwrap();
+    writer.prepare_targets().unwrap();
+    reader.prepare_targets().unwrap();
+    assert!(writer.staging_mount().unwrap().is_none());
+    assert!(writer.publish_mount().unwrap().is_none());
     assert_eq!(
         node_get_info(connect(&socket).await, DEADLINE)
             .await
@@ -66,8 +70,6 @@ async fn hostpath_shared_stage_and_two_publications() {
     }
 
     for (paths, readonly) in [(&writer, false), (&reader, true)] {
-        let target = Path::new(paths.publish_target());
-        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let request = PublishRequest {
             volume_id: VOLUME,
             target_path: paths.publish_target(),
@@ -78,6 +80,7 @@ async fn hostpath_shared_stage_and_two_publications() {
         node_publish_volume(connect(&socket).await, DEADLINE, &request)
             .await
             .unwrap();
+        assert!(paths.publish_mount().unwrap().is_some());
     }
 
     let writer_file = Path::new(writer.publish_target()).join("from-writer");
@@ -98,6 +101,7 @@ async fn hostpath_shared_stage_and_two_publications() {
     )
     .await
     .unwrap();
+    assert!(writer.publish_mount().unwrap().is_none());
     assert!(!Path::new(writer.publish_target()).exists());
     assert_eq!(
         std::fs::read_to_string(&reader_file).unwrap(),
@@ -111,8 +115,40 @@ async fn hostpath_shared_stage_and_two_publications() {
     )
     .await
     .unwrap();
+    assert!(reader.publish_mount().unwrap().is_none());
     assert!(!Path::new(reader.publish_target()).exists());
     node_unstage_volume(connect(&socket).await, DEADLINE, VOLUME, staging)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the Linux CSI hostpath fixture"]
+async fn rejects_unprotected_targets_and_socket_paths() {
+    let dir = std::env::var_os("KRAB_CSI_FIXTURE").expect("CSI fixture directory");
+    let dir = Path::new(&dir);
+    let work = dir.join("unprotected");
+    let outside = dir.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    symlink(&outside, &work).unwrap();
+
+    let paths = VolumePaths::new(&work, DRIVER, VOLUME, "pod").unwrap();
+    assert_eq!(
+        paths.prepare_targets().unwrap_err().kind(),
+        ErrorKind::PermissionDenied,
+    );
+    assert!(!outside.join(".csi").exists());
+
+    std::fs::remove_file(&work).unwrap();
+    std::fs::create_dir(&work).unwrap();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        paths.prepare_targets().unwrap_err().kind(),
+        ErrorKind::PermissionDenied,
+    );
+    assert!(!work.join(".csi").exists());
+
+    let socket_link = dir.join("driver-link.sock");
+    symlink(dir.join("driver.sock"), &socket_link).unwrap();
+    assert!(connect_driver(&socket_link, DEADLINE).await.is_err());
 }

@@ -63,15 +63,21 @@ jobs:
           binary=$(cargo test --locked -p krab-agent --features csi --test csi_hostpath --no-run --message-format=json |
             jq -r 'select(.target.name == "csi_hostpath" and .executable != null) | .executable')
           test -x "$binary"
-          fixture=$(mktemp -d /tmp/krab-csi.XXXXXX)
+          fixture=$(sudo mktemp -d /tmp/krab-csi.XXXXXX)
+          scratch=
           container=
           cleanup() {
             if [[ -n "$container" ]]; then
               docker rm "$container" >/dev/null || true
             fi
+            if [[ -n "$scratch" ]]; then
+              rm -rf -- "$scratch"
+            fi
             sudo rm -rf -- "$fixture"
           }
           trap cleanup EXIT
+          scratch=$(mktemp -d)
           container=$(docker create "$CSI_IMAGE")
-          docker cp "$container:/hostpathplugin" "$fixture/hostpathplugin"
+          docker cp "$container:/hostpathplugin" "$scratch/hostpathplugin"
+          sudo install -m 0700 "$scratch/hostpathplugin" "$fixture/hostpathplugin"
           sudo unshare --mount --propagation private bash bench/csi-hostpath.sh "$fixture" "$binary"
