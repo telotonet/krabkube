@@ -384,9 +384,24 @@ impl Native {
         }
     }
 
+    fn ip6_of(&self, m: &Meta) -> String {
+        if m.host_ip.is_some() {
+            return String::new();
+        }
+        match &self.inner.net {
+            Some(n) => pod_key(&m.labels)
+                .ok()
+                .and_then(|k| n.pod_ip6(&k))
+                .map(|i| i.to_string())
+                .unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+
     fn info(&self, m: &Meta) -> ContainerInfo {
         let mut i = to_info(m);
         i.ip = self.ip_of(m);
+        i.ip6 = self.ip6_of(m);
         i
     }
 
@@ -1036,6 +1051,7 @@ fn to_info(m: &Meta) -> ContainerInfo {
         labels: m.labels.clone(),
         ports: Vec::new(),
         ip: POD_IP.into(),
+        ip6: String::new(),
         started_at: m.started_at.clone(),
         finished_at: m.finished_at.clone(),
         exit_code: m.exit_code,

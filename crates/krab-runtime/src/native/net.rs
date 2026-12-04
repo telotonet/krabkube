@@ -1140,6 +1140,10 @@ impl Net {
         self.st().pods.get(key).and_then(|p| p.ip)
     }
 
+    pub fn pod_ip6(&self, key: &str) -> Option<Ipv6Addr> {
+        ipam6::address_of(&self.st(), key)
+    }
+
     pub fn dns(&self) -> Option<Ipv4Addr> {
         self.cfg.dns_ip()
     }

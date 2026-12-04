@@ -21,14 +21,14 @@ fn usage() -> ! {
          \x20            [--encryption-key-file PATH]\n\
          \x20            [--allow-host-path DIR]... [--runtime docker|native]\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-hostnet]\n\
-         \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-allow-cidr CIDR]...\n\
+         \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR] [--native-allow-cidr CIDR]...\n\
          \x20  krab agent --kubeconfig FILE --node-name NAME [--runtime docker|native] [--node-ip IP]\n\
          \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path DIR]...\n\
-         \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-bridge NAME] [--native-subnet CIDR]\n\
+         \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR|auto]\n\
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy]\n\
-         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR)\n\
+         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR; --native-pod6-cidr auto adopts the IPv6 pod CIDR assigned to the Node)\n\
          \x20  krab agent join --server https://HOST:PORT --token-file FILE --ca-hash sha256:HEX [--data-dir DIR]\n\
          \x20            [--node-name NAME] ...agent flags above\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
@@ -274,6 +274,7 @@ fn agent(args: &[String]) {
     let mut native_seccomp = None;
     let mut native_bridge = "krab0".to_string();
     let mut native_subnet = "10.88.0.0/16".to_string();
+    let mut native_pod6: Option<String> = None;
     let mut native_allow: Vec<String> = Vec::new();
     let mut native_trust: Vec<String> = Vec::new();
     let mut native_host_ports: Vec<u16> = Vec::new();
@@ -330,6 +331,7 @@ fn agent(args: &[String]) {
             }
             "--native-bridge" => native_bridge = next_val(&mut rest, &name),
             "--native-subnet" => native_subnet = next_val(&mut rest, &name),
+            "--native-pod6-cidr" => native_pod6 = Some(next_val(&mut rest, &name)),
             "--native-allow-cidr" => native_allow.push(next_val(&mut rest, &name)),
             "--native-pod-host-port" => native_host_ports.push(
                 next_val(&mut rest, &name)
@@ -430,6 +432,9 @@ fn agent(args: &[String]) {
     if native_seccomp.is_some() && runtime != "native" {
         fail("--native-seccomp-profile", "requires --runtime native");
     }
+    if native_pod6.is_some() && runtime != "native" {
+        fail("--native-pod6-cidr", "requires --runtime native");
+    }
     let mut opts = opts;
     match runtime.as_str() {
         "docker" => run_agent(opts, Docker::new(sock)),
@@ -438,12 +443,12 @@ fn agent(args: &[String]) {
                 let home = agent_home();
                 PathBuf::from(home).join(".krab").join("native")
             });
-            if native_subnet == "auto" {
+            if native_subnet == "auto" || native_pod6.as_deref() == Some("auto") {
                 let r = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
-                native_subnet = r
+                let (v4, v6) = r
                     .block_on(krab_agent::wait_pod_cidr(
                         &opts.kubeconfig,
                         &opts.node_name,
@@ -451,6 +456,12 @@ fn agent(args: &[String]) {
                         "native",
                     ))
                     .unwrap_or_else(|e| fail("podCIDR", e));
+                if native_subnet == "auto" {
+                    native_subnet = v4;
+                }
+                if native_pod6.as_deref() == Some("auto") {
+                    native_pod6 = v6;
+                }
             }
             let mut net = match NetConfig::new(&native_bridge, &native_subnet)
                 .and_then(|c| c.with_allow(&native_allow))
@@ -463,6 +474,11 @@ fn agent(args: &[String]) {
                     std::process::exit(2);
                 }
             };
+            if let Some(cidr) = &native_pod6 {
+                net = net
+                    .with_pod6(cidr)
+                    .unwrap_or_else(|e| fail("--native-pod6-cidr", e));
+            }
             if wants_cluster {
                 let Some(cidr) = cluster_cidr.as_deref() else {
                     eprintln!(
@@ -534,6 +550,7 @@ fn serve(args: &[String]) {
     let mut native_hostnet = false;
     let mut native_bridge = "krab0".to_string();
     let mut native_subnet = "10.88.0.0/16".to_string();
+    let mut native_pod6: Option<String> = None;
     let mut native_allow: Vec<String> = Vec::new();
     let mut key_file: Option<String> = None;
     while !rest.is_empty() {
@@ -568,6 +585,7 @@ fn serve(args: &[String]) {
             "--native-hostnet" => native_hostnet = true,
             "--native-bridge" => native_bridge = next_val(&mut rest, &name),
             "--native-subnet" => native_subnet = next_val(&mut rest, &name),
+            "--native-pod6-cidr" => native_pod6 = Some(next_val(&mut rest, &name)),
             "--native-allow-cidr" => native_allow.push(next_val(&mut rest, &name)),
             "--allow-host-path" => {
                 let d = next_val(&mut rest, &name);
@@ -588,6 +606,9 @@ fn serve(args: &[String]) {
     }
     if native_seccomp.is_some() && runtime != "native" {
         fail("--native-seccomp-profile", "requires --runtime native");
+    }
+    if native_pod6.is_some() && runtime != "native" {
+        fail("--native-pod6-cidr", "requires --runtime native");
     }
     if cfg.token.is_none() {
         cfg.token = std::env::var("KRAB_TOKEN").ok();
@@ -645,11 +666,20 @@ fn serve(args: &[String]) {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| opts.dir.join("native"));
             let net = if native_hostnet {
+                if native_pod6.is_some() {
+                    fail("--native-pod6-cidr", "requires bridge networking");
+                }
                 None
             } else {
+                if native_pod6.as_deref() == Some("auto") {
+                    fail("--native-pod6-cidr auto", "is only supported by krab agent");
+                }
                 match NetConfig::new(&native_bridge, &native_subnet)
                     .and_then(|c| c.with_allow(&native_allow))
-                {
+                    .and_then(|c| match native_pod6.as_deref() {
+                        Some(cidr) => c.with_pod6(cidr),
+                        None => Ok(c),
+                    }) {
                     Ok(c) => Some(c),
                     Err(e) => {
                         eprintln!("krab: {e}");

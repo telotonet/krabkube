@@ -17,6 +17,7 @@ pub struct Ctx<'a> {
     pub pod: &'a Value,
     pub node: &'a str,
     pub pod_ip: &'a str,
+    pub pod_ip6: &'a str,
     pub host_ip: &'a str,
     pub subpaths: Option<&'a Path>,
     pub allow_host_network: bool,
@@ -569,6 +570,7 @@ fn field_ref(ctx: &Ctx, path: &str) -> Option<String> {
         "status.podIP" | "status.podIPs" if ctx.pod_ip.is_empty() => {
             krab_runtime::POD_IP_TOKEN.to_string()
         }
+        "status.podIPs" if !ctx.pod_ip6.is_empty() => format!("{},{}", ctx.pod_ip, ctx.pod_ip6),
         "status.podIP" | "status.podIPs" => ctx.pod_ip.to_string(),
         "status.hostIP" | "status.hostIPs" => ctx.host_ip.to_string(),
         _ => {
@@ -982,6 +984,7 @@ mod tests {
             {"name": "POD", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
             {"name": "APP", "valueFrom": {"fieldRef": {"fieldPath": "metadata.labels['app']"}}},
             {"name": "IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
+            {"name": "IPS", "valueFrom": {"fieldRef": {"fieldPath": "status.podIPs"}}},
             {"name": "MEM", "valueFrom": {"resourceFieldRef": {"resource": "limits.memory", "divisor": "1Mi"}}},
             {"name": "CPU", "valueFrom": {"resourceFieldRef": {"resource": "limits.cpu", "divisor": "1m"}}}
         ]});
@@ -990,6 +993,7 @@ mod tests {
             pod: &pod,
             node: "n1",
             pod_ip: "10.1.1.1",
+            pod_ip6: "fd00:1::5",
             host_ip: "",
             subpaths: None,
             allow_host_network: false,
@@ -1004,6 +1008,7 @@ mod tests {
         assert_eq!(env["POD"], "p");
         assert_eq!(env["APP"], "a");
         assert_eq!(env["IP"], "10.1.1.1");
+        assert_eq!(env["IPS"], "10.1.1.1,fd00:1::5");
         assert_eq!(env["MEM"], "64");
         assert_eq!(env["CPU"], "500");
         assert_eq!(env["MY_DB_SERVICE_HOST"], "my-db.default.svc.cluster.local");
@@ -1037,6 +1042,7 @@ mod tests {
                 pod,
                 node: "n1",
                 pod_ip: "",
+                pod_ip6: "",
                 host_ip: "",
                 subpaths: None,
                 allow_host_network: false,
@@ -1398,6 +1404,7 @@ mod tests {
                 pod,
                 node: "n1",
                 pod_ip: "10.0.0.5",
+                pod_ip6: "",
                 host_ip: "10.0.0.5",
                 subpaths: None,
                 allow_host_network: allow,
@@ -1459,6 +1466,7 @@ mod tests {
                 pod: &pod,
                 node: "n1",
                 pod_ip: "",
+                pod_ip6: "",
                 host_ip: "",
                 subpaths: None,
                 allow_host_network: false,

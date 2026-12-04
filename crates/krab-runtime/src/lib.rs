@@ -26,6 +26,7 @@ pub struct ContainerInfo {
     pub labels: BTreeMap<String, String>,
     pub ports: Vec<(u16, String)>,
     pub ip: String,
+    pub ip6: String,
     pub started_at: String,
     pub finished_at: String,
     pub exit_code: i64,

@@ -489,6 +489,7 @@ mod tests {
         assert!(rt.by_name("krab_default_other_c").is_none());
         let s = status(&st, "pods/default/p1");
         assert_eq!(s["podIP"], "127.0.0.1");
+        assert_eq!(s["podIPs"], json!([{"ip": "127.0.0.1"}]));
         assert_eq!(
             s["containerStatuses"][0]["containerID"],
             format!("docker://{}", c.id)
@@ -523,6 +524,30 @@ mod tests {
         util::delete(&st, "pods/default/p2");
         wait(|| rt.by_name("krab_default_p2_c").is_none()).await;
         wait(|| rt.st.lock().unwrap().networks.is_empty()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dual_stack_pod_publishes_both_pod_ips() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&[]));
+        rt.st.lock().unwrap().pod6 = Some("fd00:10:244::5".into());
+        let _t = start(&st, &rt, cfg("ds6"));
+        util::create(
+            &st,
+            "pods/default/p1",
+            pod(
+                "p1",
+                "u-1",
+                json!({"containers": [{"name": "c", "image": "nginx:alpine"}]}),
+            ),
+        );
+        wait(|| status(&st, "pods/default/p1")["phase"] == "Running").await;
+        let s = status(&st, "pods/default/p1");
+        assert_eq!(s["podIP"], "127.0.0.1");
+        assert_eq!(
+            s["podIPs"],
+            json!([{"ip": "127.0.0.1"}, {"ip": "fd00:10:244::5"}])
+        );
     }
 
     #[tokio::test(start_paused = true)]

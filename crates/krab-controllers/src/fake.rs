@@ -15,6 +15,7 @@ pub struct State {
     pub stop_timeouts: Vec<(String, u64)>,
     pub networks: Vec<String>,
     pub aliases: HashMap<String, Vec<String>>,
+    pub pod6: Option<String>,
     pub next: u64,
 }
 
@@ -157,9 +158,11 @@ impl Runtime for Fake {
         let mut st = self.st.lock().unwrap();
         st.calls.push(format!("start {id}"));
         let ip = format!("127.0.0.{}", 1);
+        let pod6 = st.pod6.clone();
         let c = st.containers.get_mut(id).ok_or_else(nf)?;
         c.state = "running".into();
         c.ip = ip;
+        c.ip6 = pod6.unwrap_or_default();
         c.started_at = "2026-11-30T00:00:00Z".into();
         Ok(())
     }

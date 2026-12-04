@@ -85,7 +85,7 @@ fn detect_ip(server: &str) -> Option<String> {
 const IMAGE_GC_LOW: u64 = 15;
 const IMAGE_GC_HIGH: u64 = 25;
 
-fn assigned_ipv4_cidr(node: &serde_json::Value) -> Result<Option<&str>, String> {
+fn assigned_pod_cidrs(node: &serde_json::Value) -> Result<(Option<&str>, Option<&str>), String> {
     let spec = &node["spec"];
     let legacy = match &spec["podCIDR"] {
         serde_json::Value::Null => "",
@@ -103,7 +103,7 @@ fn assigned_ipv4_cidr(node: &serde_json::Value) -> Result<Option<&str>, String> 
         .transpose()?
         .or_else(|| (!legacy.is_empty()).then_some(legacy))
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     if !legacy.is_empty() && legacy != primary {
         return Err("node spec.podCIDR disagrees with spec.podCIDRs[0]".into());
@@ -112,25 +112,26 @@ fn assigned_ipv4_cidr(node: &serde_json::Value) -> Result<Option<&str>, String> 
         return Err("IPv6-primary pod CIDRs are not supported".into());
     }
     krab_runtime::native::net::Subnet::parse_pod(primary).map_err(|e| e.to_string())?;
-    if let Some(secondary) = list.get(1) {
-        let network = secondary
-            .as_str()
-            .and_then(|v| v.split_once('/'))
-            .and_then(|(ip, bits)| {
-                Some((
-                    ip.parse::<std::net::Ipv6Addr>().ok()?,
-                    bits.parse::<u32>().ok()?,
-                ))
-            });
-        if !network.is_some_and(|(ip, bits)| {
+    let secondary = list.get(1);
+    let network = secondary
+        .and_then(serde_json::Value::as_str)
+        .and_then(|v| v.split_once('/'))
+        .and_then(|(ip, bits)| {
+            Some((
+                ip.parse::<std::net::Ipv6Addr>().ok()?,
+                bits.parse::<u32>().ok()?,
+            ))
+        });
+    if secondary.is_some()
+        && !network.is_some_and(|(ip, bits)| {
             bits <= 128
                 && ip.to_ipv4_mapped().is_none()
                 && u128::from(ip) & u128::MAX.checked_shr(bits).unwrap_or(0) == 0
-        }) {
-            return Err("node secondary pod CIDR must be an IPv6 network address".into());
-        }
+        })
+    {
+        return Err("node secondary pod CIDR must be an IPv6 network address".into());
     }
-    Ok(Some(primary))
+    Ok((Some(primary), secondary.and_then(serde_json::Value::as_str)))
 }
 
 pub async fn wait_pod_cidr(
@@ -138,7 +139,7 @@ pub async fn wait_pod_cidr(
     node_name: &str,
     node_ip: Option<String>,
     runtime: &str,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let client = Client::from_kubeconfig(kubeconfig)?;
     let ip = node_ip
         .or_else(|| detect_ip(&client.authority()))
@@ -146,8 +147,8 @@ pub async fn wait_pod_cidr(
     for _ in 0..60 {
         match node::register(&client, node_name, &ip, 0, &node::runtime_version(runtime)).await {
             Ok(n) => {
-                if let Some(cidr) = assigned_ipv4_cidr(&n)? {
-                    return Ok(cidr.to_string());
+                if let (Some(cidr), cidr6) = assigned_pod_cidrs(&n)? {
+                    return Ok((cidr.to_string(), cidr6.map(str::to_string)));
                 }
             }
             Err(e) => eprintln!("krab-agent: register: {e}"),
@@ -373,7 +374,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
 
 #[cfg(test)]
 mod tests {
-    use super::assigned_ipv4_cidr;
+    use super::assigned_pod_cidrs;
     use serde_json::json;
 
     #[test]
@@ -381,14 +382,23 @@ mod tests {
         for spec in [
             json!({"podCIDR": "10.42.1.0/24", "podCIDRs": []}),
             json!({"podCIDRs": ["10.42.1.0/24"]}),
-            json!({"podCIDR": "10.42.1.0/24", "podCIDRs": ["10.42.1.0/24", "fd00:42:1::/64"]}),
         ] {
             assert_eq!(
-                assigned_ipv4_cidr(&json!({"spec": spec})).unwrap(),
-                Some("10.42.1.0/24")
+                assigned_pod_cidrs(&json!({"spec": spec})).unwrap(),
+                (Some("10.42.1.0/24"), None)
             );
         }
-        assert_eq!(assigned_ipv4_cidr(&json!({"spec": {}})).unwrap(), None);
+        assert_eq!(
+            assigned_pod_cidrs(
+                &json!({"spec": {"podCIDR": "10.42.1.0/24", "podCIDRs": ["10.42.1.0/24", "fd00:42:1::/64"]}})
+            )
+            .unwrap(),
+            (Some("10.42.1.0/24"), Some("fd00:42:1::/64"))
+        );
+        assert_eq!(
+            assigned_pod_cidrs(&json!({"spec": {}})).unwrap(),
+            (None, None)
+        );
     }
 
     #[test]
@@ -401,7 +411,7 @@ mod tests {
             json!({"podCIDRs": ["10.42.1.0/24", "fd00:42:1::1/64"]}),
             json!({"podCIDRs": ["10.42.1.0/24", "fd00:42:1::/129"]}),
         ] {
-            assert!(assigned_ipv4_cidr(&json!({"spec": spec})).is_err());
+            assert!(assigned_pod_cidrs(&json!({"spec": spec})).is_err());
         }
     }
 }

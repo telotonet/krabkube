@@ -341,6 +341,14 @@ impl<R: Runtime> Worker<R> {
             .unwrap_or_default()
     }
 
+    fn pod_ip6(&self) -> String {
+        self.main
+            .first()
+            .and_then(|c| c.info.as_ref())
+            .map(|i| i.ip6.clone())
+            .unwrap_or_default()
+    }
+
     fn host_ip(&self) -> String {
         util::get(&self.sh.store, &format!("nodes/{}", self.sh.cfg.node_name))
             .and_then(|n| {
@@ -834,10 +842,16 @@ impl<R: Runtime> Worker<R> {
             self.desired_aliases()
         };
         let host_ip = self.host_ip();
-        let pod_ip = if self.pod["spec"]["hostNetwork"].as_bool() == Some(true) {
+        let host_network = self.pod["spec"]["hostNetwork"].as_bool() == Some(true);
+        let pod_ip = if host_network {
             host_ip.clone()
         } else {
             self.pod_ip()
+        };
+        let pod_ip6 = if host_network {
+            String::new()
+        } else {
+            self.pod_ip6()
         };
         let pins = sh
             .cfg
@@ -850,6 +864,7 @@ impl<R: Runtime> Worker<R> {
             pod: &self.pod,
             node: &sh.cfg.node_name,
             pod_ip: &pod_ip,
+            pod_ip6: &pod_ip6,
             host_ip: &host_ip,
             subpaths: Some(&pins),
             allow_host_network: sh.cfg.allow_host_network,
@@ -1687,6 +1702,7 @@ impl<R: Runtime> Worker<R> {
             .join(" ");
         let incomplete_msg = format!("containers with incomplete status: [{incomplete}]");
         let pod_ip = self.pod_ip();
+        let pod_ip6 = self.pod_ip6();
         let host_ip = self.host_ip();
         let uid = self.uid.clone();
         let updated = util::update(&self.sh.store, &self.key, |p| {
@@ -1710,7 +1726,11 @@ impl<R: Runtime> Worker<R> {
                 }
             } else {
                 st["podIP"] = json!(pod_ip);
-                st["podIPs"] = json!([{"ip": pod_ip}]);
+                let mut ips = vec![json!({"ip": pod_ip})];
+                if !pod_ip6.is_empty() {
+                    ips.push(json!({"ip": pod_ip6}));
+                }
+                st["podIPs"] = json!(ips);
             }
             if st["startTime"].is_null() {
                 st["startTime"] = json!(util::now_rfc());
