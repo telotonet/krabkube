@@ -10,12 +10,15 @@ use tokio::net::UnixStream;
 
 const NODE_GET_INFO_PATH: &str = "http://localhost/csi.v1.Node/NodeGetInfo";
 const NODE_GET_CAPABILITIES_PATH: &str = "http://localhost/csi.v1.Node/NodeGetCapabilities";
+const NODE_STAGE_PATH: &str = "http://localhost/csi.v1.Node/NodeStageVolume";
+const NODE_UNSTAGE_PATH: &str = "http://localhost/csi.v1.Node/NodeUnstageVolume";
 const NODE_PUBLISH_PATH: &str = "http://localhost/csi.v1.Node/NodePublishVolume";
 const NODE_UNPUBLISH_PATH: &str = "http://localhost/csi.v1.Node/NodeUnpublishVolume";
 const PAYLOAD_LIMIT: usize = 16 << 10;
 const NODE_ID_LIMIT: usize = 256;
 const VOLUME_ID_LIMIT: usize = 256;
 const PATH_LIMIT: usize = 4096;
+const MOUNT_FLAGS_LIMIT: usize = 4096;
 
 #[derive(Debug, PartialEq)]
 pub struct NodeInfo {
@@ -55,8 +58,8 @@ impl fmt::Display for CsiError {
                 Some(m) => write!(f, "csi grpc status {code}: {m}"),
                 None => write!(f, "csi grpc status {code}"),
             },
-            Self::Proto(e) => write!(f, "csi node_get_info response decode error: {e}"),
-            Self::Invalid(e) => write!(f, "csi node_get_info response violates spec: {e}"),
+            Self::Proto(e) => write!(f, "csi protobuf decode error: {e}"),
+            Self::Invalid(e) => write!(f, "invalid csi field: {e}"),
         }
     }
 }
@@ -88,15 +91,53 @@ pub async fn node_get_capabilities(
     .await
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy)]
+pub enum AccessMode {
+    SingleNodeWriter = 1,
+    SingleNodeReaderOnly = 2,
+    MultiNodeReaderOnly = 3,
+    MultiNodeSingleWriter = 4,
+    MultiNodeMultiWriter = 5,
+}
+
+pub struct MountCapability<'a> {
+    pub fs_type: Option<&'a str>,
+    pub volume_mount_group: Option<&'a str>,
+    pub mount_flags: &'a [&'a str],
+    pub access_mode: AccessMode,
+}
+
+pub struct StageRequest<'a> {
+    pub volume_id: &'a str,
+    pub staging_target_path: &'a str,
+    pub capability: MountCapability<'a>,
+}
+
 pub struct PublishRequest<'a> {
     pub volume_id: &'a str,
     pub target_path: &'a str,
     pub staging_target_path: Option<&'a str>,
-    pub fs_type: Option<&'a str>,
-    pub volume_mount_group: Option<&'a str>,
-    pub mount_flags: &'a [&'a str],
+    pub capability: MountCapability<'a>,
     pub readonly: bool,
+}
+
+pub async fn node_stage_volume(
+    stream: UnixStream,
+    deadline: Duration,
+    request: &StageRequest<'_>,
+) -> Result<(), CsiError> {
+    let payload = stage_payload(request)?;
+    rpc(stream, deadline, NODE_STAGE_PATH, &payload, decode_empty).await
+}
+
+pub async fn node_unstage_volume(
+    stream: UnixStream,
+    deadline: Duration,
+    volume_id: &str,
+    staging_target_path: &str,
+) -> Result<(), CsiError> {
+    let payload = remove_target_payload(volume_id, staging_target_path, "staging_target_path")?;
+    rpc(stream, deadline, NODE_UNSTAGE_PATH, &payload, decode_empty).await
 }
 
 pub async fn node_publish_volume(
@@ -114,7 +155,7 @@ pub async fn node_unpublish_volume(
     volume_id: &str,
     target_path: &str,
 ) -> Result<(), CsiError> {
-    let payload = unpublish_payload(volume_id, target_path)?;
+    let payload = remove_target_payload(volume_id, target_path, "target_path")?;
     rpc(
         stream,
         deadline,
@@ -272,48 +313,84 @@ fn check_limited(value: &str, limit: usize, name: &str) -> Result<(), CsiError> 
     Ok(())
 }
 
-fn publish_payload(request: &PublishRequest<'_>) -> Result<Vec<u8>, CsiError> {
-    check_limited(request.volume_id, VOLUME_ID_LIMIT, "volume_id")?;
-    check_limited(request.target_path, PATH_LIMIT, "target_path")?;
-    if let Some(path) = request.staging_target_path {
-        check_limited(path, PATH_LIMIT, "staging_target_path")?;
+fn check_path(path: &str, name: &str) -> Result<(), CsiError> {
+    check_limited(path, PATH_LIMIT, name)?;
+    if !std::path::Path::new(path).is_absolute() || path.contains('\0') {
+        return Err(CsiError::Invalid(format!(
+            "{name} must be an absolute path without NUL"
+        )));
     }
+    Ok(())
+}
+
+fn mount_capability_payload(capability: &MountCapability<'_>) -> Result<Vec<u8>, CsiError> {
     let mut mount = Vec::new();
-    if let Some(fs) = request.fs_type {
+    if let Some(fs) = capability.fs_type {
         put_field(&mut mount, 1, fs.as_bytes());
     }
-    for flag in request.mount_flags {
+    let mut flags_len = 0;
+    for flag in capability.mount_flags {
+        check_limited(flag, MOUNT_FLAGS_LIMIT, "mount flag")?;
+        flags_len += flag.len();
+        if flags_len > MOUNT_FLAGS_LIMIT {
+            return Err(CsiError::Invalid(format!(
+                "mount flags exceed {MOUNT_FLAGS_LIMIT} bytes in total"
+            )));
+        }
         put_field(&mut mount, 2, flag.as_bytes());
     }
-    if let Some(group) = request.volume_mount_group {
+    if let Some(group) = capability.volume_mount_group {
         put_field(&mut mount, 3, group.as_bytes());
     }
-    let mut capability = Vec::new();
-    put_field(&mut capability, 1, &mount);
+    let mut payload = Vec::new();
+    put_field(&mut payload, 2, &mount);
     let mut access = Vec::new();
     put_varint(&mut access, 1 << 3);
-    put_varint(&mut access, if request.readonly { 2 } else { 1 });
-    put_field(&mut capability, 3, &access);
+    put_varint(&mut access, capability.access_mode as u64);
+    put_field(&mut payload, 3, &access);
+    Ok(payload)
+}
+
+fn stage_payload(request: &StageRequest<'_>) -> Result<Vec<u8>, CsiError> {
+    check_limited(request.volume_id, VOLUME_ID_LIMIT, "volume_id")?;
+    check_path(request.staging_target_path, "staging_target_path")?;
+    let capability = mount_capability_payload(&request.capability)?;
     let mut payload = Vec::new();
     put_field(&mut payload, 1, request.volume_id.as_bytes());
-    put_field(&mut payload, 4, request.target_path.as_bytes());
-    put_field(&mut payload, 6, &capability);
-    if request.readonly {
-        put_varint(&mut payload, 7 << 3);
-        put_varint(&mut payload, 1);
-    }
+    put_field(&mut payload, 3, request.staging_target_path.as_bytes());
+    put_field(&mut payload, 4, &capability);
+    Ok(payload)
+}
+
+fn publish_payload(request: &PublishRequest<'_>) -> Result<Vec<u8>, CsiError> {
+    check_limited(request.volume_id, VOLUME_ID_LIMIT, "volume_id")?;
+    check_path(request.target_path, "target_path")?;
+    let capability = mount_capability_payload(&request.capability)?;
+    let mut payload = Vec::new();
+    put_field(&mut payload, 1, request.volume_id.as_bytes());
     if let Some(path) = request.staging_target_path {
-        put_field(&mut payload, 8, path.as_bytes());
+        check_path(path, "staging_target_path")?;
+        put_field(&mut payload, 3, path.as_bytes());
+    }
+    put_field(&mut payload, 4, request.target_path.as_bytes());
+    put_field(&mut payload, 5, &capability);
+    if request.readonly {
+        put_varint(&mut payload, 6 << 3);
+        put_varint(&mut payload, 1);
     }
     Ok(payload)
 }
 
-fn unpublish_payload(volume_id: &str, target_path: &str) -> Result<Vec<u8>, CsiError> {
+fn remove_target_payload(
+    volume_id: &str,
+    path: &str,
+    path_field: &str,
+) -> Result<Vec<u8>, CsiError> {
     check_limited(volume_id, VOLUME_ID_LIMIT, "volume_id")?;
-    check_limited(target_path, PATH_LIMIT, "target_path")?;
+    check_path(path, path_field)?;
     let mut payload = Vec::new();
     put_field(&mut payload, 1, volume_id.as_bytes());
-    put_field(&mut payload, 2, target_path.as_bytes());
+    put_field(&mut payload, 2, path.as_bytes());
     Ok(payload)
 }
 
@@ -378,7 +455,7 @@ fn decode_capability(message: &[u8]) -> Result<RuntimeCapability, CsiError> {
     };
     Ok(match rpc {
         1 => RuntimeCapability::StageTargetPath,
-        2 => RuntimeCapability::VolumeMountGroup,
+        6 => RuntimeCapability::VolumeMountGroup,
         other => RuntimeCapability::Other(other),
     })
 }
@@ -1015,9 +1092,12 @@ mod tests {
             volume_id: "pvc-42",
             target_path: "/var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc-42/mount",
             staging_target_path: Some("/var/lib/kubelet/plugins/csi/pvc-42/globalmount"),
-            fs_type: Some("ext4"),
-            volume_mount_group: Some("grp-7"),
-            mount_flags: &["noatime"],
+            capability: MountCapability {
+                fs_type: Some("ext4"),
+                volume_mount_group: Some("7"),
+                mount_flags: &["noatime"],
+                access_mode: AccessMode::MultiNodeMultiWriter,
+            },
             readonly: true,
         }
     }
@@ -1049,36 +1129,123 @@ mod tests {
         out
     }
 
-    #[test]
-    fn publish_payload_encodes_spec_fields() {
-        let payload = publish_payload(&publish_request()).unwrap();
-        let got = fields(&payload);
-        assert_eq!(got[0].0, 1);
-        assert_eq!(got[0].2, b"pvc-42");
-        let cap = got.iter().find(|(f, _, _)| *f == 6).unwrap().2.clone();
-        let mount = fields(&cap)
-            .into_iter()
-            .find(|(f, _, _)| *f == 1)
-            .unwrap()
-            .2;
+    fn assert_mount_capability(payload: &[u8]) {
+        let capability = fields(payload);
+        assert_eq!(capability.len(), 2);
+        assert_eq!((capability[0].0, capability[0].1), (2, 2));
         assert_eq!(
-            fields(&mount),
+            fields(&capability[0].2),
             vec![
                 (1, 2, b"ext4".to_vec()),
                 (2, 2, b"noatime".to_vec()),
-                (3, 2, b"grp-7".to_vec()),
+                (3, 2, b"7".to_vec()),
             ]
         );
-        let access = fields(&cap)
-            .into_iter()
-            .find(|(f, _, _)| *f == 3)
-            .unwrap()
-            .2;
-        assert_eq!(access[0], 1 << 3);
-        assert_eq!(access[1], 2);
-        let readonly = got.iter().find(|(f, _, _)| *f == 7).unwrap();
-        assert_eq!((readonly.1, readonly.2.as_slice()), (0u8, &[1u8][..]));
-        assert_eq!(got[got.len() - 1].0, 8);
+        assert_eq!(capability[1], (3, 2, vec![8, 5]));
+    }
+
+    #[test]
+    fn publish_payload_encodes_spec_fields() {
+        let request = publish_request();
+        let payload = publish_payload(&request).unwrap();
+        let got = fields(&payload);
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[0], (1, 2, b"pvc-42".to_vec()));
+        assert_eq!(
+            got[1],
+            (
+                3,
+                2,
+                request.staging_target_path.unwrap().as_bytes().to_vec()
+            )
+        );
+        assert_eq!(got[2], (4, 2, request.target_path.as_bytes().to_vec()));
+        assert_eq!((got[3].0, got[3].1), (5, 2));
+        assert_mount_capability(&got[3].2);
+        assert_eq!(got[4], (6, 0, vec![1]));
+
+        let direct = PublishRequest {
+            staging_target_path: None,
+            readonly: false,
+            ..request
+        };
+        let payload = publish_payload(&direct).unwrap();
+        assert_eq!(
+            fields(&payload),
+            vec![got[0].clone(), got[2].clone(), got[3].clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn node_stage_volume_sends_filesystem_capability() {
+        let request = publish_request();
+        let staging_target_path = request.staging_target_path.unwrap();
+        let request = StageRequest {
+            volume_id: request.volume_id,
+            staging_target_path,
+            capability: request.capability,
+        };
+        let (stream, captured) = serve_capture(empty_ok_response()).await;
+        node_stage_volume(stream, DEADLINE, &request).await.unwrap();
+        let captured = captured.lock().unwrap().take().unwrap();
+        assert_eq!(captured.path, "/csi.v1.Node/NodeStageVolume");
+        let got = fields(single_message(&captured.body).unwrap());
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], (1, 2, b"pvc-42".to_vec()));
+        assert_eq!(got[1], (3, 2, staging_target_path.as_bytes().to_vec()));
+        assert_eq!((got[2].0, got[2].1), (4, 2));
+        assert_mount_capability(&got[2].2);
+    }
+
+    #[tokio::test]
+    async fn node_unstage_volume_sends_only_volume_id_and_staging_path() {
+        let (stream, captured) = serve_capture(empty_ok_response()).await;
+        node_unstage_volume(stream, DEADLINE, "pvc-42", "/worker/stage/42")
+            .await
+            .unwrap();
+        let captured = captured.lock().unwrap().take().unwrap();
+        assert_eq!(captured.path, "/csi.v1.Node/NodeUnstageVolume");
+        assert_eq!(
+            fields(single_message(&captured.body).unwrap()),
+            vec![
+                (1, 2, b"pvc-42".to_vec()),
+                (2, 2, b"/worker/stage/42".to_vec())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn node_unstage_volume_rejects_non_absolute_paths() {
+        for path in ["worker/stage/42", "/worker/stage/\0"] {
+            let (stream, peer) = UnixStream::pair().unwrap();
+            drop(peer);
+            assert_eq!(
+                node_unstage_volume(stream, DEADLINE, "pvc-42", path).await,
+                Err(CsiError::Invalid(
+                    "staging_target_path must be an absolute path without NUL".into()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn stage_payload_rejects_oversize_mount_flags() {
+        let request = publish_request();
+        let flag = "x".repeat(MOUNT_FLAGS_LIMIT / 2);
+        let stage = StageRequest {
+            volume_id: request.volume_id,
+            staging_target_path: request.staging_target_path.unwrap(),
+            capability: MountCapability {
+                mount_flags: &[&flag, &flag, "ro"],
+                ..request.capability
+            },
+        };
+        assert_eq!(
+            stage_payload(&stage),
+            Err(CsiError::Invalid(format!(
+                "mount flags exceed {MOUNT_FLAGS_LIMIT} bytes in total"
+            )))
+        );
     }
 
     #[tokio::test]
@@ -1208,7 +1375,7 @@ mod tests {
     async fn node_get_capabilities_decodes_runtime_capabilities() {
         let response = csi_response(
             grpc_headers(None),
-            vec![grpc_frame(0, &capability_proto(&[1, 2]))],
+            vec![grpc_frame(0, &capability_proto(&[1, 2, 6]))],
             Some(status_trailers(Some("0"), None)),
         );
         let stream = serve(response).await;
@@ -1216,6 +1383,7 @@ mod tests {
             node_get_capabilities(stream, DEADLINE).await.unwrap(),
             vec![
                 RuntimeCapability::StageTargetPath,
+                RuntimeCapability::Other(2),
                 RuntimeCapability::VolumeMountGroup,
             ]
         );
