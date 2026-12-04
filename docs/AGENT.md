@@ -75,8 +75,30 @@ Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/
 - The kubelet API accepts at most 16 connections per IP and 64 in total.
 - The kubelet-serving certificate is renewed at 80% of its lifetime with a new CSR that an admin must approve again.
 
+## Experimental CSI filesystem claims
+
+Build on Linux with `cargo build --locked --release -p krabkube --features csi`.
+For a native worker, pass both `--csi-driver DRIVER_NAME` and
+`--csi-socket /run/path/to/csi.sock`. The external driver runs as root
+behind a root-owned Unix socket with write access limited to root. Configure
+the driver and worker to see the
+same mount paths under the worker's volume root, including the driver's
+mounts under `.csi`.
+
+Use a bound filesystem PV and PVC with `ReadWriteOnce`, and a matching
+`CSIDriver` with `spec.attachRequired: false`. Pods can request read-only
+publication. This path supports one explicitly configured driver. The
+agent checks mount identity before reuse and stores recovery state under
+the volume root. Delete the consumer Pods and wait for cleanup before
+changing the driver or volume root.
+
+The first driver fixture is the upstream sample hostpath plugin. Drivers
+that require attachment, credentials, volume attributes, mount options,
+or pod information are outside this prototype. Test mount propagation
+with the service configuration on the target worker.
+
 ## Limitations
-- Linux and IPv4 only. No Windows, IPv6, CSI or in-tree cloud volumes.
+- Linux and IPv4 only. No Windows, IPv6 or in-tree cloud volumes.
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
   `spec.podCIDRs` and falls back to `spec.podCIDR`. On an IPv4-primary
   dual-stack cluster, krab uses only the IPv4 allocation.

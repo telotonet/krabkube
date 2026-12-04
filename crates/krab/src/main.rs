@@ -37,6 +37,8 @@ fn usage() -> ! {
          \x20  krab keygen --out PATH [--id ID]\n\
          \x20  krab rekey --encryption-key-file PATH [--data-dir DIR]"
     );
+    #[cfg(all(feature = "csi", target_os = "linux"))]
+    eprintln!("  krab agent --runtime native --csi-driver NAME --csi-socket PATH (experimental)");
     std::process::exit(2);
 }
 

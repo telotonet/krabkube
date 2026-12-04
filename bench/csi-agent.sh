@@ -99,7 +99,12 @@ EOY
   wait_until driver_ready
 
   agent_pid=$(docker exec "${NODE}-a" cat /data/agent-fixture.pid)
+  docker exec "${NODE}-a" touch /data/agent-fixture.hold
   docker exec "${NODE}-a" kill -TERM "$agent_pid"
+  agent_stopped() { ! docker exec "${NODE}-a" kill -0 "$agent_pid" >/dev/null 2>&1; }
+  wait_until agent_stopped
+  kc delete pod csi-rw --force --grace-period=0 --wait=false
+  docker exec "${NODE}-a" rm /data/agent-fixture.hold
   reader_after_restart() {
     local current_pid data
     current_pid=$(docker exec "${NODE}-a" cat /data/agent-fixture.pid) || return 1
@@ -111,7 +116,11 @@ EOY
   [[ -n "$reader_id" && "$(kc get pod csi-ro -o jsonpath='{.status.containerStatuses[0].containerID}')" == "$reader_id" ]]
   test "$(kc get pod csi-ro -o jsonpath='{.status.containerStatuses[0].restartCount}')" = 0
 
-  kc delete pod csi-rw --timeout=90s
+  orphan_clean() {
+    docker exec "${NODE}-a" cat /data/csi-fixture/state/state.json |
+      jq -e '.Volumes[0] | (.Staged | length) == 1 and (.Published | length) == 1' >/dev/null
+  }
+  wait_until orphan_clean
   test "$(kc exec csi-ro -- cat /data/check)" = 'persistent data'
   kc delete pod csi-ro --timeout=90s
   csi_clean() {

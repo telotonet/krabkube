@@ -307,6 +307,7 @@ for n in a b; do
         agent=$!
         echo "$agent" > /data/agent-fixture.pid
         wait "$agent"
+        while [ -e /data/agent-fixture.hold ]; do sleep 0.1; done
       done
     '
   fi
