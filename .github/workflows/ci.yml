@@ -19,7 +19,7 @@ jobs:
       - run: cargo test --all
       - name: Graceful shutdown with logind
         run: |
-          cargo clippy --locked --all-targets --features krabkube/logind -- -D warnings
+          cargo clippy --locked --workspace --all-targets --features krabkube/logind -- -D warnings
           cargo test --locked --workspace --features krabkube/logind
       - name: Native pod network integration
         run: |
