@@ -10,6 +10,10 @@ on:
         description: Compare RSS during concurrent SPDY port-forwards on the same runner
         type: boolean
         default: false
+      pod6:
+        description: Compare RSS with --native-pod6-cidr on the same runner
+        type: boolean
+        default: false
   push:
     branches: ['bench/**']
 permissions:
@@ -17,11 +21,11 @@ permissions:
 jobs:
   vm:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.port_forward && 70 || (inputs.candidate && 55 || 35) }}
+    timeout-minutes: ${{ inputs.port_forward && 70 || ((inputs.candidate || inputs.pod6) && 55 || 35) }}
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ (inputs.candidate || inputs.port_forward) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
+        variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -56,11 +60,23 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           PF_RSS: ${{ inputs.port_forward && '1' || '0' }}
         run: bash bench/vm-worker.sh
+      - name: Measure the worker with the IPv6 pod CIDR
+        if: inputs.pod6
+        env:
+          VARIANT: krab
+          POD6_CIDR: fd00:10:244::/64
+          OUT: ${{ github.workspace }}/bench/vm-krab-pod6.txt
+        run: bash bench/vm-worker.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: worker-${{ matrix.variant }}
           path: bench/vm-${{ matrix.variant }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.pod6
+        with:
+          name: worker-krab-pod6
+          path: bench/vm-krab-pod6.txt
       - uses: actions/upload-artifact@v4
         if: always() && (inputs.candidate || inputs.port_forward)
         with:
