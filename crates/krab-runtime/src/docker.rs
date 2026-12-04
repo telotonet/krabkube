@@ -571,7 +571,11 @@ impl Runtime for Docker {
         Ok(rx)
     }
 
-    async fn pull_image(&self, image: &str) -> io::Result<()> {
+    async fn pull_image(
+        &self,
+        image: &str,
+        _credentials: Option<crate::native::registry::Credentials>,
+    ) -> io::Result<()> {
         let (repo, tag) = split_image(image);
         let path = format!("/images/create?fromImage={}&tag={}", enc(repo), enc(tag));
         let resp = self.call(Method::POST, &path, None).await?;

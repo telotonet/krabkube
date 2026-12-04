@@ -113,7 +113,11 @@ impl Runtime for Fake {
         Err(nf())
     }
 
-    async fn pull_image(&self, image: &str) -> io::Result<()> {
+    async fn pull_image(
+        &self,
+        image: &str,
+        _credentials: Option<krab_runtime::native::registry::Credentials>,
+    ) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
         st.pulls.push(image.into());
         if image.contains("missing") {

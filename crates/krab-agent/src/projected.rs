@@ -151,6 +151,15 @@ fn refs(pod: &Value) -> BTreeSet<(&'static str, String)> {
             env_refs(c, &mut out);
         }
     }
+    for v in pod["spec"]["imagePullSecrets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(n) = v["name"].as_str() {
+            out.insert(("secrets", n.to_string()));
+        }
+    }
     out
 }
 

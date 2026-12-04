@@ -1,4 +1,5 @@
 use crate::util::{self, base64_decode, name, ns, quantity, s, uid};
+use krab_runtime::native::registry::{Credentials, docker_config_lookup, parse_reference};
 use krab_runtime::policy::{dns_label, host_path, rel_path_ok};
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
 use krab_runtime::{
@@ -68,6 +69,37 @@ fn data_of(
         }
     }
     Some(out)
+}
+
+pub fn pull_credentials(store: &MemStore, pod: &Value, image: &str) -> Option<Credentials> {
+    let reference = parse_reference(image).ok()?;
+    let namespace = ns(pod);
+    for item in pod["spec"]["imagePullSecrets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let name = s(item, "/name");
+        if name.is_empty() {
+            continue;
+        }
+        let Some(secret) = util::get(store, &format!("secrets/{namespace}/{name}")) else {
+            continue;
+        };
+        let Some(raw) = secret["data"][".dockerconfigjson"].as_str() else {
+            continue;
+        };
+        let Some(json) = base64_decode(raw) else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_slice::<Value>(&json) else {
+            continue;
+        };
+        if let Some(creds) = docker_config_lookup(&config, &reference.registry) {
+            return Some(creds);
+        }
+    }
+    None
 }
 
 fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), String> {
@@ -1445,5 +1477,39 @@ mod tests {
         assert!(build(false).unwrap_err().contains("--allow-privileged"));
         let spec = build(true).unwrap();
         assert!(spec.privileged && spec.allow_privilege_escalation);
+    }
+
+    #[test]
+    fn pull_credentials_follow_image_pull_secrets() {
+        let cfg = "eyJhdXRocyI6eyJodHRwczovL2luZGV4LmRvY2tlci5pby92MS8iOnsidXNlcm5hbWUiOiJ1MSIsInBhc3N3b3JkIjoicDEifSwiaGFyYm9yLmV4YW1wbGUuY29tOjg0NDMiOnsiYXV0aCI6IlptOXZPbUpoY2c9PSJ9fX0=";
+        let st = MemStore::new(1 << 20, 16);
+        util::create(
+            &st,
+            "secrets/app/reg",
+            json!({"metadata": {"name": "reg"}, "type": "kubernetes.io/dockerconfigjson",
+                    "data": {".dockerconfigjson": cfg}}),
+        );
+        let pod = |ns_name: &str, secrets: &[&str]| {
+            json!({"metadata": {"name": "p", "namespace": ns_name},
+                   "spec": {"imagePullSecrets": secrets.iter().map(|n| json!({"name": n})).collect::<Vec<_>>()}})
+        };
+        let hub = pull_credentials(&st, &pod("app", &["reg"]), "nginx:alpine").unwrap();
+        assert_eq!((hub.username.as_str(), hub.secret.as_str()), ("u1", "p1"));
+        let harbor = pull_credentials(
+            &st,
+            &pod("app", &["missing", "reg"]),
+            "harbor.example.com:8443/org/app:1",
+        )
+        .unwrap();
+        assert_eq!(
+            (harbor.username.as_str(), harbor.secret.as_str()),
+            ("foo", "bar")
+        );
+        assert!(pull_credentials(&st, &pod("app", &["reg"]), "ghcr.io/org/app:1").is_none());
+        assert!(pull_credentials(&st, &pod("app", &[]), "nginx:alpine").is_none());
+        assert!(pull_credentials(&st, &pod("other", &["reg"]), "nginx:alpine").is_none());
+        assert!(
+            pull_credentials(&st, &pod("app", &[]), "harbor.example.com:8443/org/app:1").is_none()
+        );
     }
 }

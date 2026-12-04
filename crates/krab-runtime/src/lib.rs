@@ -215,7 +215,11 @@ pub trait Runtime: Send + Sync + 'static {
         info: &ContainerInfo,
         opts: &LogOpts,
     ) -> impl Future<Output = io::Result<mpsc::Receiver<Bytes>>> + Send;
-    fn pull_image(&self, _image: &str) -> impl Future<Output = io::Result<()>> + Send {
+    fn pull_image(
+        &self,
+        _image: &str,
+        _credentials: Option<crate::native::registry::Credentials>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(unsupported()) }
     }
     fn create_container(

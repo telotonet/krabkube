@@ -902,10 +902,15 @@ impl Native {
         }
     }
 
-    async fn pull_inner(&self, image: &str, until: Instant) -> io::Result<()> {
+    async fn pull_inner(
+        &self,
+        image: &str,
+        credentials: Option<registry::Credentials>,
+        until: Instant,
+    ) -> io::Result<()> {
         let r = registry::parse_reference(image)?;
         let reference = r.reference.clone();
-        let mut s = Session::new(r, None);
+        let mut s = Session::new(r, credentials);
         let (mut digest, mut m) = s.manifest(&reference).await?;
         if let Manifest::Index(list) = &m {
             let d = registry::pick_platform(list, registry::host_arch())
@@ -1297,21 +1302,28 @@ impl Runtime for Native {
         Ok(rx)
     }
 
-    async fn pull_image(&self, image: &str) -> io::Result<()> {
+    async fn pull_image(
+        &self,
+        image: &str,
+        credentials: Option<registry::Credentials>,
+    ) -> io::Result<()> {
         let lock = self.key_lock(&format!("image:{image}"));
         let _g = lock.lock().await;
         let until = Instant::now() + registry::PULL_DEADLINE;
-        tokio::time::timeout(registry::PULL_DEADLINE, self.pull_inner(image, until))
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "{image}: pull exceeded {}s",
-                        registry::PULL_DEADLINE.as_secs()
-                    ),
-                )
-            })?
+        tokio::time::timeout(
+            registry::PULL_DEADLINE,
+            self.pull_inner(image, credentials, until),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "{image}: pull exceeded {}s",
+                    registry::PULL_DEADLINE.as_secs()
+                ),
+            )
+        })?
     }
 
     async fn create_container(&self, spec: &ContainerSpec) -> io::Result<String> {
@@ -2387,7 +2399,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            n.pull_image("busybox:1.37").await.unwrap();
+            n.pull_image("busybox:1.37", None).await.unwrap();
             let mut labels = BTreeMap::new();
             labels.insert(MANAGED_LABEL.to_string(), "true".to_string());
             let spec = ContainerSpec {

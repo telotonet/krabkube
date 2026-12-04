@@ -1,7 +1,7 @@
 use super::probe::{self, Kind};
 use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, forbidden_sysctl,
-    prepare_volume_sources, spec_hash,
+    prepare_volume_sources, pull_credentials, spec_hash,
 };
 use super::{PodGateRequest, Shared};
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
@@ -751,7 +751,8 @@ impl<R: Runtime> Worker<R> {
 
     async fn pull(&mut self, role: Role, i: usize, image: &str) -> bool {
         self.event("Pulling", &format!("Pulling image \"{image}\""), false);
-        match self.sh.rt.pull_image(image).await {
+        let credentials = pull_credentials(&self.sh.store, &self.pod, image);
+        match self.sh.rt.pull_image(image, credentials).await {
             Ok(()) => {
                 self.event(
                     "Pulled",
