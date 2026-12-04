@@ -6,7 +6,7 @@ use krab_runtime::native::net::policy_table;
 use krab_runtime::{ContainerInfo, Runtime, is_managed};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -23,6 +23,7 @@ pub struct PodRef {
     namespace: String,
     labels: Labels,
     ip: Ipv4Addr,
+    ip6: Option<Ipv6Addr>,
     node: String,
     ports: Vec<(String, String, u16)>,
 }
@@ -48,6 +49,10 @@ pub fn pod_ref(o: &Value) -> Option<PodRef> {
         namespace: ns(o).to_string(),
         labels: labels(&o["metadata"]["labels"]),
         ip: s(o, "/status/podIP").parse().ok()?,
+        ip6: items(&o["status"]["podIPs"])
+            .filter_map(|p| p["ip"].as_str())
+            .filter_map(|a| a.parse::<Ipv6Addr>().ok())
+            .next(),
         node: s(o, "/spec/nodeName").to_string(),
         ports: items(&o["spec"]["containers"])
             .flat_map(|c| items(&c["ports"]))
@@ -82,34 +87,62 @@ fn selects(selector: &Value, labels: &Labels) -> bool {
         })
 }
 
-fn cidr(text: &str) -> Option<String> {
-    let (ip, len) = text.split_once('/')?;
-    let ip: Ipv4Addr = ip.parse().ok()?;
-    let len: u8 = len.parse().ok().filter(|l| *l <= 32)?;
-    let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
-    Some(format!("{}/{len}", Ipv4Addr::from(u32::from(ip) & mask)))
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct IpNet(bool, u128, u8);
+
+impl IpNet {
+    fn family(self) -> &'static str {
+        if self.0 { "ip6" } else { "ip" }
+    }
 }
 
-fn covers(outer: &(u32, u8), inner: &(u32, u8)) -> bool {
-    let mask = u32::MAX.checked_shl(32 - u32::from(outer.1)).unwrap_or(0);
-    outer.1 <= inner.1 && inner.0 & mask == outer.0
+impl std::fmt::Display for IpNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 {
+            write!(f, "{}/{}", Ipv6Addr::from(self.1), self.2)
+        } else {
+            write!(f, "{}/{}", Ipv4Addr::from(self.1 as u32), self.2)
+        }
+    }
 }
 
-fn disjoint(cidrs: BTreeSet<String>) -> Vec<String> {
-    let parsed: Vec<((u32, u8), String)> = cidrs
-        .into_iter()
-        .filter_map(|c| {
-            let (ip, len) = c.split_once('/')?;
-            Some((
-                (u32::from(ip.parse::<Ipv4Addr>().ok()?), len.parse().ok()?),
-                c,
-            ))
-        })
-        .collect();
-    parsed
+fn mask(prefix: u8, v6: bool) -> u128 {
+    if v6 {
+        u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0)
+    } else {
+        u128::from(u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0))
+    }
+}
+
+fn cidr(text: &str) -> Option<IpNet> {
+    let (addr, len) = text.split_once('/')?;
+    let len: u8 = len.parse().ok()?;
+    if let Ok(ip) = addr.parse::<Ipv4Addr>() {
+        if len > 32 {
+            return None;
+        }
+        return Some(IpNet(
+            false,
+            u128::from(u32::from(ip)) & mask(len, false),
+            len,
+        ));
+    }
+    let ip = addr.parse::<Ipv6Addr>().ok()?;
+    if len > 128 {
+        return None;
+    }
+    Some(IpNet(true, u128::from(ip) & mask(len, true), len))
+}
+
+fn covers(outer: IpNet, inner: IpNet) -> bool {
+    outer.0 == inner.0 && outer.2 <= inner.2 && inner.1 & mask(outer.2, outer.0) == outer.1
+}
+
+fn disjoint(cidrs: BTreeSet<IpNet>) -> Vec<IpNet> {
+    cidrs
         .iter()
-        .filter(|(a, _)| !parsed.iter().any(|(b, _)| b != a && covers(b, a)))
-        .map(|(_, c)| c.clone())
+        .filter(|a| !cidrs.iter().any(|b| b != *a && covers(*b, **a)))
+        .copied()
         .collect()
 }
 
@@ -169,20 +202,29 @@ impl World<'_> {
         }
         let peers = &rule["to"];
         let open = peers.as_array().is_none_or(Vec::is_empty);
-        let mut by_port: BTreeMap<String, BTreeSet<Ipv4Addr>> = BTreeMap::new();
+        let mut by_port: BTreeMap<String, (BTreeSet<Ipv4Addr>, BTreeSet<Ipv6Addr>)> =
+            BTreeMap::new();
         for pod in self
             .pods
             .values()
             .filter(|p| open || items(peers).any(|peer| self.matches(peer, own_ns, p)))
         {
             for port in port_matches(&named, Some(pod)) {
-                by_port.entry(port).or_default().insert(pod.ip);
+                let entry = by_port.entry(port).or_default();
+                entry.0.insert(pod.ip);
+                entry.1.extend(pod.ip6);
             }
         }
-        by_port
-            .into_iter()
-            .map(|(port, ips)| format!("ip daddr {} {port}", set(ips)))
-            .collect()
+        let mut out = Vec::new();
+        for (port, (ips4, ips6)) in by_port {
+            if !ips4.is_empty() {
+                out.push(format!("ip daddr {} {port}", set(ips4)));
+            }
+            if !ips6.is_empty() {
+                out.push(format!("ip6 daddr {} {port}", set(ips6)));
+            }
+        }
+        out
     }
 
     fn peers(&self, peers: &Value, own_ns: &str, field: &str) -> Vec<String> {
@@ -190,33 +232,38 @@ impl World<'_> {
             return vec![String::new()];
         }
         let mut out = Vec::new();
-        let mut ips = BTreeSet::new();
+        let mut ips4: BTreeSet<Ipv4Addr> = BTreeSet::new();
+        let mut ips6: BTreeSet<Ipv6Addr> = BTreeSet::new();
         for peer in items(peers) {
             if peer["ipBlock"].is_object() {
                 let Some(block) = cidr(s(peer, "/ipBlock/cidr")) else {
                     continue;
                 };
-                let except = disjoint(
+                let except: Vec<IpNet> = disjoint(
                     items(&peer["ipBlock"]["except"])
                         .filter_map(|e| cidr(e.as_str()?))
                         .collect(),
-                );
-                let mut m = format!("ip {field} {block} ");
+                )
+                .into_iter()
+                .filter(|e| e.0 == block.0)
+                .collect();
+                let mut m = format!("{} {field} {} ", block.family(), block);
                 if !except.is_empty() {
-                    m.push_str(&format!("ip {field} != {} ", set(except)));
+                    m.push_str(&format!("{} {field} != {} ", block.family(), set(except)));
                 }
                 out.push(m);
                 continue;
             }
-            ips.extend(
-                self.pods
-                    .values()
-                    .filter(|p| self.matches(peer, own_ns, p))
-                    .map(|p| p.ip),
-            );
+            for pod in self.pods.values().filter(|p| self.matches(peer, own_ns, p)) {
+                ips4.insert(pod.ip);
+                ips6.extend(pod.ip6);
+            }
         }
-        if !ips.is_empty() {
-            out.push(format!("ip {field} {} ", set(ips)));
+        if !ips4.is_empty() {
+            out.push(format!("ip {field} {} ", set(ips4)));
+        }
+        if !ips6.is_empty() {
+            out.push(format!("ip6 {field} {} ", set(ips6)));
         }
         out
     }
@@ -318,6 +365,11 @@ pub fn compile(
                 "\t\t{hook} \"{bridge}\" ip {own_field} {} jump {chain}\n",
                 pod.ip
             ));
+            if let Some(ip6) = pod.ip6 {
+                jumps.push_str(&format!(
+                    "\t\t{hook} \"{bridge}\" ip6 {own_field} {ip6} jump {chain}\n"
+                ));
+            }
             chains.push_str(&format!(
                 "\tchain {chain} {{\n{}\t\tdrop\n\t}}\n",
                 lines.into_iter().collect::<String>()
@@ -614,9 +666,15 @@ mod tests {
     use serde_json::json;
 
     fn pod(namespace: &str, app: &str, ip: &str, node: &str) -> (String, PodRef) {
+        pod_with_ips(namespace, app, &[ip], node)
+    }
+
+    fn pod_with_ips(namespace: &str, app: &str, ips: &[&str], node: &str) -> (String, PodRef) {
         let o = json!({"metadata": {"namespace": namespace, "name": app, "labels": {"app": app}},
             "spec": {"nodeName": node, "containers": [{"ports": [{"name": "http", "containerPort": 8080}]}]},
-            "status": {"podIP": ip, "phase": "Running"}});
+            "status": {"podIP": ips[0],
+                "podIPs": ips.iter().map(|i| json!({"ip": i})).collect::<Vec<_>>(),
+                "phase": "Running"}});
         (format!("{namespace}/{app}"), pod_ref(&o).unwrap())
     }
 
@@ -817,10 +875,19 @@ mod tests {
             ]),
             ["70-95", "200", "65535"]
         );
-        let except = ["10.0.0.0/8", "10.1.0.0/16", "192.168.0.0/24"];
+        let except = [
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "192.168.0.0/24",
+            "fd00::/8",
+            "fd00:1::/32",
+        ];
         assert_eq!(
-            disjoint(except.iter().map(|c| c.to_string()).collect()),
-            ["10.0.0.0/8", "192.168.0.0/24"]
+            disjoint(except.iter().map(|c| cidr(c).unwrap()).collect())
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<String>>(),
+            ["10.0.0.0/8", "192.168.0.0/24", "fd00::/8"]
         );
     }
 
@@ -837,5 +904,100 @@ mod tests {
             "krab0",
         );
         assert!(!out.contains("return"));
+    }
+
+    #[test]
+    fn pod_ref_reads_the_second_family_from_pod_ips() {
+        let (_, p) = pod("a", "web", "10.42.0.2", "me");
+        assert_eq!(p.ip6, None);
+        let (_, p) = pod_with_ips("a", "web", &["10.42.0.2", "fd00:96::2"], "me");
+        assert_eq!(p.ip6, Some("fd00:96::2".parse().unwrap()));
+    }
+
+    #[test]
+    fn dual_stack_pods_are_isolated_in_both_families() {
+        let (n, mut p) = world();
+        p.extend([pod_with_ips("a", "db", &["10.42.0.4", "fd00:96::4"], "me")]);
+        let out = compile(
+            &policies(json!({"podSelector": {}, "policyTypes": ["Ingress", "Egress"]})),
+            &n,
+            &p,
+            "me",
+            "krab0",
+        );
+        assert!(out.contains("oifname \"krab0\" ip daddr 10.42.0.4 jump"));
+        assert!(out.contains("oifname \"krab0\" ip6 daddr fd00:96::4 jump"));
+        assert!(out.contains("iifname \"krab0\" ip6 saddr fd00:96::4 jump"));
+        let chain = out
+            .lines()
+            .find(|l| l.contains("ip6 daddr fd00:96::4 jump"))
+            .unwrap()
+            .rsplit(' ')
+            .next()
+            .unwrap();
+        assert!(out.contains(&format!("chain {chain} {{\n\t\tdrop\n\t}}\n")));
+        assert!(!out.contains("ip6 daddr 10.42.0.2"));
+        assert!(!out.contains("ip6 saddr 10.42.0.2"));
+    }
+
+    #[test]
+    fn ipblock_rules_are_scoped_to_their_family() {
+        let (n, p) = world();
+        let out = compile(
+            &policies(json!({
+                "podSelector": {"matchLabels": {"app": "api"}}, "policyTypes": ["Egress"],
+                "egress": [{"to": [
+                    {"ipBlock": {"cidr": "fd00:200:64::/64",
+                                 "except": ["fd00:200:64:1::/64", "10.0.0.0/8"]}},
+                    {"ipBlock": {"cidr": "192.168.0.0/24"}}]}]})),
+            &n,
+            &p,
+            "me",
+            "krab0",
+        );
+        assert!(
+            out.contains("ip6 daddr fd00:200:64::/64 ip6 daddr != { fd00:200:64:1::/64 } return")
+        );
+        assert!(out.contains("ip daddr 192.168.0.0/24 return"));
+        assert!(!out.contains("ip daddr fd00:"));
+        assert!(!out.contains("ip6 daddr 192.168."));
+        assert!(!out.contains("ip daddr != { 10.0.0.0/8"));
+        assert!(!out.contains("10.0.0.0/8"));
+    }
+
+    #[test]
+    fn selector_peers_cover_both_families() {
+        let (n, mut p) = world();
+        p.extend([pod_with_ips("a", "web", &["10.42.0.2", "fd00:96::2"], "me")]);
+        let out = compile(
+            &policies(
+                json!({"podSelector": {"matchLabels": {"app": "api"}}, "ingress": [
+                {"from": [{"podSelector": {"matchLabels": {"app": "web"}}}]}]}),
+            ),
+            &n,
+            &p,
+            "me",
+            "krab0",
+        );
+        assert!(out.contains("ip saddr { 10.42.0.2 } return"));
+        assert!(out.contains("ip6 saddr { fd00:96::2 } return"));
+    }
+
+    #[test]
+    fn named_egress_covers_dual_stack_destinations() {
+        let (n, mut p) = world();
+        p.extend([pod_with_ips("a", "web", &["10.42.0.2", "fd00:96::2"], "me")]);
+        let out = compile(
+            &policies(json!({
+                "podSelector": {"matchLabels": {"app": "api"}}, "policyTypes": ["Egress"],
+                "egress": [{"to": [{"podSelector": {"matchLabels": {"app": "web"}}}],
+                            "ports": [{"port": "http"}]}]})),
+            &n,
+            &p,
+            "me",
+            "krab0",
+        );
+        assert!(out.contains("ip daddr { 10.42.0.2 } tcp dport { 8080 } return"));
+        assert!(out.contains("ip6 daddr { fd00:96::2 } tcp dport { 8080 } return"));
     }
 }
