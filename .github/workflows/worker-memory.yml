@@ -60,7 +60,7 @@ jobs:
           OUT: ${{ github.workspace }}/bench/vm-krab-baseline.txt
         run: bash bench/vm-worker.sh
       - name: Measure a 1 GB worker
-        if: !inputs.dual_stack
+        if: ${{ !inputs.dual_stack }}
         env:
           VARIANT: ${{ matrix.variant }}
           PF_RSS: ${{ inputs.port_forward && '1' || '0' }}
