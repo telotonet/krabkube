@@ -183,7 +183,7 @@ localAPIEndpoint: {advertiseAddress: $CPIP, bindPort: 6443}
 ---
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: ClusterConfiguration
-networking: {podSubnet: $POD_SUBNET, serviceSubnet: $SERVICE_SUBNET}
+networking: {podSubnet: "$POD_SUBNET", serviceSubnet: "$SERVICE_SUBNET"}
 apiServer: {certSANs: ["$CPIP"]}
 ---
 apiVersion: kubelet.config.k8s.io/v1beta1
