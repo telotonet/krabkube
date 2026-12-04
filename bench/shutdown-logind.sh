@@ -1,10 +1,13 @@
 #!/bin/bash
 
 install_logind_shutdown() {
-  # systemd 255 on Ubuntu 24.04 ignores logind.conf.d, so the main file is edited directly.
-  vm "sudo sed -i 's/^#\?InhibitDelayMaxSec=.*/InhibitDelayMaxSec=$SHUTDOWN_INHIBIT_MAX/' /etc/systemd/logind.conf"
-  vm 'sudo grep -q "^InhibitDelayMaxSec=" /etc/systemd/logind.conf' ||
-    vm "printf 'InhibitDelayMaxSec=%s\n' $SHUTDOWN_INHIBIT_MAX | sudo tee -a /etc/systemd/logind.conf >/dev/null"
+  # The Ubuntu image ships unattended-upgrades with /usr/lib/systemd/logind.conf.d/
+  # unattended-upgrades-logind-maxdelay.conf setting InhibitDelayMaxSec=30. logind merges every
+  # *.conf below the .d directories across /etc, /run and /usr/lib in strcmp order of the file
+  # name, after the main logind.conf, so the fixture name must sort after the vendor drop-in.
+  vm 'sudo install -d -m 0755 /etc/systemd/logind.conf.d'
+  vm "printf '[Login]\nInhibitDelayMaxSec=%s\n' $SHUTDOWN_INHIBIT_MAX |
+    sudo tee /etc/systemd/logind.conf.d/zz-krab-shutdown.conf >/dev/null"
   local want="t $((SHUTDOWN_INHIBIT_MAX * 1000000))" got=
   for _ in 1 2 3 4 5; do
     vm 'sudo systemctl restart systemd-logind' || true
