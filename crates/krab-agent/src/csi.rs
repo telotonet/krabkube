@@ -596,7 +596,7 @@ fn single_message(payload: &[u8]) -> Result<&[u8], CsiError> {
     Ok(rest)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn decode_plugin_name(message: &[u8]) -> Result<String, CsiError> {
     let mut name = "";
     let mut at = 0;
@@ -612,7 +612,7 @@ fn decode_plugin_name(message: &[u8]) -> Result<String, CsiError> {
                 .map_err(|_| CsiError::Proto("plugin name is not valid UTF-8".into()))?;
             at = end;
         } else {
-            skip_field(wire, message, &mut at)?;
+            at = skip_field(wire, message, at)?;
         }
     }
     check_limited(name, 63, "plugin name")?;
@@ -842,6 +842,15 @@ mod tests {
             put_field(&mut out, 3, &entry);
         }
         out
+    }
+
+    #[test]
+    fn plugin_identity_reads_name_and_skips_version() {
+        let mut message = Vec::new();
+        put_field(&mut message, 1, b"hostpath.csi.k8s.io");
+        put_field(&mut message, 2, b"1.16.0");
+        assert_eq!(decode_plugin_name(&message).unwrap(), "hostpath.csi.k8s.io");
+        assert!(decode_plugin_name(&[]).is_err());
     }
 
     #[tokio::test]
