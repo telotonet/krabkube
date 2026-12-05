@@ -29,8 +29,10 @@ wait_until() {
   until "$@"; do
     if [ "$SECONDS" -ge "$deadline" ]; then
       echo "Timed out waiting for $*" >&2
-      kc get pods -o wide >&2 || true
-      tail -60 "$TMP/agent.log" >&2 || true
+      kc get pods -A -o wide >&2 || true
+      docker ps -a >&2 || true
+      grep -vE 'kubelet-serving certificate installed|waiting for approval of kubelet-serving' \
+        "$TMP/agent.log" | tail -80 >&2 || true
       return 1
     fi
     sleep 2
