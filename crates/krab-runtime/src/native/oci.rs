@@ -635,20 +635,65 @@ pub fn config_json(
     Ok(cfg)
 }
 
-pub fn resolv_conf(host: &str, search: &[String], options: &[String]) -> String {
+pub fn resolv_conf(
+    host: &str,
+    search: &[String],
+    options: &[String],
+    nameservers: &[String],
+) -> String {
+    let (base_ns, base_search, base_options) = parse_resolv(host);
+    let mut ns = crate::policy::omit_dns_duplicates([base_ns, nameservers.to_vec()].concat());
+    if ns.is_empty() {
+        ns.push("1.1.1.1".into());
+    }
+    ns.truncate(3);
     let mut out = String::new();
-    for l in host.lines() {
-        let l = l.trim();
-        if l.starts_with("nameserver ") {
-            out.push_str(l);
-            out.push('\n');
+    for ip in &ns {
+        out.push_str(&format!("nameserver {ip}\n"));
+    }
+    let clean = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .filter(|s| !s.is_empty() && s.len() <= 253 && s.bytes().all(|b| b.is_ascii_graphic()))
+            .collect()
+    };
+    let mut s = crate::policy::omit_dns_duplicates(clean([base_search, search.to_vec()].concat()));
+    if s.len() > 32 {
+        s.truncate(32);
+    }
+    while s.len() > 1 && s.iter().map(String::len).sum::<usize>() + s.len() - 1 > 2048 {
+        s.pop();
+    }
+    if !s.is_empty() {
+        out.push_str(&format!("search {}\n", s.join(" ")));
+    }
+    let o = crate::policy::merge_dns_options(&base_options, options)
+        .into_iter()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+        .collect::<Vec<_>>();
+    if !o.is_empty() {
+        out.push_str(&format!("options {}\n", o.join(" ")));
+    }
+    out
+}
+
+pub fn parse_resolv(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut nameservers = Vec::new();
+    let mut search = Vec::new();
+    let mut options = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        match fields.first().copied() {
+            Some("nameserver") if fields.len() > 1 => nameservers.push(fields[1].to_string()),
+            Some("search") | Some("domain") if fields.len() > 1 => {
+                search = fields[1..].iter().map(|s| s.to_string()).collect()
+            }
+            Some("options") if fields.len() > 1 => {
+                options = fields[1..].iter().map(|s| s.to_string()).collect()
+            }
+            _ => {}
         }
     }
-    if out.is_empty() {
-        out.push_str("nameserver 1.1.1.1\n");
-    }
-    resolv_tail(&mut out, search, options);
-    out
+    (nameservers, search, options)
 }
 
 pub fn resolv_custom(nameservers: &[String], search: &[String], options: &[String]) -> String {
@@ -997,10 +1042,11 @@ mod tests {
             "# c\nnameserver 127.0.0.53\noptions edns0\nsearch lan\n",
             &["default.svc.cluster.local".into(), "bad name".into()],
             &["ndots:5".into()],
+            &[],
         );
         assert_eq!(
             r,
-            "nameserver 127.0.0.53\nsearch default.svc.cluster.local\noptions ndots:5\n"
+            "nameserver 127.0.0.53\nsearch lan default.svc.cluster.local\noptions edns0 ndots:5\n"
         );
         let c = resolv_custom(
             &["1.1.1.1".into()],
@@ -1053,6 +1099,59 @@ mod tests {
             p,
             "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.88.0.2\tweb-1\n10.88.0.2\tweb\n10.88.0.3\tweb\n"
         );
+    }
+
+    #[test]
+    fn resolv_conf_merges_pod_dns_config_after_the_base() {
+        let merged = resolv_conf(
+            "nameserver 10.96.0.10\nnameserver 10.96.0.11\nsearch mgmt.local\noptions ndots:5 timeout:1\n",
+            &["example.com".into(), "mgmt.local".into()],
+            &["ndots:2".into(), "use-vc".into()],
+            &["1.1.1.1".into(), "10.96.0.10".into()],
+        );
+        assert_eq!(
+            merged,
+            "nameserver 10.96.0.10\nnameserver 10.96.0.11\nnameserver 1.1.1.1\nsearch mgmt.local example.com\noptions ndots:2 timeout:1 use-vc\n"
+        );
+        let capped = resolv_conf(
+            "nameserver 10.96.0.10\n",
+            &[],
+            &[],
+            &["1.1.1.1".into(), "1.1.1.2".into(), "1.1.1.3".into()],
+        );
+        assert_eq!(
+            capped,
+            "nameserver 10.96.0.10\nnameserver 1.1.1.1\nnameserver 1.1.1.2\n"
+        );
+        let long = resolv_conf(
+            "nameserver 10.96.0.10\nsearch a.local\n",
+            &["x".repeat(254), "b.local".into()],
+            &[],
+            &[],
+        );
+        assert_eq!(long, "nameserver 10.96.0.10\nsearch a.local b.local\n");
+    }
+
+    #[test]
+    fn resolv_conf_search_limits_cut_from_the_end() {
+        let many: Vec<String> = (0..40).map(|i| format!("s{i}.local")).collect();
+        let r = resolv_conf("nameserver 1.1.1.1\n", &many, &[], &[]);
+        let line = r.lines().find(|l| l.starts_with("search ")).unwrap();
+        let applied: Vec<&str> = line["search ".len()..].split(' ').collect();
+        assert_eq!(applied.len(), 32);
+        assert_eq!(applied[0], "s0.local");
+        assert_eq!(applied[31], "s31.local");
+
+        let wide: Vec<String> = (0..30)
+            .map(|i| {
+                let suffix = format!("{i}.local");
+                format!("{}{suffix}", "w".repeat(76 - suffix.len()))
+            })
+            .collect();
+        let r = resolv_conf("nameserver 1.1.1.1\n", &wide, &[], &[]);
+        let line = r.lines().find(|l| l.starts_with("search ")).unwrap();
+        assert!(line["search ".len()..].len() <= 2048);
+        assert_eq!(line["search ".len()..].split(' ').count(), 26);
     }
 
     #[test]

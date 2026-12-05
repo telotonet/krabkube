@@ -1430,9 +1430,12 @@ impl Runtime for Native {
                 DnsMode::Custom => {
                     oci::resolv_custom(&spec.dns_nameservers, &spec.dns_search, &spec.dns_options)
                 }
-                DnsMode::Host => {
-                    oci::resolv_conf(&host_resolv(), &spec.dns_search, &spec.dns_options)
-                }
+                DnsMode::Host => oci::resolv_conf(
+                    &host_resolv(),
+                    &spec.dns_search,
+                    &spec.dns_options,
+                    &spec.dns_nameservers,
+                ),
                 DnsMode::Cluster => match &self.inner.net {
                     Some(n) => oci::resolv_conf(
                         &net::pod_resolv_with(
@@ -1444,8 +1447,14 @@ impl Runtime for Native {
                         ),
                         &spec.dns_search,
                         &spec.dns_options,
+                        &spec.dns_nameservers,
                     ),
-                    None => oci::resolv_conf(&host_resolv(), &spec.dns_search, &spec.dns_options),
+                    None => oci::resolv_conf(
+                        &host_resolv(),
+                        &spec.dns_search,
+                        &spec.dns_options,
+                        &spec.dns_nameservers,
+                    ),
                 },
             };
             fs::write(d.join("resolv.conf"), resolv_text)?;

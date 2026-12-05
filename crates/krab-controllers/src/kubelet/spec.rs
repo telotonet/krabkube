@@ -898,29 +898,45 @@ fn pod_dns(
     domain: &str,
     host_net: bool,
 ) -> Result<DnsSetting, String> {
-    let cluster = || DnsSetting {
-        mode: DnsMode::Cluster,
-        nameservers: Vec::new(),
-        search: vec![
-            format!("{namespace}.svc.{domain}"),
-            format!("svc.{domain}"),
-            domain.into(),
-        ],
-        options: vec!["ndots:5".into()],
+    let extra = dns_config(&pod["spec"]["dnsConfig"])?;
+    enum Base {
+        Cluster,
+        Host,
+        None,
+    }
+    let kind = match s(pod, "/spec/dnsPolicy") {
+        "" | "ClusterFirst" if !host_net => Base::Cluster,
+        "" | "ClusterFirst" => Base::Host,
+        "ClusterFirstWithHostNet" => Base::Cluster,
+        "Default" => Base::Host,
+        "None" => Base::None,
+        other => return Err(format!("unsupported dnsPolicy {other}")),
     };
-    let host = || DnsSetting {
-        mode: DnsMode::Host,
-        nameservers: Vec::new(),
-        search: Vec::new(),
-        options: Vec::new(),
-    };
-    match s(pod, "/spec/dnsPolicy") {
-        "" | "ClusterFirst" if !host_net => Ok(cluster()),
-        "" | "ClusterFirst" => Ok(host()),
-        "ClusterFirstWithHostNet" => Ok(cluster()),
-        "Default" => Ok(host()),
-        "None" => dns_config(&pod["spec"]["dnsConfig"]),
-        other => Err(format!("unsupported dnsPolicy {other}")),
+    match kind {
+        Base::None => Ok(extra),
+        Base::Host => Ok(DnsSetting {
+            mode: DnsMode::Host,
+            nameservers: extra.nameservers,
+            search: extra.search,
+            options: extra.options,
+        }),
+        Base::Cluster => {
+            let mut search = vec![
+                format!("{namespace}.svc.{domain}"),
+                format!("svc.{domain}"),
+                domain.into(),
+            ];
+            search.extend(extra.search);
+            Ok(DnsSetting {
+                mode: DnsMode::Cluster,
+                nameservers: extra.nameservers,
+                search: krab_runtime::policy::omit_dns_duplicates(search),
+                options: krab_runtime::policy::merge_dns_options(
+                    &["ndots:5".into()],
+                    &extra.options,
+                ),
+            })
+        }
     }
 }
 
@@ -1663,6 +1679,81 @@ mod tests {
             build(json!({"dnsPolicy": "Whatever"}), false)
                 .unwrap_err()
                 .contains("unsupported dnsPolicy Whatever")
+        );
+    }
+
+    #[test]
+    fn dns_config_merges_with_every_policy() {
+        // Same harness as `dns_policies_map_to_resolv_inputs`.
+        let st = MemStore::new(1 << 20, 16);
+        let build = |extra: Value, host_net: bool| {
+            let mut spec_json = json!({"containers": [{"name": "c", "image": "i"}]});
+            for (k, v) in extra.as_object().unwrap() {
+                spec_json[k] = v.clone();
+            }
+            if host_net {
+                spec_json["hostNetwork"] = json!(true);
+            }
+            let pod =
+                json!({"metadata": {"name": "p", "namespace": "d", "uid": "u"}, "spec": spec_json});
+            let ctx = Ctx {
+                store: &st,
+                pod: &pod,
+                node: "n1",
+                cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
+                pod_ip: "10.0.0.5",
+                pod_ip6: "",
+                host_ip: "10.0.0.5",
+                subpaths: None,
+                allow_host_network: true,
+                allow_caps: &[],
+                allow_privileged: false,
+            };
+            container_spec(
+                &ctx,
+                &pod["spec"]["containers"][0],
+                false,
+                &HashMap::new(),
+                "krab",
+                vec![],
+            )
+        };
+        let cfg = |policy: &str| {
+            json!({"dnsPolicy": policy, "dnsConfig": {
+                "nameservers": ["1.1.1.1", "8.8.8.8"],
+                "searches": ["example.com", "d.svc.cluster.local"],
+                "options": [{"name": "ndots", "value": "2"}, {"name": "use-vc"}]}})
+        };
+        let cluster = build(cfg("ClusterFirst"), false).unwrap();
+        assert_eq!(cluster.dns_mode, DnsMode::Cluster);
+        assert_eq!(cluster.dns_nameservers, ["1.1.1.1", "8.8.8.8"]);
+        assert_eq!(
+            cluster.dns_search,
+            [
+                "d.svc.cluster.local",
+                "svc.cluster.local",
+                "cluster.local",
+                "example.com"
+            ]
+        );
+        assert_eq!(cluster.dns_options, ["ndots:2", "use-vc"]);
+        let cfw = build(cfg("ClusterFirstWithHostNet"), true).unwrap();
+        assert_eq!(cfw.dns_mode, DnsMode::Cluster);
+        assert_eq!(cfw.dns_nameservers, ["1.1.1.1", "8.8.8.8"]);
+        let def = build(cfg("Default"), false).unwrap();
+        assert_eq!(def.dns_mode, DnsMode::Host);
+        assert_eq!(def.dns_nameservers, ["1.1.1.1", "8.8.8.8"]);
+        assert_eq!(def.dns_search, ["example.com", "d.svc.cluster.local"]);
+        assert_eq!(def.dns_options, ["ndots:2", "use-vc"]);
+        let cf_host = build(cfg("ClusterFirst"), true).unwrap();
+        assert_eq!(cf_host.dns_mode, DnsMode::Host);
+        assert_eq!(cf_host.dns_search, ["example.com", "d.svc.cluster.local"]);
+        assert!(
+            build(
+                json!({"dnsPolicy": "Default", "dnsConfig": {"nameservers": ["not-an-ip"]}}),
+                false
+            )
+            .is_err()
         );
     }
 

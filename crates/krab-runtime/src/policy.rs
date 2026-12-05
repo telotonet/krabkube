@@ -25,6 +25,45 @@ pub fn dns_label(s: &str) -> bool {
         && b[b.len() - 1].is_ascii_alphanumeric()
 }
 
+pub fn omit_dns_duplicates(list: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter()
+        .filter(|s| seen.insert(s.clone()))
+        .collect()
+}
+
+fn split_dns_option(op: &str) -> (&str, Option<&str>) {
+    match op.find(':') {
+        Some(i) => (&op[..i], Some(&op[i + 1..])),
+        None => (op, None),
+    }
+}
+
+pub fn merge_dns_options(base: &[String], pod: &[String]) -> Vec<String> {
+    let mut names: Vec<&str> = Vec::new();
+    let mut values: Vec<Option<&str>> = Vec::new();
+    for list in [base, pod] {
+        for op in list {
+            let (name, value) = split_dns_option(op);
+            match names.iter().position(|n| *n == name) {
+                Some(i) => values[i] = value,
+                None => {
+                    names.push(name);
+                    values.push(value);
+                }
+            }
+        }
+    }
+    names
+        .iter()
+        .zip(&values)
+        .map(|(n, v)| match v {
+            Some(v) => format!("{n}:{v}"),
+            None => (*n).to_string(),
+        })
+        .collect()
+}
+
 pub fn rel_path_ok(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 4096
@@ -125,6 +164,26 @@ pub fn host_path(path: &str, allow: &[PathBuf]) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_option_merge_and_dedup() {
+        let merged = merge_dns_options(
+            &["ndots:5".into(), "timeout:1".into()],
+            &["ndots:2".into(), "use-vc".into()],
+        );
+        assert_eq!(merged, ["ndots:2", "timeout:1", "use-vc"]);
+        assert_eq!(merge_dns_options(&[], &[]), Vec::<String>::new());
+        assert_eq!(
+            omit_dns_duplicates(vec![
+                "a".into(),
+                "b".into(),
+                "a".into(),
+                "c".into(),
+                "b".into()
+            ]),
+            ["a", "b", "c"]
+        );
+    }
 
     #[test]
     fn rel_paths_and_keys() {
