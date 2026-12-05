@@ -1,6 +1,6 @@
 # krab
 
-**A 6–7 MiB kubelet for real Kubernetes.** One static Rust binary turns a low-powered machine into a worker node of k3s or kubeadm (1.30 to 1.34). A whole node with 20 pods takes **42 MiB instead of 268 MiB**.
+**A 6–7 MiB kubelet for real Kubernetes.** One static Rust binary turns a low-powered machine into a worker node of k3s or kubeadm (1.30 to 1.37). A whole node with 20 pods takes **42 MiB instead of 268 MiB**.
 
 [![crates.io](https://img.shields.io/crates/v/krabkube)](https://crates.io/crates/krabkube) [![release](https://img.shields.io/github/v/release/telotonet/krabkube)](https://github.com/telotonet/krabkube/releases) [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -45,9 +45,9 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 
 | Control plane | Tested |
 | --- | --- |
-| k3s 1.34 | agent suite, join with rotation, `kubectl top`, two-node networking |
+| k3s 1.30 to 1.37 | agent suite and two-node networking on every version; join with rotation and `kubectl top` on 1.34 |
 | k3s 1.34 HA | three-server embedded etcd control plane and two krab workers, API and Service traffic after one server stops |
-| kubeadm 1.30 to 1.34 | containerd node next to a krab node: join, Deployment on both, logs, exec |
+| kubeadm 1.30 to 1.37 | containerd node next to a krab node: join, Deployment on both, logs, exec |
 
 [bench/node-checks.sh](bench/node-checks.sh): 55 behaviour checks, including NetworkPolicy, pass on every kubeadm version above. CI runs the full matrix nightly and on tags.
 

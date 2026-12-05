@@ -76,6 +76,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and added capabilities follow the node's `--allow-capability` policy like
   regular containers.
 
+### Changed
+
+- The agent compatibility matrix covers Kubernetes 1.35, 1.36 and 1.37: the
+  nightly k3s suite (two native agents, pod and Service traffic) runs on
+  `v1.35.11`/`v1.36.7`/`v1.37.3` and the kubeadm behaviour checks on
+  `v1.35.8`/`v1.36.4`/`v1.37.0`, all passing without product changes; the
+  node-authorizer, security-case and 20-Pod RSS gates now run on 1.37 next
+  to 1.34. The certified-conformance stand defaults to `v1.37.0`, the
+  version window CNCF currently accepts submissions for.
+
 ### Fixed
 
 - An edit that changed a container's definition beyond the image (`command`,

@@ -4,7 +4,7 @@ on:
     inputs:
       node_image:
         description: kind node image with the Kubernetes version to certify
-        default: kindest/node:v1.34.0
+        default: kindest/node:v1.37.0
       debug_focus:
         description: Ginkgo focus for fixture debugging (empty = full certified run)
         default: ''
