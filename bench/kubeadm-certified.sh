@@ -297,8 +297,13 @@ sono_status=$?
 timeout 30s "$SONOBUOY" status >&2 || true
 timeout 5m "$SONOBUOY" retrieve "$TMP/results.tar.gz" || { echo "sonobuoy retrieve failed" >&2; exit 1; }
 set -e -o pipefail
-cp "$TMP/results.tar.gz" "$OUT/results.tar.gz"
-tar -xzf "$TMP/results.tar.gz" -C "$TMP"
+archive=$TMP/results.tar.gz
+if [[ ! -f "$archive" ]]; then
+  archive=$(find "$TMP/results.tar.gz" -type f -name '*.tar.gz' | head -n1)
+fi
+[[ -n "$archive" && -f "$archive" ]] || { echo "sonobuoy retrieve left no archive" >&2; exit 1; }
+cp "$archive" "$OUT/results.tar.gz"
+tar -xzf "$archive" -C "$TMP"
 find "$TMP/plugins/e2e/results" -name e2e.log -exec cp {} "$OUT/e2e.log" \;
 find "$TMP/plugins/e2e/results" -name junit_01.xml -exec cp {} "$OUT/junit_01.xml" \;
 [[ -s "$OUT/e2e.log" && -s "$OUT/junit_01.xml" ]] || { echo "e2e.log or junit_01.xml missing from results" >&2; exit 1; }
