@@ -846,8 +846,8 @@ fn dns_config(cfg: &Value) -> Result<DnsSetting, String> {
     }
     let mut searches = Vec::new();
     if let Some(list) = cfg["searches"].as_array() {
-        if list.len() > 6 {
-            return Err("dnsConfig: more than six search domains".into());
+        if list.len() > 32 {
+            return Err("dnsConfig: more than 32 search domains".into());
         }
         for d in list.iter().filter_map(Value::as_str) {
             if d.is_empty()
@@ -858,7 +858,9 @@ fn dns_config(cfg: &Value) -> Result<DnsSetting, String> {
             }
             searches.push(d.to_string());
         }
-        if searches.iter().map(|d| d.len()).sum::<usize>() > 2048 {
+        let search_bytes =
+            searches.iter().map(String::len).sum::<usize>() + searches.len().saturating_sub(1);
+        if search_bytes > 2048 {
             return Err("dnsConfig: search domains exceed 2048 characters".into());
         }
     }
@@ -1658,17 +1660,38 @@ mod tests {
             .contains("three nameservers")
         );
         assert!(
-            build(
-                json!({"dnsPolicy": "None", "dnsConfig": {"searches": ["a", "b", "c", "d", "e", "f", "g"]}}),
-                false
-            )
-            .unwrap_err()
-            .contains("six search domains")
-        );
-        assert!(
             build(json!({"dnsPolicy": "Whatever"}), false)
                 .unwrap_err()
                 .contains("unsupported dnsPolicy Whatever")
+        );
+    }
+
+    #[test]
+    fn dns_search_limits_include_separating_spaces() {
+        let mut searches: Vec<String> = (0..32).map(|i| format!("edge-{i}.example")).collect();
+        assert_eq!(
+            dns_config(&json!({"searches": searches})).unwrap().search,
+            searches
+        );
+        searches.push("another.example".into());
+        assert!(
+            dns_config(&json!({"searches": searches}))
+                .err()
+                .unwrap()
+                .contains("32 search domains")
+        );
+
+        let label = "a".repeat(63);
+        let long = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        let mut searches = vec![long; 8];
+        searches.push("c".repeat(16));
+        assert!(dns_config(&json!({"searches": searches})).is_ok());
+        searches.last_mut().unwrap().push('c');
+        assert!(
+            dns_config(&json!({"searches": searches}))
+                .err()
+                .unwrap()
+                .contains("2048 characters")
         );
     }
 

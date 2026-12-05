@@ -135,6 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pod `dnsConfig.searches` honors Kubernetes' limit of 32 domains and counts
+  separating spaces toward the 2048-character limit.
 - `krab agent --cluster-domain` now applies the configured DNS suffix to Pod
   search domains, managed hostnames, and Service names used in aliases and
   environment variables.
