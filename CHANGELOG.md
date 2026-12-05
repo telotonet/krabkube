@@ -88,6 +88,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cluster DNS stayed responsive while the upstream resolver stalled: krab-dns
+  used to forward out-of-zone queries inline, so every in-zone lookup (every
+  service name a Pod resolves) waited out the 3 s upstream timeout whenever
+  the upstream address was slow or a black hole. Out-of-zone queries are now
+  forwarded concurrently — up to 64 in flight, with immediate `SERVFAIL`
+  beyond that — and in-zone answers never wait for the upstream.
 - An edit that added, removed or renamed a container in a live Pod was
   silently ignored: the worker fixed its container slots once at Pod creation,
   so an added container never started and a removed or renamed one lived

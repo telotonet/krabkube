@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
 pub const CLASS_IN: u16 = 1;
 pub const TYPE_A: u16 = 1;
@@ -286,9 +286,14 @@ async fn forward(
     Some(response)
 }
 
+const MAX_CONCURRENT_FORWARDS: usize = 64;
+
 pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
     let suffix = normalize(&cfg.zone_suffix);
     let dot_suffix = format!(".{suffix}");
+    let upstream_timeout = cfg.upstream_timeout;
+    let socket = Arc::new(socket);
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARDS));
     let mut buf = vec![0u8; MAX_PACKET];
     loop {
         let Ok((len, src)) = socket.recv_from(&mut buf).await else {
@@ -300,11 +305,14 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
         let Ok(query) = parse_query(&buf[..len]) else {
             continue;
         };
-        let response = if query.qclass != CLASS_IN {
-            build_response(&query, NOTIMP, &[])
-        } else if in_zone(&query.name, &suffix, &dot_suffix) {
+        if query.qclass != CLASS_IN {
+            let response = build_response(&query, NOTIMP, &[]);
+            let _ = socket.send_to(&response, src).await;
+            continue;
+        }
+        if in_zone(&query.name, &suffix, &dot_suffix) {
             let ips = records.get(&query.name).await;
-            match ips {
+            let response = match ips {
                 Some(ips) if query.qtype == TYPE_A => {
                     let v4: Vec<IpAddr> = ips.into_iter().filter(IpAddr::is_ipv4).collect();
                     build_response(&query, NOERROR, &v4)
@@ -315,16 +323,30 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
                 }
                 Some(_) => build_response(&query, NOERROR, &[]),
                 None => build_response(&query, NXDOMAIN, &[]),
-            }
-        } else if let Some(upstream) = cfg.upstream {
-            match forward(&buf[..len], upstream, query.id, cfg.upstream_timeout).await {
+            };
+            let _ = socket.send_to(&response, src).await;
+            continue;
+        }
+        let Some(upstream) = cfg.upstream else {
+            let response = build_response(&query, REFUSED, &[]);
+            let _ = socket.send_to(&response, src).await;
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            let response = build_response(&query, SERVFAIL, &[]);
+            let _ = socket.send_to(&response, src).await;
+            continue;
+        };
+        let packet = buf[..len].to_vec();
+        let socket = Arc::clone(&socket);
+        tokio::spawn(async move {
+            let response = match forward(&packet, upstream, query.id, upstream_timeout).await {
                 Some(response) => response,
                 None => build_response(&query, SERVFAIL, &[]),
-            }
-        } else {
-            build_response(&query, REFUSED, &[])
-        };
-        let _ = socket.send_to(&response, src).await;
+            };
+            let _ = socket.send_to(&response, src).await;
+            drop(permit);
+        });
     }
 }
 
@@ -690,6 +712,107 @@ mod tests {
         let resp = ask(addr, &build_query(7, "example.net", TYPE_A)).await;
         assert_eq!(rcode(&resp), SERVFAIL);
         assert_eq!(&resp[0..2], &7u16.to_be_bytes());
+        drop(silent);
+    }
+
+    fn stalled_cfg(upstream: SocketAddr) -> Config {
+        Config {
+            zone_suffix: "cluster.local".to_string(),
+            upstream: Some(upstream),
+            upstream_timeout: Duration::from_secs(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_answers_zone_names_while_upstream_stalls() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = silent.local_addr().unwrap();
+        let records = Records::new();
+        records
+            .set(
+                "web.default.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 5))],
+            )
+            .await;
+        let addr = start(records, stalled_cfg(up_addr)).await;
+
+        let stalled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        stalled.connect(addr).await.unwrap();
+        stalled
+            .send(&build_query(31, "stalled.example.net", TYPE_A))
+            .await
+            .unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(addr).await.unwrap();
+        client
+            .send(&build_query(32, "web.default.svc.cluster.local", TYPE_A))
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; MAX_PACKET];
+        let len = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut buf))
+            .await
+            .expect("in-zone query blocked behind the stalled forward")
+            .unwrap();
+        let resp = &buf[..len];
+        assert_eq!(&resp[0..2], &32u16.to_be_bytes());
+        assert_eq!(rcode(resp), NOERROR);
+        assert_eq!(ancount(resp), 1);
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn serve_caps_concurrent_forwards() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = silent.local_addr().unwrap();
+        let records = Records::new();
+        records
+            .set(
+                "web.default.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 5))],
+            )
+            .await;
+        let addr = start(records, stalled_cfg(up_addr)).await;
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(addr).await.unwrap();
+        let sent = MAX_CONCURRENT_FORWARDS + 1;
+        for i in 0..sent {
+            client
+                .send(&build_query(
+                    100 + u16::try_from(i).unwrap(),
+                    "held.example.net",
+                    TYPE_A,
+                ))
+                .await
+                .unwrap();
+        }
+
+        let mut buf = vec![0u8; MAX_PACKET];
+        let mut refused = Vec::new();
+        loop {
+            let Ok(Ok(len)) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf)).await
+            else {
+                break;
+            };
+            let resp = &buf[..len];
+            if rcode(resp) == SERVFAIL {
+                refused.push(u16::from_be_bytes([resp[0], resp[1]]));
+            }
+        }
+        assert!(!refused.is_empty(), "queries beyond the limit hung");
+        for id in &refused {
+            assert!((100..100 + u16::try_from(sent).unwrap()).contains(id));
+        }
+
+        let resp = ask(
+            addr,
+            &build_query(200, "web.default.svc.cluster.local", TYPE_A),
+        )
+        .await;
+        assert_eq!(&resp[0..2], &200u16.to_be_bytes());
+        assert_eq!(ancount(&resp), 1);
         drop(silent);
     }
 }
