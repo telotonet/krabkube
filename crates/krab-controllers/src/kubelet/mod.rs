@@ -1372,6 +1372,91 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn ephemeral_capabilities_follow_the_node_policy() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "debug:1"]));
+        let _t = start(&st, &rt, cfg("ephcap"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-ephcap",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"]["ephemeralContainers"] = json!([
+                {"name": "ok", "image": "debug:1",
+                 "securityContext": {"capabilities": {"add": ["NET_BIND_SERVICE"]}}},
+                {"name": "no", "image": "debug:1",
+                 "securityContext": {"capabilities": {"add": ["SYS_PTRACE"]}}}
+            ]);
+            true
+        });
+        wait(|| {
+            rt.by_name("krab_default_p_ok").is_some_and(|c| c.state == "running")
+                && status(&st, "pods/default/p")["ephemeralContainerStatuses"][1]["state"]["waiting"]
+                    ["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("--allow-capability SYS_PTRACE"))
+        })
+        .await;
+        let s = status(&st, "pods/default/p");
+        assert_eq!(
+            s["ephemeralContainerStatuses"][1]["state"]["waiting"]["reason"],
+            "CreateContainerConfigError"
+        );
+        assert_eq!(s["phase"], "Running");
+        assert!(rt.by_name("krab_default_p_no").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ephemeral_capability_opt_in_allows_the_added_cap() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "debug:1"]));
+        let mut c = cfg("ephopt");
+        c.allow_caps = vec!["SYS_PTRACE".into()];
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-ephopt",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"]["ephemeralContainers"] = json!([
+                {"name": "dbg", "image": "debug:1",
+                 "securityContext": {"capabilities": {"add": ["SYS_PTRACE"]}}}
+            ]);
+            true
+        });
+        wait(|| {
+            rt.by_name("krab_default_p_dbg").is_some_and(|c| c.state == "running")
+                && status(&st, "pods/default/p")["ephemeralContainerStatuses"][0]["state"]["running"]
+                    .is_object()
+        })
+        .await;
+        assert_eq!(
+            rt.by_name("krab_default_p_dbg").unwrap().labels["krab.io/ephemeral"],
+            "true"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn service_aliases_follow_endpoints() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

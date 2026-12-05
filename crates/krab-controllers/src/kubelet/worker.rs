@@ -1359,9 +1359,6 @@ impl<R: Runtime> Worker<R> {
         let security = &c.spec["securityContext"];
         if security["privileged"].as_bool() == Some(true)
             || security["allowPrivilegeEscalation"].as_bool() == Some(true)
-            || security["capabilities"]["add"]
-                .as_array()
-                .is_some_and(|caps| !caps.is_empty())
         {
             return Some("ephemeral container requests unsupported privileges".to_string());
         }

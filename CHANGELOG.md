@@ -13,7 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (GET, PUT and strategic-merge PATCH — the verbs `kubectl debug` uses — with
   add-only validation and the Pod object as the response, like upstream
   kube-apiserver; listed in API discovery for pods), the API half of
-  `kubectl debug` on native clusters.
+  `kubectl debug` on native clusters. The worker starts added ephemeral
+  containers once, publishes `ephemeralContainerStatuses`, and `kubectl exec`
+  and `kubectl logs` reach them by name; requests for privileged containers
+  or process-namespace sharing (`--target`) are rejected with a clear message,
+  and added capabilities follow the node's `--allow-capability` policy like
+  regular containers.
 
 ### Fixed
 
