@@ -20,16 +20,22 @@ KPID=$!
 wait_until() {
   local deadline=$((SECONDS + 180))
   until "$@"; do
+    if ! kill -0 "$KPID" 2>/dev/null; then
+      echo "krab exited while waiting for $*" >&2
+      tail -60 "$D/log" >&2 || true
+      return 1
+    fi
     if [ "$SECONDS" -ge "$deadline" ]; then
       echo "Timed out waiting for $*" >&2
-      "${K[@]}" get pod dbg -o yaml >&2 || true
+      "${K[@]}" --request-timeout=5s get pod dbg -o yaml >&2 || true
       tail -60 "$D/log" >&2 || true
       return 1
     fi
     sleep 2
   done
 }
-"${K[@]}" get --raw /readyz >/dev/null
+api_ready() { "${K[@]}" --request-timeout=5s get --raw /readyz >/dev/null 2>&1; }
+wait_until api_ready
 "${K[@]}" apply -f - >/dev/null <<EOY
 apiVersion: v1
 kind: Pod
