@@ -70,10 +70,13 @@ EOD
 docker network create --subnet $NET_BASE.0/24 "$NET" >/dev/null
 
 # Pods with dnsPolicy Default receive this node's /etc/resolv.conf, like on
-# kubelet. The docker stub 127.0.0.11 is a loopback address: inside a Pod netns
-# it answers from whatever listens on :53 in that Pod, so CoreDNS would detect
-# a resolver loop and exit. A real upstream address keeps the stand faithful
-# to a bare-metal node.
+# kubelet. On a user-defined network Docker always writes its embedded stub
+# (nameserver 127.0.0.11) into the container's /etc/resolv.conf, and --dns only
+# configures that stub's forwarders — verified on the stand, see T142. The stub
+# address is loopback: inside a Pod netns it answers from whatever listens on
+# :53 in that Pod, so CoreDNS would detect a resolver loop and exit. The worker
+# wrapper below rewrites the file with a real upstream address, making the
+# node's resolver state faithful to a bare-metal node.
 DNS_ARGS=(--dns 8.8.8.8 --dns 1.1.1.1)
 
 run_kind_node() {
@@ -190,7 +193,7 @@ run_krab_worker() {
   docker run -d --name "$container" --privileged --cgroupns=private --network "$NET" --ip "$ip" --hostname "$name" --label krab.io/bench=1 \
     "${DNS_ARGS[@]}" \
     -v "$TMP/cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v "$volume":/data krab-node:dev \
-    sh -ec 'mkdir /sys/fs/cgroup/agent; mkdir -p /var/lib/sonobuoy; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
+    sh -ec 'mkdir /sys/fs/cgroup/agent; mkdir -p /var/lib/sonobuoy; printf "nameserver 8.8.8.8\nnameserver 1.1.1.1\n" > /etc/resolv.conf; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
     krab agent join --server "https://$NET_BASE.2:6443" --token-file /cfg/token --ca-hash "$HASH" --data-dir /data/agent \
     --node-name "$name" --runtime native --youki /usr/local/bin/youki --native-root /data/native --volume-root /data/volumes \
     --serving-dir /data/serving --native-allow-cidr "$NET_BASE.2/32" --native-trust-cidr "$NET_BASE.2/32" \
