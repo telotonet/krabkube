@@ -5,6 +5,7 @@ KRAB=${KRAB:?path to krab binary}
 YOUKI=${YOUKI:?path to youki binary}
 SONOBUOY=${SONOBUOY:?path to sonobuoy binary}
 SONO_VERSION=${SONO_VERSION:?sonobuoy version, e.g. v0.57.6}
+SONO_IMAGE=${SONO_IMAGE:-docker.io/sonobuoy/sonobuoy:$SONO_VERSION}
 NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.37.0}
 BB=${BENCH_IMAGE:-busybox:1.37}
 DEBUG_FOCUS=${DEBUG_FOCUS:-}
@@ -279,7 +280,7 @@ if [[ -z "$DEBUG_FOCUS" ]]; then
 fi
 
 sono_args=(--wait-output=progress
-  --sonobuoy-image "registry.k8s.io/sonobuoy:$SONO_VERSION"
+  --sonobuoy-image "$SONO_IMAGE"
   --kubernetes-version "$SERVER_VERSION"
   "--plugin-env=e2e.E2E_EXTRA_ARGS=--progress-report-url=http://localhost:8099/progress --non-blocking-taints=node-role.kubernetes.io/control-plane")
 if [[ -n "$DEBUG_FOCUS" ]]; then

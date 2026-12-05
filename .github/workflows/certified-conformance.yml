@@ -17,6 +17,7 @@ jobs:
     env:
       SONO_VERSION: v0.57.6
       SONOBUOY_SHA256: eb770597eb2ea24e3c17f2dce846f7bd3c94e109c5cc180a77b3bfbcbd9d4e3e
+      SONO_IMAGE: docker.io/sonobuoy/sonobuoy:v0.57.6@sha256:e98e6d3d276d0db48c124e798aa61157c6d404cd9142333033b7f659c1cdd146
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
