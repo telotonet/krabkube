@@ -65,11 +65,18 @@ RUN apk add --no-cache nftables iproute2 wireguard-tools conntrack-tools ca-cert
 EOD
 docker network create --subnet $NET_BASE.0/24 "$NET" >/dev/null
 
+# Pods with dnsPolicy Default receive this node's /etc/resolv.conf, like on
+# kubelet. The docker stub 127.0.0.11 is a loopback address: inside a Pod netns
+# it answers from whatever listens on :53 in that Pod, so CoreDNS would detect
+# a resolver loop and exit. A real upstream address keeps the stand faithful
+# to a bare-metal node.
+DNS_ARGS=(--dns 8.8.8.8 --dns 1.1.1.1)
+
 run_kind_node() {
   docker run -d --name "$1" --hostname "$2" --privileged --cgroupns=private \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     --tmpfs /tmp --tmpfs /run --volume /var -v /lib/modules:/lib/modules:ro \
-    --network "$NET" --ip "$3" --label krab.io/bench=1 "$NODE_IMAGE" >/dev/null
+    "${DNS_ARGS[@]}" --network "$NET" --ip "$3" --label krab.io/bench=1 "$NODE_IMAGE" >/dev/null
 }
 run_kind_node "$CP" cp $NET_BASE.2
 containerd_up() { docker exec "$1" systemctl is-active containerd >/dev/null 2>&1; }
@@ -177,6 +184,7 @@ chmod 644 "$TMP/cfg/seccomp.json"
 run_krab_worker() {
   local container=$1 name=$2 ip=$3 volume=$4
   docker run -d --name "$container" --privileged --cgroupns=private --network "$NET" --ip "$ip" --hostname "$name" --label krab.io/bench=1 \
+    "${DNS_ARGS[@]}" \
     -v "$TMP/cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v "$volume":/data krab-node:dev \
     sh -ec 'mkdir /sys/fs/cgroup/agent; mkdir -p /var/lib/sonobuoy; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
     krab agent join --server "https://$NET_BASE.2:6443" --token-file /cfg/token --ca-hash "$HASH" --data-dir /data/agent \
