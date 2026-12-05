@@ -373,6 +373,22 @@ and 9580 KiB with 23 Pods, restarts 0. Everything sits inside the budget
 cost about 1 MiB in the proxy-on snapshot.
 [Dual-stack RSS pair](https://github.com/telotonet/krabkube/actions/runs/47452964626)
 
+## Static Pods and the 0.2.10 candidate pair (2026-12-05)
+
+Pair on one runner at the same main commit (84afee9): release v0.2.9 ran
+5828 KiB idle and 8616 KiB with 20 Pods, the candidate 6436 idle and
+9012 KiB. The idle shift over the release matches the recorded binary
+layout effect of the previous candidate pair (+516 KiB idle) and re-pins
+with the 0.2.10 baseline, as noted under the layout investigation.
+[Candidate RSS pair](https://github.com/telotonet/krabkube/actions/runs/47481580599)
+
+The same commit measured twice: the plain worker (no static Pod flag) at
+6424 KiB idle and 8924 KiB with 20 Pods; with `--static-pods` and the
+static Pod running with its mirror published to the API, 6944 idle and
+9320 KiB (+520/+396 KiB, the static Pod workload included). Both stay
+inside the budget (10240 idle, 15360 with 20 Pods).
+[Static Pods RSS pair](https://github.com/telotonet/krabkube/actions/runs/47481584467)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
