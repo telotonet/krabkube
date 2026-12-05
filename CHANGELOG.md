@@ -46,11 +46,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nameservers" test exercises.
 - krab-dns answers `CNAME` queries for ExternalName Services: a query for
   `<service>.<namespace>.svc.<domain>` over UDP and TCP returns the
-  `spec.externalName` target, and an `A`/`AAAA` query for that name carries
-  the CNAME in the answer so resolvers follow it out of the zone, like
-  kube-dns and CoreDNS. Removing the Service or switching it to ClusterIP
-  removes the CNAME and the name resolves as before. This closes a gap the
-  `[Conformance]` "DNS for ExternalName services" test exercises.
+  `spec.externalName` target. An `A`/`AAAA` query for that name carries the
+  CNAME first and then the target's addresses, flattened in one answer the
+  way CoreDNS resolves the alias chain inside the server: the target is
+  followed through in-zone records and CNAME chains first, then looked up
+  once through the upstream resolver. Removing the Service or switching it
+  to ClusterIP removes the CNAME and the name resolves as before. This
+  closes the gaps the `[Conformance]` "DNS for ExternalName services" test
+  and the `[Serial][Slow]` "Forward external name lookup" test exercise.
 - krab-dns answers `PTR` queries for Service ClusterIPs: a reverse lookup of
   a ClusterIP (IPv4 `in-addr.arpa`, IPv6 `ip6.arpa`) over UDP and TCP returns
   the Service FQDN, matching the `kubernetes cluster.local in-addr.arpa

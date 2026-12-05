@@ -403,12 +403,17 @@ pub fn build_response_ptr(
     assemble_response(query, rcode, &encoded, &rrs, max_packet)
 }
 
-pub fn build_response_cname(query: &Query, target: &str, max_packet: usize) -> Vec<u8> {
+pub fn build_response_cname(
+    query: &Query,
+    target: &str,
+    ips: &[(String, IpAddr)],
+    max_packet: usize,
+) -> Vec<u8> {
     let encoded = match encode_name(&query.name) {
         Some(encoded) => encoded,
         None => return short_header(query, NOERROR),
     };
-    let rrs: Vec<Vec<u8>> = match encode_name(&normalize(target)) {
+    let mut rrs: Vec<Vec<u8>> = match encode_name(&normalize(target)) {
         Some(target) => {
             let mut rr = rr_header(&encoded, TYPE_CNAME, target.len());
             rr.extend_from_slice(&target);
@@ -416,6 +421,17 @@ pub fn build_response_cname(query: &Query, target: &str, max_packet: usize) -> V
         }
         None => Vec::new(),
     };
+    for (name, ip) in ips {
+        let (rtype, data) = match ip {
+            IpAddr::V4(v4) => (TYPE_A, v4.octets().to_vec()),
+            IpAddr::V6(v6) => (TYPE_AAAA, v6.octets().to_vec()),
+        };
+        if let Some(rr_name) = encode_name(&normalize(name)) {
+            let mut rr = rr_header(&rr_name, rtype, data.len());
+            rr.extend_from_slice(&data);
+            rrs.push(rr);
+        }
+    }
     assemble_response(query, NOERROR, &encoded, &rrs, max_packet)
 }
 
@@ -523,11 +539,132 @@ async fn forward(
     Some(response)
 }
 
-async fn zone_response(query: &Query, records: &Records, max_packet: usize) -> Vec<u8> {
+fn encode_query(name: &str, qtype: u16) -> Option<Vec<u8>> {
+    let encoded = encode_name(name)?;
+    let mut out = Vec::with_capacity(HEADER_LEN + encoded.len() + 4);
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&encoded);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
+    Some(out)
+}
+
+/// A/AAAA RRs from an upstream response's answer section. Answers stop at the
+/// first malformed record; the rest of the packet is ignored.
+fn extract_answers(buf: &[u8], want: u16) -> Vec<(String, IpAddr)> {
+    if buf.len() < HEADER_LEN {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = HEADER_LEN;
+    for _ in 0..qdcount {
+        if read_name(buf, &mut pos).is_err() {
+            return Vec::new();
+        }
+        if buf.get(pos..pos + 4).is_none() {
+            return Vec::new();
+        }
+        pos += 4;
+    }
+    let mut out = Vec::new();
+    for _ in 0..ancount {
+        let Ok(name) = read_name(buf, &mut pos) else {
+            break;
+        };
+        let Some(head) = buf.get(pos..pos + 10) else {
+            break;
+        };
+        let rtype = u16::from_be_bytes([head[0], head[1]]);
+        let rclass = u16::from_be_bytes([head[2], head[3]]);
+        let rdlen = u16::from_be_bytes([head[8], head[9]]) as usize;
+        let Some(data) = buf.get(pos + 10..pos + 10 + rdlen) else {
+            break;
+        };
+        pos += 10 + rdlen;
+        if rtype != want || rclass != CLASS_IN {
+            continue;
+        }
+        let ip = match (want, rdlen) {
+            (TYPE_A, 4) => IpAddr::from(<[u8; 4]>::try_from(data).unwrap()),
+            (TYPE_AAAA, 16) => IpAddr::from(<[u8; 16]>::try_from(data).unwrap()),
+            _ => continue,
+        };
+        out.push((name, ip));
+    }
+    out
+}
+
+/// Resolves an ExternalName target like the cluster DNS it replaces: the
+/// target is followed through in-zone records and CNAME chains first, then
+/// looked up once through the upstream. Answers are flattened behind the
+/// CNAME so one response carries the whole chain, as CoreDNS returns them.
+async fn alias_answers(
+    target: &str,
+    qtype: u16,
+    records: &Records,
+    upstream: &Upstream,
+    timeout: Duration,
+) -> Vec<(String, IpAddr)> {
+    let mut name = normalize(target);
+    for _ in 0..8 {
+        if let Some(ips) = records.get(&name).await {
+            return ips
+                .into_iter()
+                .filter(|ip| match qtype {
+                    TYPE_AAAA => ip.is_ipv6(),
+                    _ => ip.is_ipv4(),
+                })
+                .map(|ip| (name.clone(), ip))
+                .collect();
+        }
+        if let Some(next) = records.get_cname(&name).await {
+            let next = normalize(&next);
+            if next == name {
+                return Vec::new();
+            }
+            name = next;
+            continue;
+        }
+        let Some(addr) = upstream.addr() else {
+            return Vec::new();
+        };
+        let Some(packet) = encode_query(&name, qtype) else {
+            return Vec::new();
+        };
+        return match forward(&packet, addr, 0, timeout).await {
+            Some(response) => extract_answers(&response, qtype),
+            None => Vec::new(),
+        };
+    }
+    Vec::new()
+}
+
+async fn zone_response(
+    query: &Query,
+    records: &Records,
+    cfg: &Config,
+    max_packet: usize,
+) -> Vec<u8> {
     if matches!(query.qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME)
         && let Some(target) = records.get_cname(&query.name).await
     {
-        return build_response_cname(query, &target, max_packet);
+        let ips = if matches!(query.qtype, TYPE_A | TYPE_AAAA) {
+            alias_answers(
+                &target,
+                query.qtype,
+                records,
+                &cfg.upstream,
+                cfg.upstream_timeout,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+        return build_response_cname(query, &target, &ips, max_packet);
     }
     if query.qtype == TYPE_SRV {
         if let Some(srvs) = records.get_srv(&query.name).await {
@@ -631,7 +768,7 @@ async fn serve_udp(socket: UdpSocket, records: Records, cfg: Config, permits: Ar
             continue;
         }
         if in_zone(&query.name, &suffix, &dot_suffix) {
-            let response = zone_response(&query, &records, MAX_PACKET).await;
+            let response = zone_response(&query, &records, &cfg, MAX_PACKET).await;
             let _ = socket.send_to(&response, src).await;
             continue;
         }
@@ -707,7 +844,7 @@ async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits
                 {
                     build_response_ptr(&query, NOERROR, &targets, MAX_TCP_PACKET)
                 } else if in_zone(&query.name, &suffix, &dot_suffix) {
-                    zone_response(&query, &records, MAX_TCP_PACKET).await
+                    zone_response(&query, &records, &cfg, MAX_TCP_PACKET).await
                 } else if let Some(upstream) = cfg.upstream.addr() {
                     let Ok(_permit) = Arc::clone(&permits).try_acquire_owned() else {
                         let response = build_response_sized(&query, SERVFAIL, &[], MAX_TCP_PACKET);
@@ -1343,6 +1480,13 @@ mod tests {
         assert_eq!(rcode(&resp), NOERROR);
         assert_eq!(ancount(&resp), 0, "SRV on a CNAME-only name is NODATA");
 
+        let resp = ask(addr, &build_query(47, "ext.d.svc.cluster.local", TYPE_A)).await;
+        assert_eq!(
+            ancount(&resp),
+            1,
+            "without an upstream the alias keeps answering the CNAME alone"
+        );
+
         records.remove_cname("ext.d.svc.cluster.local").await;
         let resp = ask(
             addr,
@@ -1354,6 +1498,170 @@ mod tests {
         let resp = ask(addr, &build_query(46, "web.d.svc.cluster.local", TYPE_A)).await;
         assert_eq!(rcode(&resp), NOERROR);
         assert_eq!(ancount(&resp), 1, "A answers must not regress");
+    }
+
+    fn answer_a(packet: &[u8], ip: [u8; 4]) -> Vec<u8> {
+        let mut out = packet.to_vec();
+        out[2] |= 0x81;
+        out[3] = 0x80;
+        out[6..8].copy_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&[0xC0, 0x0C]);
+        out.extend_from_slice(&TYPE_A.to_be_bytes());
+        out.extend_from_slice(&CLASS_IN.to_be_bytes());
+        out.extend_from_slice(&30u32.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&ip);
+        out
+    }
+
+    async fn answer_only(
+        socket: UdpSocket,
+        want: String,
+        ip: [u8; 4],
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let mut buf = vec![0u8; MAX_PACKET];
+        loop {
+            let Ok((len, src)) = socket.recv_from(&mut buf).await else {
+                continue;
+            };
+            let Ok(query) = parse_query(&buf[..len]) else {
+                continue;
+            };
+            seen.lock().unwrap().push(query.name.clone());
+            let reply = if query.name == want && query.qtype == TYPE_A {
+                answer_a(&buf[..len], ip)
+            } else {
+                let mut empty = buf[..len].to_vec();
+                empty[2] |= 0x81;
+                empty[3] = 0x80;
+                empty[6..8].copy_from_slice(&0u16.to_be_bytes());
+                empty
+            };
+            let _ = socket.send_to(&reply, src).await;
+        }
+    }
+
+    fn second_answer(resp: &[u8]) -> (String, u16, Vec<u8>) {
+        let mut pos = HEADER_LEN;
+        let _ = read_name(resp, &mut pos).unwrap();
+        pos += 4;
+        let _ = read_name(resp, &mut pos).unwrap();
+        let rdlen1 = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        pos += 10 + rdlen1;
+        let name = read_name(resp, &mut pos).unwrap();
+        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        (name, rtype, resp[pos + 10..pos + 10 + rdlen].to_vec())
+    }
+
+    #[tokio::test]
+    async fn serve_flattens_externalname_a_from_upstream() {
+        let records = Records::new();
+        records
+            .set_cname("ext.d.svc.cluster.local", "foo.example.com".to_string())
+            .await;
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        tokio::spawn(answer_only(
+            upstream,
+            "foo.example.com".to_string(),
+            [192, 0, 2, 123],
+            Arc::clone(&seen),
+        ));
+        let addr = start(records.clone(), cfg(Some(up_addr))).await;
+
+        let resp = ask(addr, &build_query(51, "ext.d.svc.cluster.local", TYPE_A)).await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(
+            ancount(&resp),
+            2,
+            "the A answer for the target is flattened behind the CNAME"
+        );
+        let (_, target) = cname_answer(&resp);
+        assert_eq!(target, "foo.example.com");
+        let (name, rtype, rdata) = second_answer(&resp);
+        assert_eq!(name, "foo.example.com");
+        assert_eq!(rtype, TYPE_A);
+        assert_eq!(rdata, vec![192, 0, 2, 123]);
+        assert_eq!(*seen.lock().unwrap(), vec!["foo.example.com".to_string()]);
+
+        let resp = ask(
+            addr,
+            &build_query(52, "ext.d.svc.cluster.local", TYPE_CNAME),
+        )
+        .await;
+        assert_eq!(
+            ancount(&resp),
+            1,
+            "a bare CNAME query does not chase the target"
+        );
+
+        let resp = ask(addr, &build_query(53, "ext.d.svc.cluster.local", TYPE_AAAA)).await;
+        assert_eq!(
+            ancount(&resp),
+            1,
+            "AAAA with no upstream v6 answer keeps the CNAME alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_flattens_in_zone_cname_chains() {
+        let records = Records::new();
+        records
+            .set_cname(
+                "alias.d.svc.cluster.local",
+                "mid.d.svc.cluster.local".to_string(),
+            )
+            .await;
+        records
+            .set_cname(
+                "mid.d.svc.cluster.local",
+                "real.d.svc.cluster.local".to_string(),
+            )
+            .await;
+        records
+            .set(
+                "real.d.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::new(10, 43, 0, 9))],
+            )
+            .await;
+        let addr = start(records.clone(), cfg(None)).await;
+
+        let resp = ask(addr, &build_query(54, "alias.d.svc.cluster.local", TYPE_A)).await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 2);
+        let (_, target) = cname_answer(&resp);
+        assert_eq!(target, "mid.d.svc.cluster.local");
+        let (name, rtype, rdata) = second_answer(&resp);
+        assert_eq!(name, "real.d.svc.cluster.local");
+        assert_eq!(rtype, TYPE_A);
+        assert_eq!(rdata, vec![10, 43, 0, 9]);
+    }
+
+    #[tokio::test]
+    async fn serve_cname_loops_answer_the_alias_without_chasing() {
+        let records = Records::new();
+        records
+            .set_cname(
+                "loop.d.svc.cluster.local",
+                "loop.d.svc.cluster.local".to_string(),
+            )
+            .await;
+        records
+            .set_cname("a.d.svc.cluster.local", "b.d.svc.cluster.local".to_string())
+            .await;
+        records
+            .set_cname("b.d.svc.cluster.local", "a.d.svc.cluster.local".to_string())
+            .await;
+        let addr = start(records.clone(), cfg(None)).await;
+
+        let resp = ask(addr, &build_query(55, "loop.d.svc.cluster.local", TYPE_A)).await;
+        assert_eq!(ancount(&resp), 1, "a self-reference answers the CNAME");
+
+        let resp = ask(addr, &build_query(56, "a.d.svc.cluster.local", TYPE_A)).await;
+        assert_eq!(ancount(&resp), 1, "a mutual loop stops at the bound");
     }
 
     #[tokio::test]
