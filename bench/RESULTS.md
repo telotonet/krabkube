@@ -359,6 +359,20 @@ Fresh release bases on the same tree after the IPv6 series: the krab VM ran
 v0.2.9 at 5864 KiB idle and 8628 KiB with 20 Pods.
 [Release matrix run](https://github.com/telotonet/krabkube/actions/runs/47410987295)
 
+## Dual-stack Services and cluster DNS on the live worker (2026-12-05)
+
+One runner, kubeadm 1.34.0 dual-stack fixture on a 1 GiB VM, candidate on
+main with the v6 hairpin fix: the standard v4-only pair measured 6244 KiB
+idle and 8924 KiB with 20 Pods against a same-job baseline of 5856/8624 KiB
+(v0.2.9, restarts 0/0). The dual-stack run adds the Service DNAT for both
+families, krab-dns on the v6 gateway and the pod nameserver v6: 6308 KiB
+idle, 7380 KiB after the dual Service/DNS scenario (ClusterIP DNAT v4 and v6
+answered by the endpoint, A over the v4 gateway and AAAA over the v6 gateway)
+and 9580 KiB with 23 Pods, restarts 0. Everything sits inside the budget
+(10240 idle, 15360 with Pods); the second DNS listener and the v6 DNAT rules
+cost about 1 MiB in the proxy-on snapshot.
+[Dual-stack RSS pair](https://github.com/telotonet/krabkube/actions/runs/47452964626)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
