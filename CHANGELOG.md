@@ -162,6 +162,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An in-zone `A`/`AAAA` query whose name hits a CNAME no longer blocks the
+  whole node's DNS behind the upstream lookup: the ExternalName flattening
+  that reaches outside the zone now runs like every other forward — bounded
+  by the same concurrency limit (SERVFAIL on exhaustion) and off the UDP
+  receive loop — so one unreachable upstream at the end of a CNAME chain
+  costs that Pod's resolver a slow answer instead of stalling every other
+  lookup on the node for the upstream timeout.
 - A crashed native sidecar (a restartable init container) now rolls the Pod
   out of `Ready`: like the kubelet, the `Ready`/`ContainersReady` conditions
   count sidecars that are not running-and-ready among the unready containers

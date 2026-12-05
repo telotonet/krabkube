@@ -768,8 +768,26 @@ async fn serve_udp(socket: UdpSocket, records: Records, cfg: Config, permits: Ar
             continue;
         }
         if in_zone(&query.name, &suffix, &dot_suffix) {
-            let response = zone_response(&query, &records, &cfg, MAX_PACKET).await;
-            let _ = socket.send_to(&response, src).await;
+            let flattening = matches!(query.qtype, TYPE_A | TYPE_AAAA)
+                && records.get_cname(&query.name).await.is_some();
+            if !flattening {
+                let response = zone_response(&query, &records, &cfg, MAX_PACKET).await;
+                let _ = socket.send_to(&response, src).await;
+                continue;
+            }
+            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                let response = build_response(&query, SERVFAIL, &[]);
+                let _ = socket.send_to(&response, src).await;
+                continue;
+            };
+            let records = records.clone();
+            let cfg = cfg.clone();
+            let socket = Arc::clone(&socket);
+            tokio::spawn(async move {
+                let response = zone_response(&query, &records, &cfg, MAX_PACKET).await;
+                let _ = socket.send_to(&response, src).await;
+                drop(permit);
+            });
             continue;
         }
         let Some(upstream) = cfg.upstream.addr() else {
@@ -1975,6 +1993,50 @@ mod tests {
             .unwrap();
         let resp = &buf[..len];
         assert_eq!(&resp[0..2], &32u16.to_be_bytes());
+        assert_eq!(rcode(resp), NOERROR);
+        assert_eq!(ancount(resp), 1);
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn serve_answers_zone_names_while_external_name_flattening_stalls() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = silent.local_addr().unwrap();
+        let records = Records::new();
+        records
+            .set(
+                "web.default.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 5))],
+            )
+            .await;
+        records
+            .set_cname(
+                "ext.default.svc.cluster.local",
+                "slow.example.net".to_string(),
+            )
+            .await;
+        let addr = start(records, stalled_cfg(up_addr)).await;
+
+        let stalled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        stalled.connect(addr).await.unwrap();
+        stalled
+            .send(&build_query(33, "ext.default.svc.cluster.local", TYPE_A))
+            .await
+            .unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(addr).await.unwrap();
+        client
+            .send(&build_query(34, "web.default.svc.cluster.local", TYPE_A))
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; MAX_PACKET];
+        let len = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut buf))
+            .await
+            .expect("in-zone query blocked behind the flattening forward")
+            .unwrap();
+        let resp = &buf[..len];
+        assert_eq!(&resp[0..2], &34u16.to_be_bytes());
         assert_eq!(rcode(resp), NOERROR);
         assert_eq!(ancount(resp), 1);
         drop(silent);
