@@ -80,6 +80,12 @@ fn nf() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "no such container")
 }
 
+fn norm(mut a: Vec<String>) -> Vec<String> {
+    a.sort();
+    a.dedup();
+    a
+}
+
 impl Runtime for Fake {
     fn name(&self) -> &str {
         "fake"
@@ -147,6 +153,7 @@ impl Runtime for Fake {
             image_id: "sha256:abc".into(),
             state: "created".into(),
             labels: spec.labels.clone(),
+            aliases: Some(norm(spec.aliases.clone())),
             ..Default::default()
         };
         st.containers.insert(id.clone(), info);
@@ -197,16 +204,22 @@ impl Runtime for Fake {
     }
 
     async fn connect_network(&self, c: &str, _n: &str, aliases: &[String]) -> io::Result<()> {
-        self.st
-            .lock()
-            .unwrap()
-            .aliases
-            .insert(c.into(), aliases.to_vec());
+        let mut st = self.st.lock().unwrap();
+        st.calls.push(format!("connect {c}"));
+        st.aliases.insert(c.into(), aliases.to_vec());
+        if let Some(info) = st.containers.get_mut(c) {
+            info.aliases = Some(norm(aliases.to_vec()));
+        }
         Ok(())
     }
 
     async fn disconnect_network(&self, c: &str, _n: &str) -> io::Result<()> {
-        self.st.lock().unwrap().aliases.remove(c);
+        let mut st = self.st.lock().unwrap();
+        st.calls.push(format!("disconnect {c}"));
+        st.aliases.remove(c);
+        if let Some(info) = st.containers.get_mut(c) {
+            info.aliases = None;
+        }
         Ok(())
     }
 

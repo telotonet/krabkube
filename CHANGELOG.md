@@ -146,6 +146,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An agent restart no longer interrupts Pod networking on the Docker
+  backend. Service aliases were not restored during adoption, so the first
+  sync after every restart force-disconnected and reconnected every Pod's
+  network endpoint, dropping established connections and possibly changing
+  the Pod IP. The agent now reads the live endpoint's aliases from the
+  runtime and leaves the connection untouched when they already match what
+  the Pod needs, the way the kubelet preserves Pod networking across
+  restarts; a real change (a Service added or removed while the agent was
+  down) still reconnects the Pod.
 - On a cluster that runs its own cluster DNS (kubeadm keeps CoreDNS), pods
   scheduled on krab now actually use it: with `--cluster-dns`, out-of-zone
   queries are forwarded to the `kube-system/kube-dns` Service's ready

@@ -1666,6 +1666,62 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn agent_restart_keeps_pod_network_when_aliases_unchanged() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let c = cfg("alrt");
+        let root = c.volume_root.clone();
+        let t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-alrt",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| rt.running().len() == 1).await;
+        let id = rt.by_name("krab_default_p_c").unwrap().id;
+        util::create(
+            &st,
+            "endpoints/default/web",
+            json!({"metadata": {"name": "web", "namespace": "default"},
+            "subsets": [{"addresses": [{"ip": "127.0.0.1", "targetRef": {"kind": "Pod", "uid": "u-alrt"}}], "ports": [{"port": 80}]}]}),
+        );
+        let want = vec![
+            "web".to_string(),
+            "web.default.svc.cluster.local".to_string(),
+        ];
+        wait(|| rt.st.lock().unwrap().aliases.get(&id) == Some(&want)).await;
+        assert_eq!(rt.count("disconnect"), 1);
+        drop(t);
+        let mut c = cfg("alrt");
+        c.volume_root = root;
+        let _t = start(&st, &rt, c);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert_eq!(rt.count("disconnect"), 1);
+        assert_eq!(rt.st.lock().unwrap().aliases.get(&id), Some(&want));
+        util::create(
+            &st,
+            "endpoints/default/db",
+            json!({"metadata": {"name": "db", "namespace": "default"},
+            "subsets": [{"addresses": [{"ip": "127.0.0.1", "targetRef": {"kind": "Pod", "uid": "u-alrt"}}], "ports": [{"port": 5432}]}]}),
+        );
+        wait(|| {
+            rt.st.lock().unwrap().aliases.get(&id)
+                == Some(&vec![
+                    "db".to_string(),
+                    "db.default.svc.cluster.local".to_string(),
+                    "web".to_string(),
+                    "web.default.svc.cluster.local".to_string(),
+                ])
+        })
+        .await;
+        assert_eq!(rt.count("disconnect"), 2);
+    }
+
     #[tokio::test]
     async fn orphan_volume_dirs_are_swept() {
         let root = std::env::temp_dir().join(format!("krab-sweep-{}", util::rand_suffix(6)));

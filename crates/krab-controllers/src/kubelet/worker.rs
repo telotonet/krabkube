@@ -1695,6 +1695,19 @@ impl<R: Runtime> Worker<R> {
             return;
         }
         let rt = self.sh.rt.clone();
+        if self.aliases.is_none() {
+            // After an agent restart the endpoint state is unknown: kubelet
+            // leaves Pod networking alone, so only reconnect when the live
+            // endpoint really differs from what the Pod needs now.
+            let mut info = ContainerInfo {
+                id: id.clone(),
+                ..Default::default()
+            };
+            if rt.inspect(&mut info).await.is_ok() && info.aliases.as_ref() == Some(&want) {
+                self.aliases = Some(want);
+                return;
+            }
+        }
         let net = self.sh.cfg.network.clone();
         let _ = rt.disconnect_network(&id, &net).await;
         if rt.connect_network(&id, &net, &want).await.is_ok() {

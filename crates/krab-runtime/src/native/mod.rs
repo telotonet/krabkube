@@ -1062,6 +1062,7 @@ fn to_info(m: &Meta) -> ContainerInfo {
         restart_count: m.restart_count,
         tty: m.tty,
         pid: m.pid,
+        aliases: None,
     }
 }
 

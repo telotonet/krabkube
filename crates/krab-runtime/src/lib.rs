@@ -34,6 +34,7 @@ pub struct ContainerInfo {
     pub restart_count: u64,
     pub tty: bool,
     pub pid: i64,
+    pub aliases: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default)]

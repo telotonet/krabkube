@@ -63,6 +63,21 @@ struct NetSettings {
 struct Net {
     #[serde(default, rename = "IPAddress")]
     ip: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+}
+
+fn endpoint_aliases(nets: &BTreeMap<String, Net>) -> Option<Vec<String>> {
+    if nets.is_empty() {
+        return None;
+    }
+    let mut aliases: Vec<String> = nets
+        .values()
+        .flat_map(|n| n.aliases.iter().cloned())
+        .collect();
+    aliases.sort();
+    aliases.dedup();
+    Some(aliases)
 }
 
 #[derive(Deserialize)]
@@ -509,13 +524,18 @@ impl Runtime for Docker {
         if info.labels.is_empty() {
             info.labels = i.config.labels.unwrap_or_default();
         }
-        if let Some(ip) = i.network_settings.and_then(|n| {
-            n.networks
+        if let Some(n) = i.network_settings {
+            if let Some(aliases) = endpoint_aliases(&n.networks) {
+                info.aliases = Some(aliases);
+            }
+            if let Some(ip) = n
+                .networks
                 .into_values()
                 .map(|n| n.ip)
                 .find(|ip| !ip.is_empty())
-        }) {
-            info.ip = ip;
+            {
+                info.ip = ip;
+            }
         }
         Ok(())
     }
@@ -944,6 +964,27 @@ mod tests {
             b["NetworkingConfig"]["EndpointsConfig"]["krab"]["Aliases"][0],
             "web"
         );
+    }
+
+    #[test]
+    fn network_aliases_are_sorted_deduped_and_absent_when_detached() {
+        let n: NetSettings = serde_json::from_value(json!({
+            "Networks": {
+                "bridge": { "IPAddress": "172.17.0.2" },
+                "krab": { "IPAddress": "10.42.0.5",
+                          "Aliases": ["web.default.svc.cluster.local", "web", "web"] }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            endpoint_aliases(&n.networks),
+            Some(vec![
+                "web".to_string(),
+                "web.default.svc.cluster.local".to_string()
+            ])
+        );
+        let empty: NetSettings = serde_json::from_value(json!({ "Networks": {} })).unwrap();
+        assert_eq!(endpoint_aliases(&empty.networks), None);
     }
 
     #[test]
