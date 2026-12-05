@@ -35,6 +35,10 @@ cleanup() {
     done
     kc describe node krab1 >&2 || true
     kc describe node krab2 >&2 || true
+    for c in "$K1" "$K2"; do
+      echo "$c resolv.conf state" >&2
+      docker exec "$c" sh -c 'echo "== agent /etc/resolv.conf"; cat /etc/resolv.conf 2>/dev/null; for f in $(find /data/native -path "*coredns*/bundle/resolv.conf" 2>/dev/null | head -4); do echo "== $f"; cat "$f"; done' >&2 || true
+    done
     kc --request-timeout=15s -n sonobuoy get pods -o wide >&2 || true
     kc --request-timeout=15s -n sonobuoy get events --sort-by=.lastTimestamp >&2 || true
   fi
