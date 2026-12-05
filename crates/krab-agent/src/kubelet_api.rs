@@ -559,6 +559,9 @@ pub async fn run<R: Runtime + Clone>(
         Some(c) => c,
         None => client.ca_pem(),
     };
+    if let Err(e) = std::fs::create_dir_all(&opts.serving_dir) {
+        return Err(format!("serving dir {}: {e}", opts.serving_dir.display()));
+    }
     if ca.is_empty() {
         eprintln!(
             "krab-agent: cluster client CA unavailable, client certificates are not accepted (bearer tokens only)"
