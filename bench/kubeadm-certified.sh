@@ -242,7 +242,7 @@ docker cp "$CP:/etc/kubernetes/admin.conf" "$TMP/admin.conf" >/dev/null
 chmod 600 "$TMP/admin.conf"
 export KUBECONFIG="$TMP/admin.conf"
 
-sono_args=(--wait
+sono_args=(--wait --timeout=19800
   --sonobuoy-image "registry.k8s.io/sonobuoy:$SONO_VERSION"
   --kubernetes-version "$SERVER_VERSION"
   "--plugin-env=e2e.E2E_EXTRA_ARGS=--progress-report-url=http://localhost:8099/progress --non-blocking-taints=node-role.kubernetes.io/control-plane")
