@@ -1,5 +1,6 @@
 use crate::client::Client;
 use crate::projected::Projector;
+use krab_controllers::kubelet::static_pods;
 use krab_controllers::util::{self, name, ns, s, uid};
 use krab_store::MemStore;
 use serde_json::{Value, json};
@@ -89,6 +90,11 @@ pub async fn admit(store: &MemStore, proj: &Projector, mut pod: Value) {
 pub fn apply(store: &MemStore, mut pod: Value) {
     sanitize(&mut pod);
     let k = key(&pod);
+    if util::get(store, &k).is_some_and(|cur| static_pods::is_static(&cur)) {
+        // kubelet rejects API Pods whose namespace and name collide with a
+        // static Pod: the manifest owns the key until the file is removed.
+        return;
+    }
     if let Some(cur) = util::get(store, &k) {
         if uid(&cur) != uid(&pod) {
             util::delete(store, &k);
@@ -152,6 +158,7 @@ async fn list_and_watch(
     for (k, p) in util::list(store, "pods/") {
         if !seen.contains(&k)
             && p["metadata"]["annotations"]["krab.io/source"].as_str() != Some("docker")
+            && !static_pods::is_static(&p)
         {
             proj.forget(store, &p);
             util::delete(store, &k);
@@ -236,6 +243,22 @@ mod tests {
         let mut p = pod("u1", "a");
         sanitize(&mut p);
         assert!(p["metadata"]["managedFields"].is_null());
+    }
+
+    #[test]
+    fn apply_leaves_a_static_pod_key_to_the_manifest() {
+        let st = MemStore::new(1 << 20, 16);
+        apply(&st, pod("u1", "a"));
+        util::update(&st, "pods/d/p", |p| {
+            p["metadata"]["annotations"]["krab.io/source"] = json!("static");
+            p["status"]["phase"] = json!("Running");
+            true
+        });
+        apply(&st, pod("u2", "b"));
+        let p = util::get(&st, "pods/d/p").unwrap();
+        assert_eq!(uid(&p), "u1");
+        assert_eq!(p["status"]["phase"], "Running");
+        assert_eq!(p["spec"]["containers"][0]["image"], "a");
     }
 
     #[test]

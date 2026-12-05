@@ -1,5 +1,6 @@
 use crate::client::Client;
 use crate::mirror::{delete_body, owns_condition};
+use krab_controllers::kubelet::static_pods;
 use krab_controllers::util::{self, name, ns, s, uid};
 use krab_store::{EventKind, MemStore};
 use serde_json::{Value, json};
@@ -118,7 +119,9 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
                             EventKind::Deleted if e.key.starts_with("pods/") => {
                                 if let Some(p) = util::parse(&e.obj) {
                                     last.remove(uid(&p));
-                                    deleted.push(p);
+                                    if !static_pods::is_static(&p) {
+                                        deleted.push(p);
+                                    }
                                 }
                                 dirty.remove(&*e.key);
                             }
@@ -157,6 +160,10 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
                 let keys: Vec<String> = dirty.drain().collect();
                 for k in keys {
                     let Some(obj) = util::get(&store, &k) else { continue };
+                    if k.starts_with("pods/") && static_pods::is_static(&obj) {
+                        // no mirror Pod exists yet to carry this status
+                        continue;
+                    }
                     let ok = if k.starts_with("pods/") {
                         push_pod(&c, &obj, &mut last).await
                     } else {

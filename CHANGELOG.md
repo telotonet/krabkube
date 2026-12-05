@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `krab agent --static-pods DIR` (opt-in, ADR 0016): every `v1/Pod` manifest
+  file in the directory runs on this node without the API server being
+  involved, like kubelet static Pods. Edits to a manifest recreate the Pod
+  through the regular spec-hash path, removing the file stops it, restarts
+  adopt the containers (the uid is derived from node, namespace/name and
+  path), and a malformed manifest is reported without blocking the others.
+  The Pod object is annotated `krab.io/source=static`; the agent's local
+  reconcile, probes, gates and memory eviction budgets apply as usual.
+  Mirror Pod visibility through the API and the scan-dir CI bench are the
+  next chunks; RSS is untouched when the flag is unset.
+
 - The built-in API server serves the `pods/ephemeralcontainers` subresource
   (GET, PUT and strategic-merge PATCH — the verbs `kubectl debug` uses — with
   add-only validation and the Pod object as the response, like upstream

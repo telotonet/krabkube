@@ -25,7 +25,7 @@ fn usage() -> ! {
          \x20  krab agent --kubeconfig FILE --node-name NAME [--runtime docker|native] [--node-ip IP]\n\
          \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path DIR]...\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR|auto]\n\
-         \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR]\n\
+         \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR] [--static-pods DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy]\n\
          \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR; --native-pod6-cidr auto adopts the IPv6 pod CIDR assigned to the Node)\n\
@@ -257,6 +257,7 @@ fn agent(args: &[String]) {
     let mut cluster_domain = "cluster.local".to_string();
     let mut kubelet_listen = "0.0.0.0:10250".to_string();
     let mut serving_dir: Option<String> = None;
+    let mut static_pods: Option<PathBuf> = None;
     let mut client_ca: Option<String> = None;
     let mut sock = "/var/run/docker.sock".to_string();
     #[cfg(all(feature = "csi", target_os = "linux"))]
@@ -307,6 +308,14 @@ fn agent(args: &[String]) {
             "--cluster-domain" => cluster_domain = next_val(&mut rest, &name),
             "--kubelet-listen" => kubelet_listen = next_val(&mut rest, &name),
             "--serving-dir" => serving_dir = Some(next_val(&mut rest, &name)),
+            "--static-pods" => {
+                let d = next_val(&mut rest, &name);
+                match std::fs::canonicalize(&d) {
+                    Ok(p) if p.is_dir() => static_pods = Some(p),
+                    Ok(_) => fail(&d, "--static-pods must be an existing directory"),
+                    Err(e) => fail(&d, e),
+                }
+            }
             "--client-ca" => client_ca = Some(next_val(&mut rest, &name)),
             "--docker-sock" => sock = next_val(&mut rest, &name),
             #[cfg(all(feature = "csi", target_os = "linux"))]
@@ -416,6 +425,7 @@ fn agent(args: &[String]) {
         }),
         client_ca: client_ca.map(PathBuf::from),
         cluster: None,
+        static_pods,
         rotate_dir,
         teardown_on_exit,
     };

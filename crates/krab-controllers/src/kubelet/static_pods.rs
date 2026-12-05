@@ -1,9 +1,19 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use crate::util;
 use krab_runtime::policy::dns_label;
+use krab_store::MemStore;
+
+pub const STATIC_SOURCE: &str = "static";
+const SOURCE_PTR: &str = "/metadata/annotations/krab.io~1source";
+const HASH_PTR: &str = "/metadata/annotations/krab.io~1static-hash";
+const PATH_PTR: &str = "/metadata/annotations/krab.io~1static-path";
+const SCAN_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct StaticPod {
@@ -176,6 +186,121 @@ pub fn load_static_pods(dir: &Path, node_name: &str) -> (Vec<StaticPod>, Vec<Loa
         }
     }
     (pods, errors)
+}
+
+pub fn is_static(pod: &Value) -> bool {
+    util::s(pod, SOURCE_PTR) == STATIC_SOURCE
+}
+
+fn store_key(pod: &Value) -> String {
+    format!("pods/{}/{}", util::ns(pod), util::name(pod))
+}
+
+fn stamp(sp: &StaticPod) -> Value {
+    let mut pod = sp.pod.clone();
+    let a = &mut pod["metadata"]["annotations"];
+    if !a.is_object() {
+        *a = json!({});
+    }
+    let a = a.as_object_mut().unwrap();
+    a.insert("krab.io/source".into(), json!(STATIC_SOURCE));
+    a.insert(
+        "krab.io/static-hash".into(),
+        json!(format!("{:032x}", sp.hash)),
+    );
+    a.insert(
+        "krab.io/static-path".into(),
+        json!(sp.path.display().to_string()),
+    );
+    pod
+}
+
+/// Reconcile the manifest directory into the local store. Static Pods own
+/// their store key: a manifest replaces an API Pod of the same namespace and
+/// name, as kubelet rejects colliding API Pods. A manifest that exists but
+/// does not parse keeps its last valid object; removing the file deletes it.
+pub fn sync_store(store: &MemStore, dir: &Path, node_name: &str) -> Vec<LoadError> {
+    let (loaded, mut errors) = load_static_pods(dir, node_name);
+    let mut by_key: BTreeMap<String, &StaticPod> = BTreeMap::new();
+    for sp in &loaded {
+        let key = store_key(&sp.pod);
+        match by_key.get(&key) {
+            Some(winner) => errors.push(LoadError {
+                path: sp.path.clone(),
+                message: format!(
+                    "duplicate manifest for pod {key}, {} already claims it",
+                    winner.path.display()
+                ),
+            }),
+            None => {
+                by_key.insert(key, sp);
+            }
+        }
+    }
+    for (key, pod) in util::list(store, "pods/") {
+        if !is_static(&pod) {
+            continue;
+        }
+        if by_key.get(&key).is_some_and(|sp| sp.uid == util::uid(&pod)) {
+            continue;
+        }
+        let path = util::s(&pod, PATH_PTR);
+        if !path.is_empty() && Path::new(path).is_file() {
+            continue;
+        }
+        util::delete(store, &key);
+    }
+    for (key, sp) in by_key {
+        let hash = format!("{:032x}", sp.hash);
+        match util::get(store, &key) {
+            Some(cur) if is_static(&cur) && util::uid(&cur) == sp.uid => {
+                if util::s(&cur, HASH_PTR) == hash {
+                    continue;
+                }
+                let manifest = stamp(sp);
+                util::update(store, &key, |p| {
+                    let before = p.clone();
+                    p["spec"] = manifest["spec"].clone();
+                    p["metadata"]["labels"] = manifest["metadata"]["labels"].clone();
+                    p["metadata"]["annotations"] = manifest["metadata"]["annotations"].clone();
+                    *p != before
+                });
+            }
+            Some(cur) => {
+                if !is_static(&cur) {
+                    eprintln!(
+                        "krab: static Pod {key} takes the key from the API pod uid {}",
+                        util::uid(&cur)
+                    );
+                }
+                util::delete(store, &key);
+                util::create(store, &key, stamp(sp));
+            }
+            None => {
+                util::create(store, &key, stamp(sp));
+            }
+        }
+    }
+    errors
+}
+
+pub async fn scan_loop(store: Arc<MemStore>, dir: PathBuf, node_name: String) {
+    let mut tick = tokio::time::interval(SCAN_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut reported: Vec<String> = Vec::new();
+    loop {
+        tick.tick().await;
+        let msgs: Vec<String> = sync_store(&store, &dir, &node_name)
+            .iter()
+            .map(|e| format!("{}: {}", e.path.display(), e.message))
+            .collect();
+        if msgs != reported {
+            for m in &msgs {
+                eprintln!("krab: static manifest: {m}");
+            }
+            reported = msgs;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -353,5 +478,173 @@ mod tests {
         assert!(pods.is_empty());
         assert!(errors[0].message.contains("must match metadata.name"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sync_injects_edits_and_removes() {
+        let d = tmp("sync");
+        let p = write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&good_pod("a")).unwrap(),
+        );
+        let store = MemStore::new(1 << 22, 1024);
+        sync_store(&store, &d, "node-a");
+        let (sp, _) = load_static_pods(&d, "node-a");
+        let pod = util::get(&store, "pods/default/a").expect("static pod");
+        assert!(is_static(&pod));
+        assert_eq!(pod["metadata"]["uid"], sp[0].uid.as_str());
+        assert_eq!(pod["spec"]["nodeName"], "node-a");
+        assert_eq!(
+            util::s(&pod, HASH_PTR),
+            format!("{:032x}", sp[0].hash),
+            "hash annotation"
+        );
+        assert!(!pod["metadata"]["creationTimestamp"].is_null());
+        let rev = pod["metadata"]["resourceVersion"].clone();
+        sync_store(&store, &d, "node-a");
+        assert_eq!(
+            util::get(&store, "pods/default/a").unwrap()["metadata"]["resourceVersion"],
+            rev,
+            "an unchanged manifest must not touch the store"
+        );
+        util::update(&store, "pods/default/a", |p| {
+            p["status"]["phase"] = json!("Running");
+            true
+        });
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "a"},
+                "spec": {"containers": [{"name": "c", "image": "alpine:3"}]}
+            }))
+            .unwrap(),
+        );
+        sync_store(&store, &d, "node-a");
+        let edited = util::get(&store, "pods/default/a").unwrap();
+        assert_eq!(edited["spec"]["containers"][0]["image"], "alpine:3");
+        assert_eq!(
+            edited["status"]["phase"], "Running",
+            "status survives edits"
+        );
+        assert_eq!(
+            edited["metadata"]["uid"],
+            sp[0].uid.as_str(),
+            "uid survives edits"
+        );
+        write(&d, "a.yaml", "not: [valid: yaml");
+        let errors = sync_store(&store, &d, "node-a");
+        assert!(errors.iter().any(|e| e.message.contains("invalid YAML")));
+        assert_eq!(
+            util::get(&store, "pods/default/a").unwrap()["spec"]["containers"][0]["image"],
+            "alpine:3",
+            "the last valid parse stays authoritative"
+        );
+        fs::remove_file(&p).unwrap();
+        sync_store(&store, &d, "node-a");
+        assert!(util::get(&store, "pods/default/a").is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sync_takes_the_key_from_a_colliding_api_pod() {
+        let d = tmp("collision");
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&good_pod("a")).unwrap(),
+        );
+        let store = MemStore::new(1 << 22, 1024);
+        util::create(
+            &store,
+            "pods/default/a",
+            json!({"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "a", "namespace": "default", "uid": "api-uid"},
+                "spec": {"nodeName": "node-a", "containers": [{"name": "c", "image": "api:1"}]}}),
+        );
+        sync_store(&store, &d, "node-a");
+        let pod = util::get(&store, "pods/default/a").expect("static pod");
+        assert!(is_static(&pod));
+        assert_ne!(util::uid(&pod), "api-uid");
+        let rev = pod["metadata"]["resourceVersion"].clone();
+        sync_store(&store, &d, "node-a");
+        assert_eq!(
+            util::get(&store, "pods/default/a").unwrap()["metadata"]["resourceVersion"],
+            rev
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sync_reports_duplicate_manifests_and_keeps_the_first() {
+        let d = tmp("dupes");
+        write(
+            &d,
+            "a.json",
+            &serde_json::to_string(&good_pod("a")).unwrap(),
+        );
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&good_pod("a")).unwrap(),
+        );
+        let store = MemStore::new(1 << 22, 1024);
+        let errors = sync_store(&store, &d, "node-a");
+        assert_eq!(util::list(&store, "pods/").len(), 1);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path.file_name().unwrap() == "a.yaml"
+                    && e.message.contains("duplicate manifest")),
+            "{errors:?}"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn static_manifest_runs_and_stops_with_the_file() {
+        let d = tmp("e2e");
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&good_pod("a")).unwrap(),
+        );
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(crate::fake::Fake::with_images(&["busybox:1.37"]));
+        let mut c = crate::kubelet::Config::new("node-a");
+        c.volume_root = d.join("volumes");
+        let _t = tokio::spawn(crate::kubelet::run(
+            st.clone(),
+            rt.clone(),
+            Arc::new(crate::util::Recorder::default()),
+            c,
+        ));
+        sync_store(&st, &d, "node-a");
+        let mut runs = false;
+        for _ in 0..600 {
+            if rt
+                .by_name("krab_default_a_c")
+                .is_some_and(|c| c.state == "running")
+            {
+                runs = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(runs, "the manifest never produced a container");
+        fs::remove_dir_all(&d).unwrap();
+        sync_store(&st, &d, "node-a");
+        let mut stopped = false;
+        for _ in 0..600 {
+            if rt.by_name("krab_default_a_c").is_none() {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(stopped, "the container outlived its manifest");
     }
 }

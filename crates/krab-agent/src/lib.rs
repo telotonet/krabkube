@@ -67,6 +67,7 @@ pub struct Options {
     pub serving_dir: PathBuf,
     pub client_ca: Option<PathBuf>,
     pub cluster: Option<Cluster>,
+    pub static_pods: Option<PathBuf>,
     pub rotate_dir: Option<PathBuf>,
     pub teardown_on_exit: bool,
 }
@@ -252,6 +253,13 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         store.clone(),
         opts.node_name.clone(),
     ));
+    if let Some(dir) = opts.static_pods.clone() {
+        tasks.spawn(kubelet::static_pods::scan_loop(
+            store.clone(),
+            dir,
+            opts.node_name.clone(),
+        ));
+    }
     {
         let store = store.clone();
         let rt = rt.clone();
