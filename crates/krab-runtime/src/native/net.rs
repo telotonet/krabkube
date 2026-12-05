@@ -2902,10 +2902,23 @@ table inet x {
         assert!(busy.is_err());
         assert!(!netns_path("t/c").exists());
         let l = in_netns("t/a", || TcpListener::bind("0.0.0.0:80").unwrap());
+        l.set_nonblocking(true).unwrap();
+        let (stop, stopped) = std::sync::mpsc::channel();
         let srv = std::thread::spawn(move || {
-            for _ in 0..3 {
-                let (mut s, _) = l.accept().unwrap();
-                s.write_all(b"ok").unwrap();
+            loop {
+                match l.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.write_all(b"ok");
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if stopped.recv_timeout(Duration::from_millis(10))
+                            != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => panic!("test server accept failed: {e}"),
+                }
             }
         });
         fn get_once(addr: SocketAddr) -> io::Result<[u8; 2]> {
@@ -2965,6 +2978,7 @@ table inet x {
             Ok::<_, io::Error>(out)
         });
         assert_eq!(pod_to_pod.unwrap(), "ok");
+        stop.send(()).unwrap();
         srv.join().unwrap();
         let l6 = in_netns("t/a", || {
             TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 80))).unwrap()
