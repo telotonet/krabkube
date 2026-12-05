@@ -91,7 +91,8 @@ pub fn host_path(path: &str, allow: &[PathBuf]) -> Result<PathBuf, String> {
             "hostPath {path:?} is forbidden: container runtime sockets may not be mounted"
         ));
     }
-    let real = resolve(p).map_err(|e| format!("hostPath {path:?}: {e}"))?;
+    let real = resolve(&p.components().collect::<PathBuf>())
+        .map_err(|e| format!("hostPath {path:?}: {e}"))?;
     if socket_like(&real.to_string_lossy()) {
         return Err(format!(
             "hostPath {path:?} is forbidden: container runtime sockets may not be mounted"
@@ -146,9 +147,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("krab-policy-{}", std::process::id()));
         let allowed = root.join("data");
         std::fs::create_dir_all(allowed.join("sub")).unwrap();
+        std::fs::write(allowed.join("file"), b"x").unwrap();
         let allow = vec![allowed.clone()];
         let a = allowed.to_string_lossy().into_owned();
         assert!(host_path(&format!("{a}/sub"), &allow).is_ok());
+        assert!(host_path(&format!("{a}/sub/"), &allow).is_ok());
+        assert!(host_path(&format!("{a}/file/"), &[allowed.join("file")]).is_ok());
         assert!(host_path(&format!("{a}/new/dir"), &allow).is_ok());
         assert!(host_path("/", &allow).is_err());
         assert!(host_path("/", &[PathBuf::from("/")]).is_err());
