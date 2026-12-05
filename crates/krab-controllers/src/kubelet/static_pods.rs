@@ -192,6 +192,27 @@ pub fn is_static(pod: &Value) -> bool {
     util::s(pod, SOURCE_PTR) == STATIC_SOURCE
 }
 
+pub const MIRROR_UID_PTR: &str = "/metadata/annotations/kubernetes.io~1config.mirror";
+pub const MIRROR_SOURCE_PTR: &str = "/metadata/annotations/kubernetes.io~1config.source";
+pub const MIRROR_HASH_PTR: &str = "/metadata/annotations/kubernetes.io~1config.hash";
+
+/// The content hash of the manifest file, carried by the store object and
+/// published on the mirror Pod as `kubernetes.io/config.hash`.
+pub fn static_hash(pod: &Value) -> &str {
+    util::s(pod, HASH_PTR)
+}
+
+/// True for API-side mirror Pods. kubelet and krab both mark mirrors with
+/// `kubernetes.io/config.mirror`, so the agent never admits one back from the
+/// API: the manifest file owns the Pod.
+pub fn is_mirror(pod: &Value) -> bool {
+    !util::s(pod, MIRROR_UID_PTR).is_empty()
+}
+
+pub fn mirror_uid(pod: &Value) -> &str {
+    util::s(pod, MIRROR_UID_PTR)
+}
+
 fn store_key(pod: &Value) -> String {
     format!("pods/{}/{}", util::ns(pod), util::name(pod))
 }

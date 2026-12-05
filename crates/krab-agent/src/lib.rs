@@ -252,6 +252,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         client.clone(),
         store.clone(),
         opts.node_name.clone(),
+        opts.static_pods.is_some(),
     ));
     if let Some(dir) = opts.static_pods.clone() {
         tasks.spawn(kubelet::static_pods::scan_loop(

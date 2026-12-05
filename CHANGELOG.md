@@ -17,8 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path), and a malformed manifest is reported without blocking the others.
   The Pod object is annotated `krab.io/source=static`; the agent's local
   reconcile, probes, gates and memory eviction budgets apply as usual.
-  Mirror Pod visibility through the API and the scan-dir CI bench are the
-  next chunks; RSS is untouched when the flag is unset.
+  Each static Pod is mirrored in the API like kubelet does: a Pod with the
+  same namespace and name, `kubernetes.io/config.source=file`,
+  `kubernetes.io/config.mirror` set to the static uid and the node as owner,
+  so `kubectl get pods` sees it and its live status. Deleting the mirror
+  does not stop the Pod — the agent recreates it within 15 s — while
+  deleting the manifest file stops the Pod and removes the mirror. A
+  manifest edit republishes the mirror under the new content hash
+  (`kubernetes.io/config.hash`). Mirrors of removed manifests, and API
+  Pods wearing a manifest's name, are reclaimed. The scan-dir CI bench is
+  the next chunk; RSS is untouched when the flag is unset.
 
 - The built-in API server serves the `pods/ephemeralcontainers` subresource
   (GET, PUT and strategic-merge PATCH — the verbs `kubectl debug` uses — with

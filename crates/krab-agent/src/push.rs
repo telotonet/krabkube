@@ -1,16 +1,17 @@
 use crate::client::Client;
-use crate::mirror::{delete_body, owns_condition};
+use crate::mirror::{delete_body, encode, owns_condition};
 use krab_controllers::kubelet::static_pods;
 use krab_controllers::util::{self, name, ns, s, uid};
 use krab_store::{EventKind, MemStore};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
 const MERGE: &str = "application/strategic-merge-patch+json";
 const FLUSH: Duration = Duration::from_millis(300);
+const ENSURE_EVERY: u32 = 50;
 
 fn owned_status(pod: &Value) -> Value {
     let mut status = pod["status"].clone();
@@ -32,27 +33,45 @@ fn owned_status(pod: &Value) -> Value {
     status
 }
 
-fn status_patch(pod: &Value, status: &Value) -> Value {
+fn status_patch(pre_uid: &str, status: &Value) -> Value {
     let mut status = status.clone();
     if let Some(ips) = status["podIPs"].as_array_mut() {
         ips.insert(0, json!({"$patch": "replace"}));
     }
-    json!({"metadata": {"uid": uid(pod)}, "status": status})
+    json!({"metadata": {"uid": pre_uid}, "status": status})
 }
 
-async fn push_pod(c: &Client, pod: &Value, last: &mut HashMap<String, (Value, String)>) -> bool {
+async fn push_pod(
+    c: &Client,
+    pod: &Value,
+    pre_uid: &str,
+    mirror: bool,
+    last: &mut HashMap<String, (Value, String)>,
+) -> bool {
     let status = owned_status(pod);
     if s(&status, "/phase").is_empty() || last.get(uid(pod)).is_some_and(|l| l.0 == status) {
         return true;
     }
     let path = format!("/api/v1/namespaces/{}/pods/{}/status", ns(pod), name(pod));
-    match c.patch(&path, MERGE, &status_patch(pod, &status)).await {
-        Ok((200, _)) | Ok((404, _)) => {
+    match c.patch(&path, MERGE, &status_patch(pre_uid, &status)).await {
+        Ok((200, _)) => {
             last.insert(
                 uid(pod).to_string(),
                 (status, format!("{}/{}", ns(pod), name(pod))),
             );
             true
+        }
+        Ok((404, _)) if !mirror => {
+            last.insert(
+                uid(pod).to_string(),
+                (status, format!("{}/{}", ns(pod), name(pod))),
+            );
+            true
+        }
+        Ok((404, _)) => {
+            // the mirror was deleted under us: recreate before the next patch
+            last.remove(uid(pod));
+            false
         }
         Ok((code, out)) => {
             eprintln!(
@@ -100,13 +119,248 @@ async fn push_event(c: &Client, ev: &Value, node: &str, posted: &mut HashSet<Str
     }
 }
 
-pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
+/// The API-side copy of a static Pod, as kubelet publishes it: the manifest
+/// spec, the node as owner and the kubernetes.io/config annotations. Internal
+/// krab.io state stays out of the API object.
+fn mirror_body(pod: &Value, node: &str, node_uid: &str) -> Value {
+    let mut meta = serde_json::Map::new();
+    meta.insert("name".into(), pod["metadata"]["name"].clone());
+    meta.insert("namespace".into(), pod["metadata"]["namespace"].clone());
+    if pod["metadata"]["labels"].is_object() {
+        meta.insert("labels".into(), pod["metadata"]["labels"].clone());
+    }
+    let mut annotations = serde_json::Map::new();
+    if let Some(a) = pod["metadata"]["annotations"].as_object() {
+        for (k, v) in a {
+            if !k.starts_with("krab.io/") {
+                annotations.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    annotations.insert("kubernetes.io/config.source".into(), json!("file"));
+    annotations.insert("kubernetes.io/config.mirror".into(), json!(uid(pod)));
+    if !static_pods::static_hash(pod).is_empty() {
+        annotations.insert(
+            "kubernetes.io/config.hash".into(),
+            json!(static_pods::static_hash(pod)),
+        );
+    }
+    meta.insert("annotations".into(), Value::Object(annotations));
+    meta.insert(
+        "ownerReferences".into(),
+        json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": node_uid}]),
+    );
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": Value::Object(meta),
+        "spec": pod["spec"].clone(),
+    })
+}
+
+/// Match the API Pods of this node against the live static Pods: mirrors of
+/// our own manifests at the current content hash are adopted by store key,
+/// everything else wearing the mirror annotation or taking a manifest's name
+/// is reclaimed, as kubelet does when an API Pod collides with a static Pod.
+/// A mirror at a stale hash is not adopted here: ensure_mirror recreates it.
+fn classify_mirrors(
+    live: &BTreeMap<String, Value>,
+    items: &[Value],
+    node: &str,
+) -> (HashMap<String, String>, Vec<Value>) {
+    let mut owns: HashMap<String, String> = HashMap::new();
+    let mut doomed: Vec<Value> = Vec::new();
+    for it in items {
+        if s(it, "/spec/nodeName") != node {
+            continue;
+        }
+        let key = format!("pods/{}/{}", ns(it), name(it));
+        let claimed = static_pods::mirror_uid(it);
+        if claimed.is_empty() {
+            if live.contains_key(&key) {
+                doomed.push(it.clone());
+            }
+            continue;
+        }
+        match live.get(&key).filter(|p| uid(p) == claimed) {
+            Some(p) if s(it, static_pods::MIRROR_HASH_PTR) == static_pods::static_hash(p) => {
+                owns.insert(key, uid(it).to_string());
+            }
+            _ => doomed.push(it.clone()),
+        }
+    }
+    (owns, doomed)
+}
+
+async fn post_mirror(c: &Client, collection: &str, body: &Value) -> Result<Option<String>, String> {
+    match c.post(collection, body).await {
+        Ok((200 | 201, out)) => Ok(Some(uid(&out).to_string())),
+        Ok((409, _)) => Ok(None),
+        Ok((code, out)) => Err(format!(
+            "mirror create: HTTP {code} {}",
+            s(&out, "/message")
+        )),
+        Err(e) => Err(format!("mirror create: {e}")),
+    }
+}
+
+async fn ensure_mirror(
+    c: &Client,
+    pod: &Value,
+    node: &str,
+    node_uid: &str,
+) -> Result<Option<String>, String> {
+    let collection = format!("/api/v1/namespaces/{}/pods", ns(pod));
+    let item = format!("{collection}/{}", name(pod));
+    let body = mirror_body(pod, node, node_uid);
+    if let Some(api_uid) = post_mirror(c, &collection, &body).await? {
+        return Ok(Some(api_uid));
+    }
+    let (code, cur) = match c.get(&item).await {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(format!(
+                "static mirror lookup {}/{}: {e}",
+                ns(pod),
+                name(pod)
+            ));
+        }
+    };
+    if code == 404 {
+        return post_mirror(c, &collection, &body).await;
+    }
+    if code != 200 {
+        return Err(format!(
+            "static mirror lookup {}/{}: HTTP {code}",
+            ns(pod),
+            name(pod)
+        ));
+    }
+    if static_pods::mirror_uid(&cur) == uid(pod)
+        && s(&cur, "/spec/nodeName") == node
+        && s(&cur, static_pods::MIRROR_HASH_PTR) == static_pods::static_hash(pod)
+    {
+        return Ok(Some(uid(&cur).to_string()));
+    }
+    eprintln!(
+        "krab-agent: static Pod {}/{}: API pod uid {} does not mirror this manifest, reclaiming",
+        ns(pod),
+        name(pod),
+        uid(&cur)
+    );
+    match c.delete(&item, &delete_body(uid(&cur))).await {
+        Ok((code, _)) if code < 500 && code != 429 => {}
+        _ => {
+            return Err(format!(
+                "static mirror reclaim {}/{}: failed",
+                ns(pod),
+                name(pod)
+            ));
+        }
+    }
+    post_mirror(c, &collection, &body).await
+}
+
+/// Bring the API in sync with the manifest directory: adopt our mirrors,
+/// create the missing ones, reclaim mirrors orphaned by a removed file,
+/// Pods whose manifest changed identity and API Pods wearing a manifest's
+/// name. Also flushes deletions queued before the mirror uid was known.
+#[allow(clippy::too_many_arguments)]
+async fn sync_mirrors(
+    c: &Client,
+    store: &MemStore,
+    node: &str,
+    mirrors: &mut HashMap<String, (String, String)>,
+    deleted: &mut Vec<Value>,
+    pending_del: &mut Vec<(String, String, String)>,
+    logged: &mut HashMap<String, String>,
+) {
+    let live: BTreeMap<String, Value> = util::list(store, "pods/")
+        .into_iter()
+        .filter(|(_, p)| static_pods::is_static(p))
+        .collect();
+    for (ns_, name_, claimed) in std::mem::take(pending_del) {
+        let item = format!("/api/v1/namespaces/{ns_}/pods/{name_}");
+        match c.get(&item).await {
+            Ok((200, cur)) if static_pods::mirror_uid(&cur) == claimed => {
+                deleted
+                    .push(json!({"metadata": {"uid": uid(&cur), "namespace": ns_, "name": name_}}));
+            }
+            Ok((code, _)) if code == 404 || (code < 500 && code != 429) => {}
+            _ => pending_del.push((ns_, name_, claimed)),
+        }
+    }
+    let node_uid = util::get(store, &format!("nodes/{node}"))
+        .as_ref()
+        .map(uid)
+        .unwrap_or_default()
+        .to_string();
+    if live.is_empty() && mirrors.is_empty() {
+        return;
+    }
+    if node_uid.is_empty() {
+        return;
+    }
+    let base = format!(
+        "/api/v1/pods?fieldSelector=spec.nodeName%3D{}",
+        encode(node)
+    );
+    let (items, _) = match crate::watcher::list_all(c, &base).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("krab-agent: static mirror sync: {e}");
+            return;
+        }
+    };
+    let (owns, doomed) = classify_mirrors(&live, &items, node);
+    for it in doomed {
+        eprintln!(
+            "krab-agent: static mirror sync: reclaiming API pod {}/{} uid {}",
+            ns(&it),
+            name(&it),
+            uid(&it)
+        );
+        deleted
+            .push(json!({"metadata": {"uid": uid(&it), "namespace": ns(&it), "name": name(&it)}}));
+    }
+    for (key, pod) in &live {
+        match owns.get(key) {
+            Some(api_uid) => {
+                mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid.clone()));
+                logged.remove(key);
+            }
+            None => match ensure_mirror(c, pod, node, &node_uid).await {
+                Ok(Some(api_uid)) => {
+                    mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid));
+                    logged.remove(key);
+                }
+                Ok(None) => {}
+                Err(msg) => {
+                    if logged
+                        .insert(key.clone(), msg.clone())
+                        .map(|m| m != msg)
+                        .unwrap_or(true)
+                    {
+                        eprintln!("krab-agent: static mirror sync: {msg}");
+                    }
+                }
+            },
+        }
+    }
+    mirrors.retain(|k, (u, _)| live.get(k).is_some_and(|p| uid(p) == u));
+}
+
+pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bool) {
     let mut rx = util::subscribe(&store);
     let mut dirty: HashSet<String> = HashSet::new();
     let mut deleted: Vec<Value> = Vec::new();
     let mut last: HashMap<String, (Value, String)> = HashMap::new();
     let mut posted: HashSet<String> = HashSet::new();
     let mut retry: HashSet<String> = HashSet::new();
+    let mut mirrors: HashMap<String, (String, String)> = HashMap::new();
+    let mut pending_del: Vec<(String, String, String)> = Vec::new();
+    let mut logged: HashMap<String, String> = HashMap::new();
+    let mut sync_now = statics;
     let mut ticks = 0u32;
     let mut tick = tokio::time::interval(FLUSH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -119,7 +373,19 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
                             EventKind::Deleted if e.key.starts_with("pods/") => {
                                 if let Some(p) = util::parse(&e.obj) {
                                     last.remove(uid(&p));
-                                    if !static_pods::is_static(&p) {
+                                    if static_pods::is_static(&p) {
+                                        match mirrors.remove(&*e.key) {
+                                            Some((_, api_uid)) => deleted.push(json!({
+                                                "metadata": {"uid": api_uid, "namespace": ns(&p), "name": name(&p)}
+                                            })),
+                                            None => pending_del.push((
+                                                ns(&p).to_string(),
+                                                name(&p).to_string(),
+                                                uid(&p).to_string(),
+                                            )),
+                                        }
+                                        sync_now = true;
+                                    } else {
                                         deleted.push(p);
                                     }
                                 }
@@ -149,6 +415,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
                         }
                         false
                     });
+                    sync_now = statics;
                 }
                 Err(RecvError::Closed) => return,
             },
@@ -161,11 +428,31 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
                 for k in keys {
                     let Some(obj) = util::get(&store, &k) else { continue };
                     if k.starts_with("pods/") && static_pods::is_static(&obj) {
-                        // no mirror Pod exists yet to carry this status
+                        // status rides the mirror Pod once sync_mirrors knows its uid
+                        let known = mirrors
+                            .get(&k)
+                            .filter(|(su, _)| *su == uid(&obj))
+                            .map(|(_, api)| api.clone());
+                        match known {
+                            Some(api_uid) => {
+                                if !push_pod(&c, &obj, &api_uid, true, &mut last).await {
+                                    mirrors.remove(&k);
+                                    sync_now = true;
+                                }
+                            }
+                            None => {
+                                mirrors.remove(&k);
+                                // a manifest whose last mirror create failed waits
+                                // for the periodic ensure instead of hammering the API
+                                if !logged.contains_key(&k) {
+                                    sync_now = true;
+                                }
+                            }
+                        }
                         continue;
                     }
                     let ok = if k.starts_with("pods/") {
-                        push_pod(&c, &obj, &mut last).await
+                        push_pod(&c, &obj, uid(&obj), false, &mut last).await
                     } else {
                         push_event(&c, &obj, &node, &mut posted).await
                     };
@@ -179,6 +466,19 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String) {
                         Ok((code, _)) if code < 500 && code != 429 => {}
                         _ => deleted.push(p),
                     }
+                }
+                if statics && (sync_now || ticks.is_multiple_of(ENSURE_EVERY)) {
+                    sync_now = false;
+                    sync_mirrors(
+                        &c,
+                        &store,
+                        &node,
+                        &mut mirrors,
+                        &mut deleted,
+                        &mut pending_del,
+                        &mut logged,
+                    )
+                    .await;
                 }
                 if posted.len() > 4096 {
                     posted.clear();
@@ -194,13 +494,13 @@ mod tests {
 
     #[test]
     fn pod_ips_are_replaced_not_merged() {
-        let pod = json!({"metadata": {"uid": "u"}});
         let body = status_patch(
-            &pod,
+            "u",
             &json!({"phase": "Running", "podIPs": [{"ip": "10.0.0.2"}]}),
         );
         assert_eq!(body["status"]["podIPs"][0], json!({"$patch": "replace"}));
         assert_eq!(body["status"]["podIPs"][1]["ip"], "10.0.0.2");
+        assert_eq!(body["metadata"]["uid"], "u");
     }
 
     #[test]
@@ -224,5 +524,114 @@ mod tests {
         let out = owned_status(&plain);
         assert_eq!(out["conditions"][0].get("reason"), Some(&Value::Null));
         assert_eq!(out["conditions"][0].get("message"), Some(&Value::Null));
+    }
+
+    fn static_pod(uid: &str, image: &str) -> Value {
+        json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "a", "namespace": "kube-system", "uid": uid,
+                "labels": {"app": "a"},
+                "annotations": {"owner": "ops", "krab.io/source": "static",
+                    "krab.io/static-hash": "h", "krab.io/static-path": "/etc/krab/a.yaml"}},
+            "spec": {"nodeName": "node-a", "containers": [{"name": "c", "image": image}],
+                "volumes": [{"name": "data", "hostPath": {"path": "/srv/data"}}]}})
+    }
+
+    #[test]
+    fn mirror_body_carries_manifest_and_node_owner_only() {
+        let body = mirror_body(&static_pod("s-uid", "busybox:1.37"), "node-a", "node-uid");
+        assert_eq!(body["metadata"]["name"], "a");
+        assert_eq!(body["metadata"]["namespace"], "kube-system");
+        assert_eq!(body["metadata"]["labels"]["app"], "a");
+        assert_eq!(body["metadata"]["annotations"]["owner"], "ops");
+        assert_eq!(
+            body["metadata"]["annotations"]["kubernetes.io/config.source"],
+            "file"
+        );
+        assert_eq!(
+            body["metadata"]["annotations"]["kubernetes.io/config.mirror"],
+            "s-uid"
+        );
+        assert_eq!(
+            body["metadata"]["annotations"]["kubernetes.io/config.hash"],
+            "h"
+        );
+        let bare = {
+            let mut p = static_pod("s-uid", "b");
+            p["metadata"]["annotations"]
+                .as_object_mut()
+                .unwrap()
+                .remove("krab.io/static-hash");
+            mirror_body(&p, "node-a", "node-uid")
+        };
+        assert!(
+            bare["metadata"]["annotations"]
+                .get("kubernetes.io/config.hash")
+                .is_none()
+        );
+        assert!(
+            body["metadata"]["annotations"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|k| !k.starts_with("krab.io/")),
+            "internal annotations must stay out of the API object"
+        );
+        assert_eq!(
+            body["metadata"]["ownerReferences"][0],
+            json!({"apiVersion": "v1", "kind": "Node", "name": "node-a", "uid": "node-uid"})
+        );
+        assert_eq!(body["spec"]["nodeName"], "node-a");
+        assert_eq!(body["spec"]["containers"][0]["image"], "busybox:1.37");
+        assert_eq!(body["spec"]["volumes"][0]["hostPath"]["path"], "/srv/data");
+        assert!(body["metadata"].get("uid").is_none());
+        assert!(body["metadata"].get("resourceVersion").is_none());
+        assert!(body.get("status").is_none());
+    }
+
+    #[test]
+    fn classify_adopts_mirrors_and_reclaims_the_rest() {
+        let live: BTreeMap<String, Value> = [
+            ("pods/kube-system/a".to_string(), static_pod("s-uid", "b")),
+            ("pods/default/gone".to_string(), static_pod("g-uid", "b")),
+            ("pods/default/edit".to_string(), static_pod("e-uid", "b")),
+        ]
+        .into_iter()
+        .collect();
+        let items = vec![
+            json!({"metadata": {"name": "a", "namespace": "kube-system", "uid": "api-a",
+                "annotations": {"kubernetes.io/config.mirror": "s-uid",
+                    "kubernetes.io/config.hash": "h"}},
+                "spec": {"nodeName": "node-a"}}),
+            // a mirror of a manifest whose file is gone
+            json!({"metadata": {"name": "gone", "namespace": "default", "uid": "api-g",
+                "annotations": {"kubernetes.io/config.mirror": "stale-uid"}},
+                "spec": {"nodeName": "node-a"}}),
+            // an API pod wearing the name of a live manifest
+            json!({"metadata": {"name": "a", "namespace": "kube-system", "uid": "api-x"},
+                "spec": {"nodeName": "node-a"}}),
+            // an ordinary workload pod of this node: not ours to touch
+            json!({"metadata": {"name": "web", "namespace": "default", "uid": "api-w"},
+                "spec": {"nodeName": "node-a"}}),
+            // a pod rescheduled away from this node must not be reclaimed
+            json!({"metadata": {"name": "elsewhere", "namespace": "default", "uid": "api-e",
+                "annotations": {"kubernetes.io/config.mirror": "s-uid"}},
+                "spec": {"nodeName": "node-b"}}),
+            // a mirror at an old manifest hash: reclaimed so the new spec is republished
+            json!({"metadata": {"name": "edit", "namespace": "default", "uid": "api-d",
+                "annotations": {"kubernetes.io/config.mirror": "e-uid",
+                    "kubernetes.io/config.hash": "old"}},
+                "spec": {"nodeName": "node-a"}}),
+        ];
+        let (owns, doomed) = classify_mirrors(&live, &items, "node-a");
+        assert_eq!(
+            owns.get("pods/kube-system/a").map(String::as_str),
+            Some("api-a")
+        );
+        assert_eq!(owns.len(), 1);
+        let dead: Vec<String> = doomed
+            .iter()
+            .map(|p| format!("{}/{}", ns(p), name(p)))
+            .collect();
+        assert_eq!(dead, ["default/gone", "kube-system/a", "default/edit"]);
     }
 }

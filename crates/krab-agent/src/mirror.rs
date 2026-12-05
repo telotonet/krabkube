@@ -76,6 +76,10 @@ fn ephemerals_changed(cur: &Value, next: &Value) -> bool {
 }
 
 pub async fn admit(store: &MemStore, proj: &Projector, mut pod: Value) {
+    if static_pods::is_mirror(&pod) {
+        // A mirror Pod is the API-side copy of one of our static Pods.
+        return;
+    }
     let cur = util::get(store, &key(&pod));
     let known = cur.as_ref().is_some_and(|c| uid(c) == uid(&pod));
     let eph = cur.as_ref().is_some_and(|c| ephemerals_changed(c, &pod));
@@ -135,6 +139,37 @@ fn remove(store: &MemStore, pod: &Value) {
     }
 }
 
+/// A mirror Pod whose manifest is gone is reclaimed as kubelet does: the
+/// file is the source of truth, so an API copy without a matching static
+/// Pod on this node is deleted. The recheck after a grace covers the race
+/// with the first manifest scan; a wrong deletion is recreated by the
+/// mirror sync in push.
+async fn reclaim_orphan(c: &Client, store: &MemStore, pod: &Value) {
+    let claimed = static_pods::mirror_uid(pod);
+    let live = |store: &MemStore| {
+        util::list(store, "pods/")
+            .into_iter()
+            .any(|(_, p)| static_pods::is_static(&p) && uid(&p) == claimed)
+    };
+    if live(store) {
+        return;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    if live(store) {
+        return;
+    }
+    eprintln!(
+        "krab-agent: static mirror {}/{} uid {} has no manifest, reclaiming",
+        ns(pod),
+        name(pod),
+        uid(pod)
+    );
+    let path = format!("/api/v1/namespaces/{}/pods/{}", ns(pod), name(pod));
+    if let Err(e) = c.delete(&path, &delete_body(uid(pod))).await {
+        eprintln!("krab-agent: static mirror reclaim: {e}");
+    }
+}
+
 async fn list_and_watch(
     c: &Client,
     store: &MemStore,
@@ -153,6 +188,10 @@ async fn list_and_watch(
     let mut seen = HashSet::new();
     for item in items {
         seen.insert(key(&item));
+        if static_pods::is_mirror(&item) {
+            reclaim_orphan(c, store, &item).await;
+            continue;
+        }
         admit(store, proj, item).await;
     }
     for (k, p) in util::list(store, "pods/") {
@@ -184,10 +223,17 @@ async fn list_and_watch(
             match s(&ev, "/type") {
                 "ADDED" | "MODIFIED" => {
                     rv = s(&obj, "/metadata/resourceVersion").to_string();
+                    if static_pods::is_mirror(&obj) {
+                        reclaim_orphan(c, store, &obj).await;
+                        continue;
+                    }
                     admit(store, proj, obj).await;
                 }
                 "DELETED" => {
                     rv = s(&obj, "/metadata/resourceVersion").to_string();
+                    if static_pods::is_mirror(&obj) {
+                        continue;
+                    }
                     proj.forget(store, &obj);
                     remove(store, &obj);
                 }
@@ -243,6 +289,27 @@ mod tests {
         let mut p = pod("u1", "a");
         sanitize(&mut p);
         assert!(p["metadata"]["managedFields"].is_null());
+    }
+
+    #[tokio::test]
+    async fn admit_ignores_mirror_pods() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: {}\n    server: https://127.0.0.1:1\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            krab_tls::b64::encode_std(pki.ca_cert_pem.as_bytes()),
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let st = MemStore::new(1 << 20, 16);
+        let mut m = pod("m1", "a");
+        m["metadata"]["annotations"] = json!({"kubernetes.io/config.mirror": "s1"});
+        admit(&st, &proj, m).await;
+        assert!(
+            util::get(&st, "pods/d/p").is_none(),
+            "a mirror Pod must never enter the store from the API"
+        );
     }
 
     #[test]
