@@ -1,7 +1,7 @@
 use crate::client::Client;
 use crate::watcher::{self, Msg};
 use krab_controllers::util::{self, name, ns, s};
-use krab_dns::{Config as DnsConfig, Records, SrvRecord, reverse_name};
+use krab_dns::{Config as DnsConfig, Records, SrvRecord, Upstream, reverse_name};
 use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -621,7 +621,7 @@ pub fn dns_srv_records(
     out
 }
 
-fn upstream() -> SocketAddr {
+fn host_resolver() -> SocketAddr {
     std::fs::read_to_string("/etc/resolv.conf")
         .ok()
         .and_then(|t| {
@@ -633,7 +633,29 @@ fn upstream() -> SocketAddr {
         .map_or(([1, 1, 1, 1], 53).into(), |a| (a, 53).into())
 }
 
-async fn serve_dns(bind: IpAddr, domain: String, records: Records) {
+/// Out-of-cluster DNS upstream, in the spirit of kubelet's ClusterDNS: while
+/// the kube-dns service has ready endpoints, forward there so a changed
+/// cluster DNS configuration (Corefile forwards, stub domains) reaches Pods
+/// served by krab-dns. Without those endpoints — a cluster without cluster
+/// DNS, or one whose DNS is not up yet — the node's own resolver answers, as
+/// before. Ready endpoints are the pod IPs the service proxy already DNATs
+/// to, so they are reachable from the node.
+fn cluster_upstream(
+    services: &BTreeMap<String, Value>,
+    slices: &BTreeMap<String, Value>,
+) -> Option<SocketAddr> {
+    let svc = services.get("kube-system/kube-dns")?;
+    if s(svc, "/spec/type") == "ExternalName" {
+        return None;
+    }
+    ["IPv4", "IPv6"].iter().find_map(|family| {
+        ready_addrs(slices, "kube-system", "kube-dns", family)
+            .first()
+            .map(|(ip, _)| (*ip, 53).into())
+    })
+}
+
+async fn serve_dns(bind: IpAddr, domain: String, records: Records, upstream: Upstream) {
     let sock = loop {
         match UdpSocket::bind(SocketAddr::new(bind, 53)).await {
             Ok(s) => break s,
@@ -645,7 +667,7 @@ async fn serve_dns(bind: IpAddr, domain: String, records: Records) {
         records,
         DnsConfig {
             zone_suffix: domain,
-            upstream: Some(upstream()),
+            upstream,
             upstream_timeout: Duration::from_secs(3),
             ..DnsConfig::default()
         },
@@ -713,11 +735,22 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     }
     let records = Records::new();
     let domain = o.dns.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
+    let dns_upstream = Upstream::new(host_resolver());
     if let Some((bind, d)) = &o.dns {
-        tokio::spawn(serve_dns(IpAddr::V4(*bind), d.clone(), records.clone()));
+        tokio::spawn(serve_dns(
+            IpAddr::V4(*bind),
+            d.clone(),
+            records.clone(),
+            dns_upstream.clone(),
+        ));
     }
     if let (Some((_, d)), Some(gw6)) = (&o.dns, &o.dns6) {
-        tokio::spawn(serve_dns(IpAddr::V6(*gw6), d.clone(), records.clone()));
+        tokio::spawn(serve_dns(
+            IpAddr::V6(*gw6),
+            d.clone(),
+            records.clone(),
+            dns_upstream.clone(),
+        ));
     }
     let mut services: BTreeMap<String, Value> = BTreeMap::new();
     let mut slices: BTreeMap<String, Value> = BTreeMap::new();
@@ -733,6 +766,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let mut last_srv: BTreeMap<String, Vec<SrvRecord>> = BTreeMap::new();
     let mut last_ptr: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut last_cname: BTreeMap<String, String> = BTreeMap::new();
+    let mut last_up: Option<SocketAddr> = dns_upstream.addr();
     loop {
         tokio::select! {
             m = srx.recv() => match m { Some(m) => services_loaded |= apply_all(&mut services, m), None => return },
@@ -844,6 +878,11 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
             }
         }
         if o.dns.is_some() {
+            let want_up = cluster_upstream(&services, &slices).unwrap_or_else(host_resolver);
+            if last_up != Some(want_up) {
+                dns_upstream.set(want_up);
+                last_up = Some(want_up);
+            }
             let want = dns_records(&services, &slices, &domain);
             for (n, ips) in &want {
                 if last_dns.get(n) != Some(ips) {
@@ -1389,6 +1428,75 @@ mod tests {
         let d = dns_cname_records(&sv, "cluster.local");
         assert_eq!(d.len(), 1);
         assert_eq!(d["ext.d.svc.cluster.local"], "foo.example.com".to_string());
+    }
+
+    fn kube_dns() -> Value {
+        json!({"metadata": {"name": "kube-dns", "namespace": "kube-system"},
+            "spec": {"clusterIP": "10.96.0.10",
+                "ports": [{"name": "dns", "port": 53, "protocol": "UDP"}]}})
+    }
+
+    fn dns_slice(eps: Value) -> Value {
+        json!({"metadata": {"name": "kube-dns-abc", "namespace": "kube-system",
+                "labels": {"kubernetes.io/service-name": "kube-dns"}},
+            "addressType": "IPv4", "endpoints": eps,
+            "ports": [{"name": "dns", "port": 53, "protocol": "UDP"}]})
+    }
+
+    #[test]
+    fn cluster_upstream_prefers_ready_kube_dns_endpoints() {
+        let (mut sv, mut sl) = maps();
+        assert_eq!(cluster_upstream(&sv, &sl), None);
+        sv.insert("kube-system/kube-dns".into(), kube_dns());
+        assert_eq!(cluster_upstream(&sv, &sl), None, "no endpoints yet");
+        sl.insert(
+            "kube-system/kube-dns-abc".into(),
+            dns_slice(json!([
+                {"addresses": ["10.42.0.9"], "conditions": {"ready": true}},
+                {"addresses": ["10.42.0.7"], "conditions": {"ready": true}},
+                {"addresses": ["10.42.0.8"], "conditions": {"ready": false}}
+            ])),
+        );
+        assert_eq!(
+            cluster_upstream(&sv, &sl),
+            Some(SocketAddr::from((
+                std::net::Ipv4Addr::new(10, 42, 0, 7),
+                53
+            ))),
+            "first ready endpoint by address, not-ready skipped"
+        );
+        sl.insert(
+            "kube-system/kube-dns-abc".into(),
+            dns_slice(json!([{"addresses": ["10.42.0.8"], "conditions": {"ready": false}}])),
+        );
+        assert_eq!(cluster_upstream(&sv, &sl), None, "no ready endpoint left");
+        sv.insert(
+            "kube-system/kube-dns".into(),
+            json!({"metadata": {"name": "kube-dns", "namespace": "kube-system"},
+                "spec": {"type": "ExternalName", "externalName": "dns.example.com"}}),
+        );
+        assert_eq!(
+            cluster_upstream(&sv, &sl),
+            None,
+            "ExternalName is not a target"
+        );
+    }
+
+    #[test]
+    fn cluster_upstream_falls_back_to_a_single_stack_v6_endpoint() {
+        let (mut sv, mut sl) = maps();
+        sv.insert("kube-system/kube-dns".into(), kube_dns());
+        sl.insert(
+            "kube-system/kube-dns-v6".into(),
+            json!({"metadata": {"name": "kube-dns-v6", "namespace": "kube-system",
+                    "labels": {"kubernetes.io/service-name": "kube-dns"}},
+                "addressType": "IPv6",
+                "endpoints": [{"addresses": ["fd00:10:244:1::5"], "conditions": {"ready": true}}],
+                "ports": [{"name": "dns", "port": 53, "protocol": "UDP"}]}),
+        );
+        let up: SocketAddr = cluster_upstream(&sv, &sl).unwrap();
+        assert!(up.is_ipv6());
+        assert_eq!(up.port(), 53);
     }
 
     fn udp_rule(ip: &str, port: u16, eps: &[(&str, u16)]) -> Rule {

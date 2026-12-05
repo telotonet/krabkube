@@ -437,10 +437,41 @@ pub fn reverse_name(ip: &IpAddr) -> String {
     }
 }
 
+/// Upstream resolver for out-of-zone queries. Swappable while the server
+/// runs: the agent points it at the cluster DNS service while that service
+/// has ready endpoints and back at the node resolver without them. An empty
+/// upstream answers REFUSED out of zone, as before.
+#[derive(Clone, Debug, Default)]
+pub struct Upstream {
+    addr: Arc<std::sync::RwLock<Option<SocketAddr>>>,
+}
+
+impl Upstream {
+    pub fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr: Arc::new(std::sync::RwLock::new(Some(addr))),
+        }
+    }
+
+    pub fn set(&self, addr: SocketAddr) {
+        let mut guard = self.addr.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(addr);
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.addr.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    pub fn addr(&self) -> Option<SocketAddr> {
+        *self.addr.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub zone_suffix: String,
-    pub upstream: Option<SocketAddr>,
+    pub upstream: Upstream,
     pub upstream_timeout: Duration,
     pub tcp_idle_timeout: Duration,
 }
@@ -449,7 +480,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             zone_suffix: String::new(),
-            upstream: None,
+            upstream: Upstream::default(),
             upstream_timeout: Duration::from_secs(3),
             tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
         }
@@ -585,7 +616,7 @@ async fn serve_udp(socket: UdpSocket, records: Records, cfg: Config, permits: Ar
             let _ = socket.send_to(&response, src).await;
             continue;
         }
-        let Some(upstream) = cfg.upstream else {
+        let Some(upstream) = cfg.upstream.addr() else {
             let response = build_response(&query, REFUSED, &[]);
             let _ = socket.send_to(&response, src).await;
             continue;
@@ -658,7 +689,7 @@ async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits
                     build_response_ptr(&query, NOERROR, &targets, MAX_TCP_PACKET)
                 } else if in_zone(&query.name, &suffix, &dot_suffix) {
                     zone_response(&query, &records, MAX_TCP_PACKET).await
-                } else if let Some(upstream) = cfg.upstream {
+                } else if let Some(upstream) = cfg.upstream.addr() {
                     let Ok(_permit) = Arc::clone(&permits).try_acquire_owned() else {
                         let response = build_response_sized(&query, SERVFAIL, &[], MAX_TCP_PACKET);
                         if write_frame_timeout(&mut stream, &response, cfg.tcp_idle_timeout)
@@ -943,6 +974,10 @@ mod tests {
     }
 
     fn cfg(upstream: Option<SocketAddr>) -> Config {
+        cfg_up(upstream.map(Upstream::new).unwrap_or_default())
+    }
+
+    fn cfg_up(upstream: Upstream) -> Config {
         Config {
             zone_suffix: "cluster.local".to_string(),
             upstream,
@@ -1407,10 +1442,59 @@ mod tests {
         drop(silent);
     }
 
+    #[tokio::test]
+    async fn serve_follows_swapped_upstream() {
+        // The agent swaps the upstream when the cluster DNS service gains or
+        // loses ready endpoints; the running server must pick it up per query.
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second_addr = second.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; MAX_PACKET];
+            let (len, src) = first.recv_from(&mut buf).await.unwrap();
+            buf[2] |= 0x80;
+            buf[3] |= NXDOMAIN as u8;
+            first.send_to(&buf[..len], src).await.unwrap();
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; MAX_PACKET];
+            let (len, src) = second.recv_from(&mut buf).await.unwrap();
+            buf[2] |= 0x80;
+            second.send_to(&buf[..len], src).await.unwrap();
+        });
+        let upstream = Upstream::new(first_addr);
+        let (_reserved_tcp, socket) = bind_pair().await;
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(serve(socket, Records::new(), cfg_up(upstream.clone())));
+
+        let resp = ask(addr, &build_query(21, "example.org", TYPE_A)).await;
+        assert_eq!(
+            rcode(&resp),
+            NXDOMAIN,
+            "first query must reach the first upstream"
+        );
+        upstream.set(second_addr);
+        let resp = ask(addr, &build_query(22, "example.org", TYPE_A)).await;
+        assert_eq!(
+            rcode(&resp),
+            NOERROR,
+            "after the swap the second upstream answers"
+        );
+        assert_eq!(&resp[0..2], &22u16.to_be_bytes());
+        upstream.clear();
+        let resp = ask(addr, &build_query(23, "example.org", TYPE_A)).await;
+        assert_eq!(
+            rcode(&resp),
+            REFUSED,
+            "a cleared upstream refuses out of zone"
+        );
+    }
+
     fn stalled_cfg(upstream: SocketAddr) -> Config {
         Config {
             zone_suffix: "cluster.local".to_string(),
-            upstream: Some(upstream),
+            upstream: Upstream::new(upstream),
             upstream_timeout: Duration::from_secs(30),
             tcp_idle_timeout: Duration::from_secs(30),
         }

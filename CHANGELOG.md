@@ -146,6 +146,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On a cluster that runs its own cluster DNS (kubeadm keeps CoreDNS), pods
+  scheduled on krab now actually use it: with `--cluster-dns`, out-of-zone
+  queries are forwarded to the `kube-system/kube-dns` Service's ready
+  endpoints while it has them, and to the node's own resolver otherwise.
+  Before, krab-dns always forwarded to the node resolver, so a changed
+  CoreDNS configuration (forwards, stub domains) had no effect on krab pods
+  and the `DNS configMap nameserver` tests failed while every other node in
+  the cluster saw the change.
 - Non-root containers can bind ports below 1024 inside the Pod network
   namespace: the agent applies the containerd CRI defaults
   `net.ipv4.ip_unprivileged_port_start=0` and
