@@ -18,6 +18,7 @@ pub struct Ctx<'a> {
     pub store: &'a MemStore,
     pub pod: &'a Value,
     pub node: &'a str,
+    pub cluster_domain: &'a str,
     pub pod_ip: &'a str,
     pub pod_ip6: &'a str,
     pub host_ip: &'a str,
@@ -480,6 +481,14 @@ fn env_name(svc: &str) -> String {
 }
 
 pub fn service_env(store: &MemStore, namespace: &str) -> Vec<(String, String)> {
+    service_env_for_domain(store, namespace, super::DEFAULT_CLUSTER_DOMAIN)
+}
+
+fn service_env_for_domain(
+    store: &MemStore,
+    namespace: &str,
+    domain: &str,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut services = util::list(store, &format!("services/{namespace}/"));
     if namespace != "default"
@@ -495,7 +504,7 @@ pub fn service_env(store: &MemStore, namespace: &str) -> Vec<(String, String)> {
         let host = match s(&svc, "/spec/clusterIP").parse::<std::net::IpAddr>() {
             Ok(ip) if routed => ip.to_string(),
             _ => format!(
-                "{}.{}.svc.cluster.local",
+                "{}.{}.svc.{domain}",
                 name(&svc),
                 Some(ns(&svc))
                     .filter(|n| !n.is_empty())
@@ -621,7 +630,7 @@ pub fn build_env(ctx: &Ctx, c: &Value) -> Result<Vec<(String, String)>, String> 
         env.push((k, v));
     };
     if ctx.pod["spec"]["enableServiceLinks"].as_bool() != Some(false) {
-        for (k, v) in service_env(ctx.store, namespace) {
+        for (k, v) in service_env_for_domain(ctx.store, namespace, ctx.cluster_domain) {
             set(&mut env, k, v);
         }
     }
@@ -881,14 +890,19 @@ fn dns_config(cfg: &Value) -> Result<DnsSetting, String> {
     })
 }
 
-fn pod_dns(pod: &Value, namespace: &str, host_net: bool) -> Result<DnsSetting, String> {
+fn pod_dns(
+    pod: &Value,
+    namespace: &str,
+    domain: &str,
+    host_net: bool,
+) -> Result<DnsSetting, String> {
     let cluster = || DnsSetting {
         mode: DnsMode::Cluster,
         nameservers: Vec::new(),
         search: vec![
-            format!("{namespace}.svc.cluster.local"),
-            "svc.cluster.local".into(),
-            "cluster.local".into(),
+            format!("{namespace}.svc.{domain}"),
+            format!("svc.{domain}"),
+            domain.into(),
         ],
         options: vec!["ndots:5".into()],
     };
@@ -949,7 +963,7 @@ pub fn container_spec(
     let namespace = ns(pod);
     let hostname_domain = match s(pod, "/spec/subdomain") {
         "" => None,
-        sub => Some(format!("{sub}.{namespace}.svc.cluster.local")),
+        sub => Some(format!("{sub}.{namespace}.svc.{}", ctx.cluster_domain)),
     };
     let ports = c["ports"]
         .as_array()
@@ -996,7 +1010,7 @@ pub fn container_spec(
     if host_net && sysctls.iter().any(|(k, _)| k.starts_with("net.")) {
         return Err("net.* sysctls are not allowed with hostNetwork".into());
     }
-    let dns = pod_dns(pod, namespace, host_net)?;
+    let dns = pod_dns(pod, namespace, ctx.cluster_domain, host_net)?;
     Ok(ContainerSpec {
         name: container_name(namespace, name(pod), cname),
         image: s(c, "/image").to_string(),
@@ -1090,6 +1104,7 @@ mod tests {
             store: &st,
             pod: &pod,
             node: "n1",
+            cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
             pod_ip: "10.1.1.1",
             pod_ip6: "fd00:1::5",
             host_ip: "",
@@ -1139,6 +1154,7 @@ mod tests {
                 store: &st,
                 pod,
                 node: "n1",
+                cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "",
                 pod_ip6: "",
                 host_ip: "",
@@ -1522,6 +1538,7 @@ mod tests {
                 store: &st,
                 pod,
                 node: "n1",
+                cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "10.0.0.5",
                 pod_ip6: "",
                 host_ip: "10.0.0.5",
@@ -1569,6 +1586,7 @@ mod tests {
                 store: &st,
                 pod: &pod,
                 node: "n1",
+                cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "10.0.0.5",
                 pod_ip6: "",
                 host_ip: "10.0.0.5",
@@ -1655,6 +1673,52 @@ mod tests {
     }
 
     #[test]
+    fn custom_cluster_domain_reaches_the_container_spec() {
+        let store = MemStore::new(1 << 20, 16);
+        util::create(
+            &store,
+            "services/d/service",
+            json!({"metadata": {"name": "service", "namespace": "d"}, "spec": {"ports": [{"port": 80}]}}),
+        );
+        let pod = json!({
+            "metadata": {"name": "p", "namespace": "d", "uid": "u"},
+            "spec": {"subdomain": "headless"}
+        });
+        let ctx = Ctx {
+            store: &store,
+            pod: &pod,
+            node: "n1",
+            cluster_domain: "cluster.example",
+            pod_ip: "10.42.0.5",
+            pod_ip6: "",
+            host_ip: "10.0.0.5",
+            subpaths: None,
+            allow_host_network: false,
+            allow_caps: &[],
+            allow_privileged: false,
+        };
+        let c = json!({"name": "c", "image": "i"});
+        let spec = container_spec(&ctx, &c, false, &HashMap::new(), "krab", vec![]).unwrap();
+        assert_eq!(
+            spec.dns_search,
+            [
+                "d.svc.cluster.example",
+                "svc.cluster.example",
+                "cluster.example"
+            ]
+        );
+        assert_eq!(
+            spec.hostname_domain.as_deref(),
+            Some("headless.d.svc.cluster.example")
+        );
+        assert!(
+            spec.env
+                .iter()
+                .any(|entry| entry == "SERVICE_SERVICE_HOST=service.d.svc.cluster.example")
+        );
+    }
+
+    #[test]
     fn subdomain_builds_the_pod_hostname_domain() {
         let st = MemStore::new(1 << 20, 16);
         let build = |extra: Value| {
@@ -1668,6 +1732,7 @@ mod tests {
                 store: &st,
                 pod: &pod,
                 node: "n1",
+                cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "10.0.0.5",
                 pod_ip6: "",
                 host_ip: "10.0.0.5",
@@ -1734,6 +1799,7 @@ mod tests {
                 store: &st,
                 pod: &pod,
                 node: "n1",
+                cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "",
                 pod_ip6: "",
                 host_ip: "",

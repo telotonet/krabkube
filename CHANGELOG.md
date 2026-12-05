@@ -135,6 +135,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `krab agent --cluster-domain` now applies the configured DNS suffix to Pod
+  search domains, managed hostnames, and Service names used in aliases and
+  environment variables.
 - The DNS TCP listener is bounded: it accepted an unlimited number of
   concurrent keepalive connections and never timed an idle one out, so Pods
   on the node could pile up thousands of parked sockets and tasks. The

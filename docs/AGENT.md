@@ -49,6 +49,8 @@ KRAB_ARGS=--node-name worker1 --node-ip 10.0.0.30 --wireguard
 ```
 `KRAB_ARGS` takes any `krab agent` flag: `--wireguard` (two or more krab nodes), `--native-allow-cidr <apiserver IP>/32` (pods reaching `kubernetes.default`), `--native-trust-cidr`, `--client-ca`, `--kubelet-listen off`.
 
+Set `--cluster-domain` to the control plane's DNS domain if it differs from `cluster.local`. The agent uses this suffix for its DNS records and for the DNS search list and managed hostnames of newly created containers.
+
 The unit runs with `KillMode=process` and no `net-clean`: restarting the agent does not kill containers, it adopts live ones and removes only network orphans. SIGTERM and Ctrl+C leave containers and the network running, like kubelet; pass `--teardown-on-exit` to stop everything on exit. After `kill -9` or an OOM kill run `krab net-clean --native-root /var/lib/krab-agent/native --native-bridge krab0`.
 
 ### Tokens and certificates

@@ -254,7 +254,7 @@ fn agent(args: &[String]) {
     let mut allow_probe_host = false;
     let mut network_policy = false;
     let mut cluster_dns = false;
-    let mut cluster_domain = "cluster.local".to_string();
+    let mut cluster_domain = krab_controllers::kubelet::DEFAULT_CLUSTER_DOMAIN.to_string();
     let mut kubelet_listen = "0.0.0.0:10250".to_string();
     let mut serving_dir: Option<String> = None;
     let mut static_pods: Option<PathBuf> = None;
@@ -305,7 +305,14 @@ fn agent(args: &[String]) {
                 allow_caps.push(cap.strip_prefix("CAP_").unwrap_or(&cap).to_string());
             }
             "--cluster-dns" => cluster_dns = true,
-            "--cluster-domain" => cluster_domain = next_val(&mut rest, &name),
+            "--cluster-domain" => {
+                let raw = next_val(&mut rest, &name);
+                let domain = raw.strip_suffix('.').unwrap_or(&raw).to_ascii_lowercase();
+                if domain.len() > 253 || !domain.split('.').all(krab_runtime::policy::dns_label) {
+                    fail(&name, "expected a DNS domain name");
+                }
+                cluster_domain = domain;
+            }
             "--kubelet-listen" => kubelet_listen = next_val(&mut rest, &name),
             "--serving-dir" => serving_dir = Some(next_val(&mut rest, &name)),
             "--static-pods" => {
@@ -421,6 +428,7 @@ fn agent(args: &[String]) {
         }),
         client_ca: client_ca.map(PathBuf::from),
         cluster: None,
+        cluster_domain,
         static_pods,
         rotate_dir,
         teardown_on_exit,
@@ -511,7 +519,7 @@ fn agent(args: &[String]) {
                     }),
                     service_proxy,
                     network_policy: network_policy.then(|| native_bridge.clone()),
-                    dns: net.dns_ip().map(|ip| (ip, cluster_domain.clone())),
+                    dns: net.dns_ip(),
                     dns6: net.dns6_ip(),
                 });
             }

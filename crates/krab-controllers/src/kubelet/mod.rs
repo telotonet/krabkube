@@ -17,6 +17,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
 pub type PodGate = tokio::sync::mpsc::Sender<PodGateRequest>;
+pub const DEFAULT_CLUSTER_DOMAIN: &str = "cluster.local";
 
 pub enum PodGateRequest {
     Start {
@@ -44,6 +45,7 @@ pub trait ClaimMounter: Send + Sync {
 pub struct Config {
     pub node_name: String,
     pub network: String,
+    pub cluster_domain: String,
     pub volume_root: PathBuf,
     pub local_persistent_volumes: bool,
     #[cfg(all(feature = "csi", target_os = "linux"))]
@@ -65,6 +67,7 @@ impl Config {
         Self {
             node_name: node_name.into(),
             network: "krab".into(),
+            cluster_domain: DEFAULT_CLUSTER_DOMAIN.into(),
             volume_root: PathBuf::from(home).join(".krab/volumes"),
             local_persistent_volumes: true,
             #[cfg(all(feature = "csi", target_os = "linux"))]

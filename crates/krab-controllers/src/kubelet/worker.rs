@@ -375,7 +375,11 @@ impl<R: Runtime> Worker<R> {
             });
             if hit {
                 out.push(name(&ep).to_string());
-                out.push(format!("{}.{namespace}.svc.cluster.local", name(&ep)));
+                out.push(format!(
+                    "{}.{namespace}.svc.{}",
+                    name(&ep),
+                    self.sh.cfg.cluster_domain
+                ));
             }
         }
         out.sort();
@@ -888,6 +892,7 @@ impl<R: Runtime> Worker<R> {
             store: &sh.store,
             pod: &self.pod,
             node: &sh.cfg.node_name,
+            cluster_domain: &sh.cfg.cluster_domain,
             pod_ip: &pod_ip,
             pod_ip6: &pod_ip6,
             host_ip: &host_ip,

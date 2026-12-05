@@ -38,7 +38,7 @@ pub struct Cluster {
     pub wireguard: Option<WireGuard>,
     pub service_proxy: bool,
     pub network_policy: Option<String>,
-    pub dns: Option<(std::net::Ipv4Addr, String)>,
+    pub dns: Option<std::net::Ipv4Addr>,
     pub dns6: Option<std::net::Ipv6Addr>,
 }
 
@@ -67,6 +67,7 @@ pub struct Options {
     pub serving_dir: PathBuf,
     pub client_ca: Option<PathBuf>,
     pub cluster: Option<Cluster>,
+    pub cluster_domain: String,
     pub static_pods: Option<PathBuf>,
     pub rotate_dir: Option<PathBuf>,
     pub teardown_on_exit: bool,
@@ -218,6 +219,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     cfg.allow_caps = opts.allow_caps;
     cfg.allow_privileged = opts.allow_privileged;
     cfg.probe_hosts = opts.probe_hosts;
+    cfg.cluster_domain = opts.cluster_domain.clone();
     #[cfg(all(feature = "logind", target_os = "linux"))]
     let node_shutdown = match opts.shutdown_grace {
         Some(budget) => Some(logind::start(budget, None).await?),
@@ -312,7 +314,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             store.clone(),
             services::Opts {
                 proxy: cl.service_proxy,
-                dns: cl.dns.clone(),
+                dns: cl.dns.map(|ip| (ip, opts.cluster_domain.clone())),
                 dns6: cl.dns6,
             },
         ));
