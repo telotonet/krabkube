@@ -241,7 +241,7 @@ export KUBECONFIG="$TMP/admin.conf"
 sono_args=(--mode=certified-conformance --wait
   --sonobuoy-image "registry.k8s.io/sonobuoy:$SONO_VERSION"
   --kubernetes-version "$SERVER_VERSION"
-  --non-blocking-taints=node-role.kubernetes.io/control-plane)
+  "--plugin-env=e2e.E2E_EXTRA_ARGS=--progress-report-url=http://localhost:8099/progress --non-blocking-taints=node-role.kubernetes.io/control-plane")
 if [[ -n "$DEBUG_FOCUS" ]]; then
   sono_args+=(--e2e-focus "$DEBUG_FOCUS")
   echo "Debug run with focus: $DEBUG_FOCUS" >&2
