@@ -482,6 +482,7 @@ async fn serve_dns(bind: IpAddr, domain: String, records: Records) {
             zone_suffix: domain,
             upstream: Some(upstream()),
             upstream_timeout: Duration::from_secs(3),
+            ..DnsConfig::default()
         },
     )
     .await;

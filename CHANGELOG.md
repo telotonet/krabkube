@@ -135,6 +135,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The DNS TCP listener is bounded: it accepted an unlimited number of
+  concurrent keepalive connections and never timed an idle one out, so Pods
+  on the node could pile up thousands of parked sockets and tasks. The
+  listener now caps concurrent connections at 256 (excess connections are
+  closed immediately) and closes a connection whose read or write stays
+  idle for 30 seconds; active keepalive clients are unaffected.
 - A headless Service whose addresses did not fit in the 512-byte UDP answer
   returned a truncated list as if it were complete: `ANCOUNT` counted only
   the included records and the TC bit stayed clear, so resolvers never

@@ -442,6 +442,18 @@ pub struct Config {
     pub zone_suffix: String,
     pub upstream: Option<SocketAddr>,
     pub upstream_timeout: Duration,
+    pub tcp_idle_timeout: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            zone_suffix: String::new(),
+            upstream: None,
+            upstream_timeout: Duration::from_secs(3),
+            tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
+        }
+    }
 }
 
 fn in_zone(name: &str, suffix: &str, dot_suffix: &str) -> bool {
@@ -517,6 +529,8 @@ async fn zone_response(query: &Query, records: &Records, max_packet: usize) -> V
 }
 
 const MAX_CONCURRENT_FORWARDS: usize = 64;
+const MAX_CONCURRENT_TCP_CONNS: usize = 256;
+const DEFAULT_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
     let suffix = normalize(&cfg.zone_suffix);
@@ -593,8 +607,12 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
 async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits: Arc<Semaphore>) {
     let suffix = normalize(&cfg.zone_suffix);
     let dot_suffix = format!(".{suffix}");
+    let conns = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
     loop {
         let Ok((stream, _src)) = listener.accept().await else {
+            continue;
+        };
+        let Ok(conn_permit) = Arc::clone(&conns).try_acquire_owned() else {
             continue;
         };
         let records = records.clone();
@@ -603,10 +621,14 @@ async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits
         let suffix = suffix.clone();
         let dot_suffix = dot_suffix.clone();
         tokio::spawn(async move {
+            let _conn_permit = conn_permit;
             let mut stream = stream;
             loop {
                 let mut len_buf = [0u8; 2];
-                if stream.read_exact(&mut len_buf).await.is_err() {
+                if read_exact_timeout(&mut stream, &mut len_buf, cfg.tcp_idle_timeout)
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 let len = usize::from(u16::from_be_bytes(len_buf));
@@ -614,7 +636,10 @@ async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits
                     return;
                 }
                 let mut buf = vec![0u8; len];
-                if stream.read_exact(&mut buf).await.is_err() {
+                if read_exact_timeout(&mut stream, &mut buf, cfg.tcp_idle_timeout)
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 let Ok(query) = parse_query(&buf) else {
@@ -632,7 +657,10 @@ async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits
                 } else if let Some(upstream) = cfg.upstream {
                     let Ok(_permit) = Arc::clone(&permits).try_acquire_owned() else {
                         let response = build_response_sized(&query, SERVFAIL, &[], MAX_TCP_PACKET);
-                        if write_frame(&mut stream, &response).await.is_err() {
+                        if write_frame_timeout(&mut stream, &response, cfg.tcp_idle_timeout)
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                         continue;
@@ -644,11 +672,42 @@ async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits
                 } else {
                     build_response_sized(&query, REFUSED, &[], MAX_TCP_PACKET)
                 };
-                if write_frame(&mut stream, &response).await.is_err() {
+                if write_frame_timeout(&mut stream, &response, cfg.tcp_idle_timeout)
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
         });
+    }
+}
+
+async fn read_exact_timeout(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    match tokio::time::timeout(timeout, stream.read_exact(buf)).await {
+        Ok(r) => r.map(|_| ()),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "idle TCP connection",
+        )),
+    }
+}
+
+async fn write_frame_timeout(
+    stream: &mut TcpStream,
+    response: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    match tokio::time::timeout(timeout, write_frame(stream, response)).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "unread TCP response",
+        )),
     }
 }
 
@@ -864,6 +923,7 @@ mod tests {
             zone_suffix: "cluster.local".to_string(),
             upstream,
             upstream_timeout: Duration::from_millis(200),
+            tcp_idle_timeout: Duration::from_secs(30),
         }
     }
 
@@ -1326,6 +1386,7 @@ mod tests {
             zone_suffix: "cluster.local".to_string(),
             upstream: Some(upstream),
             upstream_timeout: Duration::from_secs(30),
+            tcp_idle_timeout: Duration::from_secs(30),
         }
     }
 
@@ -1411,6 +1472,32 @@ mod tests {
         let resp = tcp_roundtrip(&mut stream, &build_query(44, "example.com", TYPE_A)).await;
         assert_eq!(&resp[0..2], &44u16.to_be_bytes());
         assert_eq!(rcode(&resp), REFUSED);
+    }
+
+    #[tokio::test]
+    async fn serve_tcp_closes_idle_connections() {
+        let mut idle_cfg = cfg(None);
+        idle_cfg.tcp_idle_timeout = Duration::from_millis(200);
+        let addr = start(Records::new(), idle_cfg).await;
+
+        let mut idle = connect_tcp(addr).await;
+        let closed = tokio::time::timeout(Duration::from_secs(5), idle.read(&mut [0u8; 1])).await;
+        assert!(
+            matches!(closed, Ok(Ok(0))),
+            "an idle connection must be closed: {closed:?}"
+        );
+
+        let mut busy = connect_tcp(addr).await;
+        let resp = tcp_roundtrip(
+            &mut busy,
+            &build_query(45, "nope.default.svc.cluster.local", TYPE_A),
+        )
+        .await;
+        assert_eq!(
+            &resp[0..2],
+            &45u16.to_be_bytes(),
+            "active clients keep working"
+        );
     }
 
     #[tokio::test]
