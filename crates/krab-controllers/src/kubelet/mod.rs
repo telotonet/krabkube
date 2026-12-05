@@ -1,5 +1,6 @@
 pub mod probe;
 pub mod spec;
+pub mod static_pods;
 mod worker;
 
 use crate::util::{self, Recorder, s, uid};
