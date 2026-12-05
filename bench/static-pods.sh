@@ -83,11 +83,11 @@ alpha_running() {
     [ "$(kc get pod alpha -o jsonpath='{.spec.nodeName}' 2>/dev/null)" = "$NODE" ]
 }
 wait_until alpha_running
-LOGS=$(kc logs alpha)
-[ "${LOGS//$'\n'/}" = static-alpha ]
+logs_alpha() { [ "$(kc logs alpha 2>/dev/null | tr -d '\n')" = static-alpha ]; }
+wait_until logs_alpha
 echo "Passed the mirror Pod of a static manifest: Running over the agent node with kubectl logs"
-out=$(kc exec alpha -- echo static-exec)
-[ "$out" = static-exec ]
+exec_alpha() { [ "$(kc exec alpha -- echo static-exec 2>/dev/null)" = static-exec ]; }
+wait_until exec_alpha
 HASH1=$(kc get pod alpha -o jsonpath='{.metadata.annotations.kubernetes\.io/config\.hash}')
 [ -n "$HASH1" ]
 gamma_live() {
@@ -97,7 +97,7 @@ gamma_live() {
 wait_until gamma_live
 echo "Passed the hostNetwork static Pod: mirrored and running on an upstream control plane"
 sed -i 's/echo static-alpha/echo static-alpha-v2/' "$SP/alpha.yaml"
-logs_v2() { [ "$(kc logs alpha 2>/dev/null)" = static-alpha-v2 ]; }
+logs_v2() { [ "$(kc logs alpha 2>/dev/null | tr -d '\n')" = static-alpha-v2 ]; }
 wait_until logs_v2
 HASH2=$(kc get pod alpha -o jsonpath='{.metadata.annotations.kubernetes\.io/config\.hash}')
 [ -n "$HASH2" ] && [ "$HASH2" != "$HASH1" ]
