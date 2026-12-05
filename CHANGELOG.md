@@ -138,6 +138,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Non-root containers can bind ports below 1024 inside the Pod network
+  namespace: the agent applies the containerd CRI defaults
+  `net.ipv4.ip_unprivileged_port_start=0` and
+  `net.ipv4.ping_group_range=0 2147483647` to every pod netns (except
+  `hostNetwork`), the same way containerd 2.x, Docker, kind and k3s do. The
+  krab-native runtime used to leave the kernel default of 1024, so a non-root
+  CoreDNS (the kubeadm manifest runs it without root) crashed with
+  `bind: permission denied` on :53 and the whole cluster lost DNS. A pod that
+  sets either sysctl explicitly overrides the default.
 - A UDP Service kept delivering packets to a removed Pod until conntrack
   timed the flow out (hours), and a reused Pod address turned those flows into
   cross-talk to the wrong Pod: the service proxy now deletes exactly the UDP
