@@ -610,6 +610,7 @@ impl<R: Runtime> Worker<R> {
         };
         let msg = format!("{feature} is not supported on this node");
         self.event("UnexpectedAdmissionError", &msg, true);
+        self.teardown(false).await;
         let uid = self.uid.clone();
         util::update(&self.sh.store, &self.key, |p| {
             if util::uid(p) != uid {

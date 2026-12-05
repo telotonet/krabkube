@@ -955,6 +955,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shared_process_namespace_terminates_containers_from_before_the_gate() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        {
+            // The Pod started while the field was still silently ignored.
+            let mut s = rt.st.lock().unwrap();
+            let mut labels = BTreeMap::new();
+            labels.insert("krab.io/managed".into(), "true".into());
+            labels.insert("krab.io/uid".into(), "u-pid".into());
+            labels.insert("krab.io/container".into(), "c".into());
+            s.containers.insert(
+                "old".into(),
+                krab_runtime::ContainerInfo {
+                    id: "old".into(),
+                    name: "krab_default_p_c".into(),
+                    image: "app:1".into(),
+                    state: "running".into(),
+                    labels,
+                    ..Default::default()
+                },
+            );
+        }
+        let _t = start(&st, &rt, cfg("pidns-teardown"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-pid",
+                json!({"shareProcessNamespace": true,
+                    "containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            util::get(&st, "pods/default/p").unwrap()["status"]["reason"]
+                == "UnexpectedAdmissionError"
+        })
+        .await;
+        assert!(
+            rt.by_name("krab_default_p_c").is_none(),
+            "containers adopted across an upgrade must not survive the rejection"
+        );
+        assert_eq!(rt.count("create"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn readiness_gates_hold_ready() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
