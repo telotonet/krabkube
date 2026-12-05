@@ -533,10 +533,6 @@ const MAX_CONCURRENT_TCP_CONNS: usize = 256;
 const DEFAULT_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
-    let suffix = normalize(&cfg.zone_suffix);
-    let dot_suffix = format!(".{suffix}");
-    let upstream_timeout = cfg.upstream_timeout;
-    let socket = Arc::new(socket);
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARDS));
     if let Ok(addr) = socket.local_addr() {
         let records = records.clone();
@@ -552,6 +548,14 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
             serve_tcp(listener, records, cfg, permits).await;
         });
     }
+    serve_udp(socket, records, cfg, permits).await;
+}
+
+async fn serve_udp(socket: UdpSocket, records: Records, cfg: Config, permits: Arc<Semaphore>) {
+    let suffix = normalize(&cfg.zone_suffix);
+    let dot_suffix = format!(".{suffix}");
+    let upstream_timeout = cfg.upstream_timeout;
+    let socket = Arc::new(socket);
     let mut buf = vec![0u8; MAX_PACKET];
     loop {
         let Ok((len, src)) = socket.recv_from(&mut buf).await else {
@@ -899,10 +903,30 @@ mod tests {
         assert_eq!(records.get("web.svc.cluster.local").await, None);
     }
 
+    async fn bind_pair() -> (TcpListener, UdpSocket) {
+        for _ in 0..10 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            match UdpSocket::bind(addr).await {
+                Ok(socket) => return (listener, socket),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("cannot bind DNS test socket on {addr}: {e}"),
+            }
+        }
+        panic!("no port available for both DNS transports");
+    }
+
     async fn start(records: Records, cfg: Config) -> SocketAddr {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (listener, socket) = bind_pair().await;
         let addr = socket.local_addr().unwrap();
-        tokio::spawn(serve(socket, records, cfg));
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARDS));
+        tokio::spawn(serve_tcp(
+            listener,
+            records.clone(),
+            cfg.clone(),
+            permits.clone(),
+        ));
+        tokio::spawn(serve_udp(socket, records, cfg, permits));
         addr
     }
 
@@ -936,7 +960,9 @@ mod tests {
                 vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 5))],
             )
             .await;
-        let addr = start(records, cfg(None)).await;
+        let (_reserved_tcp, socket) = bind_pair().await;
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(serve(socket, records, cfg(None)));
 
         let resp = ask(
             addr,
@@ -1409,13 +1435,7 @@ mod tests {
     }
 
     async fn connect_tcp(addr: SocketAddr) -> TcpStream {
-        for _ in 0..40 {
-            if let Ok(stream) = TcpStream::connect(addr).await {
-                return stream;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("no tcp listener on {addr}");
+        TcpStream::connect(addr).await.unwrap()
     }
 
     async fn tcp_roundtrip(stream: &mut TcpStream, query: &[u8]) -> Vec<u8> {
