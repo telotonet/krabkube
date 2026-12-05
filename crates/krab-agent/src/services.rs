@@ -225,12 +225,13 @@ fn script_with_cleanup(had_ip6: bool, script: &str) -> std::borrow::Cow<'_, str>
     }
 }
 
-async fn apply_proxy_script(previous: Option<&str>, script: &str) -> std::io::Result<()> {
+async fn apply_proxy_rules(previous: Option<&[Rule]>, rules: &[Rule]) -> std::io::Result<()> {
     let had_ip6 = match previous {
-        Some(previous) => has_ip6_table(previous),
+        Some(previous) => previous.iter().any(|rule| is_v6(&rule.ip)),
         None => has_ip6_table(&crate::wg::run_cmd("nft", &["list", "tables"], None).await?),
     };
-    let transaction = script_with_cleanup(had_ip6, script);
+    let script = nft_script(rules);
+    let transaction = script_with_cleanup(had_ip6, &script);
     crate::wg::run_cmd("nft", &["-f", "-"], Some(transaction.as_bytes()))
         .await
         .map(|_| ())
@@ -573,7 +574,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let mut slices: BTreeMap<String, Value> = BTreeMap::new();
     let mut services_loaded = false;
     let mut slices_loaded = false;
-    let mut last_script: Option<String> = None;
+    let mut applied_rules: Option<Vec<Rule>> = None;
     let mut last_dns: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     let mut last_srv: BTreeMap<String, Vec<SrvRecord>> = BTreeMap::new();
     let mut last_ptr: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -592,10 +593,10 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
         }
         sync_store(&store, &services);
         if o.proxy && services_loaded && slices_loaded {
-            let script = nft_script(&build_rules(&services, &slices));
-            if last_script.as_ref() != Some(&script) {
-                match apply_proxy_script(last_script.as_deref(), &script).await {
-                    Ok(()) => last_script = Some(script),
+            let rules = build_rules(&services, &slices);
+            if applied_rules.as_ref() != Some(&rules) {
+                match apply_proxy_rules(applied_rules.as_deref(), &rules).await {
+                    Ok(()) => applied_rules = Some(rules),
                     Err(e) => eprintln!("krab-agent: service proxy: {e}"),
                 }
             }
