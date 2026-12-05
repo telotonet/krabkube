@@ -179,7 +179,8 @@ run_krab_worker() {
     sh -ec 'mkdir /sys/fs/cgroup/agent; mkdir -p /var/lib/sonobuoy; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
     krab agent join --server "https://$NET_BASE.2:6443" --token-file /cfg/token --ca-hash "$HASH" --data-dir /data/agent \
     --node-name "$name" --runtime native --youki /usr/local/bin/youki --native-root /data/native --volume-root /data/volumes \
-    --serving-dir /data/serving --native-allow-cidr "$NET_BASE.2/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 \
+    --serving-dir /data/serving --native-allow-cidr "$NET_BASE.2/32" --native-trust-cidr "$NET_BASE.2/32" \
+    --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard \
     --service-proxy --cluster-dns --allow-host-network --allow-privileged --allow-probe-host --network-policy \
     --native-seccomp-profile /cfg/seccomp.json --allow-host-path /tmp \
     --allow-host-path /etc/hosts --allow-host-path /var/lib/sonobuoy --allow-host-path / >/dev/null
@@ -209,6 +210,13 @@ for n in krab1 krab2; do
   wait_until cidr_of "$n"
 done
 kc get nodes -o wide
+cp_cidr=$(kc get node cp -o jsonpath='{.spec.podCIDR}')
+k1_cidr=$(kc get node krab1 -o jsonpath='{.spec.podCIDR}')
+k2_cidr=$(kc get node krab2 -o jsonpath='{.spec.podCIDR}')
+docker exec "$CP" ip route replace "$k1_cidr" via "$NET_BASE.4"
+docker exec "$CP" ip route replace "$k2_cidr" via "$NET_BASE.5"
+docker exec "$K1" ip route replace "$cp_cidr" via "$NET_BASE.2"
+docker exec "$K2" ip route replace "$cp_cidr" via "$NET_BASE.2"
 
 kci apply -f - >/dev/null <<EOY
 apiVersion: apps/v1
@@ -236,6 +244,22 @@ kc rollout status deployment/spread --timeout=300s
 nodes=$(kc get pods -l app=spread -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort | tr '\n' ' ')
 [[ "$nodes" == "krab1 krab2 " ]] || { echo "Unexpected placement: $nodes" >&2; exit 1; }
 echo "Passed two-node placement on krab workers with the control plane tainted"
+pod_on() { kc get pods -l app=spread --field-selector "spec.nodeName=$1" -o jsonpath='{.items[0].metadata.name}'; }
+pod_ip() { kc get pod "$1" -o jsonpath='{.status.podIP}'; }
+pod_http() {
+  local source=$1 target=$2 ip=$3
+  [[ "$(kc --request-timeout=8s exec "$source" -- wget -T 3 -qO- "http://$ip:8080/hostname" 2>/dev/null)" == "$target" ]]
+}
+cp_http() {
+  [[ "$(kc --request-timeout=8s get --raw "/api/v1/namespaces/default/pods/$1:8080/proxy/hostname" 2>/dev/null)" == "$1" ]]
+}
+pod1=$(pod_on krab1)
+pod2=$(pod_on krab2)
+wait_until pod_http "$pod1" "$pod2" "$(pod_ip "$pod2")"
+wait_until pod_http "$pod2" "$pod1" "$(pod_ip "$pod1")"
+wait_until cp_http "$pod1"
+wait_until cp_http "$pod2"
+echo "Passed HTTP between krab workers and from the control plane to both workers"
 kc delete deployment spread --wait=true >/dev/null
 
 SERVER_VERSION=$(kc get node cp -o jsonpath='{.status.nodeInfo.kubeletVersion}')
