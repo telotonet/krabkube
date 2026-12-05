@@ -227,13 +227,21 @@ impl Runtime for Fake {
         Ok(())
     }
 
-    async fn exec_run(&self, id: &str, _cmd: &[String]) -> io::Result<(i64, Vec<u8>)> {
-        let st = self.st.lock().unwrap();
-        let name = st
-            .containers
-            .get(id)
-            .map(|c| c.name.clone())
-            .unwrap_or_default();
-        Ok((st.exec_code.get(&name).copied().unwrap_or(0), Vec::new()))
+    async fn exec_run(&self, id: &str, cmd: &[String]) -> io::Result<(i64, Vec<u8>)> {
+        let code = {
+            let st = self.st.lock().unwrap();
+            let name = st
+                .containers
+                .get(id)
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
+            st.exec_code.get(&name).copied().unwrap_or(0)
+        };
+        if cmd.first().map(String::as_str) == Some("sleep")
+            && let Some(secs) = cmd.get(1).and_then(|x| x.parse::<u64>().ok())
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        }
+        Ok((code, Vec::new()))
     }
 }

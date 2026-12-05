@@ -1258,6 +1258,73 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn teardown_waits_the_full_grace_period() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("grace"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-grace",
+                json!({
+                    "terminationGracePeriodSeconds": 120,
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::delete_pod(&st, "pods/default/p");
+        wait(|| rt.by_name("krab_default_p_c").is_none()).await;
+        let timeouts = rt.st.lock().unwrap().stop_timeouts.clone();
+        assert_eq!(
+            timeouts.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+            vec![120],
+            "rt.stop must receive the full requested grace period, not a 30s cap",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prestop_hook_gets_the_remaining_grace() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("prestop"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-prestop",
+                json!({
+                    "terminationGracePeriodSeconds": 45,
+                    "containers": [{
+                        "name": "c",
+                        "image": "app:1",
+                        "lifecycle": {"preStop": {"exec": {"command": ["sleep", "40"]}}}
+                    }]
+                }),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::delete_pod(&st, "pods/default/p");
+        wait(|| rt.by_name("krab_default_p_c").is_none()).await;
+        assert_eq!(rt.st.lock().unwrap().stop_timeouts[0].1, 45);
+        assert!(
+            !reasons(&st).contains(&"FailedPreStopHook".to_string()),
+            "a preStop hook finishing inside the remaining grace must complete, not be cut to 30s",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn network_policy_requires_pod_ip_before_start() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

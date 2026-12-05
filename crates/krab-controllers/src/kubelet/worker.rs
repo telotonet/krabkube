@@ -1069,7 +1069,9 @@ impl<R: Runtime> Worker<R> {
         self.refresh(role, i).await;
         if started
             && role != Role::Ephemeral
-            && let Err(e) = self.run_hook(role, i, "postStart").await
+            && let Err(e) = self
+                .run_hook(role, i, "postStart", Duration::from_secs(HOOK_TIMEOUT))
+                .await
         {
             self.event(
                 "FailedPostStartHook",
@@ -1182,13 +1184,19 @@ impl<R: Runtime> Worker<R> {
         Ok(target)
     }
 
-    async fn run_hook(&mut self, role: Role, i: usize, which: &str) -> Result<(), String> {
+    async fn run_hook(
+        &mut self,
+        role: Role,
+        i: usize,
+        which: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let c = self.slot(role, i);
         let mut hook = c.spec["lifecycle"][which].clone();
         if !hook.is_object() {
             return Ok(());
         }
-        hook["timeoutSeconds"] = json!(HOOK_TIMEOUT);
+        hook["timeoutSeconds"] = json!(timeout.as_secs().max(1));
         let (id, spec) = (c.id.clone().unwrap_or_default(), c.spec.clone());
         let ip = self.probe_target(&hook).await?;
         probe::run(&*self.sh.rt, &id, &spec, &hook, &ip).await
@@ -1309,8 +1317,7 @@ impl<R: Runtime> Worker<R> {
         let rt = self.sh.rt.clone();
         let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
             .as_u64()
-            .unwrap_or(30)
-            .min(30);
+            .unwrap_or(30);
         let mut ids: Vec<(String, String)> = self
             .main
             .iter()
@@ -1384,8 +1391,7 @@ impl<R: Runtime> Worker<R> {
             if !matches!(self.slot(role, i).state(), "exited" | "dead") {
                 let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
                     .as_u64()
-                    .unwrap_or(30)
-                    .min(30);
+                    .unwrap_or(30);
                 let _ = rt.stop(&id, grace).await;
                 self.refresh(role, i).await;
             }
@@ -1637,8 +1643,7 @@ impl<R: Runtime> Worker<R> {
         );
         let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
             .as_u64()
-            .unwrap_or(30)
-            .min(30);
+            .unwrap_or(30);
         let id = self.main[i].id.clone().unwrap_or_default();
         let rt = self.sh.rt.clone();
         let _ = rt.stop(&id, grace).await;
@@ -2041,7 +2046,7 @@ impl<R: Runtime> Worker<R> {
                 && let Some((role, idx)) = slot
                 && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
                 && let Ok(Err(e)) =
-                    tokio::time::timeout(left, self.run_hook(role, idx, "preStop")).await
+                    tokio::time::timeout(left, self.run_hook(role, idx, "preStop", left)).await
             {
                 self.event(
                     "FailedPreStopHook",
@@ -2095,8 +2100,8 @@ impl<R: Runtime> Worker<R> {
         let grace = self.pod["metadata"]["deletionGracePeriodSeconds"]
             .as_u64()
             .or_else(|| self.pod["spec"]["terminationGracePeriodSeconds"].as_u64())
-            .unwrap_or(30)
-            .min(30);
+            .unwrap_or(30);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(grace);
         let mut ids: Vec<(String, String)> = self
             .main
             .iter()
@@ -2133,9 +2138,11 @@ impl<R: Runtime> Worker<R> {
                 if let Some((role, idx)) = hook
                     && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
                 {
-                    let budget = Duration::from_secs(grace.max(1));
-                    if let Ok(Err(e)) =
-                        tokio::time::timeout(budget, self.run_hook(role, idx, "preStop")).await
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if !left.is_zero()
+                        && let Ok(Err(e)) =
+                            tokio::time::timeout(left, self.run_hook(role, idx, "preStop", left))
+                                .await
                     {
                         self.event(
                             "FailedPreStopHook",

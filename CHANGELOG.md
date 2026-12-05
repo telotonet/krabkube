@@ -162,6 +162,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `terminationGracePeriodSeconds` is honored in full again. Every normal
+  termination path (Pod deletion, spec change, probe-driven restart) capped
+  the grace at 30 s, so a preStop hook or a slow-shutting-down container was
+  SIGKILLed on the 30th second no matter what the Pod asked for; the
+  kubelet-style behavior is kept: graceful deletion uses
+  `deletionGracePeriodSeconds` (else the spec period) without a cap, the
+  preStop hook gets the time remaining in that period instead of a forced
+  30 s timeout (and is skipped once the deadline passed, as on force
+  delete), while node-shutdown termination stays bounded by the shutdown
+  phases as before.
 - An in-zone `A`/`AAAA` query whose name hits a CNAME no longer blocks the
   whole node's DNS behind the upstream lookup: the ExternalName flattening
   that reaches outside the zone now runs like every other forward — bounded
