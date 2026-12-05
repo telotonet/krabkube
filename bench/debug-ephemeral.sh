@@ -42,7 +42,7 @@ spec:
 EOY
 phase_running() { [ "$("${K[@]}" get pod dbg -o jsonpath='{.status.phase}' 2>/dev/null)" = Running ]; }
 wait_until phase_running
-"${K[@]}" debug pod/dbg --image="$IMAGE" --attach=false -q -- sh -c 'echo ephemeral-hello; sleep 300'
+"${K[@]}" debug pod/dbg --profile=legacy --image="$IMAGE" --attach=false -q -- sh -c 'echo ephemeral-hello; sleep 300'
 DBG=$("${K[@]}" get pod dbg -o jsonpath='{.spec.ephemeralContainers[0].name}')
 [ -n "$DBG" ]
 eph_running() {
@@ -58,7 +58,7 @@ out=$("${K[@]}" exec dbg -c "$DBG" -- echo ephemeral-exec)
 out=$("${K[@]}" exec dbg -c "$DBG" -- wget -qO- -T 5 http://127.0.0.1:8080/hostname)
 [ "$out" = dbg ]
 echo "Passed kubectl debug on the native control plane: running once, logs and exec by name, pod network shared"
-"${K[@]}" debug pod/dbg --image="$IMAGE" --attach=false -q --target=c -- sleep 1
+"${K[@]}" debug pod/dbg --profile=legacy --image="$IMAGE" --attach=false -q --target=c -- sleep 1
 eph_rejected() {
   local entry
   entry=$("${K[@]}" get pod dbg -o jsonpath='{.status.ephemeralContainerStatuses[1]}' 2>/dev/null)
