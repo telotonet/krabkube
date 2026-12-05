@@ -588,7 +588,8 @@ done
 probe web wget -qO- -T 5 http://web/hostname
 kc exec client -- pkill -f "nc -u $UDPVIP" || true
 wait "$PUMP" || true
-kc delete pod udp1 udp2 svc/udp --ignore-not-found --wait=true
+kc delete pod udp1 udp2 --ignore-not-found --wait=true
+kc delete svc/udp --ignore-not-found --wait=true
 echo "Passed UDP service flow cleanup when an endpoint is removed"
 
 if [[ "$TOP" == 1 ]]; then
