@@ -148,7 +148,7 @@ fn mirror_body(pod: &Value, node: &str, node_uid: &str) -> Value {
     meta.insert("annotations".into(), Value::Object(annotations));
     meta.insert(
         "ownerReferences".into(),
-        json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": node_uid}]),
+        json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": node_uid, "controller": true}]),
     );
     json!({
         "apiVersion": "v1",
@@ -578,7 +578,7 @@ mod tests {
         );
         assert_eq!(
             body["metadata"]["ownerReferences"][0],
-            json!({"apiVersion": "v1", "kind": "Node", "name": "node-a", "uid": "node-uid"})
+            json!({"apiVersion": "v1", "kind": "Node", "name": "node-a", "uid": "node-uid", "controller": true})
         );
         assert_eq!(body["spec"]["nodeName"], "node-a");
         assert_eq!(body["spec"]["containers"][0]["image"], "busybox:1.37");
