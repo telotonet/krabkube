@@ -49,8 +49,11 @@ jobs:
           awk -v v="$IDLE" 'BEGIN{exit !(v ~ /^[0-9]+([.][0-9]+)?$/ && v>0 && v<=24)}'
       - name: Ephemeral containers on the native control plane
         run: bash bench/debug-ephemeral.sh target/x86_64-unknown-linux-musl/release/krab
-      - name: Static Pods on the native control plane
-        run: bash bench/static-pods.sh target/x86_64-unknown-linux-musl/release/krab
+      - name: Static Pods with a k3s control plane
+        env:
+          K3S_IMAGE: rancher/k3s:v1.34.1+k3s1
+          KRAB: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/krab
+        run: bash bench/static-pods.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:

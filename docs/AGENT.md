@@ -146,8 +146,8 @@ While the API is reachable each static Pod appears as a mirror Pod: the same
 namespace and name, `kubernetes.io/config.source=file`,
 `kubernetes.io/config.mirror` (the static uid) and `kubernetes.io/config.hash`
 annotations, and the Node as owner, so `kubectl get pods` and live statuses
-work, and `kubectl logs`, `exec`, `attach` and `port-forward` resolve the
-containers through the mirror uid. Deleting the mirror does not stop the Pod —
+work, and `kubectl logs`, `exec`, `attach` and `port-forward` reach the
+containers of the manifest Pod. Deleting the mirror does not stop the Pod —
 the agent recreates it within 15 s — while deleting the file stops the Pod and
 removes the mirror; an API Pod wearing a manifest's name is reclaimed. The
 agent credentials must allow creating Pods bound to this node: the upstream

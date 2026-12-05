@@ -21,18 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same namespace and name, `kubernetes.io/config.source=file`,
   `kubernetes.io/config.mirror` set to the static uid and the node as owner,
   so `kubectl get pods` sees it and its live status, and `kubectl logs`,
-  `exec`, `attach` and `port-forward` resolve the containers through the
-  mirror uid. Deleting the mirror
+  `exec`, `attach` and `port-forward` reach the containers of the manifest
+  Pod; on a served API the built-in server resolves those containers through
+  `kubernetes.io/config.mirror`. Deleting the mirror
   does not stop the Pod — the agent recreates it within 15 s — while
   deleting the manifest file stops the Pod and removes the mirror. A
   manifest edit republishes the mirror under the new content hash
   (`kubernetes.io/config.hash`). Mirrors of removed manifests, and API
   Pods wearing a manifest's name, are reclaimed. The scan runs every 2 s,
   so RSS is untouched when the flag is unset. The manifest lifecycle —
-  mirror, logs and exec through it, edit, mirror delete, manifest delete and
-  an admission-refused mirror that keeps its Pod running — is a CI bench on
-  the native control plane (`bench/static-pods.sh`), and the worker-memory
-  bench has a `static_pods` pair step for the RSS comparison on one runner.
+  mirror, logs and exec through it, an edit, a mirror delete, a manifest
+  delete and a hostNetwork Pod — is a CI bench against a k3s control plane
+  (`bench/static-pods.sh`), and the worker-memory bench has a `static_pods`
+  pair step for the RSS comparison on one runner.
 
 - The built-in API server serves the `pods/ephemeralcontainers` subresource
   (GET, PUT and strategic-merge PATCH — the verbs `kubectl debug` uses — with
