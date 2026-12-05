@@ -1130,10 +1130,21 @@ pub(crate) async fn pod_container<R: Runtime>(
         }
         return Ok((info, false));
     }
-    let uid = pod
-        .pointer("/metadata/uid")
+    let ns = pod
+        .pointer("/metadata/namespace")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let mirror = pod
+        .pointer("/metadata/annotations/kubernetes.io~1config.mirror")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let uid = if mirror.is_empty() {
+        pod.pointer("/metadata/uid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    } else {
+        mirror
+    };
     let first = pod
         .pointer("/spec/containers/0/name")
         .and_then(Value::as_str)
@@ -1143,6 +1154,8 @@ pub(crate) async fn pod_container<R: Runtime>(
         is_managed(c)
             && !uid.is_empty()
             && c.labels.get("krab.io/uid").map(String::as_str) == Some(uid)
+            && c.labels.get("krab.io/pod").map(String::as_str) == Some(name)
+            && c.labels.get("krab.io/namespace").map(String::as_str) == Some(ns)
             && c.labels.get("krab.io/container").map(String::as_str) == Some(cname)
     };
     let list = app.rt.list().await.map_err(|e| e.to_string())?;

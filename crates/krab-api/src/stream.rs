@@ -1078,6 +1078,8 @@ mod tests {
             ip: ip.into(),
             labels: [
                 ("krab.io/managed".to_string(), "true".to_string()),
+                ("krab.io/pod".to_string(), "p".to_string()),
+                ("krab.io/namespace".to_string(), "d".to_string()),
                 ("krab.io/uid".to_string(), "u1".to_string()),
                 ("krab.io/container".to_string(), "c".to_string()),
             ]
@@ -1168,6 +1170,37 @@ mod tests {
             Bytes::from(serde_json::to_vec(&pod).unwrap())
         });
         App::new(Config::default(), Echo::default(), store)
+    }
+
+    #[tokio::test]
+    async fn pod_container_resolves_mirror_pods_by_config_mirror_uid() {
+        let store = MemStore::new(1 << 20, 64);
+        let pod = json!({
+            "metadata": {
+                "name": "p", "namespace": "d", "uid": "api-uid",
+                "annotations": {
+                    "kubernetes.io/config.source": "file",
+                    "kubernetes.io/config.mirror": "u1"
+                }
+            },
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]}
+        });
+        store.put("pods/d/p", |_| {
+            Bytes::from(serde_json::to_vec(&pod).unwrap())
+        });
+        let app = App::new(Config::default(), Echo::default(), store);
+        let v: Value = serde_json::from_slice(&app.store.get("pods/d/p").unwrap()).unwrap();
+        let (info, managed) = pod_container(&app, &v, None).await.unwrap();
+        assert_eq!(info.id, "cid1");
+        assert!(managed);
+        let spoof = json!({
+            "metadata": {
+                "name": "evil", "namespace": "evil", "uid": "api-uid",
+                "annotations": {"kubernetes.io/config.mirror": "u1"}
+            },
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]}
+        });
+        assert!(pod_container(&app, &spoof, None).await.is_err());
     }
 
     async fn ws_server(app: Arc<App<Echo>>, sub: &str) -> String {

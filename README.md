@@ -35,7 +35,8 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 
 - **Join:** bootstrap token + CA hash, node client certificate by CSR, automatic rotation.
 - **Pods:** init containers, restart policies, liveness/readiness/startup probes, postStart/preStop hooks, `activeDeadlineSeconds`, env (fieldRef, resourceFieldRef, ConfigMap, Secret), emptyDir, hostPath (allow list), ConfigMap, Secret, projected, downwardAPI, local-path PVC, ServiceAccount tokens, live ConfigMap/Secret updates, `terminationMessagePath`.
-- **kubectl:** `logs`, `exec`, `attach`, `port-forward`, `top` (real metrics-server).
+- **kubectl:** `logs`, `exec`, `attach`, `port-forward`, `debug` (ephemeral containers), `top` (real metrics-server).
+- **Static Pods:** `--static-pods DIR` runs local `v1/Pod` manifest files even while the API server is down, and mirrors them to the API like kubelet does.
 - **Network:** pod CIDR from the node, WireGuard between krab nodes, ClusterIP via nftables, cluster DNS.
 - **Node health:** real Memory/Disk/PID pressure, eviction (BestEffort first), unused image GC.
 - **Isolation:** youki with a default seccomp profile, privileged and host-network pods refused unless the node opts in, node authorizer, SubjectAccessReview on the kubelet API.

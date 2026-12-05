@@ -401,6 +401,8 @@ async fn container_id_is_not_taken_from_user_data() {
     let uid = p["metadata"]["uid"].as_str().unwrap().to_string();
     let labels: BTreeMap<String, String> = [
         ("krab.io/managed", "true"),
+        ("krab.io/pod", "p"),
+        ("krab.io/namespace", "default"),
         ("krab.io/uid", uid.as_str()),
         ("krab.io/container", "c"),
     ]

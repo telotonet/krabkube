@@ -131,6 +131,31 @@ pod statuses; the agent caps a larger budget and says so in the log. An
 ordinary `systemctl restart krab-agent` does not stop pods: the adoption path
 stays in use.
 
+## Static Pods
+
+Run `krab agent --static-pods DIR`: every `*.yaml`, `*.yml` or `*.json` file in
+the directory holds one `v1/Pod` manifest, and the Pod runs on this node without
+the API server being involved, like kubelet static Pods. Editing a file
+recreates the Pod through the regular spec-hash path, deleting it stops the
+Pod, and a malformed file is reported without blocking the others. The uid is
+derived from the node name, the namespace/name and the file path, so restarts
+adopt the running containers. `restartPolicy: Never` is rejected, as kubelet
+rejects it.
+
+While the API is reachable each static Pod appears as a mirror Pod: the same
+namespace and name, `kubernetes.io/config.source=file`,
+`kubernetes.io/config.mirror` (the static uid) and `kubernetes.io/config.hash`
+annotations, and the Node as owner, so `kubectl get pods` and live statuses
+work, and `kubectl logs`, `exec`, `attach` and `port-forward` resolve the
+containers through the mirror uid. Deleting the mirror does not stop the Pod —
+the agent recreates it within 15 s — while deleting the file stops the Pod and
+removes the mirror; an API Pod wearing a manifest's name is reclaimed. The
+agent credentials must allow creating Pods bound to this node: the upstream
+node authorizer already grants that, and on the native control plane the agent
+holds the admin kubeconfig. A mirror the API server refuses (for example
+`hostNetwork` on the native control plane) is logged and retried while the Pod
+keeps running.
+
 ## Limitations
 - Linux and IPv4 only. No Windows, IPv6 or in-tree cloud volumes.
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node

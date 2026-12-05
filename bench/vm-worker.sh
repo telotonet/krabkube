@@ -52,6 +52,12 @@ if [[ $DUAL_STACK == 1 ]]; then
   [[ $VARIANT == krab && -n $KRAB && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 ]] ||
     { echo "DUAL_STACK requires a candidate KRAB for the krab variant and no other feature toggles" >&2; exit 1; }
 fi
+STATIC_PODS=${STATIC_PODS:-0}
+if [[ $STATIC_PODS != [01] ]]; then echo "STATIC_PODS must be 0 or 1" >&2; exit 1; fi
+if [[ $STATIC_PODS == 1 ]]; then
+  [[ $VARIANT == krab && -n $KRAB && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 && $DUAL_STACK == 0 ]] ||
+    { echo "STATIC_PODS requires a candidate KRAB for the krab variant and no other feature toggles" >&2; exit 1; }
+fi
 KUBELET_PROXY=0
 if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER || $SHUTDOWN_LOGIND == 1 || $DUAL_STACK == 1 ]]; then KUBELET_PROXY=1; fi
 VM_MEM=${VM_MEM:-1024}
@@ -137,6 +143,7 @@ sleep "$SETTLE"
 [[ -z $POD6_CIDR ]] || printf '### pod6 %s\n' "$POD6_CIDR" >> "$OUT"
 [[ $DUAL_STACK == 0 ]] || echo '### dual-stack' >> "$OUT"
 [[ $DUAL_SVC == 0 ]] || echo '### dual-stack services and DNS' >> "$OUT"
+[[ $STATIC_PODS == 0 ]] || echo '### static Pods' >> "$OUT"
 show() { printf '$ %s\n' "$1" >> "$OUT"; vm "$1" >> "$OUT"; echo >> "$OUT"; }
 snapshot() {
   echo "### $1" >> "$OUT"
@@ -232,6 +239,23 @@ EOY
     if [[ $DUAL_STACK == 1 ]]; then
       krab_args+=' --native-pod6-cidr auto'
     fi
+    if [[ $STATIC_PODS == 1 ]]; then
+      krab_args+=' --static-pods /var/lib/krab-agent/static-pods'
+      vm 'sudo mkdir -p /var/lib/krab-agent/static-pods'
+      for n in static-a static-b; do
+        vm "sudo tee /var/lib/krab-agent/static-pods/$n.yaml >/dev/null" <<EOY
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $n
+spec:
+  containers:
+  - name: c
+    image: busybox:1.37
+    command: ["sleep", "infinity"]
+EOY
+      done
+    fi
     printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32%s\n' "$CPIP" "$HASH" "$NODE" "$CPIP" "$krab_args" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
     printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'
     if [[ -n $KRAB ]]; then
@@ -254,6 +278,17 @@ if [[ $KUBELET_PROXY == 1 ]]; then
   }
   WAIT=120 wait_until approve_serving_csr
   WAIT=60 wait_until kc get --raw "/api/v1/nodes/$NODE/proxy/healthz"
+fi
+if [[ $STATIC_PODS == 1 ]]; then
+  static_mirror_running() {
+    local x
+    for n in static-a static-b; do
+      x=$(kc get pod "$n" -o jsonpath='{.status.phase} {.metadata.annotations.kubernetes\.io/config\.source} {.spec.nodeName}' 2>/dev/null)
+      [[ $x == "Running file $NODE" ]] || return 1
+    done
+  }
+  WAIT=420 wait_until static_mirror_running
+  echo "Passed static Pod manifests mirrored to the API: Running with config.source=file on $NODE" >> "$OUT"
 fi
 sleep "$SETTLE"
 snapshot idle
