@@ -375,10 +375,15 @@ fn missing_binary(e: &std::io::Error) -> bool {
 }
 
 /// conntrack exits non-zero when its filter matched nothing; that means the
-/// flow is already gone, not that the deletion failed.
+/// flow is already gone, not that the deletion failed. conntrack-tools 1.4.9
+/// (Alpine) reports "0 flow entries have been deleted." while older 1.4.x
+/// printed "such conntrack doesn't exist".
 fn flow_already_gone(e: &std::io::Error) -> bool {
     let m = e.to_string();
-    m.contains("not found") || m.contains("does not exist")
+    m.contains("not found")
+        || m.contains("does not exist")
+        || m.contains("such conntrack doesn't exist")
+        || m.contains("0 flow entries have been deleted")
 }
 
 fn cluster_ips(svc: &Value) -> Vec<IpAddr> {
@@ -1510,5 +1515,21 @@ mod tests {
             joined,
             "-D -p udp --orig-dst 10.96.0.1 --orig-port-dst 53 --reply-src 10.244.2.7 --reply-port-src 53"
         );
+    }
+
+    #[test]
+    fn flow_already_gone_matches_conntrack_no_match_messages() {
+        let gone = |m: &str| flow_already_gone(&std::io::Error::other(m.to_string()));
+        assert!(gone(
+            "conntrack v1.4.9 (conntrack-tools): 0 flow entries have been deleted."
+        ));
+        assert!(gone(
+            "conntrack v1.4.5 (conntrack-tools): such conntrack doesn't exist"
+        ));
+        assert!(!gone("conntrack: No such file or directory"));
+        assert!(!gone("conntrack: operation not permitted"));
+        assert!(!gone(
+            "conntrack: unable to receive connection: Interrupted system call"
+        ));
     }
 }
