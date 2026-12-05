@@ -1,0 +1,63 @@
+name: certified conformance
+on:
+  workflow_dispatch:
+    inputs:
+      node_image:
+        description: kind node image with the Kubernetes version to certify
+        default: kindest/node:v1.34.0
+      debug_focus:
+        description: Ginkgo focus for fixture debugging (empty = full certified run)
+        default: ''
+permissions:
+  contents: read
+jobs:
+  certified-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      SONO_VERSION: v0.57.6
+      SONOBUOY_SHA256: eb770597eb2ea24e3c17f2dce846f7bd3c94e109c5cc180a77b3bfbcbd9d4e3e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
+      - name: Prepare native runtime
+        run: |
+          sudo modprobe wireguard
+          sudo modprobe br_netfilter
+          archive="$RUNNER_TEMP/youki.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/youki-dev/youki/releases/download/v0.8.0/youki-0.8.0-x86_64-musl.tar.gz \
+            --output "$archive"
+          echo "e3ec521c90b4885b8e9a32494d98cf95e742957a6f010bccac78090ed69186ca  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" youki
+      - name: Install sonobuoy
+        run: |
+          archive="$RUNNER_TEMP/sonobuoy.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/vmware-tanzu/sonobuoy/releases/download/$SONO_VERSION/sonobuoy_${SONO_VERSION#v}_linux_amd64.tar.gz" \
+            --output "$archive"
+          echo "$SONOBUOY_SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" sonobuoy
+      - name: Run certified-conformance on a kubeadm cluster with two krab workers
+        env:
+          KIND_NODE_IMAGE: ${{ inputs.node_image }}
+          DEBUG_FOCUS: ${{ inputs.debug_focus }}
+        run: |
+          set -o pipefail
+          KRAB="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/krab" \
+            YOUKI="$RUNNER_TEMP/youki" SONOBUOY="$RUNNER_TEMP/sonobuoy" \
+            bash bench/kubeadm-certified.sh 2>&1 | tee certified-conformance.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: certified-conformance
+          path: |
+            certified-conformance.log
+            bench/certified/e2e.log
+            bench/certified/junit_01.xml
+            bench/certified/results.tar.gz

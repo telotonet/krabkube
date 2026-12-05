@@ -1,0 +1,279 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+KRAB=${KRAB:?path to krab binary}
+YOUKI=${YOUKI:?path to youki binary}
+SONOBUOY=${SONOBUOY:?path to sonobuoy binary}
+SONO_VERSION=${SONO_VERSION:?sonobuoy version, e.g. v0.57.6}
+NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
+BB=${BENCH_IMAGE:-busybox:1.37}
+DEBUG_FOCUS=${DEBUG_FOCUS:-}
+KEEP=${KEEP:-}
+PFX=krab-cert-$$
+NET=$PFX-net
+CP=$PFX-cp
+K1=$PFX-k1
+K2=$PFX-k2
+NET_BASE=${NET_BASE:-172.32.89}
+TMP=$(mktemp -d)
+OUT=${CERTIFIED_OUT:-$PWD/certified}
+chmod 700 "$TMP"
+mkdir -p "$OUT"
+kc() { docker exec "$CP" kubectl --kubeconfig=/etc/kubernetes/admin.conf "$@"; }
+kci() { docker exec -i "$CP" kubectl --kubeconfig=/etc/kubernetes/admin.conf "$@"; }
+
+cleanup() {
+  local status=$?
+  if (( status != 0 )); then
+    for c in "$K1" "$K2" "$CP"; do
+      if docker inspect --type container "$c" >/dev/null 2>&1; then
+        echo "$c log" >&2
+        docker logs --tail 30 "$c" >&2 || true
+      fi
+    done
+    kc describe node krab1 >&2 || true
+    kc describe node krab2 >&2 || true
+    kc -n sonobuoy get pods -o wide >&2 || true
+  fi
+  [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
+  [ -n "$KEEP" ] && return 0
+  docker rm -fv "$K2" "$K1" "$CP" >/dev/null 2>&1 || true
+  docker volume rm "$K1-data" "$K2-data" >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+wait_until() {
+  local deadline=$((SECONDS + ${WAIT:-180}))
+  until "$@"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "Timed out waiting for $*" >&2
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+docker build -q -t krab-node:dev - >/dev/null <<EOD
+FROM alpine:latest
+RUN apk add --no-cache nftables iproute2 wireguard-tools ca-certificates
+EOD
+docker network create --subnet $NET_BASE.0/24 "$NET" >/dev/null
+
+run_kind_node() {
+  docker run -d --name "$1" --hostname "$2" --privileged --cgroupns=private \
+    --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+    --tmpfs /tmp --tmpfs /run --volume /var -v /lib/modules:/lib/modules:ro \
+    --network "$NET" --ip "$3" --label krab.io/bench=1 "$NODE_IMAGE" >/dev/null
+}
+run_kind_node "$CP" cp $NET_BASE.2
+containerd_up() { docker exec "$1" systemctl is-active containerd >/dev/null 2>&1; }
+wait_until containerd_up "$CP"
+
+MINOR=$(sed -n 's/.*:v1\.\([0-9]*\)\..*/\1/p' <<<"$NODE_IMAGE")
+if (( MINOR >= 31 )); then
+  KAPI=v1beta4
+  KEXTRA="  - {name: node-ip, value: $NET_BASE.2}"
+else
+  KAPI=v1beta3
+  KEXTRA="    node-ip: $NET_BASE.2"
+fi
+docker exec -i "$CP" sh -c 'cat > /tmp/kubeadm.yaml' <<EOY
+apiVersion: kubeadm.k8s.io/$KAPI
+kind: InitConfiguration
+nodeRegistration:
+  name: cp
+  criSocket: unix:///run/containerd/containerd.sock
+  kubeletExtraArgs:
+$KEXTRA
+localAPIEndpoint: {advertiseAddress: $NET_BASE.2, bindPort: 6443}
+---
+apiVersion: kubeadm.k8s.io/$KAPI
+kind: ClusterConfiguration
+networking: {podSubnet: 10.42.0.0/16, serviceSubnet: 10.43.0.0/16}
+apiServer: {certSANs: ["$NET_BASE.2"]}
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+failSwapOn: false
+localStorageCapacityIsolation: false
+imageGCHighThresholdPercent: 100
+evictionHard: {"nodefs.available": "0%", "nodefs.inodesFree": "0%", "imagefs.available": "0%"}
+EOY
+docker exec "$CP" kubeadm init --config /tmp/kubeadm.yaml --skip-phases=preflight >"$TMP/init.log" 2>&1 || { tail -30 "$TMP/init.log" >&2; exit 1; }
+api_ready() { kc get --raw /readyz >/dev/null 2>&1; }
+wait_until api_ready
+
+# The control plane stays tainted NoSchedule: every conformance workload Pod
+# must land on a krab worker. Keep coredns (DNS conformance specs) and run
+# kube-proxy only on the control plane node.
+taint_cp() {
+  local taints
+  taints=$(kc get node cp -o jsonpath='{.spec.taints[*].effect}' 2>/dev/null)
+  [[ "$taints" == *NoSchedule* ]]
+}
+wait_until taint_cp
+kci apply -f - >/dev/null < ../deploy/cluster/krab-agent-netpol-rbac.yaml
+kci apply -f - >/dev/null <<'EOY'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: krab-network-reader}
+rules:
+- apiGroups: [""]
+  resources: [nodes]
+  verbs: [list, watch]
+- apiGroups: [discovery.k8s.io]
+  resources: [endpointslices]
+  verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: krab-network-reader}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: krab-network-reader}
+subjects: [{apiGroup: rbac.authorization.k8s.io, kind: Group, name: "system:nodes"}]
+EOY
+kc -n kube-system patch daemonset kube-proxy --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"krab.io/agent","operator":"DoesNotExist"}]}]}}}}}}}' >/dev/null
+
+(
+  while true; do
+    while read -r csr signer; do
+      case "$csr:$signer" in
+        csr-krab-krab[0-9]-*:kubernetes.io/kubelet-serving) kc certificate approve "$csr" >/dev/null 2>&1 || true ;;
+      esac
+    done < <(kc get csr --no-headers -o 'custom-columns=NAME:.metadata.name,SIGNER:.spec.signerName' 2>/dev/null)
+    sleep 2
+  done
+) &
+APPROVER=$!
+
+JOIN=$(docker exec "$CP" kubeadm token create --print-join-command 2>/dev/null)
+TOKEN=$(sed -n 's/.*--token \([^ ]*\).*/\1/p' <<<"$JOIN")
+HASH=$(sed -n 's/.*--discovery-token-ca-cert-hash \(sha256:[0-9a-f]*\).*/\1/p' <<<"$JOIN")
+[[ -n "$TOKEN" && -n "$HASH" ]]
+
+cidr_of() { local cidr; cidr=$(kc get node "$1" -o jsonpath='{.spec.podCIDR}' 2>/dev/null); [[ -n "$cidr" ]]; }
+
+mkdir -m 700 "$TMP/cfg"
+printf '%s' "$TOKEN" > "$TMP/cfg/token"
+chmod 644 "$TMP/cfg/token"
+python3 - "$TMP/cfg/seccomp.json" <<'EOPY'
+import json, re, sys
+names = sorted(set(re.findall(r"#define __NR_(\w+) ", open("/usr/include/x86_64-linux-gnu/asm/unistd_64.h").read())))
+json.dump({"defaultAction": "SCMP_ACT_ERRNO", "architectures": ["SCMP_ARCH_X86_64"],
+           "syscalls": [{"names": names, "action": "SCMP_ACT_ALLOW"}]}, open(sys.argv[1], "w"))
+EOPY
+chmod 644 "$TMP/cfg/seccomp.json"
+
+run_krab_worker() {
+  local container=$1 name=$2 ip=$3 volume=$4
+  docker run -d --name "$container" --privileged --cgroupns=private --network "$NET" --ip "$ip" --hostname "$name" --label krab.io/bench=1 \
+    -v "$TMP/cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v "$volume":/data krab-node:dev \
+    sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
+    krab agent join --server "https://$NET_BASE.2:6443" --token-file /cfg/token --ca-hash "$HASH" --data-dir /data/agent \
+    --node-name "$name" --runtime native --youki /usr/local/bin/youki --native-root /data/native --volume-root /data/volumes \
+    --serving-dir /data/serving --native-allow-cidr "$NET_BASE.2/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 \
+    --service-proxy --cluster-dns --allow-host-network --allow-privileged --allow-probe-host --network-policy \
+    --native-seccomp-profile /cfg/seccomp.json --allow-host-path /tmp --allow-host-path /etc \
+    --allow-host-path /var/lib/sonobuoy >/dev/null
+}
+docker volume create "$K1-data" >/dev/null
+docker volume create "$K2-data" >/dev/null
+run_krab_worker "$K1" krab1 $NET_BASE.4 "$K1-data"
+run_krab_worker "$K2" krab2 $NET_BASE.5 "$K2-data"
+
+install_cni() {
+  local node=$1 container=$2 cidr
+  wait_until cidr_of "$node"
+  cidr=$(kc get node "$node" -o jsonpath='{.spec.podCIDR}')
+  docker exec -i "$container" sh -c "mkdir -p /etc/cni/net.d && cat > /etc/cni/net.d/10-krab-ptp.conflist" <<EOC
+{"cniVersion": "0.4.0", "name": "krab-ptp", "plugins": [
+  {"type": "ptp", "ipMasq": true, "ipam": {"type": "host-local", "ranges": [[{"subnet": "$cidr"}]], "routes": [{"dst": "0.0.0.0/0"}]}},
+  {"type": "portmap", "capabilities": {"portMappings": true}}
+]}
+EOC
+}
+install_cni cp "$CP"
+
+node_ready() { [[ "$(kc get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == True ]]; }
+wait_until node_ready krab1
+wait_until node_ready krab2
+for n in krab1 krab2; do
+  wait_until cidr_of "$n"
+done
+kc get nodes -o wide
+
+kci apply -f - >/dev/null <<EOY
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: spread}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: spread}}
+  template:
+    metadata: {labels: {app: spread}}
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector: {matchLabels: {app: spread}}
+            topologyKey: kubernetes.io/hostname
+      containers:
+      - name: c
+        image: $BB
+        command: ["sh", "-c", "echo hello-from-\$(hostname); httpd -f -p 8080 -h /etc"]
+        ports: [{containerPort: 8080}]
+        readinessProbe: {httpGet: {path: /hostname, port: 8080}, periodSeconds: 3}
+EOY
+kc rollout status deployment/spread --timeout=300s
+nodes=$(kc get pods -l app=spread -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort | tr '\n' ' ')
+[[ "$nodes" == "krab1 krab2 " ]] || { echo "Unexpected placement: $nodes" >&2; exit 1; }
+echo "Passed two-node placement on krab workers with the control plane tainted"
+kc delete deployment spread --wait=true >/dev/null
+
+SERVER_VERSION=$(kc get node cp -o jsonpath='{.status.nodeInfo.kubeletVersion}')
+docker cp "$CP:/etc/kubernetes/admin.conf" "$TMP/admin.conf" >/dev/null
+chmod 600 "$TMP/admin.conf"
+export KUBECONFIG="$TMP/admin.conf"
+
+sono_args=(--mode=certified-conformance --wait
+  --sonobuoy-image "registry.k8s.io/sonobuoy:$SONO_VERSION"
+  --kubernetes-version "$SERVER_VERSION"
+  --non-blocking-taints=node-role.kubernetes.io/control-plane)
+if [[ -n "$DEBUG_FOCUS" ]]; then
+  sono_args+=(--e2e-focus "$DEBUG_FOCUS")
+  echo "Debug run with focus: $DEBUG_FOCUS" >&2
+fi
+
+set +e
+"$SONOBUOY" run "${sono_args[@]}"
+sono_status=$?
+"$SONOBUOY" status >&2 || true
+"$SONOBUOY" retrieve "$TMP/results.tar.gz" || { echo "sonobuoy retrieve failed" >&2; exit 1; }
+set -e -o pipefail
+tar -xzf "$TMP/results.tar.gz" -C "$TMP"
+find "$TMP/plugins/e2e/results" -name e2e.log -exec cp {} "$OUT/e2e.log" \;
+find "$TMP/plugins/e2e/results" -name junit_01.xml -exec cp {} "$OUT/junit_01.xml" \;
+[[ -s "$OUT/e2e.log" && -s "$OUT/junit_01.xml" ]] || { echo "e2e.log or junit_01.xml missing from results" >&2; exit 1; }
+cp "$TMP/results.tar.gz" "$OUT/results.tar.gz"
+"$SONOBUOY" delete --wait --all >/dev/null 2>&1 || true
+
+python3 - "$OUT/junit_01.xml" "${DEBUG_FOCUS:-}" <<'EOPY'
+import sys
+import xml.etree.ElementTree as E
+
+report, focus = sys.argv[1], sys.argv[2]
+cases = [c for c in E.parse(report).iter('testcase')]
+bad = [c for c in cases if c.find('failure') is not None or c.find('error') is not None]
+skipped = [c for c in cases if c.find('skipped') is not None]
+print(f"ran {len(cases)} failed {len(bad)} skipped {len(skipped)}")
+for c in bad:
+    print('FAIL', c.get('name'))
+if not focus and len(cases) < 300:
+    raise SystemExit(f'Full certified run collected only {len(cases)} specs')
+raise SystemExit(bool(bad))
+EOPY
+echo "Passed Sonobuoy certified-conformance on kubeadm CP with two krab workers"
+exit "$sono_status"
