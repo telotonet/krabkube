@@ -20,6 +20,21 @@ const MAX_BACKOFF: u64 = 300;
 const HOOK_TIMEOUT: u64 = 30;
 const GATE_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_SYNC: u64 = 15;
+const SERVICE_ENV_WAIT: u64 = 60;
+
+fn service_env_wait(
+    first: &mut Option<Instant>,
+    links_enabled: bool,
+    kubernetes_service_seen: bool,
+    now: Instant,
+) -> bool {
+    if !links_enabled || kubernetes_service_seen {
+        *first = None;
+        return false;
+    }
+    let start = *first.get_or_insert(now);
+    now.duration_since(start) < Duration::from_secs(SERVICE_ENV_WAIT)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -215,6 +230,7 @@ pub struct Worker<R> {
     terminal: bool,
     init_failed: bool,
     vols_synced: Instant,
+    svc_hold: Option<Instant>,
     running_guard: Option<RunningRegular>,
 }
 
@@ -256,6 +272,7 @@ impl<R: Runtime> Worker<R> {
             terminal,
             init_failed: false,
             vols_synced: Instant::now(),
+            svc_hold: None,
             running_guard: None,
         }
     }
@@ -688,6 +705,12 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
+    fn hold_for_service_env(&mut self) -> bool {
+        let links = self.pod["spec"]["enableServiceLinks"].as_bool() != Some(false);
+        let seen = util::get(&self.sh.store, "services/default/kubernetes").is_some();
+        service_env_wait(&mut self.svc_hold, links, seen, Instant::now())
+    }
+
     async fn sync(&mut self) {
         if self.terminal || !self.sh.cfg.accepts_pods() {
             return;
@@ -744,6 +767,9 @@ impl<R: Runtime> Worker<R> {
                     return;
                 }
             }
+        }
+        if self.hold_for_service_env() {
+            return;
         }
         self.sync_ephemeral();
         for i in 0..self.ephemeral.len() {
@@ -2101,4 +2127,35 @@ async fn memory_tmpfs_missing(pod: &Value, volume_root: &Path) -> bool {
     })
     .await
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::service_env_wait;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn service_env_hold_waits_for_the_kubernetes_service() {
+        let t0 = Instant::now();
+        let mut hold = None;
+        assert!(!service_env_wait(&mut hold, false, false, t0));
+        assert!(!service_env_wait(&mut hold, true, true, t0));
+        assert!(service_env_wait(&mut hold, true, false, t0));
+        assert!(service_env_wait(
+            &mut hold,
+            true,
+            false,
+            t0 + Duration::from_secs(30)
+        ));
+        assert!(!service_env_wait(
+            &mut hold,
+            true,
+            false,
+            t0 + Duration::from_secs(61)
+        ));
+        let mut hold = Some(t0);
+        assert!(!service_env_wait(&mut hold, true, true, t0));
+        assert!(hold.is_none());
+    }
 }

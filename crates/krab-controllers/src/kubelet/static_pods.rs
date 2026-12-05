@@ -637,6 +637,7 @@ mod tests {
         let rt = Arc::new(crate::fake::Fake::with_images(&["busybox:1.37"]));
         let mut c = crate::kubelet::Config::new("node-a");
         c.volume_root = d.join("volumes");
+        super::super::tests::seed_kubernetes_service(&st);
         let _t = tokio::spawn(crate::kubelet::run(
             st.clone(),
             rt.clone(),
@@ -690,6 +691,7 @@ mod tests {
         let rt = Arc::new(crate::fake::Fake::with_images(&["busybox:1.37"]));
         let mut c = crate::kubelet::Config::new("node-a");
         c.volume_root = d.join("volumes");
+        super::super::tests::seed_kubernetes_service(&st);
         let _t = tokio::spawn(crate::kubelet::run(
             st.clone(),
             rt.clone(),

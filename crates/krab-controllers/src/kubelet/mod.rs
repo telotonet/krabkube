@@ -411,12 +411,23 @@ mod tests {
     }
 
     fn start(st: &Arc<MemStore>, rt: &Arc<Fake>, c: Config) -> crate::Tasks {
+        seed_kubernetes_service(st);
         crate::Tasks(vec![tokio::spawn(run(
             st.clone(),
             rt.clone(),
             Arc::new(Recorder::default()),
             c,
         ))])
+    }
+
+    pub(super) fn seed_kubernetes_service(st: &Arc<MemStore>) {
+        if util::get(st, "services/default/kubernetes").is_none() {
+            util::create(
+                st,
+                "services/default/kubernetes",
+                json!({"metadata": {"name": "kubernetes", "namespace": "default"}, "spec": {"clusterIP": "10.43.0.1", "ports": [{"name": "https", "port": 443}]}}),
+            );
+        }
     }
 
     fn status(st: &MemStore, key: &str) -> serde_json::Value {

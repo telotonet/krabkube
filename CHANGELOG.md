@@ -138,6 +138,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A Pod admitted before the node had synced Services no longer starts with a
+  half-empty environment: the Pod worker waits up to a minute for the
+  cluster's `kubernetes` Service to appear, so injected variables like
+  `KUBERNETES_SERVICE_HOST` are never missing (a CoreDNS Pod started during
+  cluster bootstrap crash-looped without it and the whole bring-up timed
+  out). After the wait the Pod starts anyway, as before.
 - Image references of the form `repository:tag@sha256:digest` use the digest
   when the worker pulls the image.
 - Pod `dnsConfig.searches` honors Kubernetes' limit of 32 domains and counts
