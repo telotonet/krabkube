@@ -1,6 +1,6 @@
 # krab agent
 
-`krab agent` replaces kubelet, kube-proxy, CNI and containerd on a small machine. Containers run through youki (`native` backend), pods get addresses from `Node.spec.podCIDR`, pods on different krab nodes talk over kernel WireGuard, and the agent serves ClusterIP and DNS itself. The control plane stays stock (kubeadm, k3s, any conformant 1.30 to 1.34).
+`krab agent` replaces kubelet, kube-proxy, CNI and containerd on a small machine. Containers run through youki (`native` backend), pods get addresses from `Node.spec.podCIDR`, pods on different krab nodes talk over kernel WireGuard, and the agent serves ClusterIP and DNS itself. The control plane stays stock (kubeadm, k3s, any conformant 1.30 to 1.37).
 
 Agent RSS (without youki and containers): 5 to 6 MiB idle, about 7 MiB with 20 pods. See [bench/RESULTS.md](../bench/RESULTS.md).
 
@@ -189,4 +189,5 @@ IPv6-only nodes and IPv6 hostPort are not supported (ADR 0011).
 - Pods with a sysctl outside the safe list fail with `SysctlForbidden`.
 - Privileged containers run only with `--allow-privileged` (off by default; they get every capability, the node's `/dev` and no seccomp). `no-new-privileges` is applied unless the container sets `allowPrivilegeEscalation: true` or is privileged; upstream kubelet escalates when the field is unset, krab does not.
 - No per-pod seccomp profiles (the operator profile is set with `--native-seccomp-profile`); no `subPath` on disk-backed emptyDir.
+- Cluster DNS (`--cluster-dns`) answers `A`/`AAAA` for Service names (ClusterIP and headless, with the full ready-endpoint list), `SRV` for named Service ports, `PTR` for ClusterIPs and `CNAME` for ExternalName Services; out-of-zone queries are forwarded to the node resolver. There are no per-pod address records: StatefulSet-style names (`<pod-0>.<headless-service>.<namespace>.svc...`) do not resolve, and a pod's `<hostname>.<subdomain>.<namespace>.svc...` FQDN resolves through the managed `/etc/hosts` (`getent hosts`) but not through a DNS `A` query yet.
 - Not CNCF-certified; see `bench/RESULTS.md` for the `[NodeConformance]` results.
