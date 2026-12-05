@@ -272,15 +272,35 @@ import sys
 import xml.etree.ElementTree as E
 
 report, focus = sys.argv[1], sys.argv[2]
-cases = [c for c in E.parse(report).iter('testcase')]
-bad = [c for c in cases if c.find('failure') is not None or c.find('error') is not None]
-skipped = [c for c in cases if c.find('skipped') is not None]
-print(f"ran {len(cases)} failed {len(bad)} skipped {len(skipped)}")
-for c in bad:
-    print('FAIL', c.get('name'))
-if not focus and len(cases) < 300:
-    raise SystemExit(f'Full certified run collected only {len(cases)} specs')
-raise SystemExit(bool(bad))
+passed = []
+failed = []
+skipped = []
+for case in E.parse(report).iter('testcase'):
+    name = case.get('name', '')
+    if case.find('failure') is not None or case.find('error') is not None:
+        failed.append(name)
+    elif case.find('skipped') is not None:
+        skipped.append(name)
+    else:
+        passed.append(name)
+
+conformance_passed = {name for name in passed if '[Conformance]' in name}
+conformance_skipped = {name for name in skipped if '[Conformance]' in name}
+print(f"passed {len(passed)} failed {len(failed)} skipped {len(skipped)}")
+for name in failed:
+    print('FAIL', name)
+if not focus:
+    for name in sorted(conformance_skipped):
+        print('SKIP', name)
+    if len(conformance_passed) < 300:
+        raise SystemExit(f'Full certified run passed only {len(conformance_passed)} distinct [Conformance] specs')
+elif not passed and not failed:
+    raise SystemExit('Debug run did not execute any specs')
+raise SystemExit(bool(failed or (not focus and conformance_skipped)))
 EOPY
-echo "Passed Sonobuoy certified-conformance on kubeadm CP with two krab workers"
-exit "$sono_status"
+(( sono_status == 0 )) || exit "$sono_status"
+if [[ -n "$DEBUG_FOCUS" ]]; then
+  echo "Passed focused Sonobuoy run on kubeadm CP with two krab workers"
+else
+  echo "Passed Sonobuoy certified-conformance on kubeadm CP with two krab workers"
+fi
