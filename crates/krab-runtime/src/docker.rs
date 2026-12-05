@@ -256,13 +256,14 @@ impl Docker {
 }
 
 pub fn split_image(image: &str) -> (&str, &str) {
-    if let Some((repo, digest)) = image.split_once('@') {
-        return (repo, digest);
-    }
-    match image.rfind(':') {
-        Some(i) if !image[i..].contains('/') => (&image[..i], &image[i + 1..]),
-        _ => (image, "latest"),
-    }
+    let (name, digest) = image
+        .split_once('@')
+        .map_or((image, None), |(name, digest)| (name, Some(digest)));
+    let (repo, tag) = match name.rfind(':') {
+        Some(i) if !name[i..].contains('/') => (&name[..i], &name[i + 1..]),
+        _ => (name, "latest"),
+    };
+    (repo, digest.unwrap_or(tag))
 }
 
 fn enc(s: &str) -> String {
@@ -882,6 +883,10 @@ mod tests {
         assert_eq!(split_image("reg:5000/a/b"), ("reg:5000/a/b", "latest"));
         assert_eq!(split_image("reg:5000/a/b:1.2"), ("reg:5000/a/b", "1.2"));
         assert_eq!(split_image("a@sha256:ff"), ("a", "sha256:ff"));
+        assert_eq!(
+            split_image("localhost:5000/repo:v1@sha256:ff"),
+            ("localhost:5000/repo", "sha256:ff")
+        );
     }
 
     #[test]

@@ -81,7 +81,7 @@ pub fn parse_reference(image: &str) -> io::Result<Reference> {
     let host_ok = registry
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
-    let ref_ok = if reference.contains(':') {
+    let ref_ok = if image.contains('@') {
         digest_hex(reference).is_ok()
     } else {
         !reference.is_empty()
@@ -790,6 +790,10 @@ mod tests {
             ("ghcr.io", "org/app")
         );
         assert_eq!(r.reference, d);
+        assert_eq!(
+            parse_reference(&format!("ghcr.io/org/app:v1@{d}")).unwrap(),
+            r
+        );
         let r = parse_reference("localhost:5000/x").unwrap();
         assert_eq!(
             (r.registry.as_str(), r.reference.as_str()),

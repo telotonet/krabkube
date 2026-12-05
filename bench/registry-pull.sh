@@ -45,6 +45,9 @@ setup_registry() {
   docker tag "$BB" "$REG_IP:5000/krab/busybox:t48-late"
   docker push "$REG_IP:5000/krab/busybox:t48" >/dev/null
   docker push "$REG_IP:5000/krab/busybox:t48-late" >/dev/null
+  REG_DIGEST=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+    "$REG_IP:5000/krab/busybox:t48" | awk -F@ -v repo="$REG_IP:5000/krab/busybox" '$1 == repo {print $2; exit}')
+  [[ "$REG_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
   docker logout "$REG_IP:5000" >/dev/null
   echo "Bench private registry $REG_IP:5000 serves two tags behind htpasswd auth"
 
@@ -147,4 +150,20 @@ EOY
   kc wait --for=condition=Ready pod/bearer --timeout=240s
   echo "Passed imagePullSecrets pull with a same-origin Bearer token issuer"
   record_rss "3 private-registry pods" 15360
+
+  kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: pinned}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-a}
+  imagePullSecrets: [{name: bearer-cred}]
+  containers:
+  - name: c
+    image: $REG_IP:5001/krab/busybox:unused@$REG_DIGEST
+    imagePullPolicy: Always
+    command: ["sleep", "3600"]
+EOY
+  kc wait --for=condition=Ready pod/pinned --timeout=240s
+  echo "Passed pull by digest with an unpublished tag in the image reference"
 }
