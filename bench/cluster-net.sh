@@ -514,6 +514,83 @@ probe APIVersions sh -ec '
 '
 echo "Passed authenticated Kubernetes API Service check"
 
+# UDP service flows follow endpoint removal: the agent clears the conntrack NAT
+# entry to a removed endpoint while it is still being refreshed, so traffic can
+# never stick to a dead (or reused) Pod IP; the live endpoint's flows and other
+# services are untouched.
+kc apply -f - <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: udp1, labels: {app: udpsrv}}
+spec:
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: udp2, labels: {app: udpsrv}}
+spec:
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: udp}
+spec:
+  selector: {app: udpsrv}
+  ports: [{name: q, port: 9999, protocol: UDP, targetPort: 9999}]
+EOY
+kc wait --for=condition=Ready pod/udp1 pod/udp2 --timeout=240s
+UDPVIP=$(kc get svc udp -o jsonpath='{.spec.clusterIP}')
+UDP1=$(kc get pod udp1 -o jsonpath='{.status.podIP}')
+UDP2=$(kc get pod udp2 -o jsonpath='{.status.podIP}')
+CNODE="${NODE}-a" # client is pinned to node-a, its NAT flows live there
+udp_flow() { docker exec "$CNODE" conntrack -L -p udp 2>/dev/null | grep "dst=$UDPVIP "; }
+udp_seen() { udp_flow | grep -q .; }
+# One client socket refreshes one NAT flow per second, so the flow cannot age
+# out on its own while the endpoint is removed; only the agent can clear it.
+kc exec client -- sh -c "for i in \$(seq 120); do echo ping; sleep 1; done | nc -u $UDPVIP 9999" >/dev/null 2>&1 &
+PUMP=$!
+wait_until udp_seen
+if udp_flow | grep -q "src=$UDP1 "; then
+  DEAD=$UDP1
+  LIVE=$UDP2
+else
+  DEAD=$UDP2
+  LIVE=$UDP1
+fi
+if [ "$DEAD" = "$UDP1" ]; then DEADPOD=udp1; else DEADPOD=udp2; fi
+kc delete pod "$DEADPOD" --wait=true
+udp_stale() { udp_flow | grep -q "src=$DEAD "; }
+udp_live() { udp_flow | grep -q "src=$LIVE "; }
+deadline=$((SECONDS + 45))
+while udp_stale; do
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "Stale UDP flow to the removed endpoint $DEAD survived conntrack cleanup" >&2
+    udp_flow >&2 || true
+    exit 1
+  fi
+  sleep 2
+done
+deadline=$((SECONDS + 45))
+while ! udp_live; do
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "No UDP flow to the remaining endpoint $LIVE after the stale flow was cleaned" >&2
+    udp_flow >&2 || true
+    exit 1
+  fi
+  sleep 2
+done
+probe web wget -qO- -T 5 http://web/hostname
+kc exec client -- pkill -f "nc -u $UDPVIP" || true
+wait "$PUMP" || true
+kc delete pod udp1 udp2 svc/udp --ignore-not-found --wait=true
+echo "Passed UDP service flow cleanup when an endpoint is removed"
+
 if [[ "$TOP" == 1 ]]; then
   source ./prometheus-scrape.sh
   check_prometheus_scrape
