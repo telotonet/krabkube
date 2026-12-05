@@ -88,6 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A headless Service whose addresses did not fit in the 512-byte UDP answer
+  returned a truncated list as if it were complete: `ANCOUNT` counted only
+  the included records and the TC bit stayed clear, so resolvers never
+  retried and a Pod could see a deterministic subset of the endpoints forever
+  (and krab-dns had no TCP path to retry over at all). A truncated UDP answer
+  now sets TC, and krab-dns accepts the retry on the same port over TCP
+  (length-prefixed, keepalive, full answer).
 - Cluster DNS stayed responsive while the upstream resolver stalled: krab-dns
   used to forward out-of-zone queries inline, so every in-zone lookup (every
   service name a Pod resolves) waited out the 3 s upstream timeout whenever

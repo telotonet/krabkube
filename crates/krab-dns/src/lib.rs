@@ -4,7 +4,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{RwLock, Semaphore};
 
 pub const CLASS_IN: u16 = 1;
@@ -22,6 +23,7 @@ const MAX_NAME_LEN: usize = 253;
 const MAX_LABEL_LEN: usize = 63;
 const HEADER_LEN: usize = 12;
 const MAX_PACKET: usize = 512;
+const MAX_TCP_PACKET: usize = 65535;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsError {
@@ -195,6 +197,15 @@ fn record_family(ip: &IpAddr) -> (u16, usize) {
 }
 
 pub fn build_response(query: &Query, rcode: u16, answers: &[IpAddr]) -> Vec<u8> {
+    build_response_sized(query, rcode, answers, MAX_PACKET)
+}
+
+pub fn build_response_sized(
+    query: &Query,
+    rcode: u16,
+    answers: &[IpAddr],
+    max_packet: usize,
+) -> Vec<u8> {
     let encoded = match encode_name(&query.name) {
         Some(encoded) => encoded,
         None => {
@@ -205,7 +216,7 @@ pub fn build_response(query: &Query, rcode: u16, answers: &[IpAddr]) -> Vec<u8> 
             return out;
         }
     };
-    let mut budget = MAX_PACKET.saturating_sub(HEADER_LEN + encoded.len() + 4);
+    let mut budget = max_packet.saturating_sub(HEADER_LEN + encoded.len() + 4);
     let mut count = 0;
     if rcode == NOERROR {
         for ip in answers {
@@ -222,6 +233,9 @@ pub fn build_response(query: &Query, rcode: u16, answers: &[IpAddr]) -> Vec<u8> 
     let mut flags = 0x8000 | 0x0080 | (rcode & 0x000F);
     if query.rd {
         flags |= 0x0100;
+    }
+    if rcode == NOERROR && count < answers.len() {
+        flags |= 0x0200;
     }
     out.extend_from_slice(&flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
@@ -286,6 +300,22 @@ async fn forward(
     Some(response)
 }
 
+async fn zone_response(query: &Query, records: &Records, max_packet: usize) -> Vec<u8> {
+    let ips = records.get(&query.name).await;
+    match ips {
+        Some(ips) if query.qtype == TYPE_A => {
+            let v4: Vec<IpAddr> = ips.into_iter().filter(IpAddr::is_ipv4).collect();
+            build_response_sized(query, NOERROR, &v4, max_packet)
+        }
+        Some(ips) if query.qtype == TYPE_AAAA => {
+            let v6: Vec<IpAddr> = ips.into_iter().filter(IpAddr::is_ipv6).collect();
+            build_response_sized(query, NOERROR, &v6, max_packet)
+        }
+        Some(_) => build_response_sized(query, NOERROR, &[], max_packet),
+        None => build_response_sized(query, NXDOMAIN, &[], max_packet),
+    }
+}
+
 const MAX_CONCURRENT_FORWARDS: usize = 64;
 
 pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
@@ -294,6 +324,20 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
     let upstream_timeout = cfg.upstream_timeout;
     let socket = Arc::new(socket);
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARDS));
+    if let Ok(addr) = socket.local_addr() {
+        let records = records.clone();
+        let cfg = cfg.clone();
+        let permits = Arc::clone(&permits);
+        tokio::spawn(async move {
+            let listener = loop {
+                match TcpListener::bind(addr).await {
+                    Ok(listener) => break listener,
+                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                }
+            };
+            serve_tcp(listener, records, cfg, permits).await;
+        });
+    }
     let mut buf = vec![0u8; MAX_PACKET];
     loop {
         let Ok((len, src)) = socket.recv_from(&mut buf).await else {
@@ -311,19 +355,7 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
             continue;
         }
         if in_zone(&query.name, &suffix, &dot_suffix) {
-            let ips = records.get(&query.name).await;
-            let response = match ips {
-                Some(ips) if query.qtype == TYPE_A => {
-                    let v4: Vec<IpAddr> = ips.into_iter().filter(IpAddr::is_ipv4).collect();
-                    build_response(&query, NOERROR, &v4)
-                }
-                Some(ips) if query.qtype == TYPE_AAAA => {
-                    let v6: Vec<IpAddr> = ips.into_iter().filter(IpAddr::is_ipv6).collect();
-                    build_response(&query, NOERROR, &v6)
-                }
-                Some(_) => build_response(&query, NOERROR, &[]),
-                None => build_response(&query, NXDOMAIN, &[]),
-            };
+            let response = zone_response(&query, &records, MAX_PACKET).await;
             let _ = socket.send_to(&response, src).await;
             continue;
         }
@@ -348,6 +380,69 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
             drop(permit);
         });
     }
+}
+
+async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits: Arc<Semaphore>) {
+    let suffix = normalize(&cfg.zone_suffix);
+    let dot_suffix = format!(".{suffix}");
+    loop {
+        let Ok((stream, _src)) = listener.accept().await else {
+            continue;
+        };
+        let records = records.clone();
+        let cfg = cfg.clone();
+        let permits = Arc::clone(&permits);
+        let suffix = suffix.clone();
+        let dot_suffix = dot_suffix.clone();
+        tokio::spawn(async move {
+            let mut stream = stream;
+            loop {
+                let mut len_buf = [0u8; 2];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = usize::from(u16::from_be_bytes(len_buf));
+                if !(HEADER_LEN..=MAX_TCP_PACKET).contains(&len) {
+                    return;
+                }
+                let mut buf = vec![0u8; len];
+                if stream.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                let Ok(query) = parse_query(&buf) else {
+                    return;
+                };
+                let response = if query.qclass != CLASS_IN {
+                    build_response_sized(&query, NOTIMP, &[], MAX_TCP_PACKET)
+                } else if in_zone(&query.name, &suffix, &dot_suffix) {
+                    zone_response(&query, &records, MAX_TCP_PACKET).await
+                } else if let Some(upstream) = cfg.upstream {
+                    let Ok(_permit) = Arc::clone(&permits).try_acquire_owned() else {
+                        let response = build_response_sized(&query, SERVFAIL, &[], MAX_TCP_PACKET);
+                        if write_frame(&mut stream, &response).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    };
+                    match forward(&buf, upstream, query.id, cfg.upstream_timeout).await {
+                        Some(response) => response,
+                        None => build_response_sized(&query, SERVFAIL, &[], MAX_TCP_PACKET),
+                    }
+                } else {
+                    build_response_sized(&query, REFUSED, &[], MAX_TCP_PACKET)
+                };
+                if write_frame(&mut stream, &response).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+async fn write_frame(stream: &mut TcpStream, response: &[u8]) -> std::io::Result<()> {
+    let len = response.len().min(u16::MAX as usize) as u16;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(&response[..usize::from(len)]).await
 }
 
 #[cfg(test)]
@@ -721,6 +816,90 @@ mod tests {
             upstream: Some(upstream),
             upstream_timeout: Duration::from_secs(30),
         }
+    }
+
+    #[test]
+    fn truncation_sets_tc_bit() {
+        let packet = build_query(31, "many.default.svc.cluster.local", TYPE_A);
+        let q = parse_query(&packet).unwrap();
+        let ips: Vec<IpAddr> = (1..=40u8)
+            .map(|i| IpAddr::from(Ipv4Addr::new(10, 0, i, i)))
+            .collect();
+        let resp = build_response(&q, NOERROR, &ips);
+        assert_eq!(resp[2] & 0x02, 0x02, "truncated answer must set TC");
+        assert!((ancount(&resp) as usize) < ips.len());
+        assert!(resp.len() <= MAX_PACKET);
+        let full = build_response_sized(&q, NOERROR, &ips, MAX_TCP_PACKET);
+        assert_eq!(full[2] & 0x02, 0, "complete answer must not set TC");
+        assert_eq!(ancount(&full), 40);
+        let single = build_response(&q, NOERROR, &[IpAddr::from(Ipv4Addr::new(10, 0, 0, 1))]);
+        assert_eq!(single[2] & 0x02, 0);
+    }
+
+    async fn connect_tcp(addr: SocketAddr) -> TcpStream {
+        for _ in 0..40 {
+            if let Ok(stream) = TcpStream::connect(addr).await {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no tcp listener on {addr}");
+    }
+
+    async fn tcp_roundtrip(stream: &mut TcpStream, query: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(query.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).await.unwrap();
+        stream.write_all(query).await.unwrap();
+        let mut len_buf = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut len_buf))
+            .await
+            .expect("no tcp reply")
+            .unwrap();
+        let mut buf = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+        stream.read_exact(&mut buf).await.unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn serve_answers_full_list_over_tcp() {
+        let records = Records::new();
+        let ips: Vec<IpAddr> = (1..=40u8)
+            .map(|i| IpAddr::from(Ipv4Addr::new(10, 9, i, i)))
+            .collect();
+        records
+            .set("many.default.svc.cluster.local", ips.clone())
+            .await;
+        let addr = start(records, cfg(None)).await;
+
+        let resp = ask(
+            addr,
+            &build_query(41, "many.default.svc.cluster.local", TYPE_A),
+        )
+        .await;
+        assert_eq!(resp[2] & 0x02, 0x02, "UDP answer must signal TC");
+        assert!((ancount(&resp) as usize) < ips.len());
+
+        let mut stream = connect_tcp(addr).await;
+        let resp = tcp_roundtrip(
+            &mut stream,
+            &build_query(42, "many.default.svc.cluster.local", TYPE_A),
+        )
+        .await;
+        assert_eq!(&resp[0..2], &42u16.to_be_bytes());
+        assert_eq!(resp[2] & 0x02, 0);
+        assert_eq!(ancount(&resp), 40);
+
+        let resp = tcp_roundtrip(
+            &mut stream,
+            &build_query(43, "nope.default.svc.cluster.local", TYPE_A),
+        )
+        .await;
+        assert_eq!(&resp[0..2], &43u16.to_be_bytes());
+        assert_eq!(rcode(&resp), NXDOMAIN);
+
+        let resp = tcp_roundtrip(&mut stream, &build_query(44, "example.com", TYPE_A)).await;
+        assert_eq!(&resp[0..2], &44u16.to_be_bytes());
+        assert_eq!(rcode(&resp), REFUSED);
     }
 
     #[tokio::test]
