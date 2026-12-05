@@ -11,6 +11,7 @@ use tokio::sync::{RwLock, Semaphore};
 pub const CLASS_IN: u16 = 1;
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_SRV: u16 = 33;
 
 pub const NOERROR: u16 = 0;
 pub const FORMERR: u16 = 1;
@@ -64,8 +65,19 @@ fn normalize(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrvRecord {
+    pub priority: u16,
+    pub weight: u16,
+    pub port: u16,
+    pub target: String,
+}
+
 #[derive(Clone, Default)]
-pub struct Records(Arc<RwLock<HashMap<String, Vec<IpAddr>>>>);
+pub struct Records {
+    ips: Arc<RwLock<HashMap<String, Vec<IpAddr>>>>,
+    srv: Arc<RwLock<HashMap<String, Vec<SrvRecord>>>>,
+}
 
 impl Records {
     pub fn new() -> Self {
@@ -73,15 +85,38 @@ impl Records {
     }
 
     pub async fn set(&self, name: &str, ips: Vec<IpAddr>) {
-        self.0.write().await.insert(normalize(name), ips);
+        self.ips.write().await.insert(normalize(name), ips);
     }
 
     pub async fn remove(&self, name: &str) {
-        self.0.write().await.remove(&normalize(name));
+        self.ips.write().await.remove(&normalize(name));
     }
 
     pub async fn get(&self, name: &str) -> Option<Vec<IpAddr>> {
-        self.0.read().await.get(&normalize(name)).cloned()
+        self.ips.read().await.get(&normalize(name)).cloned()
+    }
+
+    pub async fn set_srv(&self, name: &str, records: Vec<SrvRecord>) {
+        self.srv.write().await.insert(normalize(name), records);
+    }
+
+    pub async fn remove_srv(&self, name: &str) {
+        self.srv.write().await.remove(&normalize(name));
+    }
+
+    pub async fn get_srv(&self, name: &str) -> Option<Vec<SrvRecord>> {
+        self.srv.read().await.get(&normalize(name)).cloned()
+    }
+
+    pub async fn srv_under(&self, name: &str) -> Vec<SrvRecord> {
+        let dot = format!(".{}", normalize(name));
+        let store = self.srv.read().await;
+        let mut keys: Vec<&String> = store
+            .keys()
+            .filter(|k| k.ends_with(&dot))
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys.into_iter().flat_map(|k| store[k].clone()).collect()
     }
 }
 
@@ -262,6 +297,76 @@ pub fn build_response_sized(
     out
 }
 
+pub fn build_response_srv(
+    query: &Query,
+    rcode: u16,
+    answers: &[SrvRecord],
+    max_packet: usize,
+) -> Vec<u8> {
+    let encoded = match encode_name(&query.name) {
+        Some(encoded) => encoded,
+        None => {
+            let mut out = Vec::with_capacity(HEADER_LEN);
+            out.extend_from_slice(&query.id.to_be_bytes());
+            out.extend_from_slice(&(0x8000 | (rcode & 0x000F)).to_be_bytes());
+            out.extend_from_slice(&[0u8; 8]);
+            return out;
+        }
+    };
+    let rrs: Vec<Vec<u8>> = if rcode == NOERROR {
+        answers
+            .iter()
+            .filter_map(|answer| {
+                let target = encode_name(&normalize(&answer.target))?;
+                let mut rr = Vec::with_capacity(encoded.len() + 16 + target.len());
+                rr.extend_from_slice(&encoded);
+                rr.extend_from_slice(&TYPE_SRV.to_be_bytes());
+                rr.extend_from_slice(&CLASS_IN.to_be_bytes());
+                rr.extend_from_slice(&5u32.to_be_bytes());
+                let rdlen = 6 + target.len();
+                rr.extend_from_slice(&(rdlen as u16).to_be_bytes());
+                rr.extend_from_slice(&answer.priority.to_be_bytes());
+                rr.extend_from_slice(&answer.weight.to_be_bytes());
+                rr.extend_from_slice(&answer.port.to_be_bytes());
+                rr.extend_from_slice(&target);
+                Some(rr)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut budget = max_packet.saturating_sub(HEADER_LEN + encoded.len() + 4);
+    let mut count = 0;
+    for rr in &rrs {
+        if rr.len() > budget {
+            break;
+        }
+        budget -= rr.len();
+        count += 1;
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + encoded.len() + 4 + count * 40);
+    out.extend_from_slice(&query.id.to_be_bytes());
+    let mut flags = 0x8000 | 0x0080 | (rcode & 0x000F);
+    if query.rd {
+        flags |= 0x0100;
+    }
+    if rcode == NOERROR && count < rrs.len() {
+        flags |= 0x0200;
+    }
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&(count as u16).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&encoded);
+    out.extend_from_slice(&query.qtype.to_be_bytes());
+    out.extend_from_slice(&query.qclass.to_be_bytes());
+    for rr in &rrs[..count] {
+        out.extend_from_slice(rr);
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub zone_suffix: String,
@@ -301,6 +406,19 @@ async fn forward(
 }
 
 async fn zone_response(query: &Query, records: &Records, max_packet: usize) -> Vec<u8> {
+    if query.qtype == TYPE_SRV {
+        if let Some(srvs) = records.get_srv(&query.name).await {
+            return build_response_srv(query, NOERROR, &srvs, max_packet);
+        }
+        let under = records.srv_under(&query.name).await;
+        if !under.is_empty() {
+            return build_response_srv(query, NOERROR, &under, max_packet);
+        }
+        return match records.get(&query.name).await {
+            Some(_) => build_response_sized(query, NOERROR, &[], max_packet),
+            None => build_response_sized(query, NXDOMAIN, &[], max_packet),
+        };
+    }
     let ips = records.get(&query.name).await;
     match ips {
         Some(ips) if query.qtype == TYPE_A => {
@@ -692,6 +810,166 @@ mod tests {
 
         let resp = ask(addr, &build_query(14, "example.com", TYPE_A)).await;
         assert_eq!(rcode(&resp), REFUSED);
+    }
+
+    fn parse_srv_answers(buf: &[u8]) -> Vec<(String, u16, u16, u16, String)> {
+        let mut pos = HEADER_LEN;
+        let _ = read_name(buf, &mut pos).unwrap();
+        pos += 4;
+        let ancount = ancount(buf);
+        let mut out = Vec::new();
+        for _ in 0..ancount {
+            let name = read_name(buf, &mut pos).unwrap();
+            let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+            let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+            assert_eq!(rtype, TYPE_SRV);
+            let body = pos + 10;
+            let priority = u16::from_be_bytes([buf[body], buf[body + 1]]);
+            let weight = u16::from_be_bytes([buf[body + 2], buf[body + 3]]);
+            let port = u16::from_be_bytes([buf[body + 4], buf[body + 5]]);
+            let mut tpos = body + 6;
+            let target = read_name(buf, &mut tpos).unwrap();
+            assert_eq!(tpos, body + rdlen);
+            pos = body + rdlen;
+            out.push((name, priority, weight, port, target));
+        }
+        out
+    }
+
+    #[test]
+    fn srv_response_encodes_rdata() {
+        let q = parse_query(&build_query(
+            7,
+            "_http._tcp.web.d.svc.cluster.local",
+            TYPE_SRV,
+        ))
+        .unwrap();
+        let answers = [SrvRecord {
+            priority: 0,
+            weight: 100,
+            port: 8080,
+            target: "web.d.svc.cluster.local".to_string(),
+        }];
+        let resp = build_response_srv(&q, NOERROR, &answers, MAX_PACKET);
+        assert_eq!(&resp[0..2], &7u16.to_be_bytes());
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(resp[2] & 0x02, 0, "single answer must not set TC");
+        let got = parse_srv_answers(&resp);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "_http._tcp.web.d.svc.cluster.local");
+        assert_eq!(got[0].1, 0);
+        assert_eq!(got[0].2, 100);
+        assert_eq!(got[0].3, 8080);
+        assert_eq!(got[0].4, "web.d.svc.cluster.local");
+    }
+
+    #[test]
+    fn srv_truncation_sets_tc_bit() {
+        let q = parse_query(&build_query(
+            8,
+            "_http._tcp.many.d.svc.cluster.local",
+            TYPE_SRV,
+        ))
+        .unwrap();
+        let answers: Vec<SrvRecord> = (1..=40u8)
+            .map(|i| SrvRecord {
+                priority: 0,
+                weight: 2,
+                port: 8080,
+                target: format!("p{i}.many.d.svc.cluster.local"),
+            })
+            .collect();
+        let resp = build_response_srv(&q, NOERROR, &answers, MAX_PACKET);
+        assert_eq!(resp[2] & 0x02, 0x02);
+        assert!((ancount(&resp) as usize) < answers.len());
+        assert!(resp.len() <= MAX_PACKET);
+        let resp = build_response_srv(&q, NOERROR, &answers, MAX_TCP_PACKET);
+        assert_eq!(resp[2] & 0x02, 0);
+        assert_eq!(ancount(&resp), 40);
+    }
+
+    #[tokio::test]
+    async fn serve_answers_srv_queries() {
+        let records = Records::new();
+        records
+            .set(
+                "web.default.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 5))],
+            )
+            .await;
+        records
+            .set(
+                "bare.default.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 6))],
+            )
+            .await;
+        records
+            .set_srv(
+                "_http._tcp.web.default.svc.cluster.local",
+                vec![SrvRecord {
+                    priority: 0,
+                    weight: 100,
+                    port: 8080,
+                    target: "web.default.svc.cluster.local".to_string(),
+                }],
+            )
+            .await;
+        records
+            .set_srv(
+                "_http._udp.web.default.svc.cluster.local",
+                vec![SrvRecord {
+                    priority: 0,
+                    weight: 100,
+                    port: 5353,
+                    target: "10-244-0-5.web.default.svc.cluster.local".to_string(),
+                }],
+            )
+            .await;
+        let addr = start(records, cfg(None)).await;
+
+        let resp = ask(
+            addr,
+            &build_query(21, "_http._tcp.web.default.svc.cluster.local", TYPE_SRV),
+        )
+        .await;
+        assert_eq!(&resp[0..2], &21u16.to_be_bytes());
+        assert_eq!(rcode(&resp), NOERROR);
+        let got = parse_srv_answers(&resp);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].3, 8080);
+        assert_eq!(got[0].4, "web.default.svc.cluster.local");
+
+        let resp = ask(
+            addr,
+            &build_query(22, "web.default.svc.cluster.local", TYPE_SRV),
+        )
+        .await;
+        assert_eq!(&resp[0..2], &22u16.to_be_bytes());
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 2, "bare name lists all named ports");
+
+        let resp = ask(
+            addr,
+            &build_query(23, "bare.default.svc.cluster.local", TYPE_SRV),
+        )
+        .await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 0, "known name without SRV is NODATA");
+
+        let resp = ask(
+            addr,
+            &build_query(24, "_https._tcp.web.default.svc.cluster.local", TYPE_SRV),
+        )
+        .await;
+        assert_eq!(rcode(&resp), NXDOMAIN);
+
+        let resp = ask(
+            addr,
+            &build_query(25, "web.default.svc.cluster.local", TYPE_A),
+        )
+        .await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 1, "A answers must not regress");
     }
 
     #[tokio::test]

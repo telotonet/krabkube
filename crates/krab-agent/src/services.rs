@@ -1,7 +1,7 @@
 use crate::client::Client;
 use crate::watcher::{self, Msg};
 use krab_controllers::util::{self, name, ns, s};
-use krab_dns::{Config as DnsConfig, Records};
+use krab_dns::{Config as DnsConfig, Records, SrvRecord};
 use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -268,6 +268,117 @@ pub fn dns_records(
     out
 }
 
+fn headless_targets(
+    slices: &BTreeMap<String, Value>,
+    namespace: &str,
+    svc: &str,
+) -> Vec<(String, SlicePort)> {
+    let mut out: Vec<(String, SlicePort)> = Vec::new();
+    for sl in slices.values() {
+        if ns(sl) != namespace || s(sl, "/metadata/labels/kubernetes.io~1service-name") != svc {
+            continue;
+        }
+        let ports: Vec<SlicePort> = sl["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                Some((
+                    p["name"].as_str().unwrap_or("").to_string(),
+                    u16::try_from(p["port"].as_u64()?).ok()?,
+                    p["protocol"].as_str().unwrap_or("TCP").to_string(),
+                ))
+            })
+            .collect();
+        for e in sl["endpoints"].as_array().into_iter().flatten() {
+            if e["conditions"]["ready"] == false {
+                continue;
+            }
+            let Some(addr) = e["addresses"][0].as_str() else {
+                continue;
+            };
+            let host = e["host"]
+                .as_str()
+                .filter(|h| !h.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| addr.replace(['.', ':'], "-"));
+            for p in &ports {
+                out.push((host.clone(), p.clone()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn dns_srv_records(
+    services: &BTreeMap<String, Value>,
+    slices: &BTreeMap<String, Value>,
+    domain: &str,
+) -> BTreeMap<String, Vec<SrvRecord>> {
+    let mut out = BTreeMap::new();
+    for svc in services.values() {
+        if s(svc, "/spec/type") == "ExternalName" {
+            continue;
+        }
+        let fqdn = format!("{}.{}.svc.{domain}", name(svc), ns(svc));
+        let headless = s(svc, "/spec/clusterIP") == "None";
+        let targets = if headless {
+            Some(headless_targets(slices, ns(svc), name(svc)))
+        } else {
+            None
+        };
+        for sp in svc["spec"]["ports"].as_array().into_iter().flatten() {
+            let Some(pname) = sp["name"].as_str().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let want_proto = sp["protocol"]
+                .as_str()
+                .unwrap_or("TCP")
+                .to_ascii_uppercase();
+            let proto = want_proto.to_ascii_lowercase();
+            let key = format!("_{pname}._{proto}.{fqdn}");
+            let mut recs: Vec<SrvRecord> = match &targets {
+                Some(targets) => targets
+                    .iter()
+                    .filter(|(_, (n, _, p))| n.eq_ignore_ascii_case(pname) && *p == want_proto)
+                    .map(|(host, (_, port, _))| SrvRecord {
+                        priority: 0,
+                        weight: 100,
+                        port: *port,
+                        target: format!("{host}.{fqdn}"),
+                    })
+                    .collect(),
+                None => sp["port"]
+                    .as_u64()
+                    .and_then(|p| u16::try_from(p).ok())
+                    .map(|port| {
+                        vec![SrvRecord {
+                            priority: 0,
+                            weight: 100,
+                            port,
+                            target: fqdn.clone(),
+                        }]
+                    })
+                    .unwrap_or_default(),
+            };
+            recs.sort_by(|a, b| (&a.target, a.port).cmp(&(&b.target, b.port)));
+            recs.dedup();
+            if recs.len() > 1 {
+                let weight = (100 / recs.len()).max(1) as u16;
+                for rec in &mut recs {
+                    rec.weight = weight;
+                }
+            }
+            if !recs.is_empty() {
+                out.insert(key, recs);
+            }
+        }
+    }
+    out
+}
+
 fn upstream() -> SocketAddr {
     std::fs::read_to_string("/etc/resolv.conf")
         .ok()
@@ -365,6 +476,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let mut slices: BTreeMap<String, Value> = BTreeMap::new();
     let mut last_script = String::new();
     let mut last_dns: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+    let mut last_srv: BTreeMap<String, Vec<SrvRecord>> = BTreeMap::new();
     loop {
         tokio::select! {
             m = srx.recv() => match m { Some(m) => apply_all(&mut services, m), None => return },
@@ -399,6 +511,16 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
                 records.remove(n).await;
             }
             last_dns = want;
+            let want_srv = dns_srv_records(&services, &slices, &domain);
+            for (n, recs) in &want_srv {
+                if last_srv.get(n) != Some(recs) {
+                    records.set_srv(n, recs.clone()).await;
+                }
+            }
+            for n in last_srv.keys().filter(|n| !want_srv.contains_key(*n)) {
+                records.remove_srv(n).await;
+            }
+            last_srv = want_srv;
         }
     }
 }
@@ -701,5 +823,96 @@ mod tests {
         less.remove("d/none");
         sync_store(&st, &less);
         assert_eq!(util::list(&st, "services/").len(), 2);
+    }
+
+    #[test]
+    fn srv_records_clusterip_targets_service() {
+        let (sv, sl) = maps();
+        let d = dns_srv_records(&sv, &sl, "cluster.local");
+        assert_eq!(d.len(), 1);
+        assert_eq!(
+            d["_http._tcp.web.d.svc.cluster.local"],
+            vec![SrvRecord {
+                priority: 0,
+                weight: 100,
+                port: 80,
+                target: "web.d.svc.cluster.local".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn srv_records_headless_per_host_targets_and_weights() {
+        let mut sv = BTreeMap::new();
+        sv.insert(
+            "d/hl2".into(),
+            svc(
+                "hl2",
+                "None",
+                json!([{"name": "http", "port": 80, "protocol": "TCP"}]),
+            ),
+        );
+        let mut sl = BTreeMap::new();
+        sl.insert(
+            "d/hl2-a".into(),
+            slice(
+                "hl2-a",
+                "hl2",
+                json!([
+                    {"addresses": ["10.42.1.7"], "host": "pod-a", "conditions": {"ready": true}},
+                    {"addresses": ["10.42.1.8"], "conditions": {"ready": true}},
+                    {"addresses": ["10.42.1.9"], "host": "gone", "conditions": {"ready": false}}
+                ]),
+                json!([{"name": "http", "port": 8080, "protocol": "TCP"}]),
+            ),
+        );
+        let d = dns_srv_records(&sv, &sl, "cluster.local");
+        assert_eq!(
+            d["_http._tcp.hl2.d.svc.cluster.local"],
+            vec![
+                SrvRecord {
+                    priority: 0,
+                    weight: 50,
+                    port: 8080,
+                    target: "10-42-1-8.hl2.d.svc.cluster.local".to_string()
+                },
+                SrvRecord {
+                    priority: 0,
+                    weight: 50,
+                    port: 8080,
+                    target: "pod-a.hl2.d.svc.cluster.local".to_string()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn srv_records_skip_externalname_and_honor_udp() {
+        let mut sv = BTreeMap::new();
+        sv.insert(
+            "d/ext".into(),
+            json!({"metadata": {"name": "ext", "namespace": "d"},
+                "spec": {"type": "ExternalName", "externalName": "example.com",
+                    "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}),
+        );
+        sv.insert(
+            "d/udp".into(),
+            svc(
+                "udp",
+                "10.43.0.9",
+                json!([{"name": "dns", "port": 53, "protocol": "UDP"}]),
+            ),
+        );
+        let d = dns_srv_records(&sv, &BTreeMap::new(), "cluster.local");
+        assert_eq!(
+            d["_dns._udp.udp.d.svc.cluster.local"],
+            vec![SrvRecord {
+                priority: 0,
+                weight: 100,
+                port: 53,
+                target: "udp.d.svc.cluster.local".to_string()
+            }]
+        );
+        assert!(!d.keys().any(|k| k.contains(".ext.")));
     }
 }

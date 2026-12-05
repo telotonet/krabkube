@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- krab-dns answers `SRV` queries for Services with named ports (RFC 2782):
+  `_http._tcp.<service>.<namespace>.svc.<domain>` over both UDP and TCP.
+  A ClusterIP Service answers with the Service FQDN as target and its
+  service port; a headless Service answers with one record per ready
+  endpoint (target `<endpoint-hostname>.<service-fqdn>`, or the dashed Pod
+  IP when the endpoint carries no hostname) and the endpoint port, with
+  weights normalized like CoreDNS. A query for the bare Service name lists
+  every named port. This closes a gap the `[Conformance]` "DNS for
+  services" tests exercise.
+
 - `--allow-host-path` accepts an exact file path in addition to a directory
   prefix, and only an exact-path entry opens a volume under a system
   directory: `--allow-host-path /etc/hosts` lets a Pod hostPath-mount the
