@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--allow-host-path` accepts an exact file path in addition to a directory
+  prefix, and only an exact-path entry opens a volume under a system
+  directory: `--allow-host-path /etc/hosts` lets a Pod hostPath-mount the
+  node's `/etc/hosts` (what the `KubeletManagedEtcHosts` conformance test
+  requires), while a prefix like `--allow-host-path /etc` still admits
+  nothing under `/etc`. krab still serves the kubelet-managed hosts file to
+  every container that does not mount `/etc/hosts` itself, and the node's
+  own file to `hostNetwork` pods, as before.
+
 - `krab agent --static-pods DIR` (opt-in, ADR 0016): every `v1/Pod` manifest
   file in the directory runs on this node without the API server being
   involved, like kubelet static Pods. Edits to a manifest recreate the Pod

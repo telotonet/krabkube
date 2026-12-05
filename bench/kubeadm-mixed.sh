@@ -167,7 +167,7 @@ json.dump({"defaultAction": "SCMP_ACT_ERRNO", "architectures": ["SCMP_ARCH_X86_6
            "syscalls": [{"names": names, "action": "SCMP_ACT_ALLOW"}]}, open(sys.argv[1], "w"))
 EOPY
   chmod 644 "$TMP/cfg/seccomp.json"
-  seccomp_args=(--native-seccomp-profile /cfg/seccomp.json --allow-host-path /tmp --allow-host-path /etc)
+  seccomp_args=(--native-seccomp-profile /cfg/seccomp.json --allow-host-path /tmp --allow-host-path /etc/hosts)
 fi
 docker run -d --name "$KN" --privileged --cgroupns=private --network "$NET" --ip $SUBNET.4 --hostname krab1 --label krab.io/bench=1 \
   -v "$TMP/cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v "$KN-data":/data krab-node:dev \

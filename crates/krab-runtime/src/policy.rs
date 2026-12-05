@@ -97,9 +97,14 @@ pub fn host_path(path: &str, allow: &[PathBuf]) -> Result<PathBuf, String> {
             "hostPath {path:?} is forbidden: container runtime sockets may not be mounted"
         ));
     }
-    if real == Path::new("/") || DENY.iter().any(|d| real.starts_with(d)) {
+    let exact = allow.iter().any(|a| {
+        std::fs::canonicalize(a)
+            .map(|ca| ca == real)
+            .unwrap_or(false)
+    });
+    if real == Path::new("/") || (!exact && DENY.iter().any(|d| real.starts_with(d))) {
         return Err(format!(
-            "hostPath {path:?} is forbidden: system directories may not be mounted"
+            "hostPath {path:?} is forbidden: system directories may not be mounted, an --allow-host-path entry must name the exact path"
         ));
     }
     let inside = allow.iter().any(|a| {
@@ -148,6 +153,15 @@ mod tests {
         assert!(host_path("/", &allow).is_err());
         assert!(host_path("/", &[PathBuf::from("/")]).is_err());
         assert!(host_path("/etc", &[PathBuf::from("/")]).is_err());
+        assert!(host_path("/etc/hosts", &allow).is_err());
+        assert!(host_path("/etc/hosts", &[]).is_err());
+        assert!(host_path("/etc/hosts", &[PathBuf::from("/etc")]).is_err());
+        #[cfg(unix)]
+        {
+            assert!(host_path("/etc/hosts", &[PathBuf::from("/etc/hosts")]).is_ok());
+            assert!(host_path("/etc/hosts/", &[PathBuf::from("/etc/hosts")]).is_ok());
+            assert!(host_path("/etc/hosts.d", &[PathBuf::from("/etc/hosts")]).is_err());
+        }
         assert!(host_path("/var/run/docker.sock", &[PathBuf::from("/")]).is_err());
         assert!(host_path(&format!("{a}/../x"), &allow).is_err());
         assert!(host_path(&format!("{a}/x:rw"), &allow).is_err());

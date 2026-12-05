@@ -19,11 +19,11 @@ fn usage() -> ! {
          \x20            [--store-sync immediate|eventual] [--volume-root PATH] [--network NAME]\n\
          \x20            [--node-name NAME] [--insecure-http] [--no-controllers]\n\
          \x20            [--encryption-key-file PATH]\n\
-         \x20            [--allow-host-path DIR]... [--runtime docker|native]\n\
+         \x20            [--allow-host-path PATH]... [--runtime docker|native]\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-hostnet]\n\
          \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR] [--native-svc6-cidr CIDR] [--native-allow-cidr CIDR]...\n\
          \x20  krab agent --kubeconfig FILE --node-name NAME [--runtime docker|native] [--node-ip IP]\n\
-         \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path DIR]...\n\
+         \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path PATH]...\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR|auto]\n\
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR] [--static-pods DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
@@ -351,10 +351,10 @@ fn agent(args: &[String]) {
             "--allow-host-path" => {
                 let d = next_val(&mut rest, &name);
                 match std::fs::canonicalize(&d) {
-                    Ok(p) if p.is_dir() && p != Path::new("/") => allow_host.push(p),
+                    Ok(p) if p != Path::new("/") => allow_host.push(p),
                     Ok(_) => fail(
                         &d,
-                        "--allow-host-path must be an existing directory other than /",
+                        "--allow-host-path must be an existing path other than /",
                     ),
                     Err(e) => fail(&d, e),
                 }
@@ -603,10 +603,10 @@ fn serve(args: &[String]) {
             "--allow-host-path" => {
                 let d = next_val(&mut rest, &name);
                 match std::fs::canonicalize(&d) {
-                    Ok(p) if p.is_dir() && p != Path::new("/") => allow_host.push(p),
+                    Ok(p) if p != Path::new("/") => allow_host.push(p),
                     Ok(_) => fail(
                         &d,
-                        "--allow-host-path must be an existing directory other than /",
+                        "--allow-host-path must be an existing path other than /",
                     ),
                     Err(e) => fail(&d, e),
                 }

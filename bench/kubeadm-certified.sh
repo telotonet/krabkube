@@ -176,8 +176,8 @@ run_krab_worker() {
     --node-name "$name" --runtime native --youki /usr/local/bin/youki --native-root /data/native --volume-root /data/volumes \
     --serving-dir /data/serving --native-allow-cidr "$NET_BASE.2/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 \
     --service-proxy --cluster-dns --allow-host-network --allow-privileged --allow-probe-host --network-policy \
-    --native-seccomp-profile /cfg/seccomp.json --allow-host-path /tmp --allow-host-path /etc \
-    --allow-host-path /var/lib/sonobuoy >/dev/null
+    --native-seccomp-profile /cfg/seccomp.json --allow-host-path /tmp \
+    --allow-host-path /etc/hosts --allow-host-path /var/lib/sonobuoy >/dev/null
 }
 docker volume create "$K1-data" >/dev/null
 docker volume create "$K2-data" >/dev/null

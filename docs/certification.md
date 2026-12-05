@@ -69,7 +69,7 @@
 
 **Критерии готовности проекта (боевой список)** [вывод из требований §3]:
 - [ ] matrix CI на kubeadm/k3s 1.35–1.37 зелёная (kubeadm-mixed.sh + node-checks расширены на новые minors);
-- [ ] `KubeletManagedEtcHosts` + privilege-спецpass в конфиге по умолчанию для certified-стенда;
+- [x] `KubeletManagedEtcHosts` закрыт opt-in'ом `--allow-host-path /etc/hosts` (exact-path семантика: префикс в системный каталог не пускает, только точный путь; README + docs/AGENT.md); стенд certified-конфига (`bench/kubeadm-certified.sh`) передаёт флаг. Второй прежний падающий спек NodeConformance — «should allow privilege escalation when not explicitly set and uid != 0» — НЕ входит в `[Conformance]` (подтверждено grep conformance.yaml release-1.34: 0 совпадений; в самом тесте апстрим пишет «Can not be promoted to Conformance»; проверено 05.12), обязательный `[Conformance]`-вариант `allowPrivilegeEscalation=false` проходит. Krab остаётся строже апстрима (no-new-privileges при unset), это задокументировано в README как намеренное отклонение — по критерию 2 это допустимо, отдельный флаг не нужен;
 - [ ] три прогона `sonobuoy run --mode=certified-conformance` (или Hydrophone) на кластере «control plane + только krab-воркеры», e2e.log/junit_01.xml без единого падения; Sonobuoy ≥ v0.53.2 [подтв.] instructions.md;
 - [ ] README подачи: полные шаги установки/настройки внутри README (не ссылка), как воспроизвести прогон;
 - [ ] PRODUCT.yaml (vendor/name/version продукта/logo SVG/contact), logo с именем krab, не похожий на Kubernetes-logo;
