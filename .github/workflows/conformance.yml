@@ -39,6 +39,7 @@ jobs:
       - name: Run conformance specs on a kubeadm 1.34 cluster
         env:
           E2E_FOCUS: ${{ (github.event_name == 'schedule' || inputs.port_forward) && 'Kubectl Port forwarding' || inputs.focus }}
+          E2E_TIMEOUT: ${{ (github.event_name == 'schedule' || inputs.port_forward) && '25m' || '90m' }}
         run: |
           set -o pipefail
           KRAB="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/krab" \
