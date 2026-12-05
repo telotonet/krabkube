@@ -75,29 +75,55 @@ async fn exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 ) -> Result<(), String> {
     stream.write_all(req).await.map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
-    let mut buf = [0u8; 64];
-    let mut got = 0;
-    while got < 12 {
-        let n = stream
-            .read(&mut buf[got..])
-            .await
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+    loop {
+        let mut buf = [0u8; 12];
+        let mut got = 0;
+        while got < 12 {
+            let n = stream
+                .read(&mut buf[got..])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            got += n;
         }
-        got += n;
+        if got < 12 || !matches!(&buf[..9], b"HTTP/1.0 " | b"HTTP/1.1 ") {
+            return Err("malformed HTTP response".into());
+        }
+        let code = StatusCode::from_bytes(&buf[9..12]).map_err(|_| "malformed HTTP response")?;
+        if code.is_informational() {
+            skip_informational(&mut stream).await?;
+            continue;
+        }
+        return if code.is_success() || code.is_redirection() {
+            Ok(())
+        } else {
+            Err(format!(
+                "HTTP probe failed with statuscode: {}",
+                code.as_u16()
+            ))
+        };
     }
-    if got < 12 || !matches!(&buf[..9], b"HTTP/1.0 " | b"HTTP/1.1 ") {
-        return Err("malformed HTTP response".into());
-    }
-    let code = StatusCode::from_bytes(&buf[9..12]).map_err(|_| "malformed HTTP response")?;
-    if code.is_success() || code.is_redirection() {
-        Ok(())
-    } else {
-        Err(format!(
-            "HTTP probe failed with statuscode: {}",
-            code.as_u16()
-        ))
+}
+
+async fn skip_informational<S: AsyncReadExt + Unpin>(mut stream: S) -> Result<(), String> {
+    const WANT: &[u8] = b"\r\n\r\n";
+    let mut matched = 0usize;
+    loop {
+        let mut b = [0u8; 1];
+        let n = stream.read(&mut b).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(());
+        }
+        if b[0] == WANT[matched] {
+            matched += 1;
+            if matched == WANT.len() {
+                return Ok(());
+            }
+        } else {
+            matched = usize::from(b[0] == WANT[0]);
+        }
     }
 }
 
@@ -279,5 +305,65 @@ mod tests {
         ] {
             assert!(http_request(&probe, "127.0.0.1:8080").is_err());
         }
+    }
+
+    async fn answered(pre: &[&[u8]], final_: &[u8]) -> Result<(), String> {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let t = tokio::spawn(async move { exchange(client, b"GET / HTTP/1.1\r\n\r\n").await });
+        let mut sink = [0u8; 64];
+        let _ = tokio::time::timeout(Duration::from_secs(5), server.read(&mut sink)).await;
+        for part in pre {
+            server.write_all(part).await.unwrap();
+        }
+        server.write_all(final_).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), t)
+            .await
+            .expect("probe stuck")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_probe_succeeds_behind_informational_responses() {
+        assert!(
+            answered(
+                &[
+                    b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\n",
+                    b"HTTP/1.1 100 Continue\r\n\r\n",
+                ],
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_probe_reports_the_final_status_after_informational() {
+        let err = answered(
+            &[b"HTTP/1.1 100 Continue\r\nX: y\r\n\r\n"],
+            b"HTTP/1.1 503 Slow Down\r\n\r\n",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "HTTP probe failed with statuscode: 503");
+    }
+
+    #[tokio::test]
+    async fn http_probe_fails_on_connection_closed_after_informational() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let t = tokio::spawn(async move { exchange(client, b"GET / HTTP/1.1\r\n\r\n").await });
+        let mut sink = [0u8; 64];
+        let _ = tokio::time::timeout(Duration::from_secs(5), server.read(&mut sink)).await;
+        server
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .unwrap();
+        drop(server);
+        let err = tokio::time::timeout(Duration::from_secs(5), t)
+            .await
+            .expect("probe stuck")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "malformed HTTP response");
     }
 }

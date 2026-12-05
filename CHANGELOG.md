@@ -167,6 +167,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP probes no longer misjudge a server that sends `1xx` informational
+  responses: `100 Continue` and `103 Early Hints` lines (with their headers)
+  are skipped and the probe is judged on the final status, as the Go client
+  behind the kubelet does. Before, the first status line decided the result,
+  so an Early Hints in front of a `200` failed the liveness probe and could
+  drive a restart cycle.
 - Recreating a Pod under the same name after a force delete no longer cuts
   the old instance's termination short: a name collision with a container
   owned by a different Pod UID used to force-remove that container, so the
