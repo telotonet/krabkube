@@ -167,6 +167,10 @@ json.dump({"defaultAction": "SCMP_ACT_ERRNO", "architectures": ["SCMP_ARCH_X86_6
 EOPY
 chmod 644 "$TMP/cfg/seccomp.json"
 
+# --allow-host-path / (exact entry, not a prefix): sonobuoy's systemd-logs
+# DaemonSet — one of the two default certified-conformance plugins — mounts the
+# node root at / like any node agent log collector; kubelet allows it, krab
+# opens it only through the exact entry.
 run_krab_worker() {
   local container=$1 name=$2 ip=$3 volume=$4
   docker run -d --name "$container" --privileged --cgroupns=private --network "$NET" --ip "$ip" --hostname "$name" --label krab.io/bench=1 \
@@ -177,7 +181,7 @@ run_krab_worker() {
     --serving-dir /data/serving --native-allow-cidr "$NET_BASE.2/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 \
     --service-proxy --cluster-dns --allow-host-network --allow-privileged --allow-probe-host --network-policy \
     --native-seccomp-profile /cfg/seccomp.json --allow-host-path /tmp \
-    --allow-host-path /etc/hosts --allow-host-path /var/lib/sonobuoy >/dev/null
+    --allow-host-path /etc/hosts --allow-host-path /var/lib/sonobuoy --allow-host-path / >/dev/null
 }
 docker volume create "$K1-data" >/dev/null
 docker volume create "$K2-data" >/dev/null
@@ -238,13 +242,16 @@ docker cp "$CP:/etc/kubernetes/admin.conf" "$TMP/admin.conf" >/dev/null
 chmod 600 "$TMP/admin.conf"
 export KUBECONFIG="$TMP/admin.conf"
 
-sono_args=(--mode=certified-conformance --wait
+sono_args=(--wait
   --sonobuoy-image "registry.k8s.io/sonobuoy:$SONO_VERSION"
   --kubernetes-version "$SERVER_VERSION"
   "--plugin-env=e2e.E2E_EXTRA_ARGS=--progress-report-url=http://localhost:8099/progress --non-blocking-taints=node-role.kubernetes.io/control-plane")
 if [[ -n "$DEBUG_FOCUS" ]]; then
+  # sonobuoy rejects --mode together with --e2e-focus; debug runs use the focus alone.
   sono_args+=(--e2e-focus "$DEBUG_FOCUS")
   echo "Debug run with focus: $DEBUG_FOCUS" >&2
+else
+  sono_args+=(--mode=certified-conformance)
 fi
 
 set +e
