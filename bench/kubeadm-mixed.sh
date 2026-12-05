@@ -238,10 +238,14 @@ if [[ -n "${E2E_FOCUS:-}" ]]; then
   mkdir -m 700 "$TMP/e2e"
   echo "Pulling e2e image registry.k8s.io/conformance:${E2E_VERSION:-v1.34.0}"
   docker pull "registry.k8s.io/conformance:${E2E_VERSION:-v1.34.0}" 2>&1 | tail -3
+  seed_args=()
+  if [[ -n "${E2E_SEED:-}" ]]; then
+    seed_args+=("--seed=$E2E_SEED")
+  fi
   docker run --rm --user "$(id -u):$(id -g)" --network "$NET" -v "$TMP/admin.conf":/kube.conf:ro -v "$TMP/e2e":/out \
     --entrypoint /usr/local/bin/ginkgo "registry.k8s.io/conformance:${E2E_VERSION:-v1.34.0}" --procs="${E2E_PROCS:-4}" --no-color \
     --focus="$E2E_FOCUS" --skip="${E2E_SKIP:-}" --timeout="${E2E_TIMEOUT:-3h}" \
-    --poll-progress-after=2m --poll-progress-interval=2m /usr/local/bin/e2e.test -- \
+    --poll-progress-after=2m --poll-progress-interval=2m "${seed_args[@]}" /usr/local/bin/e2e.test -- \
     --kubeconfig=/kube.conf --provider=skeleton --report-dir=/out \
     ${E2E_EXTRA:-} --non-blocking-taints=node-role.kubernetes.io/control-plane,krab.io/e2e-skip 2>&1 | tee "${E2E_LOG:-$PWD/e2e-node.log}" || e2e_status=$?
   if ! cp "$TMP"/e2e/junit*.xml "${E2E_LOG:-$PWD/e2e-node.log}.xml"; then
