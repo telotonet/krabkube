@@ -171,7 +171,7 @@ run_krab_worker() {
   local container=$1 name=$2 ip=$3 volume=$4
   docker run -d --name "$container" --privileged --cgroupns=private --network "$NET" --ip "$ip" --hostname "$name" --label krab.io/bench=1 \
     -v "$TMP/cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v "$volume":/data krab-node:dev \
-    sh -ec 'mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
+    sh -ec 'mkdir /sys/fs/cgroup/agent; mkdir -p /var/lib/sonobuoy; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
     krab agent join --server "https://$NET_BASE.2:6443" --token-file /cfg/token --ca-hash "$HASH" --data-dir /data/agent \
     --node-name "$name" --runtime native --youki /usr/local/bin/youki --native-root /data/native --volume-root /data/volumes \
     --serving-dir /data/serving --native-allow-cidr "$NET_BASE.2/32" --native-subnet auto --cluster-cidr 10.42.0.0/16 \
