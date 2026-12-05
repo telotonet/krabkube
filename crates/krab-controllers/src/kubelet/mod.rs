@@ -927,6 +927,49 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unsafe_sysctl_terminates_containers_from_before_the_gate() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        {
+            // The Pod started before the safe list existed (pre-0.2.9 agent).
+            let mut s = rt.st.lock().unwrap();
+            let mut labels = BTreeMap::new();
+            labels.insert("krab.io/managed".into(), "true".into());
+            labels.insert("krab.io/uid".into(), "u-sys".into());
+            labels.insert("krab.io/container".into(), "c".into());
+            s.containers.insert(
+                "old".into(),
+                krab_runtime::ContainerInfo {
+                    id: "old".into(),
+                    name: "krab_default_p_c".into(),
+                    image: "app:1".into(),
+                    state: "running".into(),
+                    labels,
+                    ..Default::default()
+                },
+            );
+        }
+        let _t = start(&st, &rt, cfg("sysctl-teardown"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-sys",
+                json!({"securityContext": {"sysctls": [{"name": "kernel.msgmax", "value": "1"}]},
+                    "containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| util::get(&st, "pods/default/p").unwrap()["status"]["reason"] == "SysctlForbidden")
+            .await;
+        assert!(
+            rt.by_name("krab_default_p_c").is_none(),
+            "containers started before the safe list must not survive the rejection"
+        );
+        assert_eq!(rt.count("create"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shared_process_namespace_fails_the_pod() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

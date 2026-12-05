@@ -167,6 +167,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A Pod that started before the sysctl safe list existed (agents before
+  0.2.9) and is rejected by the `SysctlForbidden` gate after an upgrade now
+  has its containers terminated: the rejection wrote `Failed` without
+  teardown, so the container — still running with the forbidden sysctl —
+  stayed alive under the terminal Pod forever.
 - HTTP probes no longer misjudge a server that sends `1xx` informational
   responses: `100 Continue` and `103 Early Hints` lines (with their headers)
   are skipped and the probe is judged on the final status, as the Go client

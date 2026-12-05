@@ -590,6 +590,7 @@ impl<R: Runtime> Worker<R> {
         };
         let msg = format!("forbidden sysctl: {name:?} is not in the safe list of this node");
         self.event("SysctlForbidden", &msg, true);
+        self.teardown(false).await;
         let uid = self.uid.clone();
         util::update(&self.sh.store, &self.key, |p| {
             if util::uid(p) != uid {
