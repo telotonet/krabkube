@@ -390,6 +390,23 @@ static Pod running with its mirror published to the API, 6944 idle and
 inside the budget (10240 idle, 15360 with 20 Pods).
 [Static Pods RSS pair](https://github.com/telotonet/krabkube/actions/runs/47481584467)
 
+## DNS fixes candidate pair and the stale IPv6 table restart (2026-12-05)
+
+Pair on one runner at 9595f9a: release v0.2.9 measured 5848 KiB idle and
+8576 KiB with 20 Pods, the candidate 6436 idle and 9096 KiB, restarts 0/0.
+The candidate idle matches the earlier 84afee9 pair exactly and the idle
+shift over the release stays within the recorded binary layout effect; it
+re-pins with the 0.2.10 baseline. Both sides sit inside the budget (10240
+idle, 15360 with 20 Pods).
+[Candidate RSS pair](https://github.com/telotonet/krabkube/actions/runs/47504339557)
+
+The dual-stack worker at efc3121 measured 6500 KiB idle, 7640 KiB after the
+dual Service/DNS scenario and 9852 KiB with 23 Pods, restarts 0, inside the
+budget. The restart scenario added the stale-table check and it passed:
+"Passed agent restart removes the stale IPv6 service table" confirms efc3121
+removes krab_svc ip6 rules for services deleted while the agent was down.
+[Dual-stack restart run](https://github.com/telotonet/krabkube/actions/runs/47504562149)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
