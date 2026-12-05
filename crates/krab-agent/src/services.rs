@@ -1,7 +1,7 @@
 use crate::client::Client;
 use crate::watcher::{self, Msg};
 use krab_controllers::util::{self, name, ns, s};
-use krab_dns::{Config as DnsConfig, Records, SrvRecord};
+use krab_dns::{Config as DnsConfig, Records, SrvRecord, reverse_name};
 use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -221,6 +221,21 @@ fn script_with_cleanup(prev: &str, script: String) -> String {
     }
 }
 
+fn cluster_ips(svc: &Value) -> Vec<IpAddr> {
+    match svc["spec"]["clusterIPs"].as_array() {
+        Some(list) => list
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|a| a.parse::<IpAddr>().ok())
+            .collect(),
+        None => s(svc, "/spec/clusterIP")
+            .parse::<IpAddr>()
+            .ok()
+            .into_iter()
+            .collect(),
+    }
+}
+
 pub fn dns_records(
     services: &BTreeMap<String, Value>,
     slices: &BTreeMap<String, Value>,
@@ -243,26 +258,29 @@ pub fn dns_records(
                     out.insert(fqdn, ips.into_iter().collect());
                 }
             }
-            cip => {
-                let mut ips: BTreeSet<IpAddr> = BTreeSet::new();
-                match svc["spec"]["clusterIPs"].as_array() {
-                    Some(list) => {
-                        for a in list.iter().filter_map(Value::as_str) {
-                            if let Ok(ip) = a.parse::<IpAddr>() {
-                                ips.insert(ip);
-                            }
-                        }
-                    }
-                    None => {
-                        if let Ok(ip) = cip.parse::<IpAddr>() {
-                            ips.insert(ip);
-                        }
-                    }
-                }
+            _ => {
+                let ips: BTreeSet<IpAddr> = cluster_ips(svc).into_iter().collect();
                 if !ips.is_empty() {
                     out.insert(fqdn, ips.into_iter().collect());
                 }
             }
+        }
+    }
+    out
+}
+
+pub fn dns_ptr_records(
+    services: &BTreeMap<String, Value>,
+    domain: &str,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for svc in services.values() {
+        if s(svc, "/spec/type") == "ExternalName" || s(svc, "/spec/clusterIP") == "None" {
+            continue;
+        }
+        let fqdn = format!("{}.{}.svc.{domain}", name(svc), ns(svc));
+        for ip in cluster_ips(svc) {
+            out.insert(reverse_name(&ip), vec![fqdn.clone()]);
         }
     }
     out
@@ -477,6 +495,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let mut last_script = String::new();
     let mut last_dns: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     let mut last_srv: BTreeMap<String, Vec<SrvRecord>> = BTreeMap::new();
+    let mut last_ptr: BTreeMap<String, Vec<String>> = BTreeMap::new();
     loop {
         tokio::select! {
             m = srx.recv() => match m { Some(m) => apply_all(&mut services, m), None => return },
@@ -521,6 +540,16 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
                 records.remove_srv(n).await;
             }
             last_srv = want_srv;
+            let want_ptr = dns_ptr_records(&services, &domain);
+            for (n, targets) in &want_ptr {
+                if last_ptr.get(n) != Some(targets) {
+                    records.set_ptr(n, targets.clone()).await;
+                }
+            }
+            for n in last_ptr.keys().filter(|n| !want_ptr.contains_key(*n)) {
+                records.remove_ptr(n).await;
+            }
+            last_ptr = want_ptr;
         }
     }
 }
@@ -914,5 +943,31 @@ mod tests {
             }]
         );
         assert!(!d.keys().any(|k| k.contains(".ext.")));
+    }
+
+    #[test]
+    fn ptr_records_cover_clusterip_services_only() {
+        let (mut sv, _) = maps();
+        sv.insert(
+            "d/dual".into(),
+            json!({"metadata": {"name": "dual", "namespace": "d"},
+                "spec": {"clusterIP": "10.43.0.7",
+                    "clusterIPs": ["10.43.0.7", "fd00:96::7"],
+                    "ports": [{"port": 80}]}}),
+        );
+        let d = dns_ptr_records(&sv, "cluster.local");
+        assert_eq!(
+            d["5.0.43.10.in-addr.arpa"],
+            vec!["web.d.svc.cluster.local".to_string()]
+        );
+        assert_eq!(
+            d["6.0.43.10.in-addr.arpa"],
+            vec!["none.d.svc.cluster.local".to_string()]
+        );
+        assert_eq!(
+            d[&reverse_name(&IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 7)))],
+            vec!["dual.d.svc.cluster.local".to_string()]
+        );
+        assert!(!d.values().any(|t| t[0].starts_with("hl.")));
     }
 }

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- krab-dns answers `PTR` queries for Service ClusterIPs: a reverse lookup of
+  a ClusterIP (IPv4 `in-addr.arpa`, IPv6 `ip6.arpa`) over UDP and TCP returns
+  the Service FQDN, matching the `kubernetes cluster.local in-addr.arpa
+  ip6.arpa` zone that kubeadm's CoreDNS runs for the `[Conformance]` "DNS for
+  services" tests. Reverse names krab has no record for keep falling through
+  to the upstream resolver.
 - krab-dns answers `SRV` queries for Services with named ports (RFC 2782):
   `_http._tcp.<service>.<namespace>.svc.<domain>` over both UDP and TCP.
   A ClusterIP Service answers with the Service FQDN as target and its

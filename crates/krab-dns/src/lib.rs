@@ -10,6 +10,7 @@ use tokio::sync::{RwLock, Semaphore};
 
 pub const CLASS_IN: u16 = 1;
 pub const TYPE_A: u16 = 1;
+pub const TYPE_PTR: u16 = 12;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_SRV: u16 = 33;
 
@@ -77,6 +78,7 @@ pub struct SrvRecord {
 pub struct Records {
     ips: Arc<RwLock<HashMap<String, Vec<IpAddr>>>>,
     srv: Arc<RwLock<HashMap<String, Vec<SrvRecord>>>>,
+    ptr: Arc<RwLock<HashMap<String, Vec<String>>>>,
 }
 
 impl Records {
@@ -106,6 +108,18 @@ impl Records {
 
     pub async fn get_srv(&self, name: &str) -> Option<Vec<SrvRecord>> {
         self.srv.read().await.get(&normalize(name)).cloned()
+    }
+
+    pub async fn set_ptr(&self, name: &str, targets: Vec<String>) {
+        self.ptr.write().await.insert(normalize(name), targets);
+    }
+
+    pub async fn remove_ptr(&self, name: &str) {
+        self.ptr.write().await.remove(&normalize(name));
+    }
+
+    pub async fn get_ptr(&self, name: &str) -> Option<Vec<String>> {
+        self.ptr.read().await.get(&normalize(name)).cloned()
     }
 
     pub async fn srv_under(&self, name: &str) -> Vec<SrvRecord> {
@@ -235,109 +249,44 @@ pub fn build_response(query: &Query, rcode: u16, answers: &[IpAddr]) -> Vec<u8> 
     build_response_sized(query, rcode, answers, MAX_PACKET)
 }
 
-pub fn build_response_sized(
-    query: &Query,
-    rcode: u16,
-    answers: &[IpAddr],
-    max_packet: usize,
-) -> Vec<u8> {
-    let encoded = match encode_name(&query.name) {
-        Some(encoded) => encoded,
-        None => {
-            let mut out = Vec::with_capacity(HEADER_LEN);
-            out.extend_from_slice(&query.id.to_be_bytes());
-            out.extend_from_slice(&(0x8000 | (rcode & 0x000F)).to_be_bytes());
-            out.extend_from_slice(&[0u8; 8]);
-            return out;
-        }
-    };
-    let mut budget = max_packet.saturating_sub(HEADER_LEN + encoded.len() + 4);
-    let mut count = 0;
-    if rcode == NOERROR {
-        for ip in answers {
-            let len = encoded.len() + 10 + record_family(ip).1;
-            if len > budget {
-                break;
-            }
-            budget -= len;
-            count += 1;
-        }
-    }
-    let mut out = Vec::with_capacity(HEADER_LEN + encoded.len() + 4 + count * (encoded.len() + 26));
+fn short_header(query: &Query, rcode: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN);
     out.extend_from_slice(&query.id.to_be_bytes());
-    let mut flags = 0x8000 | 0x0080 | (rcode & 0x000F);
-    if query.rd {
-        flags |= 0x0100;
-    }
-    if rcode == NOERROR && count < answers.len() {
-        flags |= 0x0200;
-    }
-    out.extend_from_slice(&flags.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&(count as u16).to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&encoded);
-    out.extend_from_slice(&query.qtype.to_be_bytes());
-    out.extend_from_slice(&query.qclass.to_be_bytes());
-    if rcode == NOERROR {
-        for ip in &answers[..count] {
-            let (rdtype, rdlen) = record_family(ip);
-            out.extend_from_slice(&encoded);
-            out.extend_from_slice(&rdtype.to_be_bytes());
-            out.extend_from_slice(&CLASS_IN.to_be_bytes());
-            out.extend_from_slice(&5u32.to_be_bytes());
-            out.extend_from_slice(&(rdlen as u16).to_be_bytes());
-            match ip {
-                IpAddr::V4(ip) => out.extend_from_slice(&ip.octets()),
-                IpAddr::V6(ip) => out.extend_from_slice(&ip.octets()),
-            }
-        }
-    }
+    out.extend_from_slice(&(0x8000 | (rcode & 0x000F)).to_be_bytes());
+    out.extend_from_slice(&[0u8; 8]);
     out
 }
 
-pub fn build_response_srv(
+fn rr_header(encoded: &[u8], rdtype: u16, rdlen: usize) -> Vec<u8> {
+    let mut rr = Vec::with_capacity(encoded.len() + 10 + rdlen);
+    rr.extend_from_slice(encoded);
+    rr.extend_from_slice(&rdtype.to_be_bytes());
+    rr.extend_from_slice(&CLASS_IN.to_be_bytes());
+    rr.extend_from_slice(&5u32.to_be_bytes());
+    rr.extend_from_slice(&(rdlen as u16).to_be_bytes());
+    rr
+}
+
+fn ip_rr(encoded: &[u8], ip: &IpAddr) -> Vec<u8> {
+    let (rdtype, rdlen) = record_family(ip);
+    let mut rr = rr_header(encoded, rdtype, rdlen);
+    match ip {
+        IpAddr::V4(ip) => rr.extend_from_slice(&ip.octets()),
+        IpAddr::V6(ip) => rr.extend_from_slice(&ip.octets()),
+    }
+    rr
+}
+
+fn assemble_response(
     query: &Query,
     rcode: u16,
-    answers: &[SrvRecord],
+    encoded: &[u8],
+    rrs: &[Vec<u8>],
     max_packet: usize,
 ) -> Vec<u8> {
-    let encoded = match encode_name(&query.name) {
-        Some(encoded) => encoded,
-        None => {
-            let mut out = Vec::with_capacity(HEADER_LEN);
-            out.extend_from_slice(&query.id.to_be_bytes());
-            out.extend_from_slice(&(0x8000 | (rcode & 0x000F)).to_be_bytes());
-            out.extend_from_slice(&[0u8; 8]);
-            return out;
-        }
-    };
-    let rrs: Vec<Vec<u8>> = if rcode == NOERROR {
-        answers
-            .iter()
-            .filter_map(|answer| {
-                let target = encode_name(&normalize(&answer.target))?;
-                let mut rr = Vec::with_capacity(encoded.len() + 16 + target.len());
-                rr.extend_from_slice(&encoded);
-                rr.extend_from_slice(&TYPE_SRV.to_be_bytes());
-                rr.extend_from_slice(&CLASS_IN.to_be_bytes());
-                rr.extend_from_slice(&5u32.to_be_bytes());
-                let rdlen = 6 + target.len();
-                rr.extend_from_slice(&(rdlen as u16).to_be_bytes());
-                rr.extend_from_slice(&answer.priority.to_be_bytes());
-                rr.extend_from_slice(&answer.weight.to_be_bytes());
-                rr.extend_from_slice(&answer.port.to_be_bytes());
-                rr.extend_from_slice(&target);
-                Some(rr)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     let mut budget = max_packet.saturating_sub(HEADER_LEN + encoded.len() + 4);
     let mut count = 0;
-    for rr in &rrs {
+    for rr in rrs {
         if rr.len() > budget {
             break;
         }
@@ -358,13 +307,104 @@ pub fn build_response_srv(
     out.extend_from_slice(&(count as u16).to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&encoded);
+    out.extend_from_slice(encoded);
     out.extend_from_slice(&query.qtype.to_be_bytes());
     out.extend_from_slice(&query.qclass.to_be_bytes());
     for rr in &rrs[..count] {
         out.extend_from_slice(rr);
     }
     out
+}
+
+pub fn build_response_sized(
+    query: &Query,
+    rcode: u16,
+    answers: &[IpAddr],
+    max_packet: usize,
+) -> Vec<u8> {
+    let encoded = match encode_name(&query.name) {
+        Some(encoded) => encoded,
+        None => return short_header(query, rcode),
+    };
+    let rrs: Vec<Vec<u8>> = if rcode == NOERROR {
+        answers.iter().map(|ip| ip_rr(&encoded, ip)).collect()
+    } else {
+        Vec::new()
+    };
+    assemble_response(query, rcode, &encoded, &rrs, max_packet)
+}
+
+pub fn build_response_srv(
+    query: &Query,
+    rcode: u16,
+    answers: &[SrvRecord],
+    max_packet: usize,
+) -> Vec<u8> {
+    let encoded = match encode_name(&query.name) {
+        Some(encoded) => encoded,
+        None => return short_header(query, rcode),
+    };
+    let rrs: Vec<Vec<u8>> = if rcode == NOERROR {
+        answers
+            .iter()
+            .filter_map(|answer| {
+                let target = encode_name(&normalize(&answer.target))?;
+                let mut rr = rr_header(&encoded, TYPE_SRV, 6 + target.len());
+                rr.extend_from_slice(&answer.priority.to_be_bytes());
+                rr.extend_from_slice(&answer.weight.to_be_bytes());
+                rr.extend_from_slice(&answer.port.to_be_bytes());
+                rr.extend_from_slice(&target);
+                Some(rr)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assemble_response(query, rcode, &encoded, &rrs, max_packet)
+}
+
+pub fn build_response_ptr(
+    query: &Query,
+    rcode: u16,
+    answers: &[String],
+    max_packet: usize,
+) -> Vec<u8> {
+    let encoded = match encode_name(&query.name) {
+        Some(encoded) => encoded,
+        None => return short_header(query, rcode),
+    };
+    let rrs: Vec<Vec<u8>> = if rcode == NOERROR {
+        answers
+            .iter()
+            .filter_map(|target| {
+                let target = encode_name(&normalize(target))?;
+                let mut rr = rr_header(&encoded, TYPE_PTR, target.len());
+                rr.extend_from_slice(&target);
+                Some(rr)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assemble_response(query, rcode, &encoded, &rrs, max_packet)
+}
+
+pub fn reverse_name(ip: &IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            format!("{}.{}.{}.{}.in-addr.arpa", o[3], o[2], o[1], o[0])
+        }
+        IpAddr::V6(ip) => {
+            let mut labels = Vec::with_capacity(32);
+            for b in ip.octets() {
+                labels.push(format!("{:x}", b >> 4));
+                labels.push(format!("{:x}", b & 0x0F));
+            }
+            labels.reverse();
+            format!("{}.ip6.arpa", labels.join("."))
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -376,6 +416,11 @@ pub struct Config {
 
 fn in_zone(name: &str, suffix: &str, dot_suffix: &str) -> bool {
     !suffix.is_empty() && (name == suffix || name.ends_with(dot_suffix))
+}
+
+pub fn is_reverse(name: &str) -> bool {
+    let name = normalize(name);
+    name.ends_with(".in-addr.arpa") || name.ends_with(".ip6.arpa")
 }
 
 async fn forward(
@@ -472,6 +517,14 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
             let _ = socket.send_to(&response, src).await;
             continue;
         }
+        if query.qtype == TYPE_PTR
+            && is_reverse(&query.name)
+            && let Some(targets) = records.get_ptr(&query.name).await
+        {
+            let response = build_response_ptr(&query, NOERROR, &targets, MAX_PACKET);
+            let _ = socket.send_to(&response, src).await;
+            continue;
+        }
         if in_zone(&query.name, &suffix, &dot_suffix) {
             let response = zone_response(&query, &records, MAX_PACKET).await;
             let _ = socket.send_to(&response, src).await;
@@ -532,6 +585,11 @@ async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits
                 };
                 let response = if query.qclass != CLASS_IN {
                     build_response_sized(&query, NOTIMP, &[], MAX_TCP_PACKET)
+                } else if query.qtype == TYPE_PTR
+                    && is_reverse(&query.name)
+                    && let Some(targets) = records.get_ptr(&query.name).await
+                {
+                    build_response_ptr(&query, NOERROR, &targets, MAX_TCP_PACKET)
                 } else if in_zone(&query.name, &suffix, &dot_suffix) {
                     zone_response(&query, &records, MAX_TCP_PACKET).await
                 } else if let Some(upstream) = cfg.upstream {
@@ -970,6 +1028,67 @@ mod tests {
         .await;
         assert_eq!(rcode(&resp), NOERROR);
         assert_eq!(ancount(&resp), 1, "A answers must not regress");
+    }
+
+    #[test]
+    fn reverse_names_match_resolver_format() {
+        assert_eq!(
+            reverse_name(&IpAddr::from(Ipv4Addr::new(10, 43, 0, 5))),
+            "5.0.43.10.in-addr.arpa"
+        );
+        let mut labels = vec!["1".to_string()];
+        labels.extend(std::iter::repeat_n("0".to_string(), 23));
+        labels.extend(["8", "b", "d", "0", "1", "0", "0", "2"].map(str::to_string));
+        assert_eq!(
+            reverse_name(&IpAddr::from(Ipv6Addr::new(
+                0x2001, 0xdb8, 0, 0, 0, 0, 0, 1
+            ))),
+            format!("{}.ip6.arpa", labels.join("."))
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_answers_ptr_for_cluster_ips() {
+        let records = Records::new();
+        records
+            .set_ptr(
+                "5.0.43.10.in-addr.arpa",
+                vec!["web.default.svc.cluster.local".to_string()],
+            )
+            .await;
+        let addr = start(records, cfg(None)).await;
+
+        let resp = ask(addr, &build_query(31, "5.0.43.10.in-addr.arpa", TYPE_PTR)).await;
+        assert_eq!(&resp[0..2], &31u16.to_be_bytes());
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 1);
+        let mut pos = HEADER_LEN;
+        let _ = read_name(&resp, &mut pos).unwrap();
+        pos += 4;
+        let name = read_name(&resp, &mut pos).unwrap();
+        assert_eq!(name, "5.0.43.10.in-addr.arpa");
+        assert_eq!(u16::from_be_bytes([resp[pos], resp[pos + 1]]), TYPE_PTR);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        let mut tpos = pos + 10;
+        let target = read_name(&resp, &mut tpos).unwrap();
+        assert_eq!(target, "web.default.svc.cluster.local");
+        assert_eq!(rdlen, tpos - pos - 10);
+
+        let mut stream = connect_tcp(addr).await;
+        let resp = tcp_roundtrip(
+            &mut stream,
+            &build_query(32, "5.0.43.10.in-addr.arpa", TYPE_PTR),
+        )
+        .await;
+        assert_eq!(&resp[0..2], &32u16.to_be_bytes());
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 1);
+
+        let resp = ask(addr, &build_query(33, "9.0.43.10.in-addr.arpa", TYPE_PTR)).await;
+        assert_eq!(rcode(&resp), REFUSED, "unknown PTR must fall through");
+
+        let resp = ask(addr, &build_query(34, "5.0.43.10.in-addr.arpa", TYPE_A)).await;
+        assert_eq!(rcode(&resp), REFUSED);
     }
 
     #[tokio::test]
