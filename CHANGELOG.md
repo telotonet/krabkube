@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requires), while a prefix like `--allow-host-path /etc` still admits
   nothing under `/etc`. krab still serves the kubelet-managed hosts file to
   every container that does not mount `/etc/hosts` itself, and the node's
-  own file to `hostNetwork` pods, as before.
+  own file to `hostNetwork` pods, as before. An entry may name `/` itself to
+  allow mounting exactly `/` (node log collectors such as the Sonobuoy
+  systemd-logs plugin); a `/` entry never opens other paths as a prefix.
 
 - `krab agent --static-pods DIR` (opt-in, ADR 0016): every `v1/Pod` manifest
   file in the directory runs on this node without the API server being

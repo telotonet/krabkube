@@ -351,11 +351,7 @@ fn agent(args: &[String]) {
             "--allow-host-path" => {
                 let d = next_val(&mut rest, &name);
                 match std::fs::canonicalize(&d) {
-                    Ok(p) if p != Path::new("/") => allow_host.push(p),
-                    Ok(_) => fail(
-                        &d,
-                        "--allow-host-path must be an existing path other than /",
-                    ),
+                    Ok(p) => allow_host.push(p),
                     Err(e) => fail(&d, e),
                 }
             }
@@ -603,11 +599,7 @@ fn serve(args: &[String]) {
             "--allow-host-path" => {
                 let d = next_val(&mut rest, &name);
                 match std::fs::canonicalize(&d) {
-                    Ok(p) if p != Path::new("/") => allow_host.push(p),
-                    Ok(_) => fail(
-                        &d,
-                        "--allow-host-path must be an existing path other than /",
-                    ),
+                    Ok(p) => allow_host.push(p),
                     Err(e) => fail(&d, e),
                 }
             }

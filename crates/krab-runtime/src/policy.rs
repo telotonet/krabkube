@@ -103,16 +103,17 @@ pub fn host_path(path: &str, allow: &[PathBuf]) -> Result<PathBuf, String> {
             .map(|ca| ca == real)
             .unwrap_or(false)
     });
-    if real == Path::new("/") || (!exact && DENY.iter().any(|d| real.starts_with(d))) {
+    if !exact && (real == Path::new("/") || DENY.iter().any(|d| real.starts_with(d))) {
         return Err(format!(
             "hostPath {path:?} is forbidden: system directories may not be mounted, an --allow-host-path entry must name the exact path"
         ));
     }
-    let inside = allow.iter().any(|a| {
-        std::fs::canonicalize(a)
-            .map(|ca| real.starts_with(ca))
-            .unwrap_or(false)
-    });
+    let inside = exact
+        || allow.iter().any(|a| {
+            std::fs::canonicalize(a)
+                .map(|ca| ca != Path::new("/") && real.starts_with(ca))
+                .unwrap_or(false)
+        });
     if !inside {
         return Err(format!(
             "hostPath {path:?} is forbidden: allowed only inside directories passed with --allow-host-path"
@@ -155,8 +156,10 @@ mod tests {
         assert!(host_path(&format!("{a}/file/"), &[allowed.join("file")]).is_ok());
         assert!(host_path(&format!("{a}/new/dir"), &allow).is_ok());
         assert!(host_path("/", &allow).is_err());
-        assert!(host_path("/", &[PathBuf::from("/")]).is_err());
+        assert!(host_path("/", &[PathBuf::from("/")]).is_ok());
         assert!(host_path("/etc", &[PathBuf::from("/")]).is_err());
+        assert!(host_path("/home/x", &[PathBuf::from("/")]).is_err());
+        assert!(host_path("/etc/hosts", &[PathBuf::from("/")]).is_err());
         assert!(host_path("/etc/hosts", &allow).is_err());
         assert!(host_path("/etc/hosts", &[]).is_err());
         assert!(host_path("/etc/hosts", &[PathBuf::from("/etc")]).is_err());
