@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Cluster DNS now serves a per-endpoint address record for headless Services:
+  each ready endpoint answers `A`/`AAAA` at `<hostname>.<service>.<namespace>.svc.<domain>`
+  (or at its dotted-dashed address when the endpoint has no `hostname`), the
+  same naming CoreDNS uses. This makes `dig A <hostname>.<subdomain>.<namespace>.svc.cluster.local`
+  succeed for a Pod that selects into its subdomain's headless Service, the
+  `[Conformance]` "DNS for pods for Subdomain" test, and lets the `SRV`
+  targets of headless Services resolve to addresses.
 - A Pod that sets both `spec.hostname` and `spec.subdomain` now gets its
   fully qualified name in the managed `/etc/hosts`: the Pod's address line
   reads `<pod IP>\t<hostname>.<subdomain>.<namespace>.svc.cluster.local\t<hostname>`,

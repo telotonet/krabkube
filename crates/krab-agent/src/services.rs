@@ -241,7 +241,7 @@ pub fn dns_records(
     slices: &BTreeMap<String, Value>,
     domain: &str,
 ) -> BTreeMap<String, Vec<IpAddr>> {
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     for svc in services.values() {
         if s(svc, "/spec/type") == "ExternalName" {
             continue;
@@ -255,7 +255,10 @@ pub fn dns_records(
                     .map(|(ip, _)| ip)
                     .collect();
                 if !ips.is_empty() {
-                    out.insert(fqdn, ips.into_iter().collect());
+                    out.insert(fqdn.clone(), ips.into_iter().collect());
+                }
+                for (ip, host) in endpoint_hosts(slices, ns(svc), name(svc)) {
+                    out.entry(format!("{host}.{fqdn}")).or_default().push(ip);
                 }
             }
             _ => {
@@ -304,6 +307,41 @@ pub fn dns_cname_records(
             target.to_string(),
         );
     }
+    out
+}
+
+fn endpoint_hosts(
+    slices: &BTreeMap<String, Value>,
+    namespace: &str,
+    svc: &str,
+) -> Vec<(IpAddr, String)> {
+    let mut out: Vec<(IpAddr, String)> = Vec::new();
+    for sl in slices.values() {
+        if ns(sl) != namespace || s(sl, "/metadata/labels/kubernetes.io~1service-name") != svc {
+            continue;
+        }
+        for e in sl["endpoints"].as_array().into_iter().flatten() {
+            if e["conditions"]["ready"] == false {
+                continue;
+            }
+            let host = e["hostname"]
+                .as_str()
+                .filter(|h| !h.is_empty())
+                .map(str::to_string);
+            for a in e["addresses"].as_array().into_iter().flatten() {
+                let Some(a) = a.as_str() else { continue };
+                let Ok(ip) = a.parse::<IpAddr>() else {
+                    continue;
+                };
+                out.push((
+                    ip,
+                    host.clone().unwrap_or_else(|| a.replace(['.', ':'], "-")),
+                ));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -835,6 +873,67 @@ mod tests {
         assert_eq!(
             d["none.d.svc.cluster.local"],
             vec![IpAddr::from(Ipv4Addr::new(10, 43, 0, 6))]
+        );
+    }
+
+    #[test]
+    fn headless_endpoints_get_host_records() {
+        let (mut sv, mut sl) = maps();
+        sv.insert("d/hq".into(), svc("hq", "None", json!([{"port": 80}])));
+        sl.insert(
+            "d/hq-a".into(),
+            slice(
+                "hq-a",
+                "hq",
+                json!([
+                    {"addresses": ["10.42.5.1"], "hostname": "q1", "conditions": {"ready": true}},
+                    {"addresses": ["10.42.5.2"], "hostname": "q2", "conditions": {"ready": false}}
+                ]),
+                json!([{"port": 80}]),
+            ),
+        );
+        sv.insert("d/hd".into(), svc("hd", "None", json!([{"port": 80}])));
+        sl.insert(
+            "d/hd-a".into(),
+            slice(
+                "hd-a",
+                "hd",
+                json!([{"addresses": ["10.42.6.1"], "hostname": "d1", "conditions": {"ready": true}}]),
+                json!([{"port": 80}]),
+            ),
+        );
+        let mut s6 = slice(
+            "hd-b",
+            "hd",
+            json!([{"addresses": ["fd00:10:244::1"], "hostname": "d1", "conditions": {"ready": true}}]),
+            json!([{"port": 80}]),
+        );
+        s6["addressType"] = json!("IPv6");
+        sl.insert("d/hd-b".into(), s6);
+        let d = dns_records(&sv, &sl, "cluster.local");
+        assert_eq!(
+            d["q1.hq.d.svc.cluster.local"],
+            vec![IpAddr::from(Ipv4Addr::new(10, 42, 5, 1))]
+        );
+        assert!(
+            !d.contains_key("q2.hq.d.svc.cluster.local"),
+            "a not-ready endpoint gets no host record"
+        );
+        assert_eq!(
+            d["10-42-1-7.hl.d.svc.cluster.local"],
+            vec![IpAddr::from(Ipv4Addr::new(10, 42, 1, 7))],
+            "an endpoint without a hostname is named by its dashed address"
+        );
+        assert_eq!(
+            d["d1.hd.d.svc.cluster.local"],
+            vec![
+                IpAddr::from(Ipv4Addr::new(10, 42, 6, 1)),
+                "fd00:10:244::1".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert!(
+            !d.contains_key("10-42-1-3.web.d.svc.cluster.local"),
+            "ClusterIP services keep no per-endpoint records"
         );
     }
 
