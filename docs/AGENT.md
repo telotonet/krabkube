@@ -156,11 +156,31 @@ holds the admin kubeconfig. A mirror the API server refuses (for example
 `hostNetwork` on the native control plane) is logged and retried while the Pod
 keeps running.
 
+## Dual-stack (opt-in)
+
+Pass `--native-pod6-cidr CIDR` or `--native-pod6-cidr auto` to the agent
+(`--runtime native`). `auto` adopts the IPv6 pod CIDR the control plane
+assigned to this node (`Node.spec.podCIDRs[1]`); with the flag unset the
+worker is IPv4-only and keeps no IPv6 allocation state. Pods then get one
+address per family (`status.podIPs` stays IPv4-primary in `podIP`, a
+`status.podIPs` fieldRef renders `v4,v6` like kubelet). IPv6 egress is
+masqueraded through the bridge gateway; destinations in reserved ranges
+(loopback, link-local, carrier-grade NAT, unique-local, multicast) are
+dropped, as the private IPv4 ranges are. NetworkPolicy peers and `ipBlock`
+rules match both families. With `--service-proxy` the ClusterIP DNAT covers
+the IPv6 address of dual-stack Services (on `krab serve`, allocate it with
+`--native-svc6-cidr CIDR`), and with `--cluster-dns` pods get two
+`nameserver` lines in resolv.conf (IPv4 first) and resolve `A` and `AAAA`
+from the node resolver. The mode is IPv4-primary: IPv6 between pods on
+different workers is not routed yet (cross-node traffic stays IPv4), and
+IPv6-only nodes and IPv6 hostPort are not supported (ADR 0011).
+
 ## Limitations
-- Linux and IPv4 only. No Windows, IPv6 or in-tree cloud volumes.
+- Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
-  `spec.podCIDRs` and falls back to `spec.podCIDR`. On an IPv4-primary
-  dual-stack cluster, krab uses only the IPv4 allocation.
+  `spec.podCIDRs` and falls back to `spec.podCIDR`. `--native-pod6-cidr auto`
+  adopts the second CIDR for pod IPv6; without that flag, on an IPv4-primary
+  dual-stack cluster krab uses only the IPv4 allocation.
 - NetworkPolicy is off by default. Enable it with `--network-policy`, `modprobe br_netfilter` and `kubectl apply -f deploy/cluster/krab-agent-netpol-rbac.yaml` (nodes may then list all pods, namespaces and policies). A pod starts only after its rules are in place (container creation fails and is retried if they cannot be applied within 15 s); DNS to the node resolver stays allowed under egress rules; policies match source addresses, so do not combine them with pods that may forge packets (`NET_RAW`, privileged); clusters above 20000 pods are not supported.
 - Volumes: emptyDir, hostPath (with `--allow-host-path`), ConfigMap, Secret, projected and downwardAPI. Local-path PVCs are available with `krab serve`.
 - `hostNetwork` pods run only with `--allow-host-network` on the agent (off by default; such a pod sees the node's interfaces and loopback services). `dnsPolicy: ClusterFirstWithHostNet` gives it cluster DNS.

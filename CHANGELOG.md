@@ -37,6 +37,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`bench/static-pods.sh`), and the worker-memory bench has a `static_pods`
   pair step for the RSS comparison on one runner.
 
+- Opt-in dual-stack for the native worker (ADR 0011): `krab agent
+  --native-pod6-cidr CIDR|auto` (`auto` adopts the IPv6 pod CIDR assigned to
+  the Node) gives each pod one address per family in `status.podIPs` with
+  IPv4 primary, routes IPv6 egress through the pod bridge gateway with the
+  same reserved-range containment IPv4 gets, and NetworkPolicy matches IPv6
+  peers. With `--service-proxy` the proxy DNATs the IPv6 ClusterIP of
+  dual-stack Services, and with `--cluster-dns` pods get a second
+  `nameserver` in resolv.conf (IPv4 first) and resolve both `A` and `AAAA`.
+  `krab serve --native-svc6-cidr CIDR` allocates the second ClusterIP of
+  dual-stack Services from that range. The mode is IPv4-primary: IPv6-only
+  nodes and IPv6 hostPort are not supported, and IPv6 between pods on
+  different workers is not routed yet. A disabled flag costs nothing: no
+  IPv6 allocation map or rules. RSS pairs with the flag on ran on one runner
+  (worker-memory `pod6` and `dual_rss` steps) and the live dual-stack
+  Services/DNS scenario runs on a kubeadm VM bench (`DUAL_STACK`/`DUAL_SVC`
+  in `bench/vm-worker.sh`).
+
 - The built-in API server serves the `pods/ephemeralcontainers` subresource
   (GET, PUT and strategic-merge PATCH — the verbs `kubectl debug` uses — with
   add-only validation and the Pod object as the response, like upstream

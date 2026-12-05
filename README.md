@@ -37,7 +37,7 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 - **Pods:** init containers, restart policies, liveness/readiness/startup probes, postStart/preStop hooks, `activeDeadlineSeconds`, env (fieldRef, resourceFieldRef, ConfigMap, Secret), emptyDir, hostPath (allow list), ConfigMap, Secret, projected, downwardAPI, local-path PVC, ServiceAccount tokens, live ConfigMap/Secret updates, `terminationMessagePath`.
 - **kubectl:** `logs`, `exec`, `attach`, `port-forward`, `debug` (ephemeral containers), `top` (real metrics-server).
 - **Static Pods:** `--static-pods DIR` runs local `v1/Pod` manifest files even while the API server is down, and mirrors them to the API like kubelet does.
-- **Network:** pod CIDR from the node, WireGuard between krab nodes, ClusterIP via nftables, cluster DNS.
+- **Network:** pod CIDR from the node, WireGuard between krab nodes, ClusterIP via nftables, cluster DNS. Opt-in dual-stack (`--native-pod6-cidr`) gives pods IPv6 addresses, dual-stack ClusterIP and DNS on IPv4-primary nodes.
 - **Node health:** real Memory/Disk/PID pressure, eviction (BestEffort first), unused image GC.
 - **Isolation:** youki with a default seccomp profile, privileged and host-network pods refused unless the node opts in, node authorizer, SubjectAccessReview on the kubelet API.
 
@@ -53,7 +53,7 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 
 ## Limitations
 
-Beta. On kubeadm 1.34, 164 of 166 `[NodeConformance]` specs passed at commit `26b03f0`. The remaining specs expect a host `/etc/hosts` mount and implicit privilege escalation, both restricted by krab. See [benchmark results](bench/RESULTS.md) for run details. The project has no CNCF certification or third-party security audit. The agent supports Linux IPv4 workers. NetworkPolicy, `hostNetwork` and privileged pods are opt-in per node. The `kubelet-serving` CSR requires admin approval, as with kubelet `serverTLSBootstrap`. CSI support is pending.
+Beta. On kubeadm 1.34, 164 of 166 `[NodeConformance]` specs passed at commit `26b03f0`. The remaining specs expect a host `/etc/hosts` mount and implicit privilege escalation, both restricted by krab. See [benchmark results](bench/RESULTS.md) for run details. The project has no CNCF certification or third-party security audit. The agent supports Linux workers; IPv6 is opt-in dual-stack on IPv4-primary nodes (pod addresses, ClusterIP and DNS on the same worker; IPv6 across workers is not routed yet). NetworkPolicy, `hostNetwork` and privileged pods are opt-in per node. The `kubelet-serving` CSR requires admin approval, as with kubelet `serverTLSBootstrap`. CSI support is pending.
 
 ## Standalone mode
 
