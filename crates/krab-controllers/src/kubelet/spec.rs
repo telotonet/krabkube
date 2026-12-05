@@ -781,7 +781,12 @@ pub fn forbidden_sysctl(pod: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn sysctls(pod: &Value) -> Result<Vec<(String, String)>, String> {
+const CRI_DEFAULT_SYSCTLS: &[(&str, &str)] = &[
+    ("net.ipv4.ip_unprivileged_port_start", "0"),
+    ("net.ipv4.ping_group_range", "0 2147483647"),
+];
+
+fn sysctls(pod: &Value, host_net: bool) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for x in pod["spec"]["securityContext"]["sysctls"]
         .as_array()
@@ -794,6 +799,13 @@ fn sysctls(pod: &Value) -> Result<Vec<(String, String)>, String> {
             return Err(format!("sysctl {name:?} is not in the safe list"));
         }
         out.push((canon, s(x, "/value").to_string()));
+    }
+    if !host_net {
+        for (name, value) in CRI_DEFAULT_SYSCTLS {
+            if !out.iter().any(|(k, _)| k == name) {
+                out.push(((*name).to_string(), (*value).to_string()));
+            }
+        }
     }
     Ok(out)
 }
@@ -1024,7 +1036,7 @@ pub fn container_spec(
         );
     }
     let (cap_add, cap_drop) = capabilities(c, ctx.allow_caps)?;
-    let sysctls = sysctls(pod)?;
+    let sysctls = sysctls(pod, host_net)?;
     if host_net && sysctls.iter().any(|(k, _)| k.starts_with("net.")) {
         return Err("net.* sysctls are not allowed with hostNetwork".into());
     }
@@ -1526,17 +1538,60 @@ mod tests {
             {"name": "net/ipv4/ip_local_port_range", "value": "32768 61000"}
         ]}}});
         assert_eq!(
-            sysctls(&ok).unwrap(),
+            sysctls(&ok, false).unwrap(),
             vec![
                 ("kernel.shm_rmid_forced".to_string(), "1".to_string()),
                 (
                     "net.ipv4.ip_local_port_range".to_string(),
                     "32768 61000".to_string()
-                )
+                ),
+                (
+                    "net.ipv4.ip_unprivileged_port_start".to_string(),
+                    "0".to_string()
+                ),
+                (
+                    "net.ipv4.ping_group_range".to_string(),
+                    "0 2147483647".to_string()
+                ),
             ]
         );
         let bad = json!({"spec": {"securityContext": {"sysctls": [{"name": "kernel.msgmax", "value": "1"}]}}});
-        assert!(sysctls(&bad).is_err());
+        assert!(sysctls(&bad, false).is_err());
+    }
+
+    #[test]
+    fn cri_default_sysctls_apply_outside_host_network() {
+        let bare = json!({"spec": {}});
+        assert_eq!(
+            sysctls(&bare, false).unwrap(),
+            vec![
+                (
+                    "net.ipv4.ip_unprivileged_port_start".to_string(),
+                    "0".to_string()
+                ),
+                (
+                    "net.ipv4.ping_group_range".to_string(),
+                    "0 2147483647".to_string()
+                ),
+            ]
+        );
+        assert!(sysctls(&bare, true).unwrap().is_empty());
+        let overridden = json!({"spec": {"securityContext": {"sysctls": [
+            {"name": "net/ipv4/ip_unprivileged_port_start", "value": "1024"}
+        ]}}});
+        assert_eq!(
+            sysctls(&overridden, false).unwrap(),
+            vec![
+                (
+                    "net.ipv4.ip_unprivileged_port_start".to_string(),
+                    "1024".to_string()
+                ),
+                (
+                    "net.ipv4.ping_group_range".to_string(),
+                    "0 2147483647".to_string()
+                ),
+            ]
+        );
     }
 
     #[test]
