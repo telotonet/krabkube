@@ -28,6 +28,18 @@ wait_until() {
     if [ "$SECONDS" -ge "$deadline" ]; then
       echo "Timed out waiting for $*" >&2
       "${K[@]}" --request-timeout=5s get pod dbg -o yaml >&2 || true
+      if [[ "$*" == *logs_ok* && -n "${DBG:-}" ]]; then
+        echo "--- kubectl logs main ---" >&2
+        "${K[@]}" --request-timeout=15s logs dbg -c c >&2 || true
+        echo "--- kubectl logs ephemeral ---" >&2
+        "${K[@]}" --request-timeout=15s logs dbg -c "$DBG" >&2 || true
+        echo "--- docker ps ---" >&2
+        docker ps -a --format '{{.ID}} {{.Names}} {{.Status}}' >&2 || true
+        for c in $(docker ps -aq --filter label=krab.io/managed=true); do
+          echo "--- docker logs $c ---" >&2
+          docker logs --tail 20 "$c" 2>&1 || true
+        done
+      fi
       tail -60 "$D/log" >&2 || true
       return 1
     fi
