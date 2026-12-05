@@ -1,0 +1,14 @@
+# Draft for v1.37/krab/PRODUCT.yaml per
+# https://github.com/cncf/k8s-conformance/blob/master/instructions.md
+# Field set verified against instructions.md on 2026-12-06.
+# DO NOT UPLOAD until the two TBD fields are filled with the values from the
+# signed participation form (see docs/certification/SUBMISSION.md).
+vendor: TBD-legal-entity-or-individual-from-the-signed-participation-form
+name: krab
+version: v0.2.10
+website_url: https://github.com/telotonet/krabkube
+repo_url: https://github.com/telotonet/krabkube
+documentation_url: https://github.com/telotonet/krabkube/blob/main/docs/AGENT.md
+type: distribution
+description: "krab is a lightweight Kubernetes distribution whose worker nodes run the krab agent, a single static binary that replaces kubelet, kube-proxy, the CNI agent and the container runtime, on top of an upstream kubeadm control plane."
+contact_email_address: TBD-contact-email-from-the-participation-form
