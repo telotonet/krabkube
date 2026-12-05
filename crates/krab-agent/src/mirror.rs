@@ -170,6 +170,29 @@ async fn reclaim_orphan(c: &Client, store: &MemStore, pod: &Value) {
     }
 }
 
+/// kubelet owns the mirror object: when the API marks a mirror terminating,
+/// kubelet deletes the object itself (the Pod keeps running from the
+/// manifest) and the mirror is republished later. Without this step a
+/// `kubectl delete pod` of a mirror hangs forever: the node is Ready, so the
+/// API waits for a kubelet confirmation nobody else gives.
+async fn finalize_mirror_removal(c: &Client, pod: &Value) {
+    let path = format!("/api/v1/namespaces/{}/pods/{}", ns(pod), name(pod));
+    match c.delete(&path, &delete_body(uid(pod))).await {
+        Ok((code, _)) if code < 500 && code != 429 => {}
+        Ok((code, out)) => eprintln!(
+            "krab-agent: static mirror removal {}/{}: HTTP {code} {}",
+            ns(pod),
+            name(pod),
+            s(&out, "/message")
+        ),
+        Err(e) => eprintln!(
+            "krab-agent: static mirror removal {}/{}: {e}",
+            ns(pod),
+            name(pod)
+        ),
+    }
+}
+
 async fn list_and_watch(
     c: &Client,
     store: &MemStore,
@@ -189,7 +212,11 @@ async fn list_and_watch(
     for item in items {
         seen.insert(key(&item));
         if static_pods::is_mirror(&item) {
-            reclaim_orphan(c, store, &item).await;
+            if !item["metadata"]["deletionTimestamp"].is_null() {
+                finalize_mirror_removal(c, &item).await;
+            } else {
+                reclaim_orphan(c, store, &item).await;
+            }
             continue;
         }
         admit(store, proj, item).await;
@@ -224,7 +251,11 @@ async fn list_and_watch(
                 "ADDED" | "MODIFIED" => {
                     rv = s(&obj, "/metadata/resourceVersion").to_string();
                     if static_pods::is_mirror(&obj) {
-                        reclaim_orphan(c, store, &obj).await;
+                        if !obj["metadata"]["deletionTimestamp"].is_null() {
+                            finalize_mirror_removal(c, &obj).await;
+                        } else {
+                            reclaim_orphan(c, store, &obj).await;
+                        }
                         continue;
                     }
                     admit(store, proj, obj).await;
@@ -310,6 +341,70 @@ mod tests {
             util::get(&st, "pods/d/p").is_none(),
             "a mirror Pod must never enter the store from the API"
         );
+    }
+
+    #[tokio::test]
+    async fn finalize_mirror_removal_deletes_the_api_object_by_uid() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::TempDir::new().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "127.0.0.1", &[]).unwrap();
+        let acceptor = krab_tls::tls::acceptor_for(
+            &pki.server_cert_pem,
+            &pki.server_key_pem,
+            &pki.ca_cert_pem,
+        )
+        .unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen: Arc<tokio::sync::Mutex<Vec<u8>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        tokio::spawn(async move {
+            let Ok((s, _)) = l.accept().await else { return };
+            let Ok(mut s) = acceptor.accept(s).await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await
+                else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let done = {
+                    let mut g = sink.lock().await;
+                    g.extend_from_slice(&buf[..n]);
+                    String::from_utf8_lossy(&g).contains("m1")
+                };
+                if done {
+                    break;
+                }
+            }
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .await;
+        });
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: {}\n    server: https://127.0.0.1:{}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            krab_tls::b64::encode_std(pki.ca_cert_pem.as_bytes()),
+            port
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Client::from_kubeconfig(&dir.path().join("kc")).unwrap();
+        let m = json!({"metadata": {
+            "name": "p", "namespace": "d", "uid": "m1",
+            "deletionTimestamp": "2026-12-05T00:00:00Z",
+            "annotations": {"kubernetes.io/config.mirror": "s1"}
+        }});
+        finalize_mirror_removal(&client, &m).await;
+        let req = String::from_utf8_lossy(seen.lock().await.as_slice()).into_owned();
+        assert!(
+            req.starts_with("DELETE /api/v1/namespaces/d/pods/p HTTP/1.1"),
+            "{req}"
+        );
+        assert!(req.contains("\"preconditions\":{\"uid\":\"m1\"}"), "{req}");
     }
 
     #[test]

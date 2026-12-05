@@ -24,8 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `exec`, `attach` and `port-forward` reach the containers of the manifest
   Pod; on a served API the built-in server resolves those containers through
   `kubernetes.io/config.mirror`. Deleting the mirror
-  does not stop the Pod — the agent recreates it within 15 s — while
-  deleting the manifest file stops the Pod and removes the mirror. A
+  does not stop the Pod — like kubelet the agent finalizes the API deletion
+  (so `kubectl delete pod` of a mirror completes instead of hanging on a
+  terminating object) and recreates the mirror within 15 s — while deleting
+  the manifest file stops the Pod and removes the mirror. A
   manifest edit republishes the mirror under the new content hash
   (`kubernetes.io/config.hash`). Mirrors of removed manifests, and API
   Pods wearing a manifest's name, are reclaimed. The scan runs every 2 s,
