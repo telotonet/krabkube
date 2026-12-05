@@ -38,7 +38,7 @@ spec:
   containers:
   - name: c
     image: $IMAGE
-    command: [httpd, -f, -p, 8080, -h, /etc]
+    command: ["httpd", "-f", "-p", "8080", "-h", "/etc"]
 EOY
 phase_running() { [ "$("${K[@]}" get pod dbg -o jsonpath='{.status.phase}' 2>/dev/null)" = Running ]; }
 wait_until phase_running
