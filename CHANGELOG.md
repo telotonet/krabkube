@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The agent now honours `spec.hostnameOverride`: it takes precedence over
+  `spec.hostname` and the Pod name, is validated as a lowercase RFC 1123
+  subdomain (invalid values fail the Pod with a clear message, like the
+  kubelet check), is capped at 63 characters without a trailing `-` or `.`
+  the way kubelet truncates hostnames, and it clears the `spec.subdomain`
+  hostname domain, so the container's hostname and its managed `/etc/hosts`
+  line both carry exactly the override value. This matches the kubelet
+  behaviour the `[NodeConformance]` "Override hostname of Pod" tests exercise.
 - Cluster DNS now serves a per-endpoint address record for headless Services:
   each ready endpoint answers `A`/`AAAA` at `<hostname>.<service>.<namespace>.svc.<domain>`
   (or at its dotted-dashed address when the endpoint has no `hostname`), the

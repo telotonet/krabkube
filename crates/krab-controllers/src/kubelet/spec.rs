@@ -952,6 +952,41 @@ fn pod_dns(
     }
 }
 
+fn dns_subdomain_error(host: &str) -> Option<&'static str> {
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.bytes().enumerate().all(|(i, b)| match b {
+                b'a'..=b'z' | b'0'..=b'9' => true,
+                b'-' | b'.' => i > 0 && i + 1 < l.len(),
+                _ => false,
+            })
+    };
+    if host.is_empty() || host.len() > 253 || !host.split('.').all(label) {
+        return Some(
+            "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character",
+        );
+    }
+    None
+}
+
+fn truncate_hostname(pod: &str, hostname: &str) -> Result<String, String> {
+    if hostname.len() <= 63 {
+        return Ok(hostname.to_string());
+    }
+    let mut truncated: String = hostname.chars().take(63).collect();
+    while truncated.ends_with('-') || truncated.ends_with('.') {
+        truncated.pop();
+    }
+    if truncated.is_empty() {
+        Err(format!(
+            "hostname for pod \"{pod}\" was invalid: {hostname:?}"
+        ))
+    } else {
+        Ok(truncated)
+    }
+}
+
 pub fn container_spec(
     ctx: &Ctx,
     c: &Value,
@@ -985,15 +1020,34 @@ pub fn container_spec(
         labels.insert("krab.io/init".into(), "true".into());
     }
     let limit = |r: &str| c["resources"]["limits"][r].as_str().and_then(quantity);
-    let hostname = match s(pod, "/spec/hostname") {
-        _ if pod["spec"]["hostNetwork"].as_bool() == Some(true) => ctx.node,
-        "" => name(pod),
-        h => h,
+    let host_net = pod["spec"]["hostNetwork"].as_bool() == Some(true);
+    let override_host = if host_net {
+        None
+    } else {
+        match s(pod, "/spec/hostnameOverride") {
+            "" => None,
+            h => {
+                if let Some(reason) = dns_subdomain_error(h) {
+                    return Err(format!(
+                        "pod HostnameOverride {h:?} is not a valid DNS subdomain: {reason}"
+                    ));
+                }
+                Some(h)
+            }
+        }
+    };
+    let hostname = match override_host {
+        Some(h) => h,
+        None if host_net => ctx.node,
+        None => match s(pod, "/spec/hostname") {
+            "" => name(pod),
+            h => h,
+        },
     };
     let namespace = ns(pod);
-    let hostname_domain = match s(pod, "/spec/subdomain") {
-        "" => None,
-        sub => Some(format!("{sub}.{namespace}.svc.{}", ctx.cluster_domain)),
+    let hostname_domain = match (override_host, s(pod, "/spec/subdomain")) {
+        (Some(_), _) | (None, "") => None,
+        (None, sub) => Some(format!("{sub}.{namespace}.svc.{}", ctx.cluster_domain)),
     };
     let ports = c["ports"]
         .as_array()
@@ -1018,7 +1072,6 @@ pub fn container_spec(
         None => u.to_string(),
     });
     let seccomp = seccomp_profile(pod, c)?;
-    let host_net = pod["spec"]["hostNetwork"].as_bool() == Some(true);
     if host_net && !ctx.allow_host_network {
         return Err(
             "hostNetwork is not allowed on this node: start the agent with --allow-host-network"
@@ -1054,7 +1107,7 @@ pub fn container_spec(
         memory_bytes: limit("memory").map(|m| m as i64),
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
         mounts: mounts_in(c, vols, ctx.subpaths)?,
-        hostname: Some(hostname.chars().take(63).collect()),
+        hostname: Some(truncate_hostname(name(pod), hostname)?),
         hostname_domain,
         dns_search: dns.search,
         dns_options: dns.options,
@@ -1933,6 +1986,90 @@ mod tests {
                 .hostname_domain
                 .as_deref(),
             Some("srv.d.svc.cluster.local")
+        );
+    }
+
+    #[test]
+    fn hostname_override_wins_and_drops_the_hostname_domain() {
+        let st = MemStore::new(1 << 20, 16);
+        let build = |extra: Value| {
+            let mut spec_json = json!({"containers": [{"name": "c", "image": "i"}]});
+            for (k, v) in extra.as_object().unwrap() {
+                spec_json[k] = v.clone();
+            }
+            let pod =
+                json!({"metadata": {"name": "p", "namespace": "d", "uid": "u"}, "spec": spec_json});
+            let ctx = Ctx {
+                store: &st,
+                pod: &pod,
+                node: "n1",
+                cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
+                pod_ip: "10.0.0.5",
+                pod_ip6: "",
+                host_ip: "10.0.0.5",
+                subpaths: None,
+                allow_host_network: true,
+                allow_caps: &[],
+                allow_privileged: false,
+            };
+            container_spec(
+                &ctx,
+                &pod["spec"]["containers"][0],
+                false,
+                &HashMap::new(),
+                "krab",
+                vec![],
+            )
+        };
+        assert_eq!(
+            build(json!({"hostname": "custom-host", "hostnameOverride": "override-host"}))
+                .unwrap()
+                .hostname
+                .as_deref(),
+            Some("override-host")
+        );
+        assert_eq!(
+            build(json!({"hostnameOverride": "override.example.host"}))
+                .unwrap()
+                .hostname
+                .as_deref(),
+            Some("override.example.host")
+        );
+        assert_eq!(
+            build(json!({"subdomain": "srv", "hostnameOverride": "override-host"}))
+                .unwrap()
+                .hostname_domain,
+            None
+        );
+        assert_eq!(
+            build(json!({"hostNetwork": true, "hostnameOverride": "override-host"}))
+                .unwrap()
+                .hostname
+                .as_deref(),
+            Some("n1")
+        );
+        let err = build(json!({"hostnameOverride": "Not-RFC1123"})).unwrap_err();
+        assert!(err.contains("is not a valid DNS subdomain"), "{err}");
+        assert!(build(json!({"hostnameOverride": "under_score"})).is_err());
+        assert!(build(json!({"hostnameOverride": "ends-with-dash-"})).is_err());
+    }
+
+    #[test]
+    fn long_hostnames_are_truncated_without_a_trailing_separator() {
+        assert_eq!(
+            truncate_hostname("p", &"a".repeat(63)).unwrap(),
+            "a".repeat(63)
+        );
+        assert_eq!(
+            truncate_hostname("p", &format!("{}a.bc", "a".repeat(61))).unwrap(),
+            "a".repeat(62)
+        );
+        let truncated = truncate_hostname("p", &format!("{}bcd", "a".repeat(61))).unwrap();
+        assert_eq!(truncated.len(), 63);
+        assert!(truncated.ends_with('c'));
+        assert_eq!(
+            truncate_hostname("p", &format!("{}-b", "a".repeat(62))).unwrap(),
+            "a".repeat(62)
         );
     }
 
