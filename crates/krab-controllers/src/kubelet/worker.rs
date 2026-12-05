@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 const MAX_BACKOFF: u64 = 300;
+const BACKOFF_DECAY: u64 = 600;
 const HOOK_TIMEOUT: u64 = 30;
 const GATE_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_SYNC: u64 = 15;
@@ -56,6 +57,7 @@ struct CState {
     fails: [u32; 3],
     next_probe: [Option<Instant>; 3],
     backoff: u32,
+    last_backoff: Option<Instant>,
     next_start: Option<Instant>,
     waiting: Option<(String, String)>,
     done: bool,
@@ -81,6 +83,7 @@ impl CState {
             fails: [0; 3],
             next_probe: [None; 3],
             backoff: 0,
+            last_backoff: None,
             next_start: None,
             waiting: None,
             done: false,
@@ -110,8 +113,16 @@ impl CState {
     }
 
     fn schedule_backoff(&mut self) -> Duration {
+        let now = Instant::now();
+        if self
+            .last_backoff
+            .is_some_and(|t| now.duration_since(t) > Duration::from_secs(BACKOFF_DECAY))
+        {
+            self.backoff = 0;
+        }
         let d = Duration::from_secs((10u64 << self.backoff.min(5)).min(MAX_BACKOFF));
-        self.next_start = Some(Instant::now() + d);
+        self.last_backoff = Some(now);
+        self.next_start = Some(now + d);
         self.backoff += 1;
         d
     }

@@ -162,6 +162,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Crash-loop restart backoff decays now: after 10 minutes without a restart
+  event the recorded rank resets, so rare crashes of a long-running container
+  no longer accumulate toward the 300 s ceiling (the kubelet expires its
+  backoff entries the same way); only crashes closer than 10 minutes apart
+  escalate the delay as before.
 - `terminationGracePeriodSeconds` is honored in full again. Every normal
   termination path (Pod deletion, spec change, probe-driven restart) capped
   the grace at 30 s, so a preStop hook or a slow-shutting-down container was

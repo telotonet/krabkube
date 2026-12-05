@@ -1031,6 +1031,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn backoff_rank_decays_after_healthy_run() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("decay"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-decay",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        rt.set_state("krab_default_p_c", "exited", 1);
+        wait(|| {
+            status(&st, "pods/default/p")["containerStatuses"][0]["state"]["waiting"]["reason"]
+                == "CrashLoopBackOff"
+        })
+        .await;
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+                && status(&st, "pods/default/p")["containerStatuses"][0]["restartCount"] == 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(601)).await;
+        rt.set_state("krab_default_p_c", "exited", 1);
+        wait(|| {
+            status(&st, "pods/default/p")["containerStatuses"][0]["state"]["waiting"]["reason"]
+                == "CrashLoopBackOff"
+        })
+        .await;
+        let t0 = tokio::time::Instant::now();
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+                && status(&st, "pods/default/p")["containerStatuses"][0]["restartCount"] == 2
+        })
+        .await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(15),
+            "the backoff rank must decay after 10 min without backoff events, waited {}s",
+            t0.elapsed().as_secs_f64(),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn restart_waits_for_network_policy() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
