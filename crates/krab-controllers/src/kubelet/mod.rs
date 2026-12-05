@@ -927,6 +927,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shared_process_namespace_fails_the_pod() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("pidns"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-pid",
+                json!({"shareProcessNamespace": true,
+                    "containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            let p = util::get(&st, "pods/default/p").unwrap();
+            p["status"]["phase"] == "Failed"
+                && p["status"]["reason"] == "UnexpectedAdmissionError"
+                && p["status"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("shareProcessNamespace"))
+        })
+        .await;
+        assert!(reasons(&st).contains(&"UnexpectedAdmissionError".to_string()));
+        assert_eq!(rt.count("create"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn readiness_gates_hold_ready() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

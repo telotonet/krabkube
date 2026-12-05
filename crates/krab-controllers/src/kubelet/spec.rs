@@ -781,6 +781,13 @@ pub fn forbidden_sysctl(pod: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+pub fn unsupported_pod_feature(pod: &Value) -> Option<&'static str> {
+    if pod["spec"]["shareProcessNamespace"].as_bool() == Some(true) {
+        return Some("shareProcessNamespace");
+    }
+    None
+}
+
 const CRI_DEFAULT_SYSCTLS: &[(&str, &str)] = &[
     ("net.ipv4.ip_unprivileged_port_start", "0"),
     ("net.ipv4.ping_group_range", "0 2147483647"),

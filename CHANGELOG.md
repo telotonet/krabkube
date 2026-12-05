@@ -139,6 +139,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A Pod with `shareProcessNamespace: true` is now rejected at admission with
+  `UnexpectedAdmissionError` and a `shareProcessNamespace is not supported on
+  this node` message plus a Warning event. Before, the field was silently
+  ignored and the Pod started with containers in separate PID namespaces,
+  misleading workloads that expect to see and signal each other's processes.
 - Service-name container aliases are now opt-in via `--service-aliases`
   (`krab agent` and `krab serve`, off by default). The kubelet used to derive
   `<svc>` and `<svc>.<ns>.svc.<domain>` aliases from Endpoints for any Pod

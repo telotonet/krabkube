@@ -1,7 +1,7 @@
 use super::probe::{self, Kind};
 use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, forbidden_sysctl,
-    prepare_volume_sources, pull_credentials, spec_hash,
+    prepare_volume_sources, pull_credentials, spec_hash, unsupported_pod_feature,
 };
 use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
@@ -604,6 +604,26 @@ impl<R: Runtime> Worker<R> {
         true
     }
 
+    async fn rejected_feature(&mut self) -> bool {
+        let Some(feature) = unsupported_pod_feature(&self.pod) else {
+            return false;
+        };
+        let msg = format!("{feature} is not supported on this node");
+        self.event("UnexpectedAdmissionError", &msg, true);
+        let uid = self.uid.clone();
+        util::update(&self.sh.store, &self.key, |p| {
+            if util::uid(p) != uid {
+                return false;
+            }
+            p["status"]["phase"] = json!("Failed");
+            p["status"]["reason"] = json!("UnexpectedAdmissionError");
+            p["status"]["message"] = json!(msg);
+            true
+        });
+        self.terminal = true;
+        true
+    }
+
     async fn evicted(&mut self) -> bool {
         let msg = s(&self.pod, "/metadata/annotations/krab.io~1evict").to_string();
         if msg.is_empty() {
@@ -730,6 +750,9 @@ impl<R: Runtime> Worker<R> {
             return;
         }
         if self.forbidden().await {
+            return;
+        }
+        if self.rejected_feature().await {
             return;
         }
         self.refresh_volumes().await;
