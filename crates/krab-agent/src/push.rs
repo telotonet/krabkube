@@ -61,14 +61,22 @@ async fn push_pod(
         Ok((200, _)) => {
             last.insert(
                 uid(pod).to_string(),
-                (status, format!("{}/{}", ns(pod), name(pod)), pre_uid.to_string()),
+                (
+                    status,
+                    format!("{}/{}", ns(pod), name(pod)),
+                    pre_uid.to_string(),
+                ),
             );
             true
         }
         Ok((404, _)) if !mirror => {
             last.insert(
                 uid(pod).to_string(),
-                (status, format!("{}/{}", ns(pod), name(pod)), pre_uid.to_string()),
+                (
+                    status,
+                    format!("{}/{}", ns(pod), name(pod)),
+                    pre_uid.to_string(),
+                ),
             );
             true
         }
