@@ -979,9 +979,15 @@ pub fn nft_script(
         String::new()
     } else {
         let net = cfg.subnet;
-        format!(
+        let mut hairpin = format!(
             "\t\tiifname \"{br}\" oifname \"{br}\" ip saddr {net} ip daddr {net} ct status dnat masquerade\n"
-        )
+        );
+        if let Some(cidr) = &cfg.pod6 {
+            hairpin.push_str(&format!(
+                "\t\tiifname \"{br}\" oifname \"{br}\" meta nfproto ipv6 ip6 saddr {cidr} ip6 daddr {cidr} ct status dnat masquerade\n"
+            ));
+        }
+        hairpin
     };
     let guard6 = match &cfg.pod6 {
         Some(cidr) => format!(
@@ -2568,6 +2574,20 @@ table inet x {
         assert!(
             idx("ip6 daddr fd00:10:244::1 tcp dport 53 accept") < idx("iifname \"krab1\" drop")
         );
+        let hairpin6 = "iifname \"krab1\" oifname \"krab1\" meta nfproto ipv6 ip6 saddr fd00:10:244::/64 ip6 daddr fd00:10:244::/64 ct status dnat masquerade\n";
+        assert!(
+            s.contains(hairpin6),
+            "dnat'ed pod-to-pod v6 replies must hairpin through the node like v4"
+        );
+        let post = s.find("chain postrouting {").unwrap();
+        let at = s.find(hairpin6).unwrap();
+        let dns_chain = s.find("chain input {").unwrap();
+        assert!(post < at && at < dns_chain);
+        assert!(
+            s.find("ip saddr 10.42.1.0/24 ip daddr 10.42.1.0/24 ct status dnat masquerade")
+                < Some(at),
+            "the v4 hairpin keeps its place before the v6 one"
+        );
         let no6 = nft_script(
             &NetConfig::new("krab1", "10.42.1.0/24")
                 .unwrap()
@@ -2578,6 +2598,7 @@ table inet x {
             &[],
         );
         assert!(!no6.contains("nfproto ipv6 ip6 daddr"));
+        assert!(!no6.contains("ip6 saddr fd00:10:244::/64 ip6 daddr fd00:10:244::/64"));
         let no_dns = nft_script(
             &NetConfig::new("krab1", "10.42.1.0/24")
                 .unwrap()

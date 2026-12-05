@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A pod connecting to the IPv6 ClusterIP of a Service whose endpoint runs on
+  the same worker: the endpoint replied pod-to-pod with its own address, so
+  the connection never completed; v6 DNAT replies now hairpin through the node
+  like the IPv4 path already did.
 - An image update replaces an unfinished init container and resets its
   restart back-off.
 
