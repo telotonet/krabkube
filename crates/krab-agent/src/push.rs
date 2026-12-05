@@ -479,6 +479,10 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                         &mut logged,
                     )
                     .await;
+                    // status writes consumed before the mirror uid was known
+                    // must ride the mirror now: the last cache skips unchanged
+                    // bodies, so this re-queue is cheap
+                    dirty.extend(mirrors.keys().cloned());
                 }
                 if posted.len() > 4096 {
                     posted.clear();
