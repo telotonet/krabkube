@@ -33,7 +33,8 @@ cleanup() {
     done
     kc describe node krab1 >&2 || true
     kc describe node krab2 >&2 || true
-    kc -n sonobuoy get pods -o wide >&2 || true
+    kc --request-timeout=15s -n sonobuoy get pods -o wide >&2 || true
+    kc --request-timeout=15s -n sonobuoy get events --sort-by=.lastTimestamp >&2 || true
   fi
   [ -n "${APPROVER:-}" ] && kill "$APPROVER" 2>/dev/null || true
   [ -n "$KEEP" ] && return 0
@@ -242,30 +243,29 @@ docker cp "$CP:/etc/kubernetes/admin.conf" "$TMP/admin.conf" >/dev/null
 chmod 600 "$TMP/admin.conf"
 export KUBECONFIG="$TMP/admin.conf"
 
-sono_args=(--wait --timeout=19800
+sono_args=(--wait-output=progress
   --sonobuoy-image "registry.k8s.io/sonobuoy:$SONO_VERSION"
   --kubernetes-version "$SERVER_VERSION"
   "--plugin-env=e2e.E2E_EXTRA_ARGS=--progress-report-url=http://localhost:8099/progress --non-blocking-taints=node-role.kubernetes.io/control-plane")
 if [[ -n "$DEBUG_FOCUS" ]]; then
   # sonobuoy rejects --mode together with --e2e-focus; debug runs use the focus alone.
-  sono_args+=(--e2e-focus "$DEBUG_FOCUS")
+  sono_args+=(--wait=30 --timeout=1500 --e2e-focus "$DEBUG_FOCUS")
   echo "Debug run with focus: $DEBUG_FOCUS" >&2
 else
-  sono_args+=(--mode=certified-conformance)
+  sono_args+=(--wait=340 --timeout=19800 --mode=certified-conformance)
 fi
 
 set +e
 "$SONOBUOY" run "${sono_args[@]}"
 sono_status=$?
-"$SONOBUOY" status >&2 || true
-"$SONOBUOY" retrieve "$TMP/results.tar.gz" || { echo "sonobuoy retrieve failed" >&2; exit 1; }
+timeout 30s "$SONOBUOY" status >&2 || true
+timeout 5m "$SONOBUOY" retrieve "$TMP/results.tar.gz" || { echo "sonobuoy retrieve failed" >&2; exit 1; }
 set -e -o pipefail
+cp "$TMP/results.tar.gz" "$OUT/results.tar.gz"
 tar -xzf "$TMP/results.tar.gz" -C "$TMP"
 find "$TMP/plugins/e2e/results" -name e2e.log -exec cp {} "$OUT/e2e.log" \;
 find "$TMP/plugins/e2e/results" -name junit_01.xml -exec cp {} "$OUT/junit_01.xml" \;
 [[ -s "$OUT/e2e.log" && -s "$OUT/junit_01.xml" ]] || { echo "e2e.log or junit_01.xml missing from results" >&2; exit 1; }
-cp "$TMP/results.tar.gz" "$OUT/results.tar.gz"
-"$SONOBUOY" delete --wait --all >/dev/null 2>&1 || true
 
 python3 - "$OUT/junit_01.xml" "${DEBUG_FOCUS:-}" <<'EOPY'
 import sys
@@ -299,6 +299,7 @@ elif not passed and not failed:
 raise SystemExit(bool(failed or (not focus and conformance_skipped)))
 EOPY
 (( sono_status == 0 )) || exit "$sono_status"
+timeout 90s "$SONOBUOY" delete --wait=1 --all >/dev/null 2>&1 || true
 if [[ -n "$DEBUG_FOCUS" ]]; then
   echo "Passed focused Sonobuoy run on kubeadm CP with two krab workers"
 else
