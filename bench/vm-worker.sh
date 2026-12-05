@@ -462,6 +462,18 @@ EOY
 kc rollout status deployment/bb --timeout=420s >/dev/null
 sleep "$SETTLE"
 snapshot pods
+if [[ $DUAL_SVC == 1 ]]; then
+  vm 'sudo systemctl stop krab-agent && sudo nft list table ip6 krab_svc >/dev/null'
+  kc delete service dual --wait=true >/dev/null
+  vm 'sudo systemctl start krab-agent'
+  no_stale_service_table() {
+    local tables
+    tables=$(vm 'sudo nft list tables') || return 1
+    ! grep -Fxq 'table ip6 krab_svc' <<< "$tables"
+  }
+  WAIT=120 wait_until no_stale_service_table
+  echo 'Passed agent restart removes the stale IPv6 service table' | tee -a "$OUT"
+fi
 if [[ $PF_RSS == 1 ]]; then
   pid=$(vm 'systemctl show -p MainPID --value krab-agent')
   [[ $pid =~ ^[1-9][0-9]*$ ]]

@@ -210,15 +210,30 @@ pub fn nft_script(rules: &[Rule]) -> String {
     out
 }
 
-fn script_with_cleanup(prev: &str, script: String) -> String {
-    let mark = format!("table ip6 {TABLE}");
-    if prev.contains(&mark) && !script.contains(&mark) {
-        let mut out = format!("destroy table ip6 {TABLE}\n");
-        out.push_str(&script);
-        out
+fn has_ip6_table(tables: &str) -> bool {
+    tables.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("table") && words.next() == Some("ip6") && words.next() == Some(TABLE)
+    })
+}
+
+fn script_with_cleanup(had_ip6: bool, script: &str) -> std::borrow::Cow<'_, str> {
+    if had_ip6 && !has_ip6_table(script) {
+        format!("destroy table ip6 {TABLE}\n{script}").into()
     } else {
-        script
+        script.into()
     }
+}
+
+async fn apply_proxy_script(previous: Option<&str>, script: &str) -> std::io::Result<()> {
+    let had_ip6 = match previous {
+        Some(previous) => has_ip6_table(previous),
+        None => has_ip6_table(&crate::wg::run_cmd("nft", &["list", "tables"], None).await?),
+    };
+    let transaction = script_with_cleanup(had_ip6, script);
+    crate::wg::run_cmd("nft", &["-f", "-"], Some(transaction.as_bytes()))
+        .await
+        .map(|_| ())
 }
 
 fn cluster_ips(svc: &Value) -> Vec<IpAddr> {
@@ -488,9 +503,12 @@ async fn serve_dns(bind: IpAddr, domain: String, records: Records) {
     .await;
 }
 
-fn apply_all(m: &mut BTreeMap<String, Value>, msg: Msg) {
+fn apply_all(m: &mut BTreeMap<String, Value>, msg: Msg) -> bool {
     match msg {
-        Msg::Reset(items) => *m = items.into_iter().map(|o| (key(&o), o)).collect(),
+        Msg::Reset(items) => {
+            *m = items.into_iter().map(|o| (key(&o), o)).collect();
+            return true;
+        }
         Msg::Upsert(o) => {
             m.insert(key(&o), o);
         }
@@ -499,6 +517,7 @@ fn apply_all(m: &mut BTreeMap<String, Value>, msg: Msg) {
         }
         Msg::Stale => {}
     }
+    false
 }
 
 fn sync_store(store: &MemStore, services: &BTreeMap<String, Value>) {
@@ -552,30 +571,31 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     }
     let mut services: BTreeMap<String, Value> = BTreeMap::new();
     let mut slices: BTreeMap<String, Value> = BTreeMap::new();
-    let mut last_script = String::new();
+    let mut services_loaded = false;
+    let mut slices_loaded = false;
+    let mut last_script: Option<String> = None;
     let mut last_dns: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     let mut last_srv: BTreeMap<String, Vec<SrvRecord>> = BTreeMap::new();
     let mut last_ptr: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut last_cname: BTreeMap<String, String> = BTreeMap::new();
     loop {
         tokio::select! {
-            m = srx.recv() => match m { Some(m) => apply_all(&mut services, m), None => return },
-            m = erx.recv(), if o.proxy || o.dns.is_some() => match m { Some(m) => apply_all(&mut slices, m), None => return },
+            m = srx.recv() => match m { Some(m) => services_loaded |= apply_all(&mut services, m), None => return },
+            m = erx.recv(), if o.proxy || o.dns.is_some() => match m { Some(m) => slices_loaded |= apply_all(&mut slices, m), None => return },
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         while let Ok(m) = srx.try_recv() {
-            apply_all(&mut services, m);
+            services_loaded |= apply_all(&mut services, m);
         }
         while let Ok(m) = erx.try_recv() {
-            apply_all(&mut slices, m);
+            slices_loaded |= apply_all(&mut slices, m);
         }
         sync_store(&store, &services);
-        if o.proxy {
-            let script =
-                script_with_cleanup(&last_script, nft_script(&build_rules(&services, &slices)));
-            if script != last_script {
-                match crate::wg::run_cmd("nft", &["-f", "-"], Some(script.as_bytes())).await {
-                    Ok(_) => last_script = script,
+        if o.proxy && services_loaded && slices_loaded {
+            let script = nft_script(&build_rules(&services, &slices));
+            if last_script.as_ref() != Some(&script) {
+                match apply_proxy_script(last_script.as_deref(), &script).await {
+                    Ok(()) => last_script = Some(script),
                     Err(e) => eprintln!("krab-agent: service proxy: {e}"),
                 }
             }
@@ -840,22 +860,29 @@ mod tests {
         };
         let with_v6 = nft_script(&[v4.clone(), v6]);
         let without = nft_script(&[v4]);
-        let s = script_with_cleanup(&with_v6, without.clone());
+        let s = script_with_cleanup(has_ip6_table(&with_v6), &without);
         assert_eq!(
             s,
             format!("destroy table ip6 {TABLE}\n{without}"),
             "the ip6 table must be dropped in the same transaction"
         );
-        assert_eq!(script_with_cleanup("", without.clone()), without);
         assert_eq!(
-            script_with_cleanup(&without, without.clone()),
+            script_with_cleanup(
+                has_ip6_table("table ip krab_svc\ntable ip6 krab_svc_other\n"),
+                &without
+            ),
             without,
             "no destroy line while no ip6 table was ever applied"
         );
         assert_eq!(
-            script_with_cleanup(&with_v6, with_v6.clone()),
+            script_with_cleanup(has_ip6_table(&with_v6), &with_v6),
             with_v6,
             "no destroy line while v6 rules remain"
+        );
+        assert_eq!(
+            script_with_cleanup(has_ip6_table("table ip6 krab_svc\n"), &without),
+            format!("destroy table ip6 {TABLE}\n{without}"),
+            "detect the ip6 table left by the previous process"
         );
     }
 
