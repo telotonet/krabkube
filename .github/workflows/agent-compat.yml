@@ -48,9 +48,9 @@ jobs:
       - name: Test two native agents
         env:
           K3S_IMAGE: rancher/k3s:${{ matrix.version }}
-          NODEAUTH: ${{ matrix.version == 'v1.34.1-k3s1' && '1' || '0' }}
-          SECURITY_CASES: ${{ matrix.version == 'v1.34.1-k3s1' && '1' || '0' }}
-          RSS_PODS: ${{ matrix.version == 'v1.34.1-k3s1' && '20' || '0' }}
+          NODEAUTH: ${{ (matrix.version == 'v1.34.1-k3s1' || matrix.version == 'v1.37.3-k3s1') && '1' || '0' }}
+          SECURITY_CASES: ${{ (matrix.version == 'v1.34.1-k3s1' || matrix.version == 'v1.37.3-k3s1') && '1' || '0' }}
+          RSS_PODS: ${{ (matrix.version == 'v1.34.1-k3s1' || matrix.version == 'v1.37.3-k3s1') && '20' || '0' }}
         run: |
           set -o pipefail
           KRAB="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/krab" \
@@ -127,7 +127,7 @@ jobs:
       - name: Test a kubeadm cluster with containerd and krab nodes
         env:
           KIND_NODE_IMAGE: kindest/node:${{ matrix.version }}
-          POLICY_BURST: ${{ matrix.version == 'v1.34.0' && '1' || '0' }}
+          POLICY_BURST: ${{ (matrix.version == 'v1.34.0' || matrix.version == 'v1.37.0') && '1' || '0' }}
           NODE_CHECKS: '1'
         run: |
           set -o pipefail
