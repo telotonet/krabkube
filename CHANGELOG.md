@@ -88,6 +88,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An edit that added, removed or renamed a container in a live Pod was
+  silently ignored: the worker fixed its container slots once at Pod creation,
+  so an added container never started and a removed or renamed one lived
+  forever while the mirrored object already showed the new list. A change of
+  the container or initContainer list now restarts the Pod like kubelet does
+  (containers are stopped and removed, slots rebuilt from the new spec, the
+  Pod IP and volumes are kept), and an agent restart drops managed containers
+  whose name has left the spec.
 - An edit that changed a container's definition beyond the image (`command`,
   `args`, ports, probes, resources, …) never reached the running container:
   only an image change recreated it, so a static Pod manifest edit kept the

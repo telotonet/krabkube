@@ -219,31 +219,33 @@ pub struct Worker<R> {
 }
 
 impl<R: Runtime> Worker<R> {
+    fn slot_list(pod: &Value, field: &str, volume_root: &Path, uid: &str) -> Vec<CState> {
+        let mut v: Vec<CState> = pod["spec"][field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(CState::new)
+            .collect();
+        for c in &mut v {
+            c.term_file = Some(term_path(volume_root, uid, c.name()));
+        }
+        v
+    }
+
     pub fn new(sh: Arc<Shared<R>>, key: String, pod: Value) -> Self {
-        let list = |f: &str| -> Vec<CState> {
-            pod["spec"][f]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(CState::new)
-                .collect()
-        };
-        let terminal = matches!(s(&pod, "/status/phase"), "Succeeded" | "Failed");
-        let with_term = |mut v: Vec<CState>| {
-            for c in &mut v {
-                c.term_file = Some(term_path(&sh.cfg.volume_root, uid(&pod), c.name()));
-            }
-            v
-        };
-        let mut ephemeral = with_term(list("ephemeralContainers"));
+        let uid = uid(&pod).to_string();
+        let init = Self::slot_list(&pod, "initContainers", &sh.cfg.volume_root, &uid);
+        let main = Self::slot_list(&pod, "containers", &sh.cfg.volume_root, &uid);
+        let mut ephemeral = Self::slot_list(&pod, "ephemeralContainers", &sh.cfg.volume_root, &uid);
         for c in &mut ephemeral {
             seed_ephemeral(&pod, c);
         }
+        let terminal = matches!(s(&pod, "/status/phase"), "Succeeded" | "Failed");
         Self {
-            init: with_term(list("initContainers")),
-            main: with_term(list("containers")),
+            init,
+            main,
             ephemeral,
-            uid: uid(&pod).to_string(),
+            uid,
             shared_tmpfs: sh.rt.name() == "native",
             sh,
             key,
@@ -445,6 +447,25 @@ impl<R: Runtime> Worker<R> {
                 Role::Ephemeral => &self.ephemeral,
             };
             let Some(i) = slots.iter().position(|x| x.name() == cname) else {
+                if role == Role::Ephemeral {
+                    continue;
+                }
+                let id = c.id.clone();
+                self.event(
+                    "Killing",
+                    &format!("Container {cname} is no longer part of the Pod, will be removed"),
+                    false,
+                );
+                let rt = self.sh.rt.clone();
+                let _ = rt.stop(&id, 10).await;
+                if let Err(e) = rt.remove(&id, true).await {
+                    self.event(
+                        "FailedKillPod",
+                        &format!("error killing container {cname}: {e}"),
+                        true,
+                    );
+                    ok = false;
+                }
                 continue;
             };
             if role != Role::Ephemeral
@@ -682,6 +703,10 @@ impl<R: Runtime> Worker<R> {
                 return;
             }
             self.adopted = true;
+        }
+        if self.spec_shape_changed() {
+            self.restart_pod().await;
+            return;
         }
         let sh = self.sh.clone();
         {
@@ -1218,6 +1243,78 @@ impl<R: Runtime> Worker<R> {
             return;
         }
         self.restart_exited(Role::Init, i).await;
+    }
+
+    fn names(pod: &Value, field: &str) -> Vec<String> {
+        pod["spec"][field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| s(c, "/name").to_string())
+            .collect()
+    }
+
+    fn spec_shape_changed(&self) -> bool {
+        Self::names(&self.pod, "initContainers")
+            != self
+                .init
+                .iter()
+                .map(|c| c.name().to_string())
+                .collect::<Vec<_>>()
+            || Self::names(&self.pod, "containers")
+                != self
+                    .main
+                    .iter()
+                    .map(|c| c.name().to_string())
+                    .collect::<Vec<_>>()
+    }
+
+    async fn restart_pod(&mut self) {
+        let rt = self.sh.rt.clone();
+        let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
+            .as_u64()
+            .unwrap_or(30)
+            .min(30);
+        let mut ids: Vec<(String, String)> = self
+            .main
+            .iter()
+            .chain(self.init.iter().rev())
+            .filter_map(|c| Some((c.id.clone()?, c.name().to_string())))
+            .collect();
+        let keep: Vec<String> = self.ephemeral.iter().filter_map(|c| c.id.clone()).collect();
+        if let Ok(list) = rt.list().await {
+            for c in list.into_iter().filter(is_managed) {
+                if c.labels.get("krab.io/uid") == Some(&self.uid)
+                    && !keep.contains(&c.id)
+                    && !ids.iter().any(|(id, _)| *id == c.id)
+                {
+                    let n = c
+                        .labels
+                        .get("krab.io/container")
+                        .cloned()
+                        .unwrap_or_default();
+                    ids.push((c.id, n));
+                }
+            }
+        }
+        for (id, cname) in ids {
+            self.event(
+                "Killing",
+                &format!("Pod spec changed, container {cname} will be restarted"),
+                false,
+            );
+            let _ = rt.stop(&id, grace).await;
+            let _ = rt.remove(&id, true).await;
+        }
+        self.init = Self::slot_list(
+            &self.pod,
+            "initContainers",
+            &self.sh.cfg.volume_root,
+            &self.uid,
+        );
+        self.main = Self::slot_list(&self.pod, "containers", &self.sh.cfg.volume_root, &self.uid);
+        self.init_failed = false;
+        self.write_status();
     }
 
     async fn reconcile_spec(&mut self, role: Role, i: usize) -> bool {
