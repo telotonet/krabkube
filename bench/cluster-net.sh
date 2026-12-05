@@ -585,7 +585,7 @@ while ! udp_live; do
   fi
   sleep 2
 done
-probe web wget -qO- -T 5 http://web/hostname
+wait_until probe web wget -qO- -T 5 http://web/hostname
 kc exec client -- pkill -f "nc -u $UDPVIP" || true
 wait "$PUMP" || true
 kc delete pod udp1 udp2 --ignore-not-found --wait=true
