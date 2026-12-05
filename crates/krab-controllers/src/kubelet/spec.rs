@@ -3,13 +3,15 @@ use krab_runtime::native::registry::{Credentials, docker_config_lookup, parse_re
 use krab_runtime::policy::{dns_label, host_path, rel_path_ok};
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
 use krab_runtime::{
-    ContainerSpec, DEFAULT_CAPS, MANAGED_LABEL, Mount, PortSpec, RestartPolicy, container_name,
+    ContainerSpec, DEFAULT_CAPS, DnsMode, MANAGED_LABEL, Mount, PortSpec, RestartPolicy,
+    container_name,
 };
 use krab_store::MemStore;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 pub struct Ctx<'a> {
@@ -813,6 +815,99 @@ fn capabilities(c: &Value, allowed: &[String]) -> Result<(Vec<String>, Vec<Strin
     Ok((add, drop))
 }
 
+struct DnsSetting {
+    mode: DnsMode,
+    nameservers: Vec<String>,
+    search: Vec<String>,
+    options: Vec<String>,
+}
+
+fn dns_config(cfg: &Value) -> Result<DnsSetting, String> {
+    let mut nameservers = Vec::new();
+    if let Some(list) = cfg["nameservers"].as_array() {
+        if list.len() > 3 {
+            return Err("dnsConfig: more than three nameservers".into());
+        }
+        for n in list.iter().filter_map(Value::as_str) {
+            let ip = n
+                .parse::<IpAddr>()
+                .map_err(|_| format!("dnsConfig: nameserver {n} is not an IP address"))?;
+            nameservers.push(ip.to_string());
+        }
+    }
+    let mut searches = Vec::new();
+    if let Some(list) = cfg["searches"].as_array() {
+        if list.len() > 6 {
+            return Err("dnsConfig: more than six search domains".into());
+        }
+        for d in list.iter().filter_map(Value::as_str) {
+            if d.is_empty()
+                || d.len() > 256
+                || !d.bytes().all(|b| b.is_ascii_graphic() || b == b'.')
+            {
+                return Err(format!("dnsConfig: invalid search domain {d}"));
+            }
+            searches.push(d.to_string());
+        }
+        if searches.iter().map(|d| d.len()).sum::<usize>() > 2048 {
+            return Err("dnsConfig: search domains exceed 2048 characters".into());
+        }
+    }
+    let mut options = Vec::new();
+    if let Some(list) = cfg["options"].as_array() {
+        if list.len() > 256 {
+            return Err("dnsConfig: more than 256 options".into());
+        }
+        for o in list {
+            let oname = s(o, "/name");
+            if oname.is_empty() || !oname.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("dnsConfig: option without a name".into());
+            }
+            let value = s(o, "/value");
+            if value.is_empty() {
+                options.push(oname.to_string());
+            } else if value.bytes().all(|b| b.is_ascii_graphic()) {
+                options.push(format!("{oname}:{value}"));
+            } else {
+                return Err(format!("dnsConfig: invalid option value for {oname}"));
+            }
+        }
+    }
+    Ok(DnsSetting {
+        mode: DnsMode::Custom,
+        nameservers,
+        search: searches,
+        options,
+    })
+}
+
+fn pod_dns(pod: &Value, namespace: &str, host_net: bool) -> Result<DnsSetting, String> {
+    let cluster = || DnsSetting {
+        mode: DnsMode::Cluster,
+        nameservers: Vec::new(),
+        search: vec![
+            format!("{namespace}.svc.cluster.local"),
+            "svc.cluster.local".into(),
+            "cluster.local".into(),
+        ],
+        options: vec!["ndots:5".into()],
+    };
+    let host = || DnsSetting {
+        mode: DnsMode::Host,
+        nameservers: Vec::new(),
+        search: Vec::new(),
+        options: Vec::new(),
+    };
+    match s(pod, "/spec/dnsPolicy") {
+        "" | "ClusterFirst" if !host_net => Ok(cluster()),
+        "" | "ClusterFirst" => Ok(host()),
+        "ClusterFirstWithHostNet" => Ok(cluster()),
+        "Default" => Ok(host()),
+        "None" => dns_config(&pod["spec"]["dnsConfig"]),
+        other => Err(format!("unsupported dnsPolicy {other}")),
+    }
+}
+
 pub fn container_spec(
     ctx: &Ctx,
     c: &Value,
@@ -897,19 +992,7 @@ pub fn container_spec(
     if host_net && sysctls.iter().any(|(k, _)| k.starts_with("net.")) {
         return Err("net.* sysctls are not allowed with hostNetwork".into());
     }
-    let cluster_dns = !host_net || s(pod, "/spec/dnsPolicy") == "ClusterFirstWithHostNet";
-    let (dns_search, dns_options) = if cluster_dns {
-        (
-            vec![
-                format!("{namespace}.svc.cluster.local"),
-                "svc.cluster.local".into(),
-                "cluster.local".into(),
-            ],
-            vec!["ndots:5".into()],
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let dns = pod_dns(pod, namespace, host_net)?;
     Ok(ContainerSpec {
         name: container_name(namespace, name(pod), cname),
         image: s(c, "/image").to_string(),
@@ -924,8 +1007,10 @@ pub fn container_spec(
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
         mounts: mounts_in(c, vols, ctx.subpaths)?,
         hostname: Some(hostname.chars().take(63).collect()),
-        dns_search,
-        dns_options,
+        dns_search: dns.search,
+        dns_options: dns.options,
+        dns_mode: dns.mode,
+        dns_nameservers: dns.nameservers,
         network: (!host_net).then(|| network.to_string()),
         host_network: host_net.then(|| ctx.host_ip.to_string()),
         cap_add,
@@ -1460,6 +1545,108 @@ mod tests {
         let mut cluster = pod.clone();
         cluster["spec"]["dnsPolicy"] = json!("ClusterFirstWithHostNet");
         assert_eq!(build(&cluster, true).unwrap().dns_search.len(), 3);
+    }
+
+    #[test]
+    fn dns_policies_map_to_resolv_inputs() {
+        let st = MemStore::new(1 << 20, 16);
+        let build = |extra: Value, host_net: bool| {
+            let mut spec_json = json!({"containers": [{"name": "c", "image": "i"}]});
+            for (k, v) in extra.as_object().unwrap() {
+                spec_json[k] = v.clone();
+            }
+            if host_net {
+                spec_json["hostNetwork"] = json!(true);
+            }
+            let pod =
+                json!({"metadata": {"name": "p", "namespace": "d", "uid": "u"}, "spec": spec_json});
+            let ctx = Ctx {
+                store: &st,
+                pod: &pod,
+                node: "n1",
+                pod_ip: "10.0.0.5",
+                pod_ip6: "",
+                host_ip: "10.0.0.5",
+                subpaths: None,
+                allow_host_network: true,
+                allow_caps: &[],
+                allow_privileged: false,
+            };
+            container_spec(
+                &ctx,
+                &pod["spec"]["containers"][0],
+                false,
+                &HashMap::new(),
+                "krab",
+                vec![],
+            )
+        };
+        let plain = build(json!({}), false).unwrap();
+        assert_eq!(plain.dns_mode, DnsMode::Cluster);
+        assert_eq!(
+            plain.dns_search,
+            ["d.svc.cluster.local", "svc.cluster.local", "cluster.local"]
+        );
+        assert_eq!(plain.dns_options, ["ndots:5"]);
+        let cf_host = build(json!({"dnsPolicy": "ClusterFirst"}), true).unwrap();
+        assert_eq!(cf_host.dns_mode, DnsMode::Host);
+        assert!(cf_host.dns_search.is_empty() && cf_host.dns_options.is_empty());
+        let cfwhn = build(json!({"dnsPolicy": "ClusterFirstWithHostNet"}), true).unwrap();
+        assert_eq!(cfwhn.dns_mode, DnsMode::Cluster);
+        assert_eq!(cfwhn.dns_search.len(), 3);
+        for net in [false, true] {
+            let def = build(json!({"dnsPolicy": "Default"}), net).unwrap();
+            assert_eq!(def.dns_mode, DnsMode::Host);
+            assert!(def.dns_search.is_empty() && def.dns_nameservers.is_empty());
+        }
+        let none = build(
+            json!({"dnsPolicy": "None", "dnsConfig": {
+                "nameservers": ["1.1.1.1"],
+                "searches": ["resolv.conf.local"],
+                "options": [{"name": "ndots", "value": "2"}, {"name": "rotate"}]}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(none.dns_mode, DnsMode::Custom);
+        assert_eq!(none.dns_nameservers, ["1.1.1.1"]);
+        assert_eq!(none.dns_search, ["resolv.conf.local"]);
+        assert_eq!(none.dns_options, ["ndots:2", "rotate"]);
+        let bare = build(json!({"dnsPolicy": "None"}), false).unwrap();
+        assert_eq!(bare.dns_mode, DnsMode::Custom);
+        assert!(
+            bare.dns_nameservers.is_empty()
+                && bare.dns_search.is_empty()
+                && bare.dns_options.is_empty()
+        );
+        assert!(
+            build(
+                json!({"dnsPolicy": "None", "dnsConfig": {"nameservers": ["not-an-ip"]}}),
+                false
+            )
+            .unwrap_err()
+            .contains("not an IP address")
+        );
+        assert!(
+            build(
+                json!({"dnsPolicy": "None", "dnsConfig": {"nameservers": ["1.1.1.1", "1.1.1.2", "1.1.1.3", "1.1.1.4"]}}),
+                false
+            )
+            .unwrap_err()
+            .contains("three nameservers")
+        );
+        assert!(
+            build(
+                json!({"dnsPolicy": "None", "dnsConfig": {"searches": ["a", "b", "c", "d", "e", "f", "g"]}}),
+                false
+            )
+            .unwrap_err()
+            .contains("six search domains")
+        );
+        assert!(
+            build(json!({"dnsPolicy": "Whatever"}), false)
+                .unwrap_err()
+                .contains("unsupported dnsPolicy Whatever")
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::{
-    ContainerInfo, ContainerSpec, ExecHandle, ExecOpts, LogOpts, MANAGED_LABEL, Mount, NAME_PREFIX,
-    Runtime, is_managed, seccomp_supported,
+    ContainerInfo, ContainerSpec, DnsMode, ExecHandle, ExecOpts, LogOpts, MANAGED_LABEL, Mount,
+    NAME_PREFIX, Runtime, is_managed, seccomp_supported,
 };
 use bytes::{Buf, Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
@@ -334,6 +334,9 @@ fn create_body(spec: &ContainerSpec) -> Value {
         "PidsLimit": 4096,
         "ReadonlyRootfs": spec.read_only_root,
     });
+    if spec.dns_mode == DnsMode::Custom {
+        host["Dns"] = json!(spec.dns_nameservers);
+    }
     if spec.privileged {
         host["Privileged"] = json!(true);
         host["CapDrop"] = json!([]);

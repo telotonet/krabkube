@@ -647,6 +647,20 @@ pub fn resolv_conf(host: &str, search: &[String], options: &[String]) -> String 
     if out.is_empty() {
         out.push_str("nameserver 1.1.1.1\n");
     }
+    resolv_tail(&mut out, search, options);
+    out
+}
+
+pub fn resolv_custom(nameservers: &[String], search: &[String], options: &[String]) -> String {
+    let mut out = String::new();
+    for ip in nameservers.iter().take(3) {
+        out.push_str(&format!("nameserver {ip}\n"));
+    }
+    resolv_tail(&mut out, search, options);
+    out
+}
+
+fn resolv_tail(out: &mut String, search: &[String], options: &[String]) {
     let clean = |v: &[String]| -> Vec<String> {
         v.iter()
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
@@ -661,7 +675,6 @@ pub fn resolv_conf(host: &str, search: &[String], options: &[String]) -> String 
     if !o.is_empty() {
         out.push_str(&format!("options {}\n", o.join(" ")));
     }
-    out
 }
 
 pub fn hosts_file(hostname: &str, aliases: &[String]) -> String {
@@ -981,6 +994,27 @@ mod tests {
             r,
             "nameserver 127.0.0.53\nsearch default.svc.cluster.local\noptions ndots:5\n"
         );
+        let c = resolv_custom(
+            &["1.1.1.1".into()],
+            &["resolv.conf.local".into()],
+            &["ndots:2".into()],
+        );
+        assert_eq!(
+            c,
+            "nameserver 1.1.1.1\nsearch resolv.conf.local\noptions ndots:2\n"
+        );
+        assert_eq!(resolv_custom(&[], &[], &[]), "");
+        let capped = resolv_custom(
+            &[
+                "1.1.1.1".into(),
+                "1.1.1.2".into(),
+                "1.1.1.3".into(),
+                "1.1.1.4".into(),
+            ],
+            &[],
+            &[],
+        );
+        assert_eq!(capped.matches("nameserver ").count(), 3);
         let h = hosts_file(
             "web",
             &[

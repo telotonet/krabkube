@@ -110,6 +110,14 @@ pub enum Mount {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DnsMode {
+    #[default]
+    Cluster,
+    Host,
+    Custom,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContainerSpec {
     pub name: String,
@@ -127,6 +135,8 @@ pub struct ContainerSpec {
     pub hostname: Option<String>,
     pub dns_search: Vec<String>,
     pub dns_options: Vec<String>,
+    pub dns_mode: DnsMode,
+    pub dns_nameservers: Vec<String>,
     pub network: Option<String>,
     pub host_network: Option<String>,
     pub cap_add: Vec<String>,

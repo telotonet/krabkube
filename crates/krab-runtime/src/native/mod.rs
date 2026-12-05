@@ -7,8 +7,8 @@ pub mod shim;
 pub mod sys;
 
 use crate::{
-    ContainerInfo, ContainerSpec, ExecHandle, ExecOpts, LogOpts, MANAGED_LABEL, Mount, NAME_PREFIX,
-    Runtime, is_managed, seccomp_supported,
+    ContainerInfo, ContainerSpec, DnsMode, ExecHandle, ExecOpts, LogOpts, MANAGED_LABEL, Mount,
+    NAME_PREFIX, Runtime, is_managed, seccomp_supported,
 };
 use bytes::Bytes;
 use logfile::Render;
@@ -1423,21 +1423,29 @@ impl Runtime for Native {
                 None => spec.hostname.clone().unwrap_or_default(),
             };
             fs::write(d.join("hostname"), format!("{hostname}\n"))?;
-            let cluster_dns =
-                attach.is_some() || (spec.host_network.is_some() && !spec.dns_search.is_empty());
-            let resolv = match (cluster_dns, &self.inner.net) {
-                (true, Some(n)) => net::pod_resolv_with(
-                    n.dns().map(|v4| (v4, n.dns6())),
-                    &host_resolv(),
-                    &fs::read_to_string("/run/systemd/resolve/resolv.conf").unwrap_or_default(),
-                    |ip| n.may_reach(ip),
-                ),
-                _ => host_resolv(),
+            let resolv_text = match spec.dns_mode {
+                DnsMode::Custom => {
+                    oci::resolv_custom(&spec.dns_nameservers, &spec.dns_search, &spec.dns_options)
+                }
+                DnsMode::Host => {
+                    oci::resolv_conf(&host_resolv(), &spec.dns_search, &spec.dns_options)
+                }
+                DnsMode::Cluster => match &self.inner.net {
+                    Some(n) => oci::resolv_conf(
+                        &net::pod_resolv_with(
+                            n.dns().map(|v4| (v4, n.dns6())),
+                            &host_resolv(),
+                            &fs::read_to_string("/run/systemd/resolve/resolv.conf")
+                                .unwrap_or_default(),
+                            |ip| n.may_reach(ip),
+                        ),
+                        &spec.dns_search,
+                        &spec.dns_options,
+                    ),
+                    None => oci::resolv_conf(&host_resolv(), &spec.dns_search, &spec.dns_options),
+                },
             };
-            fs::write(
-                d.join("resolv.conf"),
-                oci::resolv_conf(&resolv, &spec.dns_search, &spec.dns_options),
-            )?;
+            fs::write(d.join("resolv.conf"), resolv_text)?;
             let own_ip = spec
                 .host_network
                 .clone()

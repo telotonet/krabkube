@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The agent now honours every `dnsPolicy` and `dnsConfig`: `ClusterFirst`
+  (cluster DNS, unchanged), `ClusterFirstWithHostNet` (unchanged), `Default`
+  (Pod gets the node's resolver, no cluster search domains — previously it
+  wrongly received cluster DNS), and `None` (the resolver is built purely
+  from `dnsConfig.nameservers`/`searches`/`options`, empty `dnsConfig` yields
+  an empty `resolv.conf`, like kubelet). Nameserver addresses are validated,
+  the resolv.conf limits (3 nameservers, 6 searches, 2048 search characters,
+  256 options) reject malformed configs with a clear message, and an unknown
+  policy fails the Pod instead of silently falling back. This closes the gap
+  the `[Conformance]` "should support configurable pod DNS nameservers" test
+  exercises.
 - krab-dns answers `CNAME` queries for ExternalName Services: a query for
   `<service>.<namespace>.svc.<domain>` over UDP and TCP returns the
   `spec.externalName` target, and an `A`/`AAAA` query for that name carries
