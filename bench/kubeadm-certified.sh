@@ -8,6 +8,7 @@ SONO_VERSION=${SONO_VERSION:?sonobuoy version, e.g. v0.57.6}
 NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.37.0}
 BB=${BENCH_IMAGE:-busybox:1.37}
 DEBUG_FOCUS=${DEBUG_FOCUS:-}
+CONFORMANCE_METADATA_REV=1e05493f3517abe3d214022baf212152962d4708
 KEEP=${KEEP:-}
 PFX=krab-cert-$$
 NET=$PFX-net
@@ -267,6 +268,16 @@ docker cp "$CP:/etc/kubernetes/admin.conf" "$TMP/admin.conf" >/dev/null
 chmod 600 "$TMP/admin.conf"
 export KUBECONFIG="$TMP/admin.conf"
 
+minor=
+if [[ -z "$DEBUG_FOCUS" ]]; then
+  [[ "$SERVER_VERSION" =~ ^v([0-9]+\.[0-9]+)\.[0-9]+$ ]] || { echo "Expected a stable Kubernetes release, got $SERVER_VERSION" >&2; exit 1; }
+  minor=${BASH_REMATCH[1]}
+  /usr/bin/python3 -c 'import yaml'
+  curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+    "https://raw.githubusercontent.com/kubernetes-sigs/verify-conformance/$CONFORMANCE_METADATA_REV/kodata/conformance-testdata/v$minor/conformance.yaml" \
+    --output "$TMP/conformance.yaml"
+fi
+
 sono_args=(--wait-output=progress
   --sonobuoy-image "registry.k8s.io/sonobuoy:$SONO_VERSION"
   --kubernetes-version "$SERVER_VERSION"
@@ -291,11 +302,12 @@ find "$TMP/plugins/e2e/results" -name e2e.log -exec cp {} "$OUT/e2e.log" \;
 find "$TMP/plugins/e2e/results" -name junit_01.xml -exec cp {} "$OUT/junit_01.xml" \;
 [[ -s "$OUT/e2e.log" && -s "$OUT/junit_01.xml" ]] || { echo "e2e.log or junit_01.xml missing from results" >&2; exit 1; }
 
-python3 - "$OUT/junit_01.xml" "${DEBUG_FOCUS:-}" <<'EOPY'
+/usr/bin/python3 - "$OUT/junit_01.xml" "$DEBUG_FOCUS" "$minor" "$TMP/conformance.yaml" <<'EOPY'
+import html
 import sys
 import xml.etree.ElementTree as E
 
-report, focus = sys.argv[1], sys.argv[2]
+report, focus, minor, metadata = sys.argv[1:]
 passed = []
 failed = []
 skipped = []
@@ -308,19 +320,41 @@ for case in E.parse(report).iter('testcase'):
     else:
         passed.append(name)
 
-conformance_passed = {name for name in passed if '[Conformance]' in name}
-conformance_skipped = {name for name in skipped if '[Conformance]' in name}
 print(f"passed {len(passed)} failed {len(failed)} skipped {len(skipped)}")
 for name in failed:
     print('FAIL', name)
-if not focus:
-    for name in sorted(conformance_skipped):
-        print('SKIP', name)
-    if len(conformance_passed) < 300:
-        raise SystemExit(f'Full certified run passed only {len(conformance_passed)} distinct [Conformance] specs')
-elif not passed and not failed:
-    raise SystemExit('Debug run did not execute any specs')
-raise SystemExit(bool(failed or (not focus and conformance_skipped)))
+if focus:
+    if not failed and not any(name.startswith('[It] ') for name in passed):
+        raise SystemExit('Debug run did not execute any specs')
+    raise SystemExit(bool(failed))
+
+import yaml
+
+def version(value):
+    parts = [int(part) for part in value.strip().removeprefix('v').split('.')]
+    return tuple((parts + [0])[:3])
+
+with open(metadata, encoding='utf-8') as file:
+    required = {
+        test['codename']
+        for test in yaml.safe_load(file)
+        if any(version(release) <= version(minor) for release in test['release'].split(','))
+    }
+if not required:
+    raise SystemExit(f'No required [Conformance] specs in metadata for v{minor}')
+
+conformance_passed = {
+    html.unescape(name).removeprefix('[It] ').replace("'cat /tmp/health'", '"cat /tmp/health"')
+    for name in passed if '[Conformance]' in name
+}
+conformance_skipped = {name for name in skipped if '[Conformance]' in name}
+missing = required - conformance_passed
+print(f"required {len(required)} passed {len(required & conformance_passed)} missing {len(missing)}")
+for name in sorted(conformance_skipped):
+    print('SKIP', name)
+for name in sorted(missing):
+    print('MISSING', name)
+raise SystemExit(bool(failed or conformance_skipped or missing))
 EOPY
 (( sono_status == 0 )) || exit "$sono_status"
 timeout 90s "$SONOBUOY" delete --wait=1 --all >/dev/null 2>&1 || true

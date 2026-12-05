@@ -23,7 +23,7 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools python3-yaml
       - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
       - name: Prepare native runtime
         run: |
