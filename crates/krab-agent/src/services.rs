@@ -315,7 +315,7 @@ fn headless_targets(
             let Some(addr) = e["addresses"][0].as_str() else {
                 continue;
             };
-            let host = e["host"]
+            let host = e["hostname"]
                 .as_str()
                 .filter(|h| !h.is_empty())
                 .map(str::to_string)
@@ -888,9 +888,9 @@ mod tests {
                 "hl2-a",
                 "hl2",
                 json!([
-                    {"addresses": ["10.42.1.7"], "host": "pod-a", "conditions": {"ready": true}},
+                    {"addresses": ["10.42.1.7"], "hostname": "pod-a", "conditions": {"ready": true}},
                     {"addresses": ["10.42.1.8"], "conditions": {"ready": true}},
-                    {"addresses": ["10.42.1.9"], "host": "gone", "conditions": {"ready": false}}
+                    {"addresses": ["10.42.1.9"], "hostname": "gone", "conditions": {"ready": false}}
                 ]),
                 json!([{"name": "http", "port": 8080, "protocol": "TCP"}]),
             ),
