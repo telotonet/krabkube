@@ -46,10 +46,14 @@ async fn push_pod(
     pod: &Value,
     pre_uid: &str,
     mirror: bool,
-    last: &mut HashMap<String, (Value, String)>,
+    last: &mut HashMap<String, (Value, String, String)>,
 ) -> bool {
     let status = owned_status(pod);
-    if s(&status, "/phase").is_empty() || last.get(uid(pod)).is_some_and(|l| l.0 == status) {
+    if s(&status, "/phase").is_empty()
+        || last
+            .get(uid(pod))
+            .is_some_and(|l| l.0 == status && l.2 == pre_uid)
+    {
         return true;
     }
     let path = format!("/api/v1/namespaces/{}/pods/{}/status", ns(pod), name(pod));
@@ -57,14 +61,14 @@ async fn push_pod(
         Ok((200, _)) => {
             last.insert(
                 uid(pod).to_string(),
-                (status, format!("{}/{}", ns(pod), name(pod))),
+                (status, format!("{}/{}", ns(pod), name(pod)), pre_uid.to_string()),
             );
             true
         }
         Ok((404, _)) if !mirror => {
             last.insert(
                 uid(pod).to_string(),
-                (status, format!("{}/{}", ns(pod), name(pod))),
+                (status, format!("{}/{}", ns(pod), name(pod)), pre_uid.to_string()),
             );
             true
         }
@@ -354,7 +358,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
     let mut rx = util::subscribe(&store);
     let mut dirty: HashSet<String> = HashSet::new();
     let mut deleted: Vec<Value> = Vec::new();
-    let mut last: HashMap<String, (Value, String)> = HashMap::new();
+    let mut last: HashMap<String, (Value, String, String)> = HashMap::new();
     let mut posted: HashSet<String> = HashSet::new();
     let mut retry: HashSet<String> = HashSet::new();
     let mut mirrors: HashMap<String, (String, String)> = HashMap::new();
@@ -406,7 +410,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                         .iter()
                         .map(|(_, p)| uid(p).to_string())
                         .collect();
-                    last.retain(|u, (_, key)| {
+                    last.retain(|u, (_, key, _)| {
                         if live.contains(u) {
                             return true;
                         }

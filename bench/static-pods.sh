@@ -30,9 +30,10 @@ wait_until() {
     if [ "$SECONDS" -ge "$deadline" ]; then
       echo "Timed out waiting for $*" >&2
       kc get pods -A -o wide >&2 || true
-      docker ps -a >&2 || true
+      kc get pods -o 'jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations}{"\n"}{end}' >&2 || true
+      docker ps -a --format 'table {{.Names}}\t{{.CreatedAt}}\t{{.Status}}' >&2 || true
       grep -vE 'kubelet-serving certificate installed|waiting for approval of kubelet-serving' \
-        "$TMP/agent.log" | tail -80 >&2 || true
+        "$TMP/agent.log" >&2 || true
       return 1
     fi
     sleep 2
