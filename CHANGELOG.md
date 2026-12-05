@@ -167,6 +167,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Recreating a Pod under the same name after a force delete no longer cuts
+  the old instance's termination short: a name collision with a container
+  owned by a different Pod UID used to force-remove that container, so the
+  terminating Pod lost its shutdown and the two instances fought over one
+  container. The new Pod now waits with a `CreateContainerError` reason and
+  the usual backoff until the old UID's container is gone — removed either
+  by its own terminating owner or by the node's orphaned-container sweep.
 - Crash-loop restart backoff decays now: after 10 minutes without a restart
   event the recorded rank resets, so rare crashes of a long-running container
   no longer accumulate toward the 300 s ceiling (the kubelet expires its

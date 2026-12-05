@@ -1111,6 +1111,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn recreate_hands_off_the_container_to_the_new_uid() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        {
+            // The old Pod's container, still held by its terminating worker:
+            // the orphan sweep skips it, so only the old worker can remove it.
+            let mut s = rt.st.lock().unwrap();
+            let mut labels = BTreeMap::new();
+            labels.insert("krab.io/managed".into(), "true".into());
+            labels.insert("krab.io/uid".into(), "u-old".into());
+            labels.insert("krab.io/container".into(), "c".into());
+            s.containers.insert(
+                "old".into(),
+                krab_runtime::ContainerInfo {
+                    id: "old".into(),
+                    name: "krab_default_p_c".into(),
+                    image: "app:1".into(),
+                    state: "running".into(),
+                    labels,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut c = cfg("recreate");
+        c.resync = Duration::from_secs(3600);
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-new",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            status(&st, "pods/default/p")["containerStatuses"][0]["state"]["waiting"]["reason"]
+                == "CreateContainerError"
+        })
+        .await;
+        let left = rt.by_name("krab_default_p_c").unwrap();
+        assert_eq!(left.labels["krab.io/uid"], "u-old");
+        assert_eq!(
+            rt.count("remove"),
+            0,
+            "the old pod's container must survive"
+        );
+        rt.remove("old", true).await.unwrap();
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running" && c.labels["krab.io/uid"] == "u-new")
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn restart_waits_for_network_policy() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

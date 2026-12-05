@@ -1034,7 +1034,16 @@ impl<R: Runtime> Worker<R> {
                     c.info = Some(info);
                     return;
                 }
-                let _ = rt.remove(&info.id, true).await;
+                let owner = info.labels.get("krab.io/uid").cloned().unwrap_or_default();
+                return self.fail_create(
+                    role,
+                    i,
+                    "CreateContainerError",
+                    format!(
+                        "container name is still held by pod uid {owner}; \
+                         waiting for that pod's container to terminate"
+                    ),
+                );
             }
             res = rt.create_container(&spec).await;
         }
