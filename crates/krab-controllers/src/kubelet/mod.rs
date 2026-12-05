@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(s["podIPs"], json!([{"ip": "127.0.0.1"}]));
         assert_eq!(
             s["containerStatuses"][0]["containerID"],
-            format!("docker://{}", c.id)
+            format!("fake://{}", c.id)
         );
         assert!(s["containerStatuses"][0]["state"]["running"].is_object());
         assert!(rt.st.lock().unwrap().networks.contains(&"krab".to_string()));

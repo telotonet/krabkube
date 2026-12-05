@@ -26,7 +26,7 @@ fn real_time(s: &str) -> Option<&str> {
     }
 }
 
-pub fn container_state(c: &ContainerInfo) -> Value {
+pub fn container_state(c: &ContainerInfo, scheme: &str) -> Value {
     match c.state.as_str() {
         "running" | "paused" => json!({"running": {"startedAt": real_time(&c.started_at)}}),
         "created" => json!({"waiting": {"reason": "ContainerCreating"}}),
@@ -39,7 +39,7 @@ pub fn container_state(c: &ContainerInfo) -> Value {
             } else {
                 "Error"
             };
-            json!({"terminated": {"exitCode": c.exit_code, "reason": reason, "startedAt": real_time(&c.started_at), "finishedAt": real_time(&c.finished_at), "containerID": format!("docker://{}", c.id)}})
+            json!({"terminated": {"exitCode": c.exit_code, "reason": reason, "startedAt": real_time(&c.started_at), "finishedAt": real_time(&c.finished_at), "containerID": format!("{scheme}://{}", c.id)}})
         }
     }
 }
@@ -53,7 +53,7 @@ pub fn pod_phase(c: &ContainerInfo) -> &'static str {
     }
 }
 
-pub fn pod(c: &ContainerInfo, rev: u64, host: &HostInfo, host_ip: &str) -> Bytes {
+pub fn pod(c: &ContainerInfo, rev: u64, host: &HostInfo, host_ip: &str, scheme: &str) -> Bytes {
     let ns = namespace_of(c);
     let name = pod_name_of(c);
     let ready = c.state == "running";
@@ -85,12 +85,12 @@ pub fn pod(c: &ContainerInfo, rev: u64, host: &HostInfo, host_ip: &str) -> Bytes
         "hostIP": host_ip,
         "containerStatuses": [{
             "name": name,
-            "state": container_state(c),
+            "state": container_state(c, scheme),
             "ready": ready,
             "restartCount": c.restart_count,
             "image": c.image,
             "imageID": c.image_id,
-            "containerID": format!("docker://{}", c.id),
+            "containerID": format!("{scheme}://{}", c.id),
             "started": ready
         }]
     });

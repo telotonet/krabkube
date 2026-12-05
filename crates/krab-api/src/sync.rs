@@ -99,7 +99,13 @@ pub async fn run<R: Runtime>(app: Arc<App<R>>) {
             let prev_state = known.get(&c.id).map(|k| k.info.state.clone());
             let wrote = app.store.put_checked(&key, |cur, rev| match cur {
                 Some(b) if !is_docker_bytes(b) => Err(()),
-                _ => Ok(objects::pod(&c, rev, &app.host, &app.node_ip)),
+                _ => Ok(objects::pod(
+                    &c,
+                    rev,
+                    &app.host,
+                    &app.node_ip,
+                    app.rt.name(),
+                )),
             });
             if wrote.is_err() {
                 known.insert(

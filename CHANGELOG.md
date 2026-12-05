@@ -167,6 +167,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `status.containerStatuses[].containerID` now carries the running runtime's
+  scheme (`docker://` with Docker, `native://` with the built-in runtime)
+  instead of always claiming `docker://`.
 - A Pod that started before the sysctl safe list existed (agents before
   0.2.9) and is rejected by the `SysctlForbidden` gate after an upgrade now
   has its containers terminated: the rejection wrote `Failed` without

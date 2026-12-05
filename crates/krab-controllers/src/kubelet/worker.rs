@@ -131,14 +131,14 @@ impl CState {
         self.next_start.is_none_or(|t| Instant::now() >= t)
     }
 
-    fn terminated(&self) -> Option<Value> {
+    fn terminated(&self, scheme: &str) -> Option<Value> {
         let i = self.info.as_ref()?;
         let mut t = json!({
             "exitCode": i.exit_code,
             "reason": if i.oom_killed { "OOMKilled" } else if i.exit_code == 0 { "Completed" } else { "Error" },
             "startedAt": real_time(&i.started_at),
             "finishedAt": real_time(&i.finished_at),
-            "containerID": format!("docker://{}", i.id)
+            "containerID": format!("{scheme}://{}", i.id)
         });
         if let Some(m) = self
             .term_file
@@ -243,6 +243,7 @@ pub struct Worker<R> {
     vols_synced: Instant,
     svc_hold: Option<Instant>,
     running_guard: Option<RunningRegular>,
+    cid_scheme: String,
 }
 
 impl<R: Runtime> Worker<R> {
@@ -268,12 +269,13 @@ impl<R: Runtime> Worker<R> {
             seed_ephemeral(&pod, c);
         }
         let terminal = matches!(s(&pod, "/status/phase"), "Succeeded" | "Failed");
+        let cid_scheme = sh.rt.name().to_string();
         Self {
             init,
             main,
             ephemeral,
             uid,
-            shared_tmpfs: sh.rt.name() == "native",
+            shared_tmpfs: cid_scheme == "native",
             sh,
             key,
             pod,
@@ -285,6 +287,7 @@ impl<R: Runtime> Worker<R> {
             vols_synced: Instant::now(),
             svc_hold: None,
             running_guard: None,
+            cid_scheme,
         }
     }
 
@@ -1253,7 +1256,7 @@ impl<R: Runtime> Worker<R> {
         let pod_ref = format!("{}_{}", name(&self.pod), ns(&self.pod));
         let c = self.slot(role, i);
         if c.next_start.is_none() {
-            c.last_term = c.terminated();
+            c.last_term = c.terminated(rt.name());
             let d = c.schedule_backoff();
             let msg = format!(
                 "Back-off {}s restarting failed container={cname} pod={pod_ref}",
@@ -1450,9 +1453,10 @@ impl<R: Runtime> Worker<R> {
                 );
                 return false;
             }
+            let scheme = self.cid_scheme.clone();
             let c = self.slot(role, i);
             if matches!(c.state(), "exited" | "dead") {
-                c.last_term = c.terminated();
+                c.last_term = c.terminated(&scheme);
             }
             if c.id.take().is_some() {
                 c.restarts += 1;
@@ -1613,9 +1617,10 @@ impl<R: Runtime> Worker<R> {
                 }
             }
             "exited" | "dead" => {
+                let scheme = self.cid_scheme.clone();
                 let c = &mut self.ephemeral[i];
                 c.next_start = None;
-                c.last_term = c.terminated();
+                c.last_term = c.terminated(&scheme);
                 c.done = true;
             }
             _ => {}
@@ -1694,7 +1699,7 @@ impl<R: Runtime> Worker<R> {
         let _ = rt.stop(&id, grace).await;
         self.refresh(Role::Main, i).await;
         let c = &mut self.main[i];
-        c.last_term = c.terminated();
+        c.last_term = c.terminated(rt.name());
         if !self.admit_start(Role::Main, i, &id).await {
             return;
         }
@@ -1802,7 +1807,7 @@ impl<R: Runtime> Worker<R> {
         self.refresh(Role::Main, 0).await;
     }
 
-    fn container_status(c: &CState) -> Value {
+    fn container_status(c: &CState, scheme: &str) -> Value {
         let running = c.state() == "running";
         let state = match (c.id.as_ref(), c.state()) {
             (None, _) => {
@@ -1823,7 +1828,7 @@ impl<R: Runtime> Worker<R> {
             (_, "exited" | "dead") if c.next_start.is_some() => {
                 json!({"waiting": {"reason": "CrashLoopBackOff"}})
             }
-            (_, "exited" | "dead") => c.terminated().unwrap_or(json!({"waiting": {}})),
+            (_, "exited" | "dead") => c.terminated(scheme).unwrap_or(json!({"waiting": {}})),
             _ => json!({"waiting": {"reason": "ContainerCreating"}}),
         };
         let info = c.info.as_ref();
@@ -1838,13 +1843,13 @@ impl<R: Runtime> Worker<R> {
             "lastState": c.last_term.clone().unwrap_or(json!({}))
         });
         if let Some(id) = &c.id {
-            st["containerID"] = json!(format!("docker://{id}"));
+            st["containerID"] = json!(format!("{scheme}://{id}"));
         }
         st
     }
 
-    fn ephemeral_status(c: &CState) -> Value {
-        let mut st = Self::container_status(c);
+    fn ephemeral_status(c: &CState, scheme: &str) -> Value {
+        let mut st = Self::container_status(c, scheme);
         st.as_object_mut().unwrap().remove("lastState");
         if c.done
             && c.info.is_none()
@@ -1905,7 +1910,7 @@ impl<R: Runtime> Worker<R> {
             .main
             .iter()
             .map(|c| {
-                let mut v = Self::container_status(c);
+                let mut v = Self::container_status(c, &self.cid_scheme);
                 if !init_done
                     && c.id.is_none()
                     && v["state"]["waiting"]["reason"] == "ContainerCreating"
@@ -1920,7 +1925,7 @@ impl<R: Runtime> Worker<R> {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let mut v = Self::container_status(c);
+                let mut v = Self::container_status(c, &self.cid_scheme);
                 if !c.sidecar {
                     v["ready"] = json!(c.done);
                 }
@@ -1933,7 +1938,11 @@ impl<R: Runtime> Worker<R> {
                 v
             })
             .collect();
-        let eph_statuses: Vec<Value> = self.ephemeral.iter().map(Self::ephemeral_status).collect();
+        let eph_statuses: Vec<Value> = self
+            .ephemeral
+            .iter()
+            .map(|c| Self::ephemeral_status(c, &self.cid_scheme))
+            .collect();
         let incomplete = self
             .init
             .iter()
@@ -2103,7 +2112,8 @@ impl<R: Runtime> Worker<R> {
             let _ = rt.stop(&id, left.as_secs()).await;
             if let Some((role, idx)) = slot {
                 self.refresh(role, idx).await;
-                self.slot(role, idx).last_term = self.slot(role, idx).terminated();
+                let name = rt.name().to_string();
+                self.slot(role, idx).last_term = self.slot(role, idx).terminated(&name);
             }
             let _ = rt.remove(&id, true).await;
             left = self
