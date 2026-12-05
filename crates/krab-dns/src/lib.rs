@@ -582,16 +582,35 @@ pub async fn serve(socket: UdpSocket, records: Records, cfg: Config) {
     serve_udp(socket, records, cfg, permits).await;
 }
 
+fn recv_backoff(consecutive: u32) -> Option<Duration> {
+    (consecutive >= 4).then(|| {
+        let shift = (consecutive - 4).min(7);
+        Duration::from_millis(50u64 << shift).min(Duration::from_secs(5))
+    })
+}
+
 async fn serve_udp(socket: UdpSocket, records: Records, cfg: Config, permits: Arc<Semaphore>) {
     let suffix = normalize(&cfg.zone_suffix);
     let dot_suffix = format!(".{suffix}");
     let upstream_timeout = cfg.upstream_timeout;
     let socket = Arc::new(socket);
     let mut buf = vec![0u8; MAX_PACKET];
+    let mut recv_fails = 0u32;
     loop {
-        let Ok((len, src)) = socket.recv_from(&mut buf).await else {
-            continue;
+        let from = match socket.recv_from(&mut buf).await {
+            Ok(v) => {
+                recv_fails = 0;
+                v
+            }
+            Err(_) => {
+                recv_fails = recv_fails.saturating_add(1);
+                if let Some(d) = recv_backoff(recv_fails) {
+                    tokio::time::sleep(d).await;
+                }
+                continue;
+            }
         };
+        let (len, src) = from;
         if len == 0 {
             continue;
         }
@@ -756,6 +775,17 @@ async fn write_frame(stream: &mut TcpStream, response: &[u8]) -> std::io::Result
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn recv_backoff_grows_and_caps() {
+        for n in 0..4 {
+            assert_eq!(recv_backoff(n), None);
+        }
+        assert_eq!(recv_backoff(4), Some(Duration::from_millis(50)));
+        assert_eq!(recv_backoff(5), Some(Duration::from_millis(100)));
+        assert_eq!(recv_backoff(10), Some(Duration::from_millis(3200)));
+        assert_eq!(recv_backoff(10_000), Some(Duration::from_secs(5)));
+    }
 
     fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
         let mut v = vec![0u8; HEADER_LEN];

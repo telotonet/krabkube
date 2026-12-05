@@ -146,6 +146,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- krab-dns no longer spins on a permanently failing UDP socket: after a few
+  consecutive `recv_from` errors it sleeps with a bounded exponential backoff
+  (reset by the next successful read) instead of burning a CPU on the agent's
+  single-threaded runtime forever.
+- The node resolver lookup accepts what glibc accepts: a tab (or any
+  whitespace) between `nameserver` and the address, and IPv6 addresses, so an
+  IPv6-only node forwards out-of-cluster names to its own resolver instead of
+  falling back to `1.1.1.1:53` and blackholing them without a v4 route.
+  Scoped addresses (`fe80::1%eth0`) stay skipped.
 - An agent restart no longer interrupts Pod networking on the Docker
   backend. Service aliases were not restored during adoption, so the first
   sync after every restart force-disconnected and reconnected every Pod's

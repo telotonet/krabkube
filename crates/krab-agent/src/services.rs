@@ -621,16 +621,40 @@ pub fn dns_srv_records(
     out
 }
 
+/// The node's own resolver, read the way glibc reads it: whitespace after
+/// `nameserver` (tabs included), IPv4 preferred, IPv6 accepted so an
+/// IPv6-only node keeps a reachable upstream instead of the 1.1.1.1 fallback.
+fn pick_resolver(text: &str) -> Option<SocketAddr> {
+    let mut v6 = None;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("nameserver") {
+            continue;
+        }
+        // A scoped address (fe80::1%eth0) is not a valid send-to target.
+        let Some(raw) = fields.next() else { continue };
+        if raw.contains('%') {
+            continue;
+        }
+        if let Ok(a) = raw.parse::<Ipv4Addr>() {
+            if !a.is_unspecified() {
+                return Some((a, 53).into());
+            }
+        } else if v6.is_none()
+            && let Ok(a) = raw.parse::<Ipv6Addr>()
+            && !a.is_unspecified()
+        {
+            v6 = Some(a);
+        }
+    }
+    v6.map(|a| (a, 53).into())
+}
+
 fn host_resolver() -> SocketAddr {
     std::fs::read_to_string("/etc/resolv.conf")
         .ok()
-        .and_then(|t| {
-            t.lines()
-                .filter_map(|l| l.trim().strip_prefix("nameserver "))
-                .filter_map(|a| a.trim().parse::<Ipv4Addr>().ok())
-                .find(|a| !a.is_unspecified())
-        })
-        .map_or(([1, 1, 1, 1], 53).into(), |a| (a, 53).into())
+        .and_then(|t| pick_resolver(&t))
+        .unwrap_or_else(|| ([1, 1, 1, 1], 53).into())
 }
 
 /// Out-of-cluster DNS upstream, in the spirit of kubelet's ClusterDNS: while
@@ -940,6 +964,28 @@ mod tests {
 
     fn svc(n: &str, ip: &str, ports: Value) -> Value {
         json!({"metadata": {"name": n, "namespace": "d"}, "spec": {"clusterIP": ip, "ports": ports}})
+    }
+
+    #[test]
+    fn pick_resolver_matches_glibc_whitespace_and_families() {
+        assert_eq!(
+            pick_resolver("nameserver\t1.1.1.1\n").unwrap(),
+            SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53))
+        );
+        // v4 wins even when listed second.
+        assert_eq!(
+            pick_resolver("nameserver fe80:1::9\nnameserver\t9.9.9.9\n").unwrap(),
+            SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 53))
+        );
+        // IPv6-only node: use its resolver, no 1.1.1.1 blackhole.
+        assert_eq!(
+            pick_resolver("nameserver fe80::1%eth0\nnameserver 2001:db8::1\noptions edns0\n")
+                .unwrap(),
+            SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 53))
+        );
+        assert_eq!(pick_resolver("nameserver 0.0.0.0\nnameserver ::\n"), None);
+        assert_eq!(pick_resolver("nameserver fe80::1%eth0\n"), None);
+        assert_eq!(pick_resolver(""), None);
     }
 
     fn slice(n: &str, svcname: &str, eps: Value, ports: Value) -> Value {
