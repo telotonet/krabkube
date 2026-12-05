@@ -63,8 +63,10 @@ struct NetSettings {
 struct Net {
     #[serde(default, rename = "IPAddress")]
     ip: String,
+    // Docker writes `"Aliases": null` for the default bridge, so null and a
+    // missing key both mean "no aliases" here.
     #[serde(default)]
-    aliases: Vec<String>,
+    aliases: Option<Vec<String>>,
 }
 
 fn endpoint_aliases(nets: &BTreeMap<String, Net>) -> Option<Vec<String>> {
@@ -73,7 +75,7 @@ fn endpoint_aliases(nets: &BTreeMap<String, Net>) -> Option<Vec<String>> {
     }
     let mut aliases: Vec<String> = nets
         .values()
-        .flat_map(|n| n.aliases.iter().cloned())
+        .flat_map(|n| n.aliases.clone().unwrap_or_default())
         .collect();
     aliases.sort();
     aliases.dedup();
@@ -970,7 +972,7 @@ mod tests {
     fn network_aliases_are_sorted_deduped_and_absent_when_detached() {
         let n: NetSettings = serde_json::from_value(json!({
             "Networks": {
-                "bridge": { "IPAddress": "172.17.0.2" },
+                "bridge": { "IPAddress": "172.17.0.2", "Aliases": null },
                 "krab": { "IPAddress": "10.42.0.5",
                           "Aliases": ["web.default.svc.cluster.local", "web", "web"] }
             }

@@ -146,6 +146,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `krab logs`, `exec` and container listing work again on the Docker
+  backend: the endpoint-aliases field introduced this cycle deserialized
+  `Networks.*.Aliases` as a list, while Docker reports `null` (the default
+  bridge, detached endpoints), which failed the whole `docker inspect`/
+  `containers/json` parse with a BadRequest and hid logs behind a retry
+  loop. `null` now reads as "no aliases", like a missing key.
 - krab-dns no longer spins on a permanently failing UDP socket: after a few
   consecutive `recv_from` errors it sleeps with a bounded exponential backoff
   (reset by the next successful read) instead of burning a CPU on the agent's
