@@ -139,6 +139,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Service-name container aliases are now opt-in via `--service-aliases`
+  (`krab agent` and `krab serve`, off by default). The kubelet used to derive
+  `<svc>` and `<svc>.<ns>.svc.<domain>` aliases from Endpoints for any Pod
+  listed in a Service's `addresses` and apply them as Docker network aliases
+  and managed `/etc/hosts` entries; those names then resolved straight to
+  endpoint Pod IPs, shadowing cluster DNS answers, bypassing ClusterIP
+  balancing and the `port → targetPort` mapping. On the agent the mechanism
+  never engaged anyway: the agent did not watch `Endpoints`. With the flag
+  set, `krab agent` mirrors core/v1 `Endpoints` into its store and the alias
+  path works on both backends, as documented for Docker-backend Service
+  discovery; leave it off wherever cluster DNS (CoreDNS, `--cluster-dns`)
+  serves the Services. `krab serve` single-host clusters without cluster DNS
+  need the flag to keep the Docker built-in DNS discovery.
 - The agent compatibility matrix covers Kubernetes 1.35, 1.36 and 1.37: the
   nightly k3s suite (two native agents, pod and Service traffic) runs on
   `v1.35.11`/`v1.36.7`/`v1.37.3` and the kubeadm behaviour checks on

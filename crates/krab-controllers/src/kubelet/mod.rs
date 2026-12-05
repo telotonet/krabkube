@@ -57,6 +57,7 @@ pub struct Config {
     pub allow_caps: Vec<String>,
     pub allow_privileged: bool,
     pub probe_hosts: Option<krab_runtime::native::net::Subnet>,
+    pub service_aliases: bool,
     pub gate: Option<PodGate>,
     pub shutdown: Option<Arc<ShutdownState>>,
 }
@@ -78,6 +79,7 @@ impl Config {
             allow_host_network: false,
             allow_caps: Vec::new(),
             allow_privileged: false,
+            service_aliases: false,
             probe_hosts: None,
             gate: None,
             shutdown: None,
@@ -1638,7 +1640,9 @@ mod tests {
     async fn service_aliases_follow_endpoints() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
-        let _t = start(&st, &rt, cfg("al"));
+        let mut c = cfg("al");
+        c.service_aliases = true;
+        let _t = start(&st, &rt, c);
         util::create(
             &st,
             "pods/default/p",
@@ -1667,10 +1671,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn service_aliases_are_off_by_default() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("aloff"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-aloff",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| rt.running().len() == 1).await;
+        util::create(
+            &st,
+            "endpoints/default/web",
+            json!({"metadata": {"name": "web", "namespace": "default"},
+            "subsets": [{"addresses": [{"ip": "127.0.0.1", "targetRef": {"kind": "Pod", "uid": "u-aloff"}}], "ports": [{"port": 80}]}]}),
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Service names must never reach /etc/hosts or docker aliases by
+        // default: they shadow cluster DNS and bypass ClusterIP balancing.
+        let id = rt.by_name("krab_default_p_c").unwrap().id;
+        assert!(!rt.st.lock().unwrap().aliases.contains_key(&id));
+        assert_eq!(rt.count("disconnect"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn agent_restart_keeps_pod_network_when_aliases_unchanged() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
-        let c = cfg("alrt");
+        let mut c = cfg("alrt");
+        c.service_aliases = true;
         let root = c.volume_root.clone();
         let t = start(&st, &rt, c);
         util::create(
@@ -1699,6 +1733,7 @@ mod tests {
         drop(t);
         let mut c = cfg("alrt");
         c.volume_root = root;
+        c.service_aliases = true;
         let _t = start(&st, &rt, c);
         tokio::time::sleep(Duration::from_secs(15)).await;
         assert_eq!(rt.count("disconnect"), 1);

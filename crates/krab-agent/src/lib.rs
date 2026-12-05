@@ -68,6 +68,7 @@ pub struct Options {
     pub client_ca: Option<PathBuf>,
     pub cluster: Option<Cluster>,
     pub cluster_domain: String,
+    pub service_aliases: bool,
     pub static_pods: Option<PathBuf>,
     pub rotate_dir: Option<PathBuf>,
     pub teardown_on_exit: bool,
@@ -220,6 +221,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     cfg.allow_privileged = opts.allow_privileged;
     cfg.probe_hosts = opts.probe_hosts;
     cfg.cluster_domain = opts.cluster_domain.clone();
+    cfg.service_aliases = opts.service_aliases;
     #[cfg(all(feature = "logind", target_os = "linux"))]
     let node_shutdown = match opts.shutdown_grace {
         Some(budget) => Some(logind::start(budget, None).await?),
@@ -273,6 +275,9 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         });
     }
     tasks.spawn(evict::run(store.clone(), opts.node_name.clone()));
+    if opts.service_aliases {
+        tasks.spawn(services::mirror_endpoints(client.clone(), store.clone()));
+    }
     if let Some(dir) = opts.rotate_dir.clone() {
         tasks.spawn(join::rotate_loop(
             opts.kubeconfig.clone(),

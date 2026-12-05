@@ -380,6 +380,9 @@ impl<R: Runtime> Worker<R> {
     }
 
     fn desired_aliases(&self) -> Vec<String> {
+        if !self.sh.cfg.service_aliases {
+            return Vec::new();
+        }
         let namespace = ns(&self.pod);
         let mut out = Vec::new();
         for (_, ep) in util::list(&self.sh.store, &format!("endpoints/{namespace}/")) {

@@ -746,6 +746,47 @@ fn sync_store(store: &MemStore, services: &BTreeMap<String, Value>) {
     }
 }
 
+fn sync_endpoints(store: &MemStore, endpoints: &BTreeMap<String, Value>) {
+    let mut keep = BTreeSet::new();
+    for (k, ep) in endpoints {
+        let skey = format!("endpoints/{k}");
+        keep.insert(skey.clone());
+        match util::get(store, &skey) {
+            Some(cur) if cur["subsets"] == ep["subsets"] => {}
+            Some(_) => {
+                util::update(store, &skey, |c| {
+                    c["subsets"] = ep["subsets"].clone();
+                    true
+                });
+            }
+            None => {
+                util::create(store, &skey, ep.clone());
+            }
+        }
+    }
+    for (k, _) in util::list(store, "endpoints/") {
+        if !keep.contains(&k) {
+            util::delete(store, &k);
+        }
+    }
+}
+
+/// Mirrors core/v1 Endpoints into the agent store so the kubelet can derive
+/// per-Pod service aliases. Only run when service aliases are enabled.
+pub async fn mirror_endpoints(c: Arc<Client>, store: Arc<MemStore>) {
+    let (tx, mut rx) = mpsc::channel(64);
+    tokio::spawn(watcher::run(c, "/api/v1/endpoints".into(), tx));
+    let mut items: BTreeMap<String, Value> = BTreeMap::new();
+    loop {
+        let Some(m) = rx.recv().await else { return };
+        apply_all(&mut items, m);
+        while let Ok(m) = rx.try_recv() {
+            apply_all(&mut items, m);
+        }
+        sync_endpoints(&store, &items);
+    }
+}
+
 pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let (stx, mut srx) = mpsc::channel(64);
     let (etx, mut erx) = mpsc::channel(64);
@@ -964,6 +1005,41 @@ mod tests {
 
     fn svc(n: &str, ip: &str, ports: Value) -> Value {
         json!({"metadata": {"name": n, "namespace": "d"}, "spec": {"clusterIP": ip, "ports": ports}})
+    }
+
+    fn ep(n: &str, ip: &str) -> Value {
+        json!({"metadata": {"name": n, "namespace": "d", "resourceVersion": "1"},
+               "subsets": [{"addresses": [{"ip": ip}], "ports": [{"port": 80}]}]})
+    }
+
+    #[test]
+    fn sync_endpoints_mirrors_updates_and_prunes() {
+        let store = MemStore::new(1 << 20, 64);
+        util::create(&store, "services/d/web", svc("web", "10.0.0.1", json!([])));
+        let mut eps = BTreeMap::new();
+        eps.insert("d/web".to_string(), ep("web", "10.42.0.5"));
+        sync_endpoints(&store, &eps);
+        let stored = util::get(&store, "endpoints/d/web").unwrap();
+        assert_eq!(s(&stored, "/metadata/name"), "web");
+        assert_eq!(stored["subsets"][0]["addresses"][0]["ip"], "10.42.0.5");
+        // Unchanged subsets are not rewritten.
+        util::update(&store, "endpoints/d/web", |c| {
+            c["marker"] = json!("keep");
+            true
+        });
+        sync_endpoints(&store, &eps);
+        let stored = util::get(&store, "endpoints/d/web").unwrap();
+        assert_eq!(stored["marker"], "keep");
+        // A subset change is mirrored.
+        eps.insert("d/web".to_string(), ep("web", "10.42.0.9"));
+        sync_endpoints(&store, &eps);
+        let stored = util::get(&store, "endpoints/d/web").unwrap();
+        assert_eq!(stored["subsets"][0]["addresses"][0]["ip"], "10.42.0.9");
+        // Endpoints gone from the API are removed; other prefixes survive.
+        eps.remove("d/web");
+        sync_endpoints(&store, &eps);
+        assert!(util::get(&store, "endpoints/d/web").is_none());
+        assert!(util::get(&store, "services/d/web").is_some());
     }
 
     #[test]

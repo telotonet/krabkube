@@ -17,7 +17,7 @@ fn usage() -> ! {
         "usage: krab serve [--listen ADDR] [--data-dir DIR] [--docker-sock PATH] [--token TOKEN]\n\
          \x20            [--cgroup-root PATH] [--poll-secs N] [--watch-log-kib N]\n\
          \x20            [--store-sync immediate|eventual] [--volume-root PATH] [--network NAME]\n\
-         \x20            [--node-name NAME] [--insecure-http] [--no-controllers]\n\
+         \x20            [--node-name NAME] [--insecure-http] [--no-controllers] [--service-aliases]\n\
          \x20            [--encryption-key-file PATH]\n\
          \x20            [--allow-host-path PATH]... [--runtime docker|native]\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-hostnet]\n\
@@ -27,7 +27,7 @@ fn usage() -> ! {
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR|auto]\n\
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR] [--static-pods DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
-         \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy]\n\
+         \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy] [--service-aliases]\n\
          \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR; --native-pod6-cidr auto adopts the IPv6 pod CIDR assigned to the Node)\n\
          \x20  krab agent join --server https://HOST:PORT --token-file FILE --ca-hash sha256:HEX [--data-dir DIR]\n\
          \x20            [--node-name NAME] ...agent flags above\n\
@@ -247,6 +247,7 @@ fn agent(args: &[String]) {
     let mut wg_port: u16 = 51820;
     let mut wg_endpoint: Option<String> = None;
     let mut service_proxy = false;
+    let mut service_aliases = false;
     let mut teardown_on_exit = false;
     let mut allow_host_network = false;
     let mut allow_caps = Vec::new();
@@ -295,6 +296,7 @@ fn agent(args: &[String]) {
             }
             "--wireguard-endpoint" => wg_endpoint = Some(next_val(&mut rest, &name)),
             "--service-proxy" => service_proxy = true,
+            "--service-aliases" => service_aliases = true,
             "--teardown-on-exit" => teardown_on_exit = true,
             "--allow-host-network" => allow_host_network = true,
             "--allow-privileged" => allow_privileged = true,
@@ -429,6 +431,7 @@ fn agent(args: &[String]) {
         client_ca: client_ca.map(PathBuf::from),
         cluster: None,
         cluster_domain,
+        service_aliases,
         static_pods,
         rotate_dir,
         teardown_on_exit,
@@ -557,6 +560,7 @@ fn serve(args: &[String]) {
     let mut store_sync = "immediate".to_string();
     let mut insecure = false;
     let mut no_controllers = false;
+    let mut service_aliases = false;
     let mut allow_host: Vec<PathBuf> = Vec::new();
     let mut runtime = "docker".to_string();
     let mut youki = "youki".to_string();
@@ -592,6 +596,7 @@ fn serve(args: &[String]) {
             "--store-sync" => store_sync = next_val(&mut rest, &name),
             "--insecure-http" => insecure = true,
             "--no-controllers" => no_controllers = true,
+            "--service-aliases" => service_aliases = true,
             "--runtime" => runtime = next_val(&mut rest, &name),
             "--youki" => youki = next_val(&mut rest, &name),
             "--native-root" => native_root = Some(next_val(&mut rest, &name)),
@@ -678,6 +683,7 @@ fn serve(args: &[String]) {
         vol_root,
         network,
         no_controllers,
+        service_aliases,
         allow_host,
     };
     match runtime.as_str() {
@@ -730,6 +736,7 @@ struct ServeOpts {
     vol_root: Option<String>,
     network: Option<String>,
     no_controllers: bool,
+    service_aliases: bool,
     allow_host: Vec<PathBuf>,
 }
 
@@ -744,6 +751,7 @@ fn launch<R: Runtime + Clone>(docker: R, o: ServeOpts) {
         vol_root,
         network,
         no_controllers,
+        service_aliases,
         allow_host,
     } = o;
     let bind_addr = cfg.listen.clone();
@@ -779,6 +787,7 @@ fn launch<R: Runtime + Clone>(docker: R, o: ServeOpts) {
                     vol_root,
                     network,
                     no_controllers,
+                    service_aliases,
                     allow_host,
                 );
                 krab_api::serve(app, bind().await).await
@@ -810,6 +819,7 @@ fn launch<R: Runtime + Clone>(docker: R, o: ServeOpts) {
                     vol_root,
                     network,
                     no_controllers,
+                    service_aliases,
                     allow_host,
                 );
                 krab_api::serve_tls(app, bind().await, p).await
@@ -827,6 +837,7 @@ fn start_controllers<R: Runtime>(
     vol_root: Option<String>,
     network: Option<String>,
     no_controllers: bool,
+    service_aliases: bool,
     allow_host: Vec<PathBuf>,
 ) {
     if no_controllers {
@@ -841,6 +852,7 @@ fn start_controllers<R: Runtime>(
         kcfg.network = v;
     }
     kcfg.allow_host_paths = allow_host;
+    kcfg.service_aliases = service_aliases;
     tokio::spawn(krab_controllers::run_with(store, Arc::new(docker), kcfg));
 }
 
