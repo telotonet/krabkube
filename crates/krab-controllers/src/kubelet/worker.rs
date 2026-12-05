@@ -1254,10 +1254,12 @@ impl<R: Runtime> Worker<R> {
                 c.gate_passed = true;
                 c.backoff = 0;
                 c.waiting = None;
+                self.probe_sidecar(i).await;
                 return;
             }
             if matches!(self.init[i].state(), "exited" | "dead") {
                 self.init[i].done = false;
+                self.init[i].ready = false;
                 self.restart_exited(Role::Init, i).await;
             }
             return;
@@ -1569,8 +1571,8 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
-    async fn probe_once(&mut self, i: usize, kind: Kind) -> Option<Result<(), String>> {
-        let c = &self.main[i];
+    async fn probe_once(&mut self, role: Role, i: usize, kind: Kind) -> Option<Result<(), String>> {
+        let c = self.slot(role, i);
         let p = c.spec[kind.field()].clone();
         if !p.is_object() {
             return None;
@@ -1590,9 +1592,40 @@ impl<R: Runtime> Worker<R> {
             Ok(ip) => probe::run(&*self.sh.rt, &id, &spec, &p, &ip).await,
             Err(e) => Err(e),
         };
-        self.main[i].next_probe[kind as usize] =
+        self.slot(role, i).next_probe[kind as usize] =
             Some(Instant::now() + Duration::from_secs(prm.period));
         Some(res)
+    }
+
+    async fn probe_sidecar(&mut self, i: usize) {
+        let spec = self.init[i].spec.clone();
+        if !spec[Kind::Readiness.field()].is_object() {
+            self.init[i].ready = true;
+            return;
+        }
+        let Some(r) = self.probe_once(Role::Init, i, Kind::Readiness).await else {
+            return;
+        };
+        let prm = probe::params(&self.init[i].spec[Kind::Readiness.field()]);
+        match r {
+            Ok(()) => {
+                let c = &mut self.init[i];
+                c.fails[2] = 0;
+                c.ok += 1;
+                if c.ok >= prm.success {
+                    c.ready = true;
+                }
+            }
+            Err(e) => {
+                self.event("Unhealthy", &format!("Readiness probe failed: {e}"), true);
+                let c = &mut self.init[i];
+                c.ok = 0;
+                c.fails[2] += 1;
+                if c.fails[2] >= prm.failure {
+                    c.ready = false;
+                }
+            }
+        }
     }
 
     async fn kill_and_restart(&mut self, i: usize, why: &str) {
@@ -1629,7 +1662,7 @@ impl<R: Runtime> Worker<R> {
         let has = |k: Kind| spec[k.field()].is_object();
         if has(Kind::Startup) && !self.main[i].started {
             self.main[i].ready = false;
-            match self.probe_once(i, Kind::Startup).await {
+            match self.probe_once(Role::Main, i, Kind::Startup).await {
                 Some(Ok(())) => self.main[i].started = true,
                 Some(Err(e)) => {
                     self.event("Unhealthy", &format!("Startup probe failed: {e}"), true);
@@ -1644,7 +1677,7 @@ impl<R: Runtime> Worker<R> {
             }
         }
         self.main[i].started = true;
-        if let Some(r) = self.probe_once(i, Kind::Liveness).await {
+        if let Some(r) = self.probe_once(Role::Main, i, Kind::Liveness).await {
             match r {
                 Ok(()) => self.main[i].fails[1] = 0,
                 Err(e) => {
@@ -1661,7 +1694,7 @@ impl<R: Runtime> Worker<R> {
             self.main[i].ready = true;
             return;
         }
-        if let Some(r) = self.probe_once(i, Kind::Readiness).await {
+        if let Some(r) = self.probe_once(Role::Main, i, Kind::Readiness).await {
             let prm = probe::params(&self.main[i].spec[Kind::Readiness.field()]);
             match r {
                 Ok(()) => {
@@ -1800,12 +1833,18 @@ impl<R: Runtime> Worker<R> {
         } else {
             "Running"
         };
-        let unready: Vec<&str> = self
+        let mut unready: Vec<&str> = self
             .main
             .iter()
             .filter(|c| !(c.ready && c.state() == "running"))
             .map(|c| c.name())
             .collect();
+        unready.extend(
+            self.init
+                .iter()
+                .filter(|c| c.sidecar && !(c.ready && c.state() == "running"))
+                .map(|c| c.name()),
+        );
         let ready = unready.is_empty() && phase == "Running";
         let msg = if ready {
             String::new()
@@ -1832,7 +1871,9 @@ impl<R: Runtime> Worker<R> {
             .enumerate()
             .map(|(i, c)| {
                 let mut v = Self::container_status(c);
-                v["ready"] = json!(c.done);
+                if !c.sidecar {
+                    v["ready"] = json!(c.done);
+                }
                 if c.id.is_none()
                     && v["state"]["waiting"]["reason"] == "ContainerCreating"
                     && self.init[..i].iter().any(|p| !p.done)

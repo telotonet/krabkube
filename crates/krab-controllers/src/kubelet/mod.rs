@@ -1491,6 +1491,94 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn dead_sidecar_rolls_the_pod_out_of_ready() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["side:1", "app:1"]));
+        let _t = start(&st, &rt, cfg("rdy"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-rdy",
+                json!({
+                    "initContainers": [
+                        {"name": "sc", "image": "side:1", "restartPolicy": "Always"}
+                    ],
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+        rt.set_state("krab_default_p_sc", "exited", 1);
+        wait(|| reasons(&st).contains(&"BackOff".to_string())).await;
+        let p = util::get(&st, "pods/default/p").unwrap();
+        assert_eq!(p["status"]["phase"], "Running");
+        assert!(
+            util::condition(&p, "Initialized").is_some_and(|c| c["status"] == "True"),
+            "Initialized must survive a sidecar crash",
+        );
+        for ty in ["Ready", "ContainersReady"] {
+            let c = util::condition(&p, ty).unwrap();
+            assert_eq!(c["status"], "False", "{ty}");
+            assert_eq!(c["reason"], "ContainersNotReady", "{ty}");
+            assert!(
+                c["message"].as_str().is_some_and(|m| m.contains("sc")),
+                "{ty}: {c}",
+            );
+        }
+        assert_eq!(
+            status(&st, "pods/default/p")["initContainerStatuses"][0]["ready"],
+            false
+        );
+        rt.set_state("krab_default_p_sc", "running", 0);
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sidecar_readiness_probe_gates_ready() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["side:1", "app:1"]));
+        let _t = start(&st, &rt, cfg("rdyp"));
+        rt.set_exec("krab_default_p_sc", 1);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-rdyp",
+                json!({
+                    "initContainers": [{
+                        "name": "sc", "image": "side:1", "restartPolicy": "Always",
+                        "readinessProbe": {"exec": {"command": ["true"]}, "periodSeconds": 1, "failureThreshold": 1}
+                    }],
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| status(&st, "pods/default/p")["phase"] == "Running").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let p = util::get(&st, "pods/default/p").unwrap();
+        assert!(!util::pod_ready(&p));
+        assert_eq!(
+            util::condition(&p, "ContainersReady").unwrap()["reason"],
+            "ContainersNotReady"
+        );
+        assert_eq!(
+            p["status"]["initContainerStatuses"][0]["ready"], false,
+            "a running sidecar with a failing readiness probe is not ready",
+        );
+        assert_eq!(rt.count("stop"), 0, "a failed readiness must not restart");
+        rt.set_exec("krab_default_p_sc", 0);
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn appended_ephemeral_container_runs_once() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1", "debug:1"]));

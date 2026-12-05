@@ -162,6 +162,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A crashed native sidecar (a restartable init container) now rolls the Pod
+  out of `Ready`: like the kubelet, the `Ready`/`ContainersReady` conditions
+  count sidecars that are not running-and-ready among the unready containers
+  (`containers with unready status: [<sidecar>]`), so a dead sidecar's Pod is
+  removed from Service endpoints instead of keeping traffic, and `Ready`
+  returns when the restarted sidecar passes. A sidecar's `readinessProbe` now
+  actually runs: a running sidecar whose readiness probe fails reports
+  `initContainerStatuses[].ready=false` and holds the Pod not ready without
+  restarting it, and `Ready` waits for the probe to pass.
 - `krab logs`, `exec` and container listing work again on the Docker
   backend: the endpoint-aliases field introduced this cycle deserialized
   `Networks.*.Aliases` as a list, while Docker reports `null` (the default
