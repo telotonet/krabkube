@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A Pod that sets both `spec.hostname` and `spec.subdomain` now gets its
+  fully qualified name in the managed `/etc/hosts`: the Pod's address line
+  reads `<pod IP>\t<hostname>.<subdomain>.<namespace>.svc.cluster.local\t<hostname>`,
+  exactly like the file kubelet writes, so `getent hosts` on the FQDN
+  succeeds inside the Pod. The `[Conformance]` "DNS for pods for Hostname"
+  test exercises this entry.
 - The agent now honours every `dnsPolicy` and `dnsConfig`: `ClusterFirst`
   (cluster DNS, unchanged), `ClusterFirstWithHostNet` (unchanged), `Default`
   (Pod gets the node's resolver, no cluster search domains — previously it

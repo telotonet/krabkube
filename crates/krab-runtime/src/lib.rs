@@ -133,6 +133,7 @@ pub struct ContainerSpec {
     pub nano_cpus: Option<i64>,
     pub mounts: Vec<Mount>,
     pub hostname: Option<String>,
+    pub hostname_domain: Option<String>,
     pub dns_search: Vec<String>,
     pub dns_options: Vec<String>,
     pub dns_mode: DnsMode,

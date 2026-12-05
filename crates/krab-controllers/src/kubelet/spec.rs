@@ -947,6 +947,10 @@ pub fn container_spec(
         h => h,
     };
     let namespace = ns(pod);
+    let hostname_domain = match s(pod, "/spec/subdomain") {
+        "" => None,
+        sub => Some(format!("{sub}.{namespace}.svc.cluster.local")),
+    };
     let ports = c["ports"]
         .as_array()
         .into_iter()
@@ -1007,6 +1011,7 @@ pub fn container_spec(
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
         mounts: mounts_in(c, vols, ctx.subpaths)?,
         hostname: Some(hostname.chars().take(63).collect()),
+        hostname_domain,
         dns_search: dns.search,
         dns_options: dns.options,
         dns_mode: dns.mode,
@@ -1646,6 +1651,54 @@ mod tests {
             build(json!({"dnsPolicy": "Whatever"}), false)
                 .unwrap_err()
                 .contains("unsupported dnsPolicy Whatever")
+        );
+    }
+
+    #[test]
+    fn subdomain_builds_the_pod_hostname_domain() {
+        let st = MemStore::new(1 << 20, 16);
+        let build = |extra: Value| {
+            let mut spec_json = json!({"containers": [{"name": "c", "image": "i"}]});
+            for (k, v) in extra.as_object().unwrap() {
+                spec_json[k] = v.clone();
+            }
+            let pod =
+                json!({"metadata": {"name": "p", "namespace": "d", "uid": "u"}, "spec": spec_json});
+            let ctx = Ctx {
+                store: &st,
+                pod: &pod,
+                node: "n1",
+                pod_ip: "10.0.0.5",
+                pod_ip6: "",
+                host_ip: "10.0.0.5",
+                subpaths: None,
+                allow_host_network: true,
+                allow_caps: &[],
+                allow_privileged: false,
+            };
+            container_spec(
+                &ctx,
+                &pod["spec"]["containers"][0],
+                false,
+                &HashMap::new(),
+                "krab",
+                vec![],
+            )
+        };
+        assert!(build(json!({})).unwrap().hostname_domain.is_none());
+        assert_eq!(
+            build(json!({"hostname": "q", "subdomain": "srv"}))
+                .unwrap()
+                .hostname_domain
+                .as_deref(),
+            Some("srv.d.svc.cluster.local")
+        );
+        assert_eq!(
+            build(json!({"hostNetwork": true, "subdomain": "srv"}))
+                .unwrap()
+                .hostname_domain
+                .as_deref(),
+            Some("srv.d.svc.cluster.local")
         );
     }
 

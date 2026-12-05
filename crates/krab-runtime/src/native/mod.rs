@@ -63,6 +63,8 @@ struct Meta {
     #[serde(default)]
     host_ip: Option<String>,
     hostname: String,
+    #[serde(default)]
+    hostname_domain: Option<String>,
     no_new_privs: bool,
     layers: Vec<String>,
 }
@@ -684,6 +686,7 @@ impl Native {
                 self.dir(&e.meta.id).join("hosts"),
                 oci::pod_hosts_with(
                     &e.meta.hostname,
+                    e.meta.hostname_domain.as_deref().unwrap_or(""),
                     &ips[e.meta.id.as_str()],
                     &all,
                     &e.meta.host_aliases,
@@ -1461,7 +1464,13 @@ impl Runtime for Native {
                     &fs::read_to_string("/etc/hosts").unwrap_or_default(),
                     &spec.host_aliases,
                 ),
-                None => oci::pod_hosts_with(&hostname, &own_ip, &[], &spec.host_aliases),
+                None => oci::pod_hosts_with(
+                    &hostname,
+                    spec.hostname_domain.as_deref().unwrap_or(""),
+                    &own_ip,
+                    &[],
+                    &spec.host_aliases,
+                ),
             };
             fs::write(d.join("hosts"), hosts)?;
             let b = oci::Bundle {
@@ -1499,6 +1508,7 @@ impl Runtime for Native {
                 host_aliases: spec.host_aliases.clone(),
                 host_ip: spec.host_network.clone(),
                 hostname,
+                hostname_domain: spec.hostname_domain.clone(),
                 no_new_privs: !spec.allow_privilege_escalation,
                 layers: rec.layers.clone(),
                 ..Default::default()

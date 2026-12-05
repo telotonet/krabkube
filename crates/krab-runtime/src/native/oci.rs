@@ -682,11 +682,11 @@ pub fn hosts_file(hostname: &str, aliases: &[String]) -> String {
         .iter()
         .map(|a| ("127.0.0.1".to_string(), a.clone()))
         .collect();
-    pod_hosts(hostname, "127.0.0.1", &pairs)
+    pod_hosts(hostname, "", "127.0.0.1", &pairs)
 }
 
-pub fn pod_hosts(hostname: &str, ip: &str, pairs: &[(String, String)]) -> String {
-    pod_hosts_with(hostname, ip, pairs, &[])
+pub fn pod_hosts(hostname: &str, domain: &str, ip: &str, pairs: &[(String, String)]) -> String {
+    pod_hosts_with(hostname, domain, ip, pairs, &[])
 }
 
 pub fn host_network_hosts(host: &str, host_aliases: &[(String, String)]) -> String {
@@ -694,7 +694,7 @@ pub fn host_network_hosts(host: &str, host_aliases: &[(String, String)]) -> Stri
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    let entries = pod_hosts_with("", "", &[], host_aliases);
+    let entries = pod_hosts_with("", "", "", &[], host_aliases);
     if let Some(i) = entries.find("\n# Entries added by HostAliases.\n") {
         out.push_str(&entries[i..]);
     }
@@ -703,6 +703,7 @@ pub fn host_network_hosts(host: &str, host_aliases: &[(String, String)]) -> Stri
 
 pub fn pod_hosts_with(
     hostname: &str,
+    domain: &str,
     ip: &str,
     pairs: &[(String, String)],
     host_aliases: &[(String, String)],
@@ -717,13 +718,20 @@ pub fn pod_hosts_with(
     let mut out = String::from(
         "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n",
     );
-    let mut seen: Vec<(&str, &str)> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
     if ok(hostname) && ip_ok(ip) {
-        seen.push((ip, hostname));
+        let mut names = hostname.to_string();
+        if !domain.is_empty() {
+            let fqdn = format!("{hostname}.{domain}");
+            if ok(&fqdn) {
+                names = format!("{fqdn}\t{hostname}");
+            }
+        }
+        seen.push((ip.to_string(), names));
     }
     for (a, n) in pairs {
-        if ok(n) && ip_ok(a) && n != hostname && !seen.contains(&(a.as_str(), n.as_str())) {
-            seen.push((a, n));
+        if ok(n) && ip_ok(a) && n != hostname && !seen.contains(&(a.clone(), n.clone())) {
+            seen.push((a.clone(), n.clone()));
         }
     }
     for (a, n) in seen {
@@ -1030,6 +1038,7 @@ mod tests {
         assert_eq!(h.matches("\tweb\n").count(), 1);
         let p = pod_hosts(
             "web-1",
+            "",
             "10.88.0.2",
             &[
                 ("10.88.0.2".into(), "web".into()),
@@ -1203,6 +1212,7 @@ mod tests {
     fn host_aliases_are_grouped_by_ip() {
         let h = pod_hosts_with(
             "web",
+            "",
             "10.0.0.2",
             &[],
             &[
@@ -1213,5 +1223,24 @@ mod tests {
         );
         assert!(h.contains("\n# Entries added by HostAliases.\n123.45.67.89\tfoo\tbar\n"));
         assert!(!h.contains("bad"));
+    }
+
+    #[test]
+    fn hostname_domain_lands_on_the_same_hosts_line_as_the_short_name() {
+        let h = pod_hosts_with(
+            "dns-querier-2",
+            "dns-test-service-2.d.svc.cluster.local",
+            "10.42.0.7",
+            &[("10.42.0.8".into(), "peer".into())],
+            &[],
+        );
+        assert!(h.contains(
+            "10.42.0.7\tdns-querier-2.dns-test-service-2.d.svc.cluster.local\tdns-querier-2\n"
+        ));
+        assert!(h.contains("10.42.0.8\tpeer\n"));
+        let long = "s".repeat(250);
+        let h = pod_hosts_with("web", &long, "10.42.0.7", &[], &[]);
+        assert!(!h.contains(&long), "an unencodable FQDN is skipped");
+        assert!(h.contains("10.42.0.7\tweb\n"));
     }
 }
