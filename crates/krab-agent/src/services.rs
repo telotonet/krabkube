@@ -237,6 +237,150 @@ async fn apply_proxy_rules(previous: Option<&[Rule]>, rules: &[Rule]) -> std::io
         .map(|_| ())
 }
 
+/// One DNATed UDP service flow as conntrack records it: the client's original
+/// tuple (service address and port) plus the reply tuple the NAT produced
+/// (endpoint address and target port). Same k-tuple kube-proxy matches on in
+/// pkg/proxy/conntrack/cleanup.go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UdpFlow {
+    pub vip: IpAddr,
+    pub port: u16,
+    pub eip: IpAddr,
+    pub tport: u16,
+}
+
+/// UDP flows whose backend vanished: present in the previously applied rules
+/// but not served by the new ones. Backends that briefly disappeared and
+/// returned are still served and stay untouched; TCP flows are never cleaned,
+/// exactly like kube-proxy.
+fn removed_udp_flows(previous: &[Rule], rules: &[Rule]) -> Vec<UdpFlow> {
+    let mut out = BTreeSet::new();
+    for prev in previous.iter().filter(|r| r.proto == "udp") {
+        for (eip, tport) in &prev.eps {
+            let served = rules.iter().any(|r| {
+                r.proto == "udp"
+                    && r.ip == prev.ip
+                    && r.port == prev.port
+                    && r.eps.contains(&(*eip, *tport))
+            });
+            if !served {
+                out.insert(UdpFlow {
+                    vip: prev.ip,
+                    port: prev.port,
+                    eip: *eip,
+                    tport: *tport,
+                });
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Kernel UDP flows that hit a ClusterIP:port this proxy serves but are not
+/// DNATed to one of its current endpoints. Flows of services without serving
+/// endpoints and of addresses outside the proxy are left alone, as in
+/// CleanStaleEntries.
+fn stale_udp_flows(rules: &[Rule], flows: &[UdpFlow]) -> Vec<UdpFlow> {
+    let mut out = BTreeSet::new();
+    for r in rules.iter().filter(|r| r.proto == "udp") {
+        if r.eps.is_empty() {
+            continue;
+        }
+        for f in flows {
+            if f.vip == r.ip && f.port == r.port && !r.eps.contains(&(f.eip, f.tport)) {
+                out.insert(*f);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Parses one `conntrack -L` line: the first dst/dport tokens are the original
+/// tuple (pre-NAT service address), the second src/sport the reply tuple
+/// (post-NAT endpoint). Markers like `[UNREPLIED]` carry no `=` and are skipped.
+fn parse_conntrack_line(line: &str) -> Option<UdpFlow> {
+    let (mut srcs, mut dsts, mut sports, mut dports) = (0, 0, 0, 0);
+    let (mut vip, mut port, mut eip, mut tport) = (None, None, None, None);
+    for token in line.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "src" => {
+                if srcs == 1 {
+                    eip = value.parse().ok();
+                }
+                srcs += 1;
+            }
+            "dst" => {
+                if dsts == 0 {
+                    vip = value.parse().ok();
+                }
+                dsts += 1;
+            }
+            "sport" => {
+                if sports == 1 {
+                    tport = value.parse().ok();
+                }
+                sports += 1;
+            }
+            "dport" => {
+                if dports == 0 {
+                    port = value.parse().ok();
+                }
+                dports += 1;
+            }
+            _ => {}
+        }
+    }
+    Some(UdpFlow {
+        vip: vip?,
+        port: port?,
+        eip: eip?,
+        tport: tport?,
+    })
+}
+
+fn conntrack_delete_args(flow: &UdpFlow) -> Vec<String> {
+    vec![
+        "-D".into(),
+        "-p".into(),
+        "udp".into(),
+        "--orig-dst".into(),
+        flow.vip.to_string(),
+        "--orig-port-dst".into(),
+        flow.port.to_string(),
+        "--reply-src".into(),
+        flow.eip.to_string(),
+        "--reply-port-src".into(),
+        flow.tport.to_string(),
+    ]
+}
+
+async fn list_udp_flows() -> std::io::Result<Vec<UdpFlow>> {
+    let out = crate::wg::run_cmd("conntrack", &["-L", "-p", "udp"], None).await?;
+    Ok(out.lines().filter_map(parse_conntrack_line).collect())
+}
+
+async fn delete_udp_flow(flow: &UdpFlow) -> std::io::Result<()> {
+    let args = conntrack_delete_args(flow);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    crate::wg::run_cmd("conntrack", &args, None)
+        .await
+        .map(|_| ())
+}
+
+fn missing_binary(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+}
+
+/// conntrack exits non-zero when its filter matched nothing; that means the
+/// flow is already gone, not that the deletion failed.
+fn flow_already_gone(e: &std::io::Error) -> bool {
+    let m = e.to_string();
+    m.contains("not found") || m.contains("does not exist")
+}
+
 fn cluster_ips(svc: &Value) -> Vec<IpAddr> {
     match svc["spec"]["clusterIPs"].as_array() {
         Some(list) => list
@@ -575,6 +719,11 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let mut services_loaded = false;
     let mut slices_loaded = false;
     let mut applied_rules: Option<Vec<Rule>> = None;
+    let mut pending_flows: Vec<UdpFlow> = Vec::new();
+    let mut reconcile_flows = false;
+    let mut list_fails = 0u32;
+    let mut flush_fails = 0u32;
+    let mut conntrack_off = false;
     let mut last_dns: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     let mut last_srv: BTreeMap<String, Vec<SrvRecord>> = BTreeMap::new();
     let mut last_ptr: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -596,8 +745,96 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
             let rules = build_rules(&services, &slices);
             if applied_rules.as_ref() != Some(&rules) {
                 match apply_proxy_rules(applied_rules.as_deref(), &rules).await {
-                    Ok(()) => applied_rules = Some(rules),
+                    Ok(()) => {
+                        match applied_rules.as_deref() {
+                            Some(previous) => {
+                                pending_flows.extend(removed_udp_flows(previous, &rules))
+                            }
+                            None => reconcile_flows = true,
+                        }
+                        pending_flows.sort();
+                        pending_flows.dedup();
+                        applied_rules = Some(rules);
+                    }
                     Err(e) => eprintln!("krab-agent: service proxy: {e}"),
+                }
+            }
+            if reconcile_flows && !conntrack_off {
+                match list_udp_flows().await {
+                    Ok(flows) => {
+                        if let Some(rules) = applied_rules.as_deref() {
+                            pending_flows.extend(stale_udp_flows(rules, &flows));
+                            pending_flows.sort();
+                            pending_flows.dedup();
+                        }
+                        reconcile_flows = false;
+                    }
+                    Err(e) if missing_binary(&e) => {
+                        conntrack_off = true;
+                        reconcile_flows = false;
+                        eprintln!(
+                            "krab-agent: service proxy: {e}; stale UDP service flows will age out on their own"
+                        );
+                    }
+                    Err(e) => {
+                        list_fails += 1;
+                        if list_fails >= 5 {
+                            conntrack_off = true;
+                            reconcile_flows = false;
+                            eprintln!(
+                                "krab-agent: service proxy: conntrack list kept failing ({e}); giving up, stale UDP service flows will age out on their own"
+                            );
+                        } else {
+                            eprintln!(
+                                "krab-agent: service proxy: conntrack list failed, retrying: {e}"
+                            );
+                        }
+                    }
+                }
+            }
+            if !pending_flows.is_empty() && !conntrack_off {
+                let (mut removed_ok, mut any_fail) = (0usize, false);
+                let mut i = 0;
+                while i < pending_flows.len() {
+                    let flow = pending_flows[i];
+                    match delete_udp_flow(&flow).await {
+                        Ok(()) => {
+                            removed_ok += 1;
+                            pending_flows.remove(i);
+                        }
+                        Err(e) if missing_binary(&e) => {
+                            conntrack_off = true;
+                            pending_flows.clear();
+                            eprintln!(
+                                "krab-agent: service proxy: {e}; stale UDP service flows will age out on their own"
+                            );
+                            break;
+                        }
+                        Err(e) if flow_already_gone(&e) => {
+                            removed_ok += 1;
+                            pending_flows.remove(i);
+                        }
+                        Err(e) => {
+                            any_fail = true;
+                            eprintln!(
+                                "krab-agent: service proxy: conntrack delete udp {}:{} -> {}:{} failed, retrying: {e}",
+                                flow.vip, flow.port, flow.eip, flow.tport
+                            );
+                            i += 1;
+                        }
+                    }
+                }
+                if any_fail && removed_ok == 0 && !conntrack_off {
+                    flush_fails += 1;
+                    if flush_fails >= 5 {
+                        conntrack_off = true;
+                        pending_flows.clear();
+                        eprintln!(
+                            "krab-agent: service proxy: conntrack deletes kept failing; giving up, stale UDP service flows will age out on their own"
+                        );
+                    }
+                } else if removed_ok > 0 {
+                    flush_fails = 0;
                 }
             }
         }
@@ -1147,5 +1384,131 @@ mod tests {
         let d = dns_cname_records(&sv, "cluster.local");
         assert_eq!(d.len(), 1);
         assert_eq!(d["ext.d.svc.cluster.local"], "foo.example.com".to_string());
+    }
+
+    fn udp_rule(ip: &str, port: u16, eps: &[(&str, u16)]) -> Rule {
+        Rule {
+            ip: ip.parse().unwrap(),
+            proto: "udp",
+            port,
+            eps: eps.iter().map(|(a, p)| (a.parse().unwrap(), *p)).collect(),
+        }
+    }
+
+    fn flow(vip: &str, port: u16, eip: &str, tport: u16) -> UdpFlow {
+        UdpFlow {
+            vip: vip.parse().unwrap(),
+            port,
+            eip: eip.parse().unwrap(),
+            tport,
+        }
+    }
+
+    #[test]
+    fn removed_udp_flows_covers_only_vanished_backends() {
+        let previous = vec![
+            udp_rule("10.96.0.1", 53, &[("10.244.1.2", 53), ("10.244.1.3", 53)]),
+            Rule {
+                proto: "tcp",
+                ..udp_rule("10.96.0.2", 80, &[("10.244.1.2", 8080)])
+            },
+        ];
+        let current = vec![
+            udp_rule("10.96.0.1", 53, &[("10.244.1.3", 53), ("10.244.1.9", 53)]),
+            Rule {
+                proto: "tcp",
+                ..udp_rule("10.96.0.2", 80, &[])
+            },
+        ];
+        assert_eq!(
+            removed_udp_flows(&previous, &current),
+            vec![flow("10.96.0.1", 53, "10.244.1.2", 53)]
+        );
+    }
+
+    #[test]
+    fn removed_udp_flows_keeps_backends_that_returned() {
+        let previous = vec![udp_rule("10.96.0.1", 53, &[("10.244.1.2", 53)])];
+        let current = vec![udp_rule("10.96.0.1", 53, &[("10.244.1.2", 53)])];
+        assert!(removed_udp_flows(&previous, &current).is_empty());
+    }
+
+    #[test]
+    fn removed_udp_flows_clears_the_whole_rule_when_the_service_goes() {
+        let previous = vec![
+            udp_rule("10.96.0.1", 53, &[("10.244.1.3", 53), ("10.244.1.2", 53)]),
+            udp_rule("fd00:96::1", 5353, &[("fd00:10:244::7", 5353)]),
+        ];
+        assert_eq!(
+            removed_udp_flows(&previous, &[]),
+            vec![
+                flow("10.96.0.1", 53, "10.244.1.2", 53),
+                flow("10.96.0.1", 53, "10.244.1.3", 53),
+                flow("fd00:96::1", 5353, "fd00:10:244::7", 5353),
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_udp_flows_keeps_live_backends_and_foreign_flows() {
+        let rules = vec![
+            udp_rule("10.96.0.1", 53, &[("10.244.1.2", 53)]),
+            udp_rule("10.96.0.9", 9200, &[]),
+        ];
+        let flows = vec![
+            flow("10.96.0.1", 53, "10.244.1.2", 53),
+            flow("10.244.1.5", 53, "10.96.0.1", 53),
+            flow("10.96.0.1", 53, "10.244.1.3", 53),
+            flow("10.96.0.1", 53, "10.244.1.2", 9999),
+            flow("10.96.0.9", 9200, "10.244.1.4", 9200),
+            flow("10.96.0.5", 5353, "10.244.1.5", 5353),
+        ];
+        assert_eq!(
+            stale_udp_flows(&rules, &flows),
+            vec![
+                flow("10.96.0.1", 53, "10.244.1.2", 9999),
+                flow("10.96.0.1", 53, "10.244.1.3", 53),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_conntrack_list_lines() {
+        let dnat = "udp      17 16 src=10.244.1.5 dst=10.96.0.1 sport=51000 dport=53 packets=1 bytes=73 src=10.244.2.7 dst=10.244.1.5 sport=53 dport=51000 mark=0 use=2";
+        assert_eq!(
+            parse_conntrack_line(dnat),
+            Some(flow("10.96.0.1", 53, "10.244.2.7", 53))
+        );
+        let unreplied = "udp      17 29 src=10.244.1.2 dst=10.96.0.10 sport=3353 dport=53 [UNREPLIED] src=10.96.0.10 dst=10.244.1.2 sport=53 dport=3353 mark=0 use=1";
+        assert_eq!(
+            parse_conntrack_line(unreplied),
+            Some(flow("10.96.0.10", 53, "10.96.0.10", 53))
+        );
+        let v6 = "udp      17 29 src=fd00:10::5 dst=fd00:96::1 sport=40000 dport=53 src=fd00:10:244::7 dst=fd00:10::5 sport=53 dport=40000 mark=0 use=1";
+        assert_eq!(
+            parse_conntrack_line(v6),
+            Some(flow("fd00:96::1", 53, "fd00:10:244::7", 53))
+        );
+        assert_eq!(parse_conntrack_line("Conntrack table empty"), None);
+        assert_eq!(
+            parse_conntrack_line(
+                "udp 17 29 src=10.244.1.2 dst=not-an-ip sport=1 dport=53 src=10.244.1.3 sport=53"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn conntrack_delete_args_target_one_nat_tuple() {
+        let args = conntrack_delete_args(&flow("10.96.0.1", 53, "10.244.2.7", 53));
+        let joined = args
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            joined,
+            "-D -p udp --orig-dst 10.96.0.1 --orig-port-dst 53 --reply-src 10.244.2.7 --reply-port-src 53"
+        );
     }
 }

@@ -184,6 +184,13 @@ IPv6-only nodes and IPv6 hostPort are not supported (ADR 0011).
   adopts the second CIDR for pod IPv6; without that flag, on an IPv4-primary
   dual-stack cluster krab uses only the IPv4 allocation.
 - NetworkPolicy is off by default. Enable it with `--network-policy`, `modprobe br_netfilter` and `kubectl apply -f deploy/cluster/krab-agent-netpol-rbac.yaml` (nodes may then list all pods, namespaces and policies). A pod starts only after its rules are in place (container creation fails and is retried if they cannot be applied within 15 s); DNS to the node resolver stays allowed under egress rules; policies match source addresses, so do not combine them with pods that may forge packets (`NET_RAW`, privileged); clusters above 20000 pods are not supported.
+- `--service-proxy` also clears stale UDP Service flows with the `conntrack`
+  tool: after a rule update that removes a backend, it deletes exactly the UDP
+  flows NATed from that ClusterIP:port to the removed endpoint (same k-tuple as
+  kube-proxy, TCP flows are never cleared), and on start it reconciles the UDP
+  flows of the ClusterIPs it serves against the current endpoints. The tool is
+  not part of the agent; without it the agent logs one notice and those flows
+  age out on their own.
 - Volumes: emptyDir, hostPath (with `--allow-host-path`), ConfigMap, Secret, projected and downwardAPI. Local-path PVCs are available with `krab serve`. `--allow-host-path` takes a directory prefix or an exact path; paths under system directories (`/`, `/proc`, `/sys`, `/dev`, `/etc`, `/root`, `/run`, `/var/run`, `/boot`, `/var/lib/docker`) are refused unless an entry names the exact path, e.g. `--allow-host-path /etc/hosts` for the kubelet-managed `/etc/hosts` conformance test. An entry may also name `/` itself (e.g. node log collectors such as the Sonobuoy systemd-logs plugin mount the node root); it then opens only mounting `/` exactly and never acts as a prefix.
 - `hostNetwork` pods run only with `--allow-host-network` on the agent (off by default; such a pod sees the node's interfaces and loopback services). `dnsPolicy: ClusterFirstWithHostNet` gives it cluster DNS.
 - `securityContext.capabilities.drop` is applied; adding a capability outside the default set needs `--allow-capability NAME` on the agent.

@@ -110,7 +110,7 @@ csi_packages=
 [[ "$CSI_BENCH" == mounted ]] && csi_packages="mount umount"
 docker build -q -t krab-node:dev - >/dev/null <<EOD
 FROM alpine:latest
-RUN apk add --no-cache nftables iproute2 wireguard-tools ca-certificates $csi_packages
+RUN apk add --no-cache nftables iproute2 wireguard-tools conntrack-tools ca-certificates $csi_packages
 EOD
 net_args=()
 [[ "$TOP" == 1 ]] && net_args=(--subnet 172.31.77.0/24)

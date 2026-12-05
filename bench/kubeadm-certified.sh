@@ -61,7 +61,7 @@ wait_until() {
 
 docker build -q -t krab-node:dev - >/dev/null <<EOD
 FROM alpine:latest
-RUN apk add --no-cache nftables iproute2 wireguard-tools ca-certificates
+RUN apk add --no-cache nftables iproute2 wireguard-tools conntrack-tools ca-certificates
 EOD
 docker network create --subnet $NET_BASE.0/24 "$NET" >/dev/null
 

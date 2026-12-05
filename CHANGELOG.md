@@ -138,6 +138,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A UDP Service kept delivering packets to a removed Pod until conntrack
+  timed the flow out (hours), and a reused Pod address turned those flows into
+  cross-talk to the wrong Pod: the service proxy now deletes exactly the UDP
+  flows NATed from a Service ClusterIP:port to an endpoint it no longer
+  serves (the same k-tuple filter kube-proxy applies), and reconciles the UDP
+  flows of the ClusterIPs it serves against the current endpoints after a
+  restart. TCP flows stay untouched. This is best effort by the `conntrack`
+  tool: without it the agent logs one notice and the flows age out as before.
 - A Pod admitted before the node had synced Services no longer starts with a
   half-empty environment: the Pod worker waits up to a minute for the
   cluster's `kubernetes` Service to appear, so injected variables like
