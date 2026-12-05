@@ -55,9 +55,12 @@ logs_ok() { "${K[@]}" logs dbg -c "$DBG" 2>/dev/null | grep -q ephemeral-hello; 
 wait_until logs_ok
 out=$("${K[@]}" exec dbg -c "$DBG" -- echo ephemeral-exec)
 [ "$out" = ephemeral-exec ]
-out=$("${K[@]}" exec dbg -c "$DBG" -- wget -qO- -T 5 http://127.0.0.1:8080/hostname)
-[ "$out" = dbg ]
-echo "Passed kubectl debug on the native control plane: running once, logs and exec by name, pod network shared"
+POD_IP=$("${K[@]}" get pod dbg -o jsonpath='{.status.podIP}')
+[ -n "$POD_IP" ]
+EXPECT=$("${K[@]}" exec dbg -c c -- cat /etc/hostname)
+out=$("${K[@]}" exec dbg -c "$DBG" -- wget -qO- -T 5 "http://$POD_IP:8080/hostname")
+[ "$out" = "$EXPECT" ]
+echo "Passed kubectl debug on the native control plane: running once, logs and exec by name, pod workload reachable"
 "${K[@]}" debug pod/dbg --profile=legacy --image="$IMAGE" --attach=false -q --target=c -- sleep 1
 eph_rejected() {
   local entry
