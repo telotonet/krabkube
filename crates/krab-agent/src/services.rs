@@ -286,6 +286,27 @@ pub fn dns_ptr_records(
     out
 }
 
+pub fn dns_cname_records(
+    services: &BTreeMap<String, Value>,
+    domain: &str,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for svc in services.values() {
+        if s(svc, "/spec/type") != "ExternalName" {
+            continue;
+        }
+        let target = s(svc, "/spec/externalName");
+        if target.is_empty() {
+            continue;
+        }
+        out.insert(
+            format!("{}.{}.svc.{domain}", name(svc), ns(svc)),
+            target.to_string(),
+        );
+    }
+    out
+}
+
 fn headless_targets(
     slices: &BTreeMap<String, Value>,
     namespace: &str,
@@ -496,6 +517,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let mut last_dns: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
     let mut last_srv: BTreeMap<String, Vec<SrvRecord>> = BTreeMap::new();
     let mut last_ptr: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut last_cname: BTreeMap<String, String> = BTreeMap::new();
     loop {
         tokio::select! {
             m = srx.recv() => match m { Some(m) => apply_all(&mut services, m), None => return },
@@ -550,6 +572,16 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
                 records.remove_ptr(n).await;
             }
             last_ptr = want_ptr;
+            let want_cname = dns_cname_records(&services, &domain);
+            for (n, target) in &want_cname {
+                if last_cname.get(n) != Some(target) {
+                    records.set_cname(n, target.clone()).await;
+                }
+            }
+            for n in last_cname.keys().filter(|n| !want_cname.contains_key(*n)) {
+                records.remove_cname(n).await;
+            }
+            last_cname = want_cname;
         }
     }
 }
@@ -969,5 +1001,23 @@ mod tests {
             vec!["dual.d.svc.cluster.local".to_string()]
         );
         assert!(!d.values().any(|t| t[0].starts_with("hl.")));
+    }
+
+    #[test]
+    fn cname_records_cover_external_names_only() {
+        let (mut sv, _) = maps();
+        sv.insert(
+            "d/ext".into(),
+            json!({"metadata": {"name": "ext", "namespace": "d"},
+                "spec": {"type": "ExternalName", "externalName": "foo.example.com"}}),
+        );
+        sv.insert(
+            "d/blank".into(),
+            json!({"metadata": {"name": "blank", "namespace": "d"},
+                "spec": {"type": "ExternalName", "externalName": ""}}),
+        );
+        let d = dns_cname_records(&sv, "cluster.local");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d["ext.d.svc.cluster.local"], "foo.example.com".to_string());
     }
 }

@@ -10,6 +10,7 @@ use tokio::sync::{RwLock, Semaphore};
 
 pub const CLASS_IN: u16 = 1;
 pub const TYPE_A: u16 = 1;
+pub const TYPE_CNAME: u16 = 5;
 pub const TYPE_PTR: u16 = 12;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_SRV: u16 = 33;
@@ -79,6 +80,7 @@ pub struct Records {
     ips: Arc<RwLock<HashMap<String, Vec<IpAddr>>>>,
     srv: Arc<RwLock<HashMap<String, Vec<SrvRecord>>>>,
     ptr: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    cname: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl Records {
@@ -120,6 +122,18 @@ impl Records {
 
     pub async fn get_ptr(&self, name: &str) -> Option<Vec<String>> {
         self.ptr.read().await.get(&normalize(name)).cloned()
+    }
+
+    pub async fn set_cname(&self, name: &str, target: String) {
+        self.cname.write().await.insert(normalize(name), target);
+    }
+
+    pub async fn remove_cname(&self, name: &str) {
+        self.cname.write().await.remove(&normalize(name));
+    }
+
+    pub async fn get_cname(&self, name: &str) -> Option<String> {
+        self.cname.read().await.get(&normalize(name)).cloned()
     }
 
     pub async fn srv_under(&self, name: &str) -> Vec<SrvRecord> {
@@ -389,6 +403,22 @@ pub fn build_response_ptr(
     assemble_response(query, rcode, &encoded, &rrs, max_packet)
 }
 
+pub fn build_response_cname(query: &Query, target: &str, max_packet: usize) -> Vec<u8> {
+    let encoded = match encode_name(&query.name) {
+        Some(encoded) => encoded,
+        None => return short_header(query, NOERROR),
+    };
+    let rrs: Vec<Vec<u8>> = match encode_name(&normalize(target)) {
+        Some(target) => {
+            let mut rr = rr_header(&encoded, TYPE_CNAME, target.len());
+            rr.extend_from_slice(&target);
+            vec![rr]
+        }
+        None => Vec::new(),
+    };
+    assemble_response(query, NOERROR, &encoded, &rrs, max_packet)
+}
+
 pub fn reverse_name(ip: &IpAddr) -> String {
     match ip {
         IpAddr::V4(ip) => {
@@ -451,6 +481,11 @@ async fn forward(
 }
 
 async fn zone_response(query: &Query, records: &Records, max_packet: usize) -> Vec<u8> {
+    if matches!(query.qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME)
+        && let Some(target) = records.get_cname(&query.name).await
+    {
+        return build_response_cname(query, &target, max_packet);
+    }
     if query.qtype == TYPE_SRV {
         if let Some(srvs) = records.get_srv(&query.name).await {
             return build_response_srv(query, NOERROR, &srvs, max_packet);
@@ -459,10 +494,12 @@ async fn zone_response(query: &Query, records: &Records, max_packet: usize) -> V
         if !under.is_empty() {
             return build_response_srv(query, NOERROR, &under, max_packet);
         }
-        return match records.get(&query.name).await {
-            Some(_) => build_response_sized(query, NOERROR, &[], max_packet),
-            None => build_response_sized(query, NXDOMAIN, &[], max_packet),
-        };
+        if records.get(&query.name).await.is_some()
+            || records.get_cname(&query.name).await.is_some()
+        {
+            return build_response_sized(query, NOERROR, &[], max_packet);
+        }
+        return build_response_sized(query, NXDOMAIN, &[], max_packet);
     }
     let ips = records.get(&query.name).await;
     match ips {
@@ -1089,6 +1126,83 @@ mod tests {
 
         let resp = ask(addr, &build_query(34, "5.0.43.10.in-addr.arpa", TYPE_A)).await;
         assert_eq!(rcode(&resp), REFUSED);
+    }
+
+    fn cname_answer(resp: &[u8]) -> (String, String) {
+        let mut pos = HEADER_LEN;
+        let _ = read_name(resp, &mut pos).unwrap();
+        pos += 4;
+        let name = read_name(resp, &mut pos).unwrap();
+        assert_eq!(u16::from_be_bytes([resp[pos], resp[pos + 1]]), TYPE_CNAME);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        let mut tpos = pos + 10;
+        let target = read_name(resp, &mut tpos).unwrap();
+        assert_eq!(rdlen, tpos - pos - 10);
+        (name, target)
+    }
+
+    #[tokio::test]
+    async fn serve_answers_cname_for_external_names() {
+        let records = Records::new();
+        records
+            .set_cname("ext.d.svc.cluster.local", "foo.example.com".to_string())
+            .await;
+        records
+            .set(
+                "web.d.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::new(10, 43, 0, 5))],
+            )
+            .await;
+        let addr = start(records.clone(), cfg(None)).await;
+
+        let resp = ask(
+            addr,
+            &build_query(41, "ext.d.svc.cluster.local", TYPE_CNAME),
+        )
+        .await;
+        assert_eq!(&resp[0..2], &41u16.to_be_bytes());
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 1);
+        let (name, target) = cname_answer(&resp);
+        assert_eq!(name, "ext.d.svc.cluster.local");
+        assert_eq!(target, "foo.example.com");
+
+        let mut stream = connect_tcp(addr).await;
+        let resp = tcp_roundtrip(
+            &mut stream,
+            &build_query(42, "ext.d.svc.cluster.local", TYPE_CNAME),
+        )
+        .await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 1);
+        let (_, target) = cname_answer(&resp);
+        assert_eq!(target, "foo.example.com");
+
+        let resp = ask(addr, &build_query(43, "ext.d.svc.cluster.local", TYPE_A)).await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(
+            ancount(&resp),
+            1,
+            "an A query for the alias carries the CNAME so resolvers follow it"
+        );
+        let (_, target) = cname_answer(&resp);
+        assert_eq!(target, "foo.example.com");
+
+        let resp = ask(addr, &build_query(44, "ext.d.svc.cluster.local", TYPE_SRV)).await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 0, "SRV on a CNAME-only name is NODATA");
+
+        records.remove_cname("ext.d.svc.cluster.local").await;
+        let resp = ask(
+            addr,
+            &build_query(45, "ext.d.svc.cluster.local", TYPE_CNAME),
+        )
+        .await;
+        assert_eq!(rcode(&resp), NXDOMAIN);
+
+        let resp = ask(addr, &build_query(46, "web.d.svc.cluster.local", TYPE_A)).await;
+        assert_eq!(rcode(&resp), NOERROR);
+        assert_eq!(ancount(&resp), 1, "A answers must not regress");
     }
 
     #[tokio::test]
