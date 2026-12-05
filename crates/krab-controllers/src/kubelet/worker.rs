@@ -1169,7 +1169,7 @@ impl<R: Runtime> Worker<R> {
     }
 
     async fn step_init(&mut self, i: usize) {
-        if !self.reconcile_image(Role::Init, i).await {
+        if !self.reconcile_spec(Role::Init, i).await {
             return;
         }
         if self.init[i].id.is_none() {
@@ -1220,26 +1220,35 @@ impl<R: Runtime> Worker<R> {
         self.restart_exited(Role::Init, i).await;
     }
 
-    async fn reconcile_image(&mut self, role: Role, i: usize) -> bool {
-        let (field, c) = match role {
-            Role::Init => ("initContainers", &self.init[i]),
-            Role::Main => ("containers", &self.main[i]),
+    async fn reconcile_spec(&mut self, role: Role, i: usize) -> bool {
+        let desired = self.pod["spec"][match role {
+            Role::Init => "initContainers",
+            Role::Main => "containers",
+            Role::Ephemeral => return true,
+        }][i]
+            .clone();
+        let name = match role {
+            Role::Init => self.init[i].name().to_string(),
+            Role::Main => self.main[i].name().to_string(),
             Role::Ephemeral => return true,
         };
-        let desired = &self.pod["spec"][field][i];
-        let image = s(desired, "/image");
-        if s(desired, "/name") != c.name() || image.is_empty() || image == s(&c.spec, "/image") {
+        let same_name = desired["name"].as_str() == Some(name.as_str());
+        let changed = match role {
+            Role::Init => self.init[i].spec != desired,
+            Role::Main => self.main[i].spec != desired,
+            Role::Ephemeral => false,
+        };
+        if !same_name || !changed {
             return true;
         }
-        let image = image.to_string();
-        if let Some(id) = c.id.clone() {
+        if let Some(id) = self.slot(role, i).id.clone() {
             self.event(
                 "Killing",
-                &format!("Container {} image changed, will be restarted", c.name()),
+                &format!("Container {name} definition changed, will be restarted"),
                 false,
             );
             let rt = self.sh.rt.clone();
-            if !matches!(c.state(), "exited" | "dead") {
+            if !matches!(self.slot(role, i).state(), "exited" | "dead") {
                 let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
                     .as_u64()
                     .unwrap_or(30)
@@ -1266,7 +1275,7 @@ impl<R: Runtime> Worker<R> {
             }
         }
         let c = self.slot(role, i);
-        c.spec["image"] = json!(image);
+        c.spec = desired;
         c.info = None;
         c.restarts += c.docker_restarts;
         c.docker_restarts = 0;
@@ -1279,7 +1288,7 @@ impl<R: Runtime> Worker<R> {
     }
 
     async fn step_main(&mut self, i: usize) {
-        if !self.reconcile_image(Role::Main, i).await {
+        if !self.reconcile_spec(Role::Main, i).await {
             return;
         }
         if self.main[i].id.is_none() {

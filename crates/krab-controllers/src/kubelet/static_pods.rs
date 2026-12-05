@@ -668,4 +668,89 @@ mod tests {
         }
         assert!(stopped, "the container outlived its manifest");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_loop_applies_manifest_edits_to_the_running_pod() {
+        let d = tmp("scan-edit");
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "a"},
+                "spec": {"containers": [{
+                    "name": "c", "image": "busybox:1.37",
+                    "command": ["sh", "-c", "echo static-alpha"]
+                }]}
+            }))
+            .unwrap(),
+        );
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(crate::fake::Fake::with_images(&["busybox:1.37"]));
+        let mut c = crate::kubelet::Config::new("node-a");
+        c.volume_root = d.join("volumes");
+        let _t = tokio::spawn(crate::kubelet::run(
+            st.clone(),
+            rt.clone(),
+            Arc::new(crate::util::Recorder::default()),
+            c,
+        ));
+        let _s = tokio::spawn(scan_loop(st.clone(), d.clone(), "node-a".into()));
+        for _ in 0..600 {
+            if rt
+                .by_name("krab_default_a_c")
+                .is_some_and(|c| c.state == "running")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            rt.by_name("krab_default_a_c")
+                .is_some_and(|c| c.image == "busybox:1.37"),
+            "the manifest never produced a container"
+        );
+        let hash1 = util::s(&util::get(&st, "pods/default/a").unwrap(), HASH_PTR).to_string();
+        assert!(!hash1.is_empty());
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "a"},
+                "spec": {"containers": [{
+                    "name": "c", "image": "busybox:1.37",
+                    "command": ["sh", "-c", "echo static-alpha-v2"]
+                }]}
+            }))
+            .unwrap(),
+        );
+        let mut edited = false;
+        for _ in 0..600 {
+            if rt
+                .by_name("krab_default_a_c")
+                .is_some_and(|c| c.state == "running")
+                && util::s(&util::get(&st, "pods/default/a").unwrap(), HASH_PTR) != hash1
+                && rt.count("create") == 2
+            {
+                edited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            edited,
+            "a command-only manifest edit never recreated the container: {:?} {:?}",
+            util::get(&st, "pods/default/a").map(|p| {
+                (
+                    util::s(&p, HASH_PTR).to_string(),
+                    p["spec"]["containers"][0].clone(),
+                )
+            }),
+            rt.count("create"),
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
 }

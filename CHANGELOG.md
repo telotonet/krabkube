@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An edit that changed a container's definition beyond the image (`command`,
+  `args`, ports, probes, resources, …) never reached the running container:
+  only an image change recreated it, so a static Pod manifest edit kept the
+  old process until an agent restart. A container is now recreated whenever
+  its definition differs from the Pod object, as kubelet's SyncPod does.
 - A pod connecting to the IPv6 ClusterIP of a Service whose endpoint runs on
   the same worker: the endpoint replied pod-to-pod with its own address, so
   the connection never completed; v6 DNAT replies now hairpin through the node
