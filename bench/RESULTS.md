@@ -216,7 +216,7 @@ After the emptyDir mount and cleanup hardening (`497eba4`), a repeat of all 166 
 
 ## Full NodeConformance on GitHub Actions (2026-12-03)
 
-The runs used kubeadm v1.34.0, four Ginkgo workers and a native krab worker. The conformance fixture allowed `/tmp` and `/etc` as hostPath prefixes, alongside the runtime's protected path checks.
+The runs used kubeadm v1.34.0, four Ginkgo workers and a native krab worker. The conformance fixture allowed `/tmp` and `/etc` as hostPath prefixes, alongside the runtime's protected path checks. The `d83bb25` run used the exact-path opt-in instead: `/tmp` and the file `/etc/hosts`.
 
 | Commit | Specs passed | Specs failed | Ginkgo duration | Agent RSS at end |
 | --- | ---: | ---: | ---: | ---: |
@@ -224,6 +224,7 @@ The runs used kubeadm v1.34.0, four Ginkgo workers and a native krab worker. The
 | [`6311029`](https://github.com/telotonet/krabkube/actions/runs/47104075061) | 163/166 | 3 | 2171.134 s | 11016 KiB |
 | [`b024e84`](https://github.com/telotonet/krabkube/actions/runs/47111496009) | 164/166 | 2 | 2052.817 s | 11096 KiB |
 | [`26b03f0`](https://github.com/telotonet/krabkube/actions/runs/47181622734) | 164/166 | 2 | 1805.491 s | 11256 KiB |
+| [`d83bb25`](https://github.com/telotonet/krabkube/actions/runs/47484207294) | 165/166 | 1 | 2644.433 s | 11348 KiB |
 
 ![Full NodeConformance pass counts on kubeadm 1.34](../docs/assets/media/en/conformance.png)
 
