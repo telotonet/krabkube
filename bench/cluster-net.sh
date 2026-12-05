@@ -518,7 +518,7 @@ echo "Passed authenticated Kubernetes API Service check"
 # entry to a removed endpoint while it is still being refreshed, so traffic can
 # never stick to a dead (or reused) Pod IP; the live endpoint's flows and other
 # services are untouched.
-kc apply -f - <<EOY
+kci apply -f - >/dev/null <<EOY
 apiVersion: v1
 kind: Pod
 metadata: {name: udp1, labels: {app: udpsrv}}
