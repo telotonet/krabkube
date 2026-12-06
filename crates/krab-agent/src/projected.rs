@@ -448,6 +448,11 @@ impl Projector {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+            if sources.iter().any(|src| src["podCertificate"].is_object()) {
+                v[krab_controllers::kubelet::spec::PROJECTION_REJECT] =
+                    json!("PodCertificate projection is unsupported");
+                continue;
+            }
             let pod_key = format!("pods/{namespace}/{}", name(&snapshot));
             let mut fetched: HashMap<usize, Value> = HashMap::new();
             let mut bundles: HashMap<usize, Vec<u8>> = HashMap::new();
@@ -1235,6 +1240,32 @@ mod tests {
         proj.prepare(&store, &mut pod).await;
         assert!(pod["spec"]["volumes"][0]["projected"].is_object());
         assert_eq!(read(), merged);
+    }
+
+    #[tokio::test]
+    async fn unsupported_pod_certificate_blocks_the_whole_projected_volume() {
+        let (dir, client, api) = api_fixture().await;
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        let volume = &mut pod["spec"]["volumes"][0];
+        volume["projected"]["sources"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "podCertificate": {
+                    "signerName": "example.org/test",
+                    "keyType": "ECDSAP256",
+                    "credentialBundlePath": "tls.pem"
+                }
+            }));
+        proj.prepare(&store, &mut pod).await;
+        let volume = &pod["spec"]["volumes"][0];
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        assert_eq!(volume[reject], "PodCertificate projection is unsupported");
+        assert!(volume["projected"].is_object());
+        assert!(util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none());
+        assert_eq!(token_posts(&api), 0);
     }
 
     fn late_cm() -> Value {
