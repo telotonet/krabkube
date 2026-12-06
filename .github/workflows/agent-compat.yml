@@ -51,6 +51,7 @@ jobs:
           NODEAUTH: ${{ (matrix.version == 'v1.34.1-k3s1' || matrix.version == 'v1.37.3-k3s1') && '1' || '0' }}
           SECURITY_CASES: ${{ (matrix.version == 'v1.34.1-k3s1' || matrix.version == 'v1.37.3-k3s1') && '1' || '0' }}
           RSS_PODS: ${{ (matrix.version == 'v1.34.1-k3s1' || matrix.version == 'v1.37.3-k3s1') && '20' || '0' }}
+          PCR_BENCH: ${{ matrix.version == 'v1.37.3-k3s1' && '1' || '0' }}
         run: |
           set -o pipefail
           KRAB="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/krab" \

@@ -16,6 +16,7 @@ TOP=${TOP:-0}
 HA=${HA:-0}
 CSI_BENCH=${CSI_BENCH:-}
 REGISTRY_BENCH=${REGISTRY_BENCH:-}
+PCR_BENCH=${PCR_BENCH:-0}
 [[ "$RSS_PODS" =~ ^(0|[1-9][0-9]?)$ ]]
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
@@ -35,7 +36,7 @@ kc() { docker exec "$KUBECTL_SERVER" kubectl "${kube_args[@]}" "$@"; }
 kci() { docker exec -i "$KUBECTL_SERVER" kubectl "${kube_args[@]}" "$@"; }
 rss() {
   local pid=1
-  if [[ -n "$CSI_BENCH" && "$1" == "${NODE}-a" ]]; then
+  if [[ ( -n "$CSI_BENCH" || "$PCR_BENCH" == 1 ) && "$1" == "${NODE}-a" ]]; then
     pid=$(docker exec "$1" cat /data/agent-fixture.pid)
   fi
   docker exec "$1" awk '$1 == "VmRSS:" { print $2 }' "/proc/$pid/status"
@@ -333,7 +334,7 @@ for n in a b; do
     reg_mount=(-v "$TMP/reg-ca.pem:/data/reg-ca.pem:ro")
   fi
   agent_entry='mkdir /sys/fs/cgroup/agent; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"'
-  if [[ -n "$CSI_BENCH" && "$n" == a ]]; then
+  if [[ ( -n "$CSI_BENCH" || "$PCR_BENCH" == 1 ) && "$n" == a ]]; then
     agent_entry='
       mkdir /sys/fs/cgroup/agent
       echo "$$" > /sys/fs/cgroup/agent/cgroup.procs
@@ -403,6 +404,9 @@ fi
 if [[ -n "$REGISTRY_BENCH" ]]; then
   run_registry_cases
   exit
+fi
+if [[ "$PCR_BENCH" == 1 ]]; then
+  source ./pod-certificate-restart.sh
 fi
 
 kci apply -f - >/dev/null <<EOY
