@@ -827,16 +827,6 @@ impl<R: Runtime> Worker<R> {
             HashMap::new()
         };
         mounted.extend(self.claim_mounts().await?);
-        for volume in self.pod["spec"]["volumes"].as_array().into_iter().flatten() {
-            if volume["image"].is_object() {
-                let name = s(volume, "/name");
-                let mount = self
-                    .image_volume(volume)
-                    .await
-                    .map_err(|error| format!("volume {name}: {error}"))?;
-                mounted.insert(name.to_string(), mount);
-            }
-        }
         if !refreshing {
             mounted.extend(self.mount_certificates(false).await?);
         }
@@ -870,6 +860,38 @@ impl<R: Runtime> Worker<R> {
             self.shared_tmpfs,
             mounted,
         )
+    }
+
+    async fn mount_container_images(&mut self, container: &Value) -> Result<(), String> {
+        let Some(vols) = self.vols.as_ref() else {
+            return Ok(());
+        };
+        let mut mounted = HashMap::new();
+        for mount in container["volumeMounts"].as_array().into_iter().flatten() {
+            let name = s(mount, "/name");
+            if !matches!(
+                vols.get(name),
+                Some(VolSrc::Image(_) | VolSrc::ImagePending)
+            ) || mounted.contains_key(name)
+            {
+                continue;
+            }
+            let volume = self.pod["spec"]["volumes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|volume| s(volume, "/name") == name && volume["image"].is_object())
+                .ok_or_else(|| format!("volume {name}: image source is missing"))?;
+            let image = self
+                .image_volume(volume)
+                .await
+                .map_err(|error| format!("volume {name}: {error}"))?;
+            mounted.insert(name.to_string(), image);
+        }
+        if let Some(volumes) = self.vols.as_mut() {
+            volumes.extend(mounted);
+        }
+        Ok(())
     }
 
     async fn image_volume(&self, volume: &Value) -> Result<VolSrc, String> {
@@ -1126,6 +1148,14 @@ impl<R: Runtime> Worker<R> {
         let sh = self.sh.clone();
         let rt = &sh.rt;
         let cjson = self.slot(role, i).spec.clone();
+        if let Err(error) = self.mount_container_images(&cjson).await {
+            self.event(
+                "FailedMount",
+                &format!("MountVolume.SetUp failed: {error}"),
+                true,
+            );
+            return self.fail_create(role, i, "CreateContainerConfigError", error);
+        }
         if let Some((reason, _)) = self.slot(role, i).waiting.clone()
             && reason == "ErrImagePull"
         {

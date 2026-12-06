@@ -186,6 +186,7 @@ pub enum VolSrc {
     Named(String),
     Tmpfs,
     Image(String),
+    ImagePending,
 }
 
 pub fn uid_ok(u: &str) -> bool {
@@ -371,6 +372,8 @@ pub(super) fn prepare_volume_sources(
                     VolSrc::ReadOnly(dir.to_string_lossy().into_owned())
                 }
             }
+        } else if v["image"].is_object() {
+            VolSrc::ImagePending
         } else if v["projected"].is_object() || v["downwardAPI"].is_object() {
             let reason = s(v, &format!("/{PROJECTION_REJECT}"));
             return Err(if reason.is_empty() {
@@ -500,6 +503,9 @@ fn mounts_with_env(
                 src: pinned(p, sub, pin, i)?,
                 dst,
             },
+            VolSrc::ImagePending => {
+                return Err(format!("image volume {} is not mounted", s(m, "/name")));
+            }
             VolSrc::Named(name) if !sub.is_empty() => {
                 let path = local_volume(name)
                     .map_err(|e| format!("volume {:?}: {e}", s(m, "/name")))?

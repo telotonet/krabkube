@@ -509,6 +509,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn failed_image_volume_only_blocks_containers_that_mount_it() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("unused-image-volume"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-image",
+                json!({
+                    "containers": [
+                        {"name": "plain", "image": "app:1"},
+                        {"name": "needs-image", "image": "app:1",
+                         "volumeMounts": [{"name": "data", "mountPath": "/data"}]}
+                    ],
+                    "volumes": [{"name": "data", "image": {"reference": "data:1", "pullPolicy": "Never"}}]
+                }),
+            ),
+        );
+        wait(|| {
+            let st = status(&st, "pods/default/p");
+            st["containerStatuses"][0]["state"]["running"].is_object()
+                && st["containerStatuses"][1]["state"]["waiting"]["reason"]
+                    == "CreateContainerConfigError"
+        })
+        .await;
+        assert_eq!(rt.count("create"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn failed_certificate_refresh_does_not_skip_later_volumes() {
         use std::sync::atomic::AtomicUsize;
 
