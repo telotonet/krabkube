@@ -205,6 +205,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy change does not kill live flows. Flows of a service without a ready
   endpoint keep aging out on their own.
 
+- Honour `spec.publishNotReadyAddresses` for NodePorts too: not-ready
+  endpoints become DNAT targets and count as serving for the UDP conntrack
+  reconcile, as in the ClusterIP path.
+
 - Re-apply the service proxy's nftables rules every 30 seconds, so a table
   flushed by an external actor (a `firewalld` reload, a manual `nft flush`) is
   rebuilt without waiting for the next Service or EndpointSlice event.

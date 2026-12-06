@@ -194,6 +194,7 @@ fn node_port_addrs(
     svc: &str,
     local_node: &str,
     local_only: bool,
+    publish: bool,
 ) -> Vec<(IpAddr, Vec<SlicePort>)> {
     let mut out = Vec::new();
     for sl in slices.values() {
@@ -213,7 +214,7 @@ fn node_port_addrs(
             })
             .collect();
         for e in sl["endpoints"].as_array().into_iter().flatten() {
-            if e["conditions"]["ready"] == false {
+            if e["conditions"]["ready"] == false && !publish {
                 continue;
             }
             if local_only && e["nodeName"].as_str().unwrap_or("") != local_node {
@@ -257,9 +258,10 @@ pub fn build_node_rules(
             continue;
         }
         let local_only = s(svc, "/spec/externalTrafficPolicy") == "Local";
-        let addrs = node_port_addrs(slices, ns(svc), name(svc), local_node, local_only);
+        let publish = publish_not_ready(svc);
+        let addrs = node_port_addrs(slices, ns(svc), name(svc), local_node, local_only, publish);
         let all_addrs = if local_only {
-            node_port_addrs(slices, ns(svc), name(svc), local_node, false)
+            node_port_addrs(slices, ns(svc), name(svc), local_node, false, publish)
         } else {
             addrs.clone()
         };
@@ -569,7 +571,14 @@ fn served_udp_nodeports(
         if s(svc, "/spec/type") == "ExternalName" {
             continue;
         }
-        let addrs = node_port_addrs(slices, ns(svc), name(svc), "", false);
+        let addrs = node_port_addrs(
+            slices,
+            ns(svc),
+            name(svc),
+            "",
+            false,
+            publish_not_ready(svc),
+        );
         for sp in svc["spec"]["ports"].as_array().into_iter().flatten() {
             if sp["protocol"].as_str().unwrap_or("TCP") != "UDP" {
                 continue;
@@ -2425,6 +2434,84 @@ mod tests {
                 flow("10.96.0.1", 53, "10.244.1.2", 9999),
                 flow("10.96.0.1", 53, "10.244.1.3", 53),
             ]
+        );
+    }
+
+    #[test]
+    fn node_ports_publish_not_ready_endpoints_when_asked() {
+        // All slices are not ready yet (a StatefulSet rolling its first pods):
+        // with publishNotReadyAddresses the NodePort still DNATs to them.
+        let (mut sv, mut sl) = np_maps("");
+        sv.get_mut("d/web").unwrap()["spec"]["publishNotReadyAddresses"] = json!(true);
+        for ep in sl.get_mut("d/np-a").unwrap()["endpoints"]
+            .as_array_mut()
+            .unwrap()
+        {
+            ep["conditions"]["ready"] = json!(false);
+        }
+        assert_eq!(
+            build_node_rules(&sv, &sl, "n1"),
+            vec![NodeRule {
+                proto: "tcp",
+                port: 30080,
+                v6: false,
+                masq: true,
+                eps: vec![
+                    (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080),
+                    (IpAddr::from(Ipv4Addr::new(10, 42, 2, 4)), 8080),
+                    (IpAddr::from(Ipv4Addr::new(10, 42, 2, 9)), 8080),
+                ],
+                gap: None,
+            }]
+        );
+        // Without the flag the not-ready ones are not served: the family is
+        // not ready anywhere here, so no rule and no verdict table either.
+        sv.get_mut("d/web").unwrap()["spec"]["publishNotReadyAddresses"] = json!(false);
+        assert!(build_node_rules(&sv, &sl, "n1").is_empty());
+        // Local still filters by node, but the node's own not-ready endpoint
+        // is a serving target under the flag.
+        let (mut sv, mut sl) = np_maps("Local");
+        sv.get_mut("d/web").unwrap()["spec"]["publishNotReadyAddresses"] = json!(true);
+        for ep in sl.get_mut("d/np-a").unwrap()["endpoints"]
+            .as_array_mut()
+            .unwrap()
+        {
+            if ep["addresses"][0] == "10.42.1.3" {
+                ep["conditions"]["ready"] = json!(false);
+            }
+        }
+        let local = build_node_rules(&sv, &sl, "n1");
+        assert_eq!(
+            local[0].eps,
+            vec![
+                (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080),
+                (IpAddr::from(Ipv4Addr::new(10, 42, 2, 9)), 8080),
+            ]
+        );
+        // The UDP conntrack reconcile counts them as serving too.
+        let mut sv = BTreeMap::new();
+        sv.insert(
+            "d/log".into(),
+            json!({"metadata": {"name": "log", "namespace": "d"}, "spec": {
+                "clusterIP": "None", "type": "NodePort", "publishNotReadyAddresses": true,
+                "ports": [{"name": "metrics", "port": 9200, "protocol": "UDP", "nodePort": 30085}]}}),
+        );
+        let mut sl = BTreeMap::new();
+        sl.insert(
+            "d/log-a".into(),
+            slice(
+                "log-a",
+                "log",
+                json!([{"addresses": ["10.42.7.7"], "conditions": {"ready": false}, "nodeName": "n1"}]),
+                json!([{"name": "metrics", "port": 9090, "protocol": "UDP"}]),
+            ),
+        );
+        assert_eq!(
+            served_udp_nodeports(&sv, &sl).get(&30085),
+            Some(&BTreeSet::from([(
+                IpAddr::from(Ipv4Addr::new(10, 42, 7, 7)),
+                9090u16
+            )]))
         );
     }
 
