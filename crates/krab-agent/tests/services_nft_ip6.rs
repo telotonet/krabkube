@@ -48,7 +48,9 @@ fn nft_check(initial: &str, updated: &str, cleaned: &str) {
             "-eu",
             "-c",
             r#"
-                nft 'table ip krab_svc { chain filter-forward { type filter hook forward priority filter; policy accept; counter; } }'
+                nft 'add table ip krab_svc'
+                nft 'add chain ip krab_svc filter-forward { type filter hook forward priority filter; policy accept; }'
+                nft 'add rule ip krab_svc filter-forward counter'
                 printf '%s' "$1" | nft -f -
                 if nft list chain ip krab_svc filter-forward 2>/dev/null; then
                     exit 1
