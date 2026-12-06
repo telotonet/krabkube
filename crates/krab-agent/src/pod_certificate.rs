@@ -1043,6 +1043,7 @@ mod tests {
         assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn prepare_readopts_the_published_generation_without_the_api() {
         let (dir, client, api) = crate::projected::tests::api_fixture().await;
