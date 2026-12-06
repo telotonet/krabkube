@@ -367,6 +367,9 @@ fn create_body(spec: &ContainerSpec) -> Value {
     if let Some(c) = spec.nano_cpus {
         host["NanoCpus"] = json!(c);
     }
+    if let Some(shares) = spec.cpu_shares {
+        host["CpuShares"] = json!(shares);
+    }
     let mut body = json!({
         "Image": spec.image,
         "Env": spec.env.iter().map(|e| e.replace(crate::POD_IP_TOKEN, "")).collect::<Vec<_>>(),
@@ -926,6 +929,7 @@ mod tests {
             restart: crate::RestartPolicy::OnFailure,
             memory_bytes: Some(1 << 20),
             nano_cpus: Some(500_000_000),
+            cpu_shares: Some(102),
             ports: vec![crate::PortSpec {
                 container_port: 80,
                 protocol: "TCP".into(),
@@ -948,6 +952,7 @@ mod tests {
         assert_eq!(b["HostConfig"]["RestartPolicy"]["Name"], "on-failure");
         assert_eq!(b["HostConfig"]["Memory"], 1 << 20);
         assert_eq!(b["HostConfig"]["NanoCpus"], 500_000_000);
+        assert_eq!(b["HostConfig"]["CpuShares"], 102);
         assert_eq!(
             b["HostConfig"]["Mounts"][0],
             json!({"Type": "bind", "Source": "/a", "Target": "/b", "ReadOnly": true})

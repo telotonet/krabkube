@@ -581,6 +581,9 @@ pub fn config_json(
         let period: i64 = 100_000;
         resources["cpu"] = json!({"quota": (n.saturating_mul(period) / 1_000_000_000).max(1000), "period": period});
     }
+    if let Some(shares) = spec.cpu_shares {
+        resources["cpu"]["shares"] = json!(shares);
+    }
     let mut namespaces = vec![
         json!({"type": "pid"}),
         json!({"type": "ipc"}),
@@ -931,6 +934,7 @@ mod tests {
             hostname: Some("p".into()),
             memory_bytes: Some(64 << 20),
             nano_cpus: Some(250_000_000),
+            cpu_shares: Some(102),
             mounts: vec![
                 Mount::Bind {
                     src: "/data/x".into(),
@@ -975,6 +979,16 @@ mod tests {
         assert_eq!(c["linux"]["resources"]["memory"]["limit"], 64 << 20);
         assert_eq!(c["linux"]["resources"]["memory"]["swap"], 64 << 20);
         assert_eq!(c["linux"]["resources"]["cpu"]["quota"], 25_000);
+        assert_eq!(c["linux"]["resources"]["cpu"]["shares"], 102);
+        let request_only = ContainerSpec {
+            nano_cpus: None,
+            ..spec.clone()
+        };
+        let uncapped = config_json(&request_only, &p, &User::default(), &b).unwrap();
+        assert_eq!(
+            uncapped["linux"]["resources"]["cpu"],
+            json!({"shares": 102})
+        );
         assert!(
             !c["linux"]["namespaces"]
                 .as_array()

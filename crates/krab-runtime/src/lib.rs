@@ -132,6 +132,7 @@ pub struct ContainerSpec {
     pub restart: RestartPolicy,
     pub memory_bytes: Option<i64>,
     pub nano_cpus: Option<i64>,
+    pub cpu_shares: Option<u64>,
     pub mounts: Vec<Mount>,
     pub hostname: Option<String>,
     pub hostname_domain: Option<String>,

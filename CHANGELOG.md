@@ -182,6 +182,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Apply explicit CPU requests as scheduler shares when creating containers.
+
 - Publish a terminal Pod phase after tearing down an evicted workload so
   controllers can process the disruption and continue cleanup.
 

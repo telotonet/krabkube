@@ -1066,6 +1066,19 @@ fn truncate_hostname(pod: &str, hostname: &str) -> Result<String, String> {
     }
 }
 
+fn cpu_shares(c: &Value) -> Option<u64> {
+    let request = c.pointer("/resources/requests/cpu")?;
+    let cpu = request
+        .as_str()
+        .and_then(quantity)
+        .or_else(|| request.as_f64())?;
+    if !cpu.is_finite() || cpu < 0.0 {
+        return None;
+    }
+    let milli_cpu = (cpu * 1000.0).ceil() as u64;
+    Some((milli_cpu.saturating_mul(1024) / 1000).clamp(2, 262_144))
+}
+
 pub fn container_spec(
     ctx: &Ctx,
     c: &Value,
@@ -1197,6 +1210,7 @@ pub(super) fn container_spec_with_volume_paths(
         restart: RestartPolicy::Never,
         memory_bytes: limit("memory").map(|m| m as i64),
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
+        cpu_shares: cpu_shares(c),
         mounts: mounts_with_env(c, vols, ctx.subpaths, &env, local_volume)?,
         hostname: Some(truncate_hostname(name(pod), hostname)?),
         hostname_domain,
@@ -1260,7 +1274,7 @@ mod tests {
             json!({"metadata": {"name": "my-db"}, "spec": {"ports": [{"name": "pg", "port": 5432}]}}),
         );
         let pod = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u1", "labels": {"app": "a"}}, "spec": {}});
-        let c = json!({"name": "c", "resources": {"limits": {"memory": "64Mi", "cpu": "500m"}},
+        let c = json!({"name": "c", "resources": {"requests": {"cpu": "100m"}, "limits": {"memory": "64Mi", "cpu": "500m"}},
         "envFrom": [{"configMapRef": {"name": "cfg"}, "prefix": "CFG_"}],
         "env": [
             {"name": "A", "value": "x"},
@@ -1307,12 +1321,27 @@ mod tests {
         assert_eq!(spec.name, "krab_default_p_c");
         assert_eq!(spec.memory_bytes, Some(64 << 20));
         assert_eq!(spec.nano_cpus, Some(500_000_000));
+        assert_eq!(spec.cpu_shares, Some(102));
         assert_eq!(spec.restart, RestartPolicy::Never);
         assert_eq!(spec.labels["krab.io/uid"], "u1");
         assert_eq!(spec.labels[SPEC_HASH], spec_hash(&c));
         let mut c2 = c.clone();
         c2["image"] = json!("other:1");
         assert_ne!(spec_hash(&c2), spec_hash(&c));
+    }
+
+    #[test]
+    fn cpu_request_shares_use_the_kubelet_scale_and_bounds() {
+        let shares = |request| cpu_shares(&json!({"resources": {"requests": {"cpu": request}}}));
+        assert_eq!(shares("0"), Some(2));
+        assert_eq!(shares("1m"), Some(2));
+        assert_eq!(shares("1"), Some(1024));
+        assert_eq!(shares("512"), Some(262_144));
+        assert_eq!(
+            cpu_shares(&json!({"resources": {"requests": {"cpu": 0.25}}})),
+            Some(256)
+        );
+        assert_eq!(cpu_shares(&json!({})), None);
     }
 
     #[test]

@@ -411,6 +411,7 @@ spec:
   - name: c
     image: $BB
     command: ["httpd", "-f", "-p", "8080", "-h", "/etc"]
+    resources: {requests: {cpu: "100m"}}
     ports: [{containerPort: 8080, name: http}]
 ---
 apiVersion: v1
@@ -422,6 +423,7 @@ spec:
   - name: c
     image: $BB
     command: ["httpd", "-f", "-p", "8080", "-h", "/etc"]
+    resources: {requests: {cpu: "750m"}}
     ports: [{containerPort: 8080, name: http}]
 ---
 apiVersion: v1
@@ -457,6 +459,15 @@ spec:
   ports: [{name: http, port: 80, targetPort: http}]
 EOY
 kc wait --for=condition=Ready pod/web pod/web2 pod/client --timeout=240s
+if [[ "$NODEAUTH" == 1 ]]; then
+  lower=$(kc exec web -- cat /sys/fs/cgroup/cpu.weight)
+  higher=$(kc exec web2 -- cat /sys/fs/cgroup/cpu.weight)
+  if [[ ! "$lower" =~ ^[0-9]+$ || ! "$higher" =~ ^[0-9]+$ || "$lower" -ge "$higher" ]]; then
+    echo "Expected CPU weight to increase with the request (100m=$lower, 750m=$higher)" >&2
+    exit 1
+  fi
+  echo "Passed CPU request weights: 100m=$lower, 750m=$higher"
+fi
 kc get pods -o wide
 sleep 5
 BIP=$(kc get pod web -o jsonpath='{.status.podIP}')
