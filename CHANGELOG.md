@@ -195,6 +195,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconcile loop) blocked for the full Pod period before the restart — the
   behaviour the `[NodeConformance]` "override timeoutGracePeriodSeconds"
   tests check.
+- Restartable init containers (native sidecars) now run their startup and
+  liveness probes like every other container: a failed probe stops the
+  container with the probe's own `terminationGracePeriodSeconds` override
+  and restarts it, `started` is published only once the startup probe has
+  passed, and app containers wait for that before they start. Before, only
+  the readiness probe ran for a sidecar, so a sidecar with a failing
+  startup or liveness probe was never restarted — the behaviour the
+  `[NodeConformance]` "Probing restartable init container" tests check.
 
 - Honor `sessionAffinity: ClientIP` on ClusterIP traffic the way kube-proxy's
   nft backend does: instead of a random endpoint for every new connection, the

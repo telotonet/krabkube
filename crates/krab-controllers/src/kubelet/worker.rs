@@ -698,8 +698,16 @@ impl<R: Runtime> Worker<R> {
             }
             if role == Role::Init && slot.sidecar && matches!(c.state.as_str(), "running") {
                 slot.done = true;
-                slot.started = true;
-                slot.gate_passed = true;
+                if slot.spec[Kind::Startup.field()].is_object() {
+                    // After an agent restart the startup probe must succeed again
+                    // before the sidecar counts as started and gates the app
+                    // containers, like the kubelet waiting for a fresh result.
+                    slot.started = false;
+                    slot.gate_passed = false;
+                } else {
+                    slot.started = true;
+                    slot.gate_passed = true;
+                }
             }
             if c.state == "running"
                 && let Some(secs) = util::parse_rfc3339(&c.started_at)
@@ -1651,11 +1659,12 @@ impl<R: Runtime> Worker<R> {
             if self.init[i].state() == "running" {
                 let c = &mut self.init[i];
                 c.done = true;
-                c.started = true;
-                c.gate_passed = true;
                 c.backoff = 0;
                 c.waiting = None;
-                self.probe_sidecar(i).await;
+                self.probe_all(Role::Init, i).await;
+                if self.init[i].started {
+                    self.init[i].gate_passed = true;
+                }
                 return;
             }
             if matches!(self.init[i].state(), "exited" | "dead") {
@@ -1896,7 +1905,7 @@ impl<R: Runtime> Worker<R> {
         self.refresh(Role::Main, i).await;
         let state = self.main[i].state().to_string();
         match state.as_str() {
-            "running" => self.probe_all(i).await,
+            "running" => self.probe_all(Role::Main, i).await,
             "created" if self.main[i].gate_open() => {
                 if let Some(id) = self.main[i].id.clone()
                     && self.admit_start(Role::Main, i, &id).await
@@ -2061,79 +2070,49 @@ impl<R: Runtime> Worker<R> {
         Some(res)
     }
 
-    async fn probe_sidecar(&mut self, i: usize) {
-        let spec = self.init[i].spec.clone();
-        if !spec[Kind::Readiness.field()].is_object() {
-            self.init[i].ready = true;
-            return;
-        }
-        let Some(r) = self.probe_once(Role::Init, i, Kind::Readiness).await else {
-            return;
-        };
-        let prm = probe::params(&self.init[i].spec[Kind::Readiness.field()]);
-        match r {
-            Ok(()) => {
-                let c = &mut self.init[i];
-                c.fails[2] = 0;
-                c.ok += 1;
-                if c.ok >= prm.success {
-                    c.ready = true;
-                }
-            }
-            Err(e) => {
-                self.event("Unhealthy", &format!("Readiness probe failed: {e}"), true);
-                let c = &mut self.init[i];
-                c.ok = 0;
-                c.fails[2] += 1;
-                if c.fails[2] >= prm.failure {
-                    c.ready = false;
-                }
-            }
-        }
-    }
-
-    async fn kill_and_restart(&mut self, i: usize, kind: Kind, why: &str) {
-        let name = self.main[i].name().to_string();
+    async fn kill_and_restart(&mut self, role: Role, i: usize, kind: Kind, why: &str) {
+        let name = self.slot(role, i).name().to_string();
         self.event(
             "Killing",
             &format!("Container {name} {why}, will be restarted"),
             false,
         );
-        let grace = self.main[i].spec[kind.field()]["terminationGracePeriodSeconds"]
+        let grace = self.slot(role, i).spec[kind.field()]["terminationGracePeriodSeconds"]
             .as_u64()
             .or_else(|| self.pod["spec"]["terminationGracePeriodSeconds"].as_u64())
             .unwrap_or(30);
-        let id = self.main[i].id.clone().unwrap_or_default();
+        let id = self.slot(role, i).id.clone().unwrap_or_default();
         let rt = self.sh.rt.clone();
         let _ = rt.stop(&id, grace).await;
-        self.refresh(Role::Main, i).await;
-        let c = &mut self.main[i];
+        self.refresh(role, i).await;
+        let c = self.slot(role, i);
         c.last_term = c.terminated(rt.name());
-        if !self.admit_start(Role::Main, i, &id).await {
+        if !self.admit_start(role, i, &id).await {
             return;
         }
-        let c = &mut self.main[i];
+        let c = self.slot(role, i);
         c.restarts += 1;
         c.reset_probes();
         if rt.start(&id).await.is_ok() {
             self.event("Started", &format!("Started container {name}"), false);
         }
-        self.refresh(Role::Main, i).await;
+        self.refresh(role, i).await;
     }
 
-    async fn probe_all(&mut self, i: usize) {
-        let spec = self.main[i].spec.clone();
+    async fn probe_all(&mut self, role: Role, i: usize) {
+        let spec = self.slot(role, i).spec.clone();
         let has = |k: Kind| spec[k.field()].is_object();
-        if has(Kind::Startup) && !self.main[i].started {
-            self.main[i].ready = false;
-            match self.probe_once(Role::Main, i, Kind::Startup).await {
-                Some(Ok(())) => self.main[i].started = true,
+        if has(Kind::Startup) && !self.slot(role, i).started {
+            self.slot(role, i).ready = false;
+            match self.probe_once(role, i, Kind::Startup).await {
+                Some(Ok(())) => self.slot(role, i).started = true,
                 Some(Err(e)) => {
                     self.event("Unhealthy", &format!("Startup probe failed: {e}"), true);
-                    let thr = probe::params(&self.main[i].spec[Kind::Startup.field()]).failure;
-                    self.main[i].fails[0] += 1;
-                    if self.main[i].fails[0] >= thr {
-                        self.kill_and_restart(i, Kind::Startup, "failed startup probe")
+                    let thr =
+                        probe::params(&self.slot(role, i).spec[Kind::Startup.field()]).failure;
+                    self.slot(role, i).fails[0] += 1;
+                    if self.slot(role, i).fails[0] >= thr {
+                        self.kill_and_restart(role, i, Kind::Startup, "failed startup probe")
                             .await;
                     }
                     return;
@@ -2141,31 +2120,32 @@ impl<R: Runtime> Worker<R> {
                 None => return,
             }
         }
-        self.main[i].started = true;
-        if let Some(r) = self.probe_once(Role::Main, i, Kind::Liveness).await {
+        self.slot(role, i).started = true;
+        if let Some(r) = self.probe_once(role, i, Kind::Liveness).await {
             match r {
-                Ok(()) => self.main[i].fails[1] = 0,
+                Ok(()) => self.slot(role, i).fails[1] = 0,
                 Err(e) => {
                     self.event("Unhealthy", &format!("Liveness probe failed: {e}"), true);
-                    let thr = probe::params(&self.main[i].spec[Kind::Liveness.field()]).failure;
-                    self.main[i].fails[1] += 1;
-                    if self.main[i].fails[1] >= thr {
+                    let thr =
+                        probe::params(&self.slot(role, i).spec[Kind::Liveness.field()]).failure;
+                    self.slot(role, i).fails[1] += 1;
+                    if self.slot(role, i).fails[1] >= thr {
                         return self
-                            .kill_and_restart(i, Kind::Liveness, "failed liveness probe")
+                            .kill_and_restart(role, i, Kind::Liveness, "failed liveness probe")
                             .await;
                     }
                 }
             }
         }
         if !has(Kind::Readiness) {
-            self.main[i].ready = true;
+            self.slot(role, i).ready = true;
             return;
         }
-        if let Some(r) = self.probe_once(Role::Main, i, Kind::Readiness).await {
-            let prm = probe::params(&self.main[i].spec[Kind::Readiness.field()]);
+        if let Some(r) = self.probe_once(role, i, Kind::Readiness).await {
+            let prm = probe::params(&self.slot(role, i).spec[Kind::Readiness.field()]);
             match r {
                 Ok(()) => {
-                    let c = &mut self.main[i];
+                    let c = self.slot(role, i);
                     c.fails[2] = 0;
                     c.ok += 1;
                     if c.ok >= prm.success {
@@ -2174,7 +2154,7 @@ impl<R: Runtime> Worker<R> {
                 }
                 Err(e) => {
                     self.event("Unhealthy", &format!("Readiness probe failed: {e}"), true);
-                    let c = &mut self.main[i];
+                    let c = self.slot(role, i);
                     c.ok = 0;
                     c.fails[2] += 1;
                     if c.fails[2] >= prm.failure {
@@ -2833,6 +2813,164 @@ mod tests {
             let status = util::get(&sh.store, key).unwrap()["status"].clone();
             assert_eq!(status["containerStatuses"][0]["restartCount"], 1);
         }
+    }
+
+    fn sidecar_shared() -> (Arc<crate::fake::Fake>, Arc<Shared<crate::fake::Fake>>) {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        (rt, sh)
+    }
+
+    fn running_sidecar(rt: &Arc<crate::fake::Fake>, worker: &mut Worker<crate::fake::Fake>) {
+        rt.st.lock().unwrap().containers.insert(
+            "c1".into(),
+            ContainerInfo {
+                id: "c1".into(),
+                name: "web".into(),
+                state: "running".into(),
+                ..Default::default()
+            },
+        );
+        worker.init[0].id = Some("c1".into());
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_kill_honours_the_probe_grace_period_override() {
+        for (field, probe_grace, want) in [
+            ("livenessProbe", Some(5), 5),
+            ("startupProbe", Some(5), 5),
+            ("livenessProbe", None, 500),
+        ] {
+            let (rt, sh) = sidecar_shared();
+            let mut probe = json!({
+                "exec": {"command": ["/bin/false"]},
+                "failureThreshold": 1
+            });
+            if let Some(g) = probe_grace {
+                probe["terminationGracePeriodSeconds"] = json!(g);
+            }
+            let sidecar = json!({
+                "name": "web", "image": "web:1", "restartPolicy": "Always", field: probe
+            });
+            let pod = json!({
+                "metadata": {"namespace": "default", "name": "p", "uid": "u1"},
+                "spec": {
+                    "enableServiceLinks": false,
+                    "restartPolicy": "Always",
+                    "terminationGracePeriodSeconds": 500,
+                    "initContainers": [sidecar],
+                    "containers": [{"name": "app", "image": "app:1"}]
+                }
+            });
+            let key = "pods/default/p";
+            util::create(&sh.store, key, pod.clone());
+            let mut worker = Worker::new(sh.clone(), key.into(), pod);
+            running_sidecar(&rt, &mut worker);
+            rt.set_exec("web", 1);
+
+            worker.sync().await;
+
+            assert_eq!(
+                rt.st.lock().unwrap().stop_timeouts.as_slice(),
+                [("c1".to_string(), want)],
+                "{field} with probe grace {probe_grace:?}"
+            );
+            let status = util::get(&sh.store, key).unwrap()["status"].clone();
+            assert_eq!(
+                status["initContainerStatuses"][0]["restartCount"], 1,
+                "{field} with probe grace {probe_grace:?}"
+            );
+            assert_eq!(status["initContainerStatuses"][0]["started"], false);
+            assert_eq!(status["conditions"][1]["type"], "Initialized");
+            assert_eq!(status["conditions"][1]["status"], "False");
+            assert!(!status["initContainerStatuses"][0]["containerID"].is_null());
+            assert!(
+                status["containerStatuses"][0].get("containerID").is_none(),
+                "{field}: the app container must stay behind the gate"
+            );
+            assert_eq!(rt.st.lock().unwrap().containers.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_sidecar_startup_probe_gates_the_app_until_it_passes() {
+        let (rt, sh) = sidecar_shared();
+        let sidecar = json!({
+            "name": "web",
+            "image": "web:1",
+            "restartPolicy": "Always",
+            "startupProbe": {
+                "exec": {"command": ["/bin/false"]},
+                "failureThreshold": 2,
+                "periodSeconds": 1
+            }
+        });
+        let pod = json!({
+            "metadata": {"namespace": "default", "name": "p", "uid": "u1"},
+            "spec": {
+                "enableServiceLinks": false,
+                "restartPolicy": "Always",
+                "initContainers": [sidecar],
+                "containers": [{"name": "app", "image": "app:1"}]
+            }
+        });
+        let key = "pods/default/p";
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh.clone(), key.into(), pod);
+        running_sidecar(&rt, &mut worker);
+        rt.set_exec("web", 1);
+
+        worker.sync().await;
+
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["initContainerStatuses"][0]["started"], false);
+        assert_eq!(status["initContainerStatuses"][0]["restartCount"], 0);
+        assert!(rt.st.lock().unwrap().stop_timeouts.is_empty());
+        assert_eq!(rt.st.lock().unwrap().containers.len(), 1);
+
+        rt.set_exec("web", 0);
+        worker.init[0].next_probe[Kind::Startup as usize] = Some(Instant::now());
+        worker.sync().await;
+
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["initContainerStatuses"][0]["started"], true);
+        assert_eq!(status["initContainerStatuses"][0]["ready"], true);
+        assert!(!status["containerStatuses"][0]["containerID"].is_null());
+        assert_eq!(rt.st.lock().unwrap().containers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_without_probes_starts_ready_and_gates_nothing() {
+        let (rt, sh) = sidecar_shared();
+        let sidecar = json!({"name": "web", "image": "web:1", "restartPolicy": "Always"});
+        let pod = json!({
+            "metadata": {"namespace": "default", "name": "p", "uid": "u1"},
+            "spec": {
+                "enableServiceLinks": false,
+                "restartPolicy": "Always",
+                "initContainers": [sidecar],
+                "containers": [{"name": "app", "image": "app:1"}]
+            }
+        });
+        let key = "pods/default/p";
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh.clone(), key.into(), pod);
+        running_sidecar(&rt, &mut worker);
+
+        worker.sync().await;
+
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["initContainerStatuses"][0]["started"], true);
+        assert_eq!(status["initContainerStatuses"][0]["ready"], true);
+        assert!(!status["containerStatuses"][0]["containerID"].is_null());
+        assert_eq!(rt.st.lock().unwrap().containers.len(), 2);
+        assert!(rt.st.lock().unwrap().stop_timeouts.is_empty());
     }
 
     #[test]
