@@ -2215,7 +2215,12 @@ impl<R: Runtime> Worker<R> {
         self.refresh(Role::Main, 0).await;
     }
 
-    fn container_status(c: &CState, scheme: &str) -> Value {
+    fn container_status(c: &CState, scheme: &str, role: Role) -> Value {
+        let running = c.state() == "running";
+        let (ready, started) = match role {
+            Role::Main => (c.is_ready(), c.has_started()),
+            _ => (c.ready && running, c.started && running),
+        };
         let state = match (c.id.as_ref(), c.state()) {
             (None, _) => {
                 let (r, m) = c
@@ -2243,8 +2248,8 @@ impl<R: Runtime> Worker<R> {
             "name": c.name(),
             "image": s(&c.spec, "/image"),
             "imageID": info.map(|i| i.image_id.as_str()).unwrap_or(""),
-            "ready": c.is_ready(),
-            "started": c.has_started(),
+            "ready": ready,
+            "started": started,
             "restartCount": c.restarts + c.docker_restarts,
             "state": state,
             "lastState": c.last_term.clone().unwrap_or(json!({}))
@@ -2265,7 +2270,7 @@ impl<R: Runtime> Worker<R> {
     }
 
     fn ephemeral_status(c: &CState, scheme: &str) -> Value {
-        let mut st = Self::container_status(c, scheme);
+        let mut st = Self::container_status(c, scheme, Role::Ephemeral);
         st.as_object_mut().unwrap().remove("lastState");
         if c.done
             && c.info.is_none()
@@ -2316,7 +2321,7 @@ impl<R: Runtime> Worker<R> {
         unready.extend(
             self.init
                 .iter()
-                .filter(|c| c.sidecar && !c.is_ready())
+                .filter(|c| c.sidecar && !(c.ready && c.state() == "running"))
                 .map(|c| c.name()),
         );
         let ready = unready.is_empty() && phase == "Running";
@@ -2329,7 +2334,7 @@ impl<R: Runtime> Worker<R> {
             .main
             .iter()
             .map(|c| {
-                let mut v = Self::container_status(c, &self.cid_scheme);
+                let mut v = Self::container_status(c, &self.cid_scheme, Role::Main);
                 if !init_done
                     && c.id.is_none()
                     && v["state"]["waiting"]["reason"] == "ContainerCreating"
@@ -2344,7 +2349,7 @@ impl<R: Runtime> Worker<R> {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let mut v = Self::container_status(c, &self.cid_scheme);
+                let mut v = Self::container_status(c, &self.cid_scheme, Role::Init);
                 if !c.sidecar {
                     v["ready"] = json!(c.done);
                 }
@@ -2793,9 +2798,9 @@ mod tests {
         slot.spec["resources"]["requests"]["cpu"] = json!("250m");
 
         type NativeWorker = Worker<krab_runtime::native::Native>;
-        assert!(NativeWorker::container_status(&slot, "native")["resources"].is_null());
+        assert!(NativeWorker::container_status(&slot, "native", Role::Main)["resources"].is_null());
         slot.startup_resources_verified = true;
-        let status = NativeWorker::container_status(&slot, "native");
+        let status = NativeWorker::container_status(&slot, "native", Role::Main);
         assert_eq!(status["resources"], desired["resources"]);
         assert_eq!(
             status["allocatedResources"],
@@ -2972,7 +2977,8 @@ mod tests {
         rt.st.lock().unwrap().startup_resources_verified = true;
         assert!(worker.reconcile_spec(Role::Main, 0).await);
         assert_eq!(worker.main[0].spec, desired);
-        let status = Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native");
+        let status =
+            Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native", Role::Main);
         assert_eq!(status["containerID"], "native://c1");
         assert_eq!(status["restartCount"], 0);
         assert_eq!(status["resources"], desired["resources"]);
@@ -3026,7 +3032,8 @@ mod tests {
         assert_eq!(rt.count("create"), 0);
         assert_eq!(worker.main[0].spec, committed);
         assert!(worker.main[0].startup_resources_verified);
-        let status = Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native");
+        let status =
+            Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native", Role::Main);
         assert_eq!(status["containerID"], "native://c1");
         assert_eq!(status["restartCount"], 0);
         assert_eq!(status["resources"], committed["resources"]);
@@ -3072,7 +3079,8 @@ mod tests {
 
         assert!(worker.reconcile_spec(Role::Main, 0).await);
         assert!(!worker.main[0].startup_resources_verified);
-        let status = Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native");
+        let status =
+            Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native", Role::Main);
         assert!(
             status.get("resources").is_none() && status.get("allocatedResources").is_none(),
             "resources stay hidden until the cgroup readback matches: {status}"
