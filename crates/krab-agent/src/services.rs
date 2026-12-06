@@ -70,10 +70,12 @@ pub struct Rule {
 }
 
 /// `SessionAffinityConfig.clientIP.timeoutSeconds` as kube-proxy reads it:
-/// the apiserver defaults it to 10800 and only rejects negative values, so
-/// anything unusable falls back to that default. The value reaches the nft
-/// set timeout verbatim, and the kernel keeps set timeouts as `u64`
-/// milliseconds, so every non-negative `int32` the API can carry fits.
+/// the apiserver defaults it to 10800 (three hours) and `validateAffinityTimeout`
+/// rejects anything outside 1..=86400 (one day), so values from valid objects
+/// always pass through; the fallback covers missing or unusable fields. The
+/// value reaches the nft set timeout verbatim, and the kernel keeps set
+/// timeouts as `u64` milliseconds, so every non-negative `int32` the API can
+/// carry would fit even unvalidated.
 fn affinity(svc: &Value) -> Option<u32> {
     if s(svc, "/spec/sessionAffinity") != "ClientIP" {
         return None;
@@ -87,10 +89,14 @@ fn affinity(svc: &Value) -> Option<u32> {
 /// 64-bit FNV-1a of the NUL-terminated parts, as hex. The parts encode the
 /// identity injectively, so only a hash collision can merge two objects: two
 /// different (service, proto, port, endpoint) tuples would share one chain
-/// and route one's clients to the other's endpoint. The keys are
-/// cluster-assigned, never attacker-chosen, and per-node object counts stay
-/// far below the 2^32 birthday bound of 64 bits; kube-proxy hashes the same
-/// identity with sha256.
+/// and route one's clients to the other's endpoint. Per-node object counts
+/// stay far below the 2^32 birthday bound, so accidental collisions are out
+/// of range. Service names are user-chosen, so that bound is not the whole
+/// story: a crafted second preimage costs about 2^31 fnv1a evaluations, and
+/// the effect of a deliberate collision is cross-service sticky-merge
+/// (misrouting between the two services), not a confidentiality loss.
+/// kube-proxy hashes the same identity with sha256; moving to a truncated
+/// sha256 is tracked as a follow-up.
 fn fnv_hash(parts: &[String]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
