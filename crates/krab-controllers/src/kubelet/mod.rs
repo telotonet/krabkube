@@ -653,8 +653,10 @@ mod tests {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
         {
-            // The container has been running for an hour from the old agent;
-            // its readinessProbe initial delay was already spent.
+            // The container has been running for 130 s from the old agent;
+            // its readinessProbe initial delay of 120 s was already spent.
+            // The elapsed stays under any plausible host monotonic uptime so
+            // the checked_sub backdate cannot silently underflow here.
             let mut s = rt.st.lock().unwrap();
             let mut labels = BTreeMap::new();
             labels.insert("krab.io/managed".into(), "true".into());
@@ -667,7 +669,7 @@ mod tests {
                     name: "krab_default_p_c".into(),
                     image: "app:1".into(),
                     state: "running".into(),
-                    started_at: util::rfc3339(util::now_secs() - 3600),
+                    started_at: util::rfc3339(util::now_secs() - 130),
                     labels,
                     ..Default::default()
                 },
