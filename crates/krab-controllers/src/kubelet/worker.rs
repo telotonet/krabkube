@@ -1,7 +1,8 @@
 use super::probe::{self, Kind};
 use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_spec_with_volume_paths, default_pull_policy,
-    forbidden_sysctl, prepare_volume_sources, pull_credentials, spec_hash, unsupported_pod_feature,
+    forbidden_sysctl, has_pod_certificate, prepare_volume_sources, pull_credentials, spec_hash,
+    unsupported_pod_feature,
 };
 use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
@@ -243,6 +244,7 @@ pub struct Worker<R> {
     main: Vec<CState>,
     ephemeral: Vec<CState>,
     vols: Option<HashMap<String, VolSrc>>,
+    pod_certificates: Option<Box<dyn super::PodCertificateMounter>>,
     shared_tmpfs: bool,
     aliases: Option<Vec<String>>,
     adopted: bool,
@@ -288,6 +290,7 @@ impl<R: Runtime> Worker<R> {
             key,
             pod,
             vols: None,
+            pod_certificates: None,
             aliases: None,
             adopted: false,
             terminal,
@@ -721,9 +724,23 @@ impl<R: Runtime> Worker<R> {
         Ok(HashMap::new())
     }
 
-    async fn prepare_volumes(&self) -> Result<HashMap<String, VolSrc>, String> {
+    async fn prepare_volumes(&mut self) -> Result<HashMap<String, VolSrc>, String> {
+        let mut mounted = self.claim_mounts().await?;
         let sh = &self.sh;
-        let claims = self.claim_mounts().await?;
+        if let Some(factory) = &sh.cfg.pod_certificates {
+            for volume in self.pod["spec"]["volumes"].as_array().into_iter().flatten() {
+                if !has_pod_certificate(volume) {
+                    continue;
+                }
+                let name = s(volume, "/name");
+                let mounter = self.pod_certificates.get_or_insert_with(|| factory());
+                let mount = mounter
+                    .mount(&self.pod, volume)
+                    .await
+                    .map_err(|error| format!("volume {name}: {error}"))?;
+                mounted.insert(name.to_string(), mount);
+            }
+        }
         if self.shared_tmpfs
             && krab_runtime::subpath::systemd_empty_dir()
             && self.pod["spec"]["volumes"]
@@ -739,7 +756,7 @@ impl<R: Runtime> Worker<R> {
                     &sh.cfg.volume_root,
                     &sh.cfg.allow_host_paths,
                     true,
-                    claims,
+                    mounted,
                 )
             })
             .await
@@ -751,7 +768,7 @@ impl<R: Runtime> Worker<R> {
             &sh.cfg.volume_root,
             &sh.cfg.allow_host_paths,
             self.shared_tmpfs,
-            claims,
+            mounted,
         )
     }
 
@@ -767,9 +784,10 @@ impl<R: Runtime> Worker<R> {
         let mem_lost = self.shared_tmpfs
             && krab_runtime::subpath::systemd_empty_dir()
             && memory_tmpfs_missing(&self.pod, &self.sh.cfg.volume_root).await;
-        if has || mem_lost {
+        let rotates_certificates = self.pod_certificates.is_some();
+        if has || mem_lost || rotates_certificates {
             match self.prepare_volumes().await {
-                Err(e) if mem_lost => {
+                Err(e) if mem_lost || rotates_certificates => {
                     self.event(
                         "FailedMount",
                         &format!("MountVolume.SetUp failed: {e}"),
@@ -2269,6 +2287,7 @@ impl<R: Runtime> Worker<R> {
                 let _ = rt.remove_volume(&n).await;
             }
         }
+        self.pod_certificates = None;
         super::remove_volume_dir(self.sh.cfg.volume_root.join(&self.uid)).await;
         if finalize
             && util::get(&self.sh.store, &self.key)

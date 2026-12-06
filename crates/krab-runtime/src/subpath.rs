@@ -2,6 +2,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const MEMORY_EMPTY_DIR: &str = ".memory-emptydir";
+pub const POD_CERTIFICATES: &str = ".pod-certificates";
 
 pub fn systemd_empty_dir() -> bool {
     std::env::var_os("KRAB_SYSTEMD_EMPTYDIR").is_some_and(|v| v == "1")
@@ -344,7 +345,7 @@ mod imp {
         if path
             .parent()
             .and_then(Path::file_name)
-            .is_some_and(|p| p == super::MEMORY_EMPTY_DIR)
+            .is_some_and(|p| p == super::MEMORY_EMPTY_DIR || p == super::POD_CERTIFICATES)
             && info
                 .lines()
                 .filter_map(|line| line.split_once(" - "))

@@ -187,7 +187,7 @@ pub enum VolSrc {
     Tmpfs,
 }
 
-fn uid_ok(u: &str) -> bool {
+pub fn uid_ok(u: &str) -> bool {
     !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
@@ -247,6 +247,16 @@ fn prune(dir: &Path, keep: &std::collections::HashSet<String>) {
 }
 
 pub const PROJECTION_REJECT: &str = "krabReject";
+
+pub fn has_pod_certificate(volume: &Value) -> bool {
+    volume["projected"]["sources"]
+        .as_array()
+        .is_some_and(|sources| {
+            sources
+                .iter()
+                .any(|source| source["podCertificate"].is_object())
+        })
+}
 
 pub fn prepare_volumes(
     store: &MemStore,

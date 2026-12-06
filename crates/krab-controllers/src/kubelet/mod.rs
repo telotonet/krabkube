@@ -42,12 +42,22 @@ pub trait ClaimMounter: Send + Sync {
     fn retain<'a>(&'a self, live: &'a HashSet<String>) -> ClaimFuture<'a, ()>;
 }
 
+pub type PodCertificateFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<spec::VolSrc, String>> + Send + 'a>>;
+
+pub trait PodCertificateMounter: Send + Sync {
+    fn mount<'a>(&'a mut self, pod: &'a Value, volume: &'a Value) -> PodCertificateFuture<'a>;
+}
+
+pub type PodCertificateMounterFactory = dyn Fn() -> Box<dyn PodCertificateMounter> + Send + Sync;
+
 pub struct Config {
     pub node_name: String,
     pub network: String,
     pub cluster_domain: String,
     pub volume_root: PathBuf,
     pub local_persistent_volumes: bool,
+    pub pod_certificates: Option<Arc<PodCertificateMounterFactory>>,
     #[cfg(all(feature = "csi", target_os = "linux"))]
     pub csi: Option<Arc<dyn ClaimMounter>>,
     pub sync_period: Duration,
@@ -71,6 +81,7 @@ impl Config {
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.into(),
             volume_root: PathBuf::from(home).join(".krab/volumes"),
             local_persistent_volumes: true,
+            pod_certificates: None,
             #[cfg(all(feature = "csi", target_os = "linux"))]
             csi: None,
             sync_period: Duration::from_secs(1),

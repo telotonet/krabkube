@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signer and label selector.
   It refreshes the PEM bundle from the control plane and creates an empty
   file when an optional bundle is absent.
+- Native Linux agents can issue and refresh single-source ECDSAP256
+  PodCertificate bundles through the Kubernetes v1 PodCertificateRequest API.
+  The read-only bundle is backed by private worker memory.
 
 - `--service-proxy` now DNATs NodePorts on the node's own addresses
   (`fib daddr type local`), both address families, TCP and UDP: `Cluster`

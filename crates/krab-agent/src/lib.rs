@@ -10,6 +10,7 @@ pub mod mirror;
 pub mod netpol;
 pub mod node;
 pub mod nodeaddrs;
+mod pod_certificate;
 pub mod projected;
 pub mod push;
 pub mod services;
@@ -201,6 +202,20 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     cfg.local_persistent_volumes = false;
     if let Some(v) = opts.volume_root {
         cfg.volume_root = v;
+    }
+    if cfg!(target_os = "linux") && rt.name() == "native" {
+        let client = client.clone();
+        let root = cfg.volume_root.clone();
+        let node = opts.node_name.clone();
+        let node_uid = util::uid(&node_obj).to_string();
+        cfg.pod_certificates = Some(Arc::new(move || {
+            Box::new(pod_certificate::Mounter::new(
+                client.clone(),
+                root.clone(),
+                node.clone(),
+                node_uid.clone(),
+            ))
+        }));
     }
     #[cfg(all(feature = "csi", target_os = "linux"))]
     if let Some(driver) = opts.csi {

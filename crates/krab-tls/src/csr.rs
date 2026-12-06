@@ -7,6 +7,14 @@ pub struct ServingRequest {
     pub csr_pem: String,
 }
 
+pub fn pod_certificate_request() -> Result<(String, Vec<u8>), Error> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let mut params = CertificateParams::default();
+    params.distinguished_name = DistinguishedName::new();
+    let csr = params.serialize_request(&key)?;
+    Ok((key.serialize_pem(), csr.der().as_ref().to_vec()))
+}
+
 pub fn serving_request(node: &str, sans: &[String]) -> Result<ServingRequest, Error> {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let mut p = CertificateParams::new(sans.to_vec())?;
