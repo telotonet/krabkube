@@ -2092,15 +2092,16 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
-    async fn kill_and_restart(&mut self, i: usize, why: &str) {
+    async fn kill_and_restart(&mut self, i: usize, kind: Kind, why: &str) {
         let name = self.main[i].name().to_string();
         self.event(
             "Killing",
             &format!("Container {name} {why}, will be restarted"),
             false,
         );
-        let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
+        let grace = self.main[i].spec[kind.field()]["terminationGracePeriodSeconds"]
             .as_u64()
+            .or_else(|| self.pod["spec"]["terminationGracePeriodSeconds"].as_u64())
             .unwrap_or(30);
         let id = self.main[i].id.clone().unwrap_or_default();
         let rt = self.sh.rt.clone();
@@ -2132,7 +2133,8 @@ impl<R: Runtime> Worker<R> {
                     let thr = probe::params(&self.main[i].spec[Kind::Startup.field()]).failure;
                     self.main[i].fails[0] += 1;
                     if self.main[i].fails[0] >= thr {
-                        self.kill_and_restart(i, "failed startup probe").await;
+                        self.kill_and_restart(i, Kind::Startup, "failed startup probe")
+                            .await;
                     }
                     return;
                 }
@@ -2148,7 +2150,9 @@ impl<R: Runtime> Worker<R> {
                     let thr = probe::params(&self.main[i].spec[Kind::Liveness.field()]).failure;
                     self.main[i].fails[1] += 1;
                     if self.main[i].fails[1] >= thr {
-                        return self.kill_and_restart(i, "failed liveness probe").await;
+                        return self
+                            .kill_and_restart(i, Kind::Liveness, "failed liveness probe")
+                            .await;
                     }
                 }
             }
@@ -2769,6 +2773,65 @@ mod tests {
                     "{probe} {kind}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_kill_honours_the_probe_grace_period_override() {
+        for (field, probe_grace, want) in [
+            ("livenessProbe", Some(5), 5),
+            ("startupProbe", Some(5), 5),
+            ("livenessProbe", None, 500),
+        ] {
+            let rt = Arc::new(crate::fake::Fake::default());
+            let sh = Arc::new(Shared {
+                store: krab_store::MemStore::new(1 << 20, 16),
+                rt: rt.clone(),
+                rec: Arc::new(crate::Recorder::default()),
+                cfg: super::super::Config::new("node"),
+                net: tokio::sync::Mutex::new(false),
+            });
+            let mut probe = json!({
+                "exec": {"command": ["cat", "/tmp/startup"]},
+                "failureThreshold": 1
+            });
+            if let Some(g) = probe_grace {
+                probe["terminationGracePeriodSeconds"] = json!(g);
+            }
+            let app = json!({"name": "app", "image": "app:1", field: probe});
+            let pod = json!({
+                "metadata": {"namespace": "default", "name": "p", "uid": "u1"},
+                "spec": {
+                    "enableServiceLinks": false,
+                    "restartPolicy": "Always",
+                    "terminationGracePeriodSeconds": 500,
+                    "containers": [app]
+                }
+            });
+            let key = "pods/default/p";
+            util::create(&sh.store, key, pod.clone());
+            let mut worker = Worker::new(sh.clone(), key.into(), pod);
+            rt.set_exec("app", 1);
+            rt.st.lock().unwrap().containers.insert(
+                "c1".into(),
+                ContainerInfo {
+                    id: "c1".into(),
+                    name: "app".into(),
+                    state: "running".into(),
+                    ..Default::default()
+                },
+            );
+            worker.main[0].id = Some("c1".into());
+
+            worker.sync().await;
+
+            assert_eq!(
+                rt.st.lock().unwrap().stop_timeouts.as_slice(),
+                [("c1".to_string(), want)],
+                "{field} with probe grace {probe_grace:?}"
+            );
+            let status = util::get(&sh.store, key).unwrap()["status"].clone();
+            assert_eq!(status["containerStatuses"][0]["restartCount"], 1);
         }
     }
 

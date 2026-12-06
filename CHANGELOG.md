@@ -187,6 +187,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A container killed by a failing liveness or startup probe is now stopped
+  with the probe's own `terminationGracePeriodSeconds` override when it is
+  set, and with the Pod's period otherwise, exactly like the kubelet. Before,
+  the probe-level override was ignored, so a probe kill on a Pod with a long
+  `terminationGracePeriodSeconds` kept the container (and the Pod's whole
+  reconcile loop) blocked for the full Pod period before the restart — the
+  behaviour the `[NodeConformance]` "override timeoutGracePeriodSeconds"
+  tests check.
+
 - Honor `sessionAffinity: ClientIP` on ClusterIP traffic the way kube-proxy's
   nft backend does: instead of a random endpoint for every new connection, the
   client address is recorded in a kernel set per service port and endpoint
