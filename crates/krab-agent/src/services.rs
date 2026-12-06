@@ -147,34 +147,48 @@ fn stale_affinity_lines(previous: &[Rule], rules: &[Rule]) -> Vec<String> {
     chains
 }
 
-/// Names from `nft -t list chain|set ip krab_svc` output (`<family> <table>
-/// <name>` per line).
-fn terse_names(out: &str) -> Vec<String> {
-    out.lines()
-        .filter_map(|l| l.split_whitespace().next_back().map(str::to_owned))
-        .collect()
+/// Delete lines for affinity objects left in the tables by a previous agent
+/// process, parsed out of `nft -t list chains|sets` output ("<family>
+/// <table> <name>" per line; the unqualified list is the grammar the CLI
+/// accepts everywhere, a table spec is not). After a restart there is no
+/// history to diff, and entries of a service deleted while the agent was
+/// down, or a timeout changed then, must not survive into the new ruleset.
+fn listed_stale_lines(
+    listing: &str,
+    kind: &str,
+    prefix: &str,
+    keep: &BTreeSet<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for term in listing.lines() {
+        let mut fields = term.split_whitespace();
+        let (Some(family), Some(table), Some(name), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if table != TABLE || !name.starts_with(prefix) || keep.contains(name) {
+            continue;
+        }
+        lines.push(format!("delete {kind} {family} {TABLE} {name}"));
+    }
+    lines
 }
 
-/// Delete lines for affinity objects left in the tables by a previous agent
-/// process, found by listing the tables: after a restart there is no history
-/// to diff, and entries of a service deleted while the agent was down, or a
-/// timeout changed then, must not survive into the new ruleset.
 async fn listed_stale_affinity_lines(rules: &[Rule]) -> Vec<String> {
     let current = affinity_objects(rules);
     let chains: BTreeSet<&str> = current.iter().map(|(_, c, _)| c.as_str()).collect();
     let sets: BTreeSet<&str> = current.iter().map(|(_, _, s)| s.as_str()).collect();
     let mut lines = Vec::new();
-    for kind in [("chain", "a-", &chains), ("set", "aff-", &sets)] {
-        for family in ["ip", "ip6"] {
-            let args = ["-t", "list", kind.0, family, TABLE];
-            let Ok(out) = crate::wg::run_cmd("nft", &args, None).await else {
-                continue;
-            };
-            for name in terse_names(&out) {
-                if name.starts_with(kind.1) && !kind.2.contains(name.as_str()) {
-                    lines.push(format!("delete {} {family} {TABLE} {name}", kind.0));
-                }
+    for (kind, prefix, keep) in [("chain", "a-", &chains), ("set", "aff-", &sets)] {
+        let plural = format!("{kind}s");
+        let out = crate::wg::run_cmd("nft", &["-t", "list", &plural], None).await;
+        match out {
+            Ok(out) => lines.extend(listed_stale_lines(&out, kind, prefix, keep)),
+            Err(e) if !missing_binary(&e) => {
+                eprintln!("krab-agent: service proxy: affinity listing failed, retrying: {e}");
             }
+            Err(_) => {}
         }
     }
     lines
@@ -2142,10 +2156,18 @@ mod tests {
     }
 
     #[test]
-    fn terse_names_takes_the_object_name() {
+    fn listed_stale_lines_takes_foreign_krab_svc_objects_only() {
+        let keep: BTreeSet<&str> = ["a-0000000000000000"].into_iter().collect();
+        let listing = "ip krab_svc a-0000000000000000\nip krab_svc a-1111111111111111\n\
+                       ip6 krab_svc aff-2222222222222222\nip other_tab a-3333333333333333\n\
+                       ip krab_svc prerouting\n";
         assert_eq!(
-            terse_names("ip krab_svc a-0000000000000000\nip6 krab_svc aff-1111111111111111\n"),
-            vec!["a-0000000000000000", "aff-1111111111111111"]
+            listed_stale_lines(listing, "chain", "a-", &keep),
+            vec!["delete chain ip krab_svc a-1111111111111111"]
+        );
+        assert_eq!(
+            listed_stale_lines(listing, "set", "aff-", &BTreeSet::new()),
+            vec!["delete set ip6 krab_svc aff-2222222222222222"]
         );
     }
 
