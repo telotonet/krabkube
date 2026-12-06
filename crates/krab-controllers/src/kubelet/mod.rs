@@ -509,6 +509,69 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn failed_certificate_refresh_does_not_skip_later_volumes() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Certificates {
+            first: bool,
+            other_mounts: Arc<AtomicUsize>,
+        }
+
+        impl PodCertificateMounter for Certificates {
+            fn mount<'a>(
+                &'a mut self,
+                _: &'a Value,
+                volume: &'a Value,
+            ) -> PodCertificateFuture<'a> {
+                Box::pin(async move {
+                    if volume["name"] == "first" {
+                        if self.first {
+                            return Err("signer unavailable".into());
+                        }
+                        self.first = true;
+                    } else {
+                        self.other_mounts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(spec::VolSrc::ReadOnly("/var/run/test-certificate".into()))
+                })
+            }
+        }
+
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let mut c = cfg("cert-refresh");
+        let other_mounts = Arc::new(AtomicUsize::new(0));
+        c.pod_certificates = Some(Arc::new({
+            let other_mounts = other_mounts.clone();
+            move || {
+                Box::new(Certificates {
+                    first: false,
+                    other_mounts: other_mounts.clone(),
+                })
+            }
+        }));
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-cert",
+                json!({
+                    "containers": [{"name": "c", "image": "app:1"}],
+                    "volumes": [
+                        {"name": "first", "projected": {"sources": [{"podCertificate": {}}]}},
+                        {"name": "other", "projected": {"sources": [{"podCertificate": {}}]}}
+                    ]
+                }),
+            ),
+        );
+        wait(|| status(&st, "pods/default/p")["phase"] == "Running").await;
+        wait(|| reasons(&st).iter().any(|r| r == "FailedMount")).await;
+        assert!(other_mounts.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn creates_and_deletes_containers() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&[]));

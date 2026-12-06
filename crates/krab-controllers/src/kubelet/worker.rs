@@ -777,9 +777,56 @@ impl<R: Runtime> Worker<R> {
         Ok(HashMap::new())
     }
 
-    async fn prepare_volumes(&mut self) -> Result<HashMap<String, VolSrc>, String> {
-        let mut mounted = self.claim_mounts().await?;
-        let sh = &self.sh;
+    async fn mount_certificates(
+        &mut self,
+        refreshing: bool,
+    ) -> Result<HashMap<String, VolSrc>, String> {
+        let mut mounted = HashMap::new();
+        let Some(factory) = self.sh.cfg.pod_certificates.as_ref() else {
+            return Ok(mounted);
+        };
+        for volume in self.pod["spec"]["volumes"].as_array().into_iter().flatten() {
+            if !has_pod_certificate(volume) {
+                continue;
+            }
+            let name = s(volume, "/name");
+            let result = self
+                .pod_certificates
+                .get_or_insert_with(|| factory())
+                .mount(&self.pod, volume)
+                .await;
+            match result {
+                Ok(mount) => {
+                    mounted.insert(name.to_string(), mount);
+                }
+                Err(error) if refreshing => {
+                    if let Some(VolSrc::ReadOnly(path)) =
+                        self.vols.as_ref().and_then(|v| v.get(name))
+                    {
+                        mounted.insert(name.to_string(), VolSrc::ReadOnly(path.clone()));
+                    }
+                    self.event(
+                        "FailedMount",
+                        &format!("MountVolume.SetUp failed: volume {name}: {error}"),
+                        true,
+                    );
+                }
+                Err(error) => return Err(format!("volume {name}: {error}")),
+            }
+        }
+        Ok(mounted)
+    }
+
+    async fn prepare_volumes(
+        &mut self,
+        refreshing: bool,
+    ) -> Result<HashMap<String, VolSrc>, String> {
+        let mut mounted = if refreshing {
+            self.mount_certificates(true).await?
+        } else {
+            HashMap::new()
+        };
+        mounted.extend(self.claim_mounts().await?);
         for volume in self.pod["spec"]["volumes"].as_array().into_iter().flatten() {
             if volume["image"].is_object() {
                 let name = s(volume, "/name");
@@ -790,20 +837,10 @@ impl<R: Runtime> Worker<R> {
                 mounted.insert(name.to_string(), mount);
             }
         }
-        if let Some(factory) = &sh.cfg.pod_certificates {
-            for volume in self.pod["spec"]["volumes"].as_array().into_iter().flatten() {
-                if !has_pod_certificate(volume) {
-                    continue;
-                }
-                let name = s(volume, "/name");
-                let mounter = self.pod_certificates.get_or_insert_with(|| factory());
-                let mount = mounter
-                    .mount(&self.pod, volume)
-                    .await
-                    .map_err(|error| format!("volume {name}: {error}"))?;
-                mounted.insert(name.to_string(), mount);
-            }
+        if !refreshing {
+            mounted.extend(self.mount_certificates(false).await?);
         }
+        let sh = &self.sh;
         if self.shared_tmpfs
             && krab_runtime::subpath::systemd_empty_dir()
             && self.pod["spec"]["volumes"]
@@ -887,7 +924,7 @@ impl<R: Runtime> Worker<R> {
             && memory_tmpfs_missing(&self.pod, &self.sh.cfg.volume_root).await;
         let rotates_certificates = self.pod_certificates.is_some();
         if has || mem_lost || rotates_certificates {
-            match self.prepare_volumes().await {
+            match self.prepare_volumes(true).await {
                 Err(e) if mem_lost || rotates_certificates => {
                     self.event(
                         "FailedMount",
@@ -953,7 +990,7 @@ impl<R: Runtime> Worker<R> {
             }
         }
         if self.vols.is_none() {
-            match self.prepare_volumes().await {
+            match self.prepare_volumes(false).await {
                 Ok(v) => self.vols = Some(v),
                 Err(e) => {
                     self.event(
