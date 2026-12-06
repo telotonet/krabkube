@@ -415,7 +415,7 @@ spec:
   - name: c
     image: $BB
     command: ["httpd", "-f", "-p", "8080", "-h", "/etc"]
-    resources: {requests: {cpu: "100m", memory: "100M"}, limits: {memory: "100M"}}
+    resources: {requests: {cpu: "100m", memory: "100M"}, limits: {memory: "200M"}}
     ports: [{containerPort: 8080, name: http}]
 ---
 apiVersion: v1
@@ -482,12 +482,17 @@ if [[ "$NODEAUTH" == 1 ]]; then
       fi
     done
     echo "Passed startup CPU resource status: web=100m, web2=750m"
-    reported=$(kc get pod web -o 'jsonpath={.status.containerStatuses[0].resources.requests.memory}/{.status.containerStatuses[0].allocatedResources.memory}')
-    if [[ "$reported" != "100M/100M" ]]; then
-      echo "Expected web to report applied and allocated memory of 100M, got $reported" >&2
+    reported=$(kc get pod web -o 'jsonpath={.status.containerStatuses[0].resources.requests.memory}/{.status.containerStatuses[0].allocatedResources.memory}/{.status.containerStatuses[0].resources.limits.memory}')
+    if [[ "$reported" != "100M/100M/200M" ]]; then
+      echo "Expected web to request and allocate 100M with a 200M limit, got $reported" >&2
       exit 1
     fi
-    echo "Passed startup memory resource status: web=100M page-unaligned"
+    memmax=$(kc exec web -- cat /sys/fs/cgroup/memory.max)
+    if [[ ! "$memmax" =~ ^[0-9]+$ ]] || (( memmax < 150000000 || memmax > 210000000 )); then
+      echo "Expected web memory.max near the 200M limit rather than the 100M request, got $memmax" >&2
+      exit 1
+    fi
+    echo "Passed startup memory resource status: web=100M request/200M limit page-unaligned, memory.max=$memmax"
     original_id=$(kc get pod web -o 'jsonpath={.status.containerStatuses[0].containerID}')
     test -n "$original_id"
     resize_observed() {
