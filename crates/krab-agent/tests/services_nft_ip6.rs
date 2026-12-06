@@ -78,6 +78,10 @@ fn dual_stack_service_script_passes_nft_check() {
         "default/single".to_string(),
         service("single", "10.96.10.2", "fd00:10:96::2", "grpc", 50051),
     );
+    services.insert(
+        "default/empty".to_string(),
+        service("empty", "10.96.10.3", "fd00:10:96::3", "grpc", 50051),
+    );
     let mut slices = BTreeMap::new();
     slices.insert(
         "dual-IPv4".to_string(),
@@ -121,11 +125,31 @@ fn dual_stack_service_script_passes_nft_check() {
             &[("fd00:10:244:2::5", true)],
         ),
     );
+    slices.insert(
+        "empty-IPv4".to_string(),
+        slice("empty", "IPv4", "grpc", 9000, &[("10.42.1.6", false)]),
+    );
+    slices.insert(
+        "empty-IPv6".to_string(),
+        slice(
+            "empty",
+            "IPv6",
+            "grpc",
+            9000,
+            &[("fd00:10:244:2::6", false)],
+        ),
+    );
     let rules = build_rules(&services, &slices);
     assert!(rules.iter().any(|r| r.ip.is_ipv6()), "built {rules:?}");
     let script = nft_script(&rules);
     assert!(script.contains("table ip6 krab_svc"));
     assert!(script.contains("dnat to [fd00:10:244:2::5]:9000"));
+    assert!(script.contains("ct state new ip daddr { 10.96.10.1, 10.96.10.2, 10.96.10.3 } reject"));
+    assert!(
+        script.contains(
+            "ct state new ip6 daddr { fd00:10:96::1, fd00:10:96::2, fd00:10:96::3 } reject"
+        )
+    );
     nft_check(&script);
     nft_check(&format!("destroy table ip6 krab_svc\n{script}"));
 }

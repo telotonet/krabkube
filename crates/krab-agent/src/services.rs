@@ -20,6 +20,8 @@ pub struct Opts {
     pub dns6: Option<Ipv6Addr>,
 }
 
+/// One ClusterIP service port. Empty `eps` marks a port with no ready
+/// endpoints: traffic to the VIP is refused there, as kube-proxy's REJECT does.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Rule {
     pub ip: IpAddr,
@@ -138,14 +140,12 @@ pub fn build_rules(
                     .collect();
                 eps.sort();
                 eps.dedup();
-                if !eps.is_empty() {
-                    rules.push(Rule {
-                        ip: *vip,
-                        proto,
-                        port,
-                        eps,
-                    });
-                }
+                rules.push(Rule {
+                    ip: *vip,
+                    proto,
+                    port,
+                    eps,
+                });
             }
         }
     }
@@ -186,7 +186,7 @@ fn table_script(family: &str, rules: &[&Rule]) -> String {
     let v6 = family == "ip6";
     let key = if v6 { "ip6 daddr" } else { "ip daddr" };
     let mut body = String::new();
-    for r in rules {
+    for r in rules.iter().filter(|r| !r.eps.is_empty()) {
         body.push_str(&format!(
             "\t\t{key} {} {} dport {} {}\n",
             r.ip,
@@ -195,8 +195,24 @@ fn table_script(family: &str, rules: &[&Rule]) -> String {
             target(&r.eps, v6)
         ));
     }
+    let mut vips: Vec<IpAddr> = rules.iter().map(|r| r.ip).collect();
+    vips.sort();
+    vips.dedup();
+    let filters = if vips.is_empty() {
+        String::new()
+    } else {
+        let list = vips
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reject = format!("\t\tct state new {key} {{ {list} }} reject\n");
+        format!(
+            "\tchain filter-input {{\n\t\ttype filter hook input priority filter; policy accept;\n{reject}\t}}\n\tchain filter-forward {{\n\t\ttype filter hook forward priority filter; policy accept;\n{reject}\t}}\n\tchain filter-output {{\n\t\ttype filter hook output priority filter; policy accept;\n{reject}\t}}\n"
+        )
+    };
     format!(
-        "table {family} {TABLE} {{}}\ndelete table {family} {TABLE}\ntable {family} {TABLE} {{\n\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{body}\t}}\n\tchain output {{\n\t\ttype nat hook output priority -100; policy accept;\n{body}\t}}\n}}\n"
+        "table {family} {TABLE} {{}}\ndelete table {family} {TABLE}\ntable {family} {TABLE} {{\n\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{body}\t}}\n\tchain output {{\n\t\ttype nat hook output priority -100; policy accept;\n{body}\t}}\n{filters}}}\n"
     )
 }
 
@@ -1124,7 +1140,7 @@ mod tests {
     fn rules_use_ready_endpoints_and_target_ports() {
         let (sv, sl) = maps();
         let r = build_rules(&sv, &sl);
-        assert_eq!(r.len(), 1);
+        assert_eq!(r.len(), 2);
         assert_eq!(
             r[0].eps,
             vec![
@@ -1132,11 +1148,35 @@ mod tests {
                 (IpAddr::from(Ipv4Addr::new(10, 42, 2, 4)), 8080)
             ]
         );
+        assert_eq!(
+            r[1],
+            Rule {
+                ip: IpAddr::from(Ipv4Addr::new(10, 43, 0, 6)),
+                proto: "tcp",
+                port: 80,
+                eps: vec![],
+            }
+        );
         let s = nft_script(&r);
         assert!(s.contains("ip daddr 10.43.0.5 tcp dport 80 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }"));
         assert!(s.starts_with("table ip krab_svc {}\ndelete table ip krab_svc\n"));
         assert_eq!(s.matches("dnat to numgen").count(), 2);
         assert!(!s.contains("ip6"));
+    }
+
+    #[test]
+    fn ports_without_ready_endpoints_are_rejected_before_masquerade() {
+        let (sv, sl) = maps();
+        let s = nft_script(&build_rules(&sv, &sl));
+        let reject = "ct state new ip daddr { 10.43.0.5, 10.43.0.6 } reject\n";
+        for hook in ["input", "forward", "output"] {
+            assert!(
+                s.contains(&format!(
+                    "\tchain filter-{hook} {{\n\t\ttype filter hook {hook} priority filter; policy accept;\n\t\t{reject}"
+                )),
+                "expected a reject chain on the {hook} hook"
+            );
+        }
     }
 
     #[test]
@@ -1240,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn v6_without_endpoints_builds_no_rule() {
+    fn v6_without_endpoints_still_gets_a_reject_rule() {
         let (mut sv, sl) = maps();
         sv.insert(
             "d/v6only".into(),
@@ -1251,8 +1291,23 @@ mod tests {
                     "ports": [{"port": 80}]}}),
         );
         let r = build_rules(&sv, &sl);
-        assert!(r.iter().all(|x| !is_v6(&x.ip)));
-        assert!(!nft_script(&r).contains("ip6"));
+        let v6rule = r
+            .iter()
+            .find(|x| is_v6(&x.ip))
+            .expect("a v6 VIP without endpoints must still appear, as a reject");
+        assert_eq!(
+            v6rule,
+            &Rule {
+                ip: IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 8)),
+                proto: "tcp",
+                port: 80,
+                eps: vec![],
+            }
+        );
+        assert!(r.iter().all(|x| !is_v6(&x.ip) || x.eps.is_empty()));
+        let s = nft_script(&r);
+        assert!(s.contains("table ip6 krab_svc"));
+        assert!(s.contains("ct state new ip6 daddr { fd00:96::8 } reject"));
     }
 
     #[test]

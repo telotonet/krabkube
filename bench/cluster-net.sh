@@ -514,6 +514,48 @@ probe APIVersions sh -ec '
 '
 echo "Passed authenticated Kubernetes API Service check"
 
+# A ClusterIP whose Service has no ready endpoints must refuse connections at
+# once (kube-proxy REJECT), not time out: without the reject rule the SYN is
+# routed via the default gateway and leaves the node masqueraded.
+kc delete pod web web2 --wait=true
+refused() {
+  local output
+  if output=$(kc exec client -- wget -qO- -T 5 "http://$VIP/hostname" 2>&1); then
+    echo "Endpoint-free VIP $VIP answered: $output" >&2
+    return 1
+  fi
+  if [[ "$output" != *"Connection refused"* ]]; then
+    echo "Endpoint-free VIP $VIP did not refuse: $output" >&2
+    return 1
+  fi
+}
+wait_until refused
+echo "Passed endpoint-free ClusterIP rejection"
+kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: web, labels: {app: web}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-b}
+  containers:
+  - name: c
+    image: $BB
+    command: ["httpd", "-f", "-p", "8080", "-h", "/etc"]
+    ports: [{containerPort: 8080, name: http}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: web2, labels: {app: web, endpoint: local}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-a}
+  containers:
+  - name: c
+    image: $BB
+    command: ["httpd", "-f", "-p", "8080", "-h", "/etc"]
+    ports: [{containerPort: 8080, name: http}]
+EOY
+kc wait --for=condition=Ready pod/web pod/web2 --timeout=240s
+
 # UDP service flows follow endpoint removal: the agent clears the conntrack NAT
 # entry to a removed endpoint while it is still being refreshed, so traffic can
 # never stick to a dead (or reused) Pod IP; the live endpoint's flows and other

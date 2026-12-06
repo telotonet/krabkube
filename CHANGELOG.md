@@ -167,6 +167,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A ClusterIP whose Service has no ready endpoints now refuses connections
+  immediately (`Connection refused`, as kube-proxy's REJECT does) instead of
+  silently blackholing them: the request SYN previously found no DNAT rule,
+  was routed via the node's default gateway and left masqueraded, so the
+  client timed out after the full connect timeout. Any packet that still
+  carries a Service IP after the DNAT phase — a port with no endpoints, an
+  undeclared port, or another protocol — is now rejected at the input,
+  forward and output hooks, for both address families.
 - After an agent restart, a probe's `initialDelaySeconds` for an adopted
   running container is measured from the container's own start again, the way
   the kubelet does it: a Pod that was Ready before the restart re-probes
