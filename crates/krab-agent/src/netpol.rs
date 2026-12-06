@@ -312,11 +312,16 @@ fn port_matches(ports: &Value, target: Option<&PodRef>) -> Vec<String> {
 
 fn policy_types(policy: &Value) -> (bool, bool) {
     match policy["spec"]["policyTypes"].as_array() {
-        Some(t) => (
+        Some(t) if !t.is_empty() => (
             t.iter().any(|x| x == "Ingress"),
             t.iter().any(|x| x == "Egress"),
         ),
-        None => (true, policy["spec"]["egress"].is_array()),
+        _ => (
+            true,
+            policy["spec"]["egress"]
+                .as_array()
+                .is_some_and(|rules| !rules.is_empty()),
+        ),
     }
 }
 
@@ -746,6 +751,21 @@ mod tests {
         );
         assert!(!out.contains("10.42.1.2") && !out.contains("ip saddr 10.42.0.2 jump"));
         assert!(!out.contains("return"));
+    }
+
+    #[test]
+    fn empty_policy_types_default_to_ingress_and_add_egress_for_rules() {
+        let (namespaces, pods) = world();
+        let mut policy = json!({"podSelector": {}, "policyTypes": [], "egress": []});
+        let render = |policy| compile(&policies(policy), &namespaces, &pods, "me", "krab0");
+        let ingress = render(policy.clone());
+        assert!(ingress.contains("oifname \"krab0\" ip daddr 10.42.0.2 jump"));
+        assert!(!ingress.contains("ip saddr 10.42.0.2 jump"));
+
+        policy["egress"] = json!([{}]);
+        let both = render(policy);
+        assert!(both.contains("oifname \"krab0\" ip daddr 10.42.0.2 jump"));
+        assert!(both.contains("iifname \"krab0\" ip saddr 10.42.0.2 jump"));
     }
 
     #[test]
