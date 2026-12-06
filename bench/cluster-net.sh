@@ -640,9 +640,10 @@ np_gate np_answer b "http://$NPB:31313/hostname" web
 np_gate np_answer b "http://$NPA:31313/hostname" web2
 # Only a node without any ready local endpoint gets no rule at all: the
 # kernel refuses the NodePort there, as an unprogrammed kube-proxy chain does.
-kc patch svc web-np -p '{"spec":{"selector":{"app":"web"}}}' >/dev/null
-np_gate np_refused a "http://$NPA:31313/hostname" _
-np_gate np_answer b "http://$NPB:31313/hostname" web
+# The endpoint:local label selects only web2, which runs on node-a.
+kc patch svc web-np -p '{"spec":{"selector":{"app":"web","endpoint":"local"}}}' >/dev/null
+np_gate np_answer a "http://$NPA:31313/hostname" web2
+np_gate np_refused b "http://$NPB:31313/hostname" _
 kc delete svc web-np --wait=true
 echo "Passed NodePort DNAT on the krab workers"
 
