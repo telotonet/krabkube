@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde_json::Value;
@@ -63,6 +64,47 @@ fn youki_cpu_weight(shares: u64) -> u64 {
     let log_shares = (shares.clamp(2, 262_144) as f64).log2();
     let exponent = (log_shares * log_shares + 125.0 * log_shares) / 612.0 - 7.0 / 34.0;
     (10f64.powf(exponent).ceil() as u64).clamp(1, 10_000)
+}
+
+pub(crate) fn update_cpu_weight(
+    dir: &Path,
+    resources: &Value,
+    page_size: u64,
+    commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let shares = resources["cpu"]["shares"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("missing CPU shares for update"))?;
+    let weight = youki_cpu_weight(shares);
+    let path = dir.join("cpu.weight");
+    let previous = fs::read_to_string(&path)?;
+    let changed = previous.trim().parse::<u64>().map_err(io::Error::other)? != weight;
+    let write = |bytes: &[u8]| {
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)?
+            .write_all(bytes)
+    };
+    if changed {
+        write(weight.to_string().as_bytes())?;
+    }
+    let result = if matches_startup_resources(dir, resources, page_size) {
+        commit()
+    } else {
+        Err(io::Error::other(
+            "cgroup resources did not match the requested update",
+        ))
+    };
+    if let Err(error) = result {
+        if changed {
+            write(previous.as_bytes()).map_err(|rollback| {
+                io::Error::other(format!("{error}; CPU weight rollback failed: {rollback}"))
+            })?;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn read_dir(dir: &str) -> Option<Usage> {
@@ -135,6 +177,48 @@ mod tests {
         fs::write(path.join("cpu.max"), "50000 100000\n").unwrap();
         fs::write(path.join("memory.max"), "max\n").unwrap();
         assert!(!matches_startup_resources(path, &resources, 4096));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cpu_weight_update_commits_only_after_readback_and_rolls_back_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "krab-cgroup-resize-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let weight = dir.join("cpu.weight");
+        fs::write(&weight, "17\n").unwrap();
+        fs::write(dir.join("cpu.max"), "50000 100000\n").unwrap();
+        let resources =
+            serde_json::json!({"cpu": {"shares": 768, "quota": 50000, "period": 100000}});
+        let read = || fs::read_to_string(&weight).unwrap();
+
+        assert!(
+            update_cpu_weight(&dir, &resources, 4096, || {
+                assert_eq!(read().trim(), "80");
+                Err(io::Error::other("metadata disk full"))
+            })
+            .is_err()
+        );
+        assert_eq!(read().trim(), "17");
+
+        fs::write(dir.join("cpu.max"), "max 100000\n").unwrap();
+        assert!(
+            update_cpu_weight(&dir, &resources, 4096, || panic!(
+                "metadata committed before checking quota"
+            ))
+            .is_err()
+        );
+        assert_eq!(read().trim(), "17");
+
+        fs::write(dir.join("cpu.max"), "50000 100000\n").unwrap();
+        update_cpu_weight(&dir, &resources, 4096, || Ok(())).unwrap();
+        assert_eq!(read().trim(), "80");
         fs::remove_dir_all(dir).unwrap();
     }
 }

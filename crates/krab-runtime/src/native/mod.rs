@@ -7,8 +7,9 @@ pub mod shim;
 pub mod sys;
 
 use crate::{
-    ContainerInfo, ContainerSpec, DnsMode, ExecHandle, ExecOpts, LogOpts, MANAGED_LABEL, Mount,
-    NAME_PREFIX, Runtime, is_managed, seccomp_supported,
+    CONTAINER_SPEC_HASH_LABEL, ContainerInfo, ContainerSpec, CpuRequestUpdate, DnsMode, ExecHandle,
+    ExecOpts, LogOpts, MANAGED_LABEL, Mount, NAME_PREFIX, Runtime, STARTUP_RESOURCES_LABEL,
+    is_managed, seccomp_supported,
 };
 use bytes::Bytes;
 use logfile::Render;
@@ -67,6 +68,8 @@ struct Meta {
     hostname_domain: Option<String>,
     no_new_privs: bool,
     layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpu_shares_override: Option<u64>,
 }
 
 impl Meta {
@@ -557,6 +560,29 @@ impl Native {
         )
     }
 
+    fn bundle_config(&self, id: &str) -> PathBuf {
+        self.dir(id).join("bundle/config.json")
+    }
+
+    fn read_bundle_config(&self, id: &str, shares: Option<u64>) -> io::Result<Value> {
+        let mut config: Value =
+            serde_json::from_slice(&fs::read(self.bundle_config(id))?).map_err(io::Error::other)?;
+        if let Some(shares) = shares {
+            let cpu = config
+                .pointer_mut("/linux/resources")
+                .and_then(Value::as_object_mut)
+                .and_then(|resources| {
+                    resources
+                        .entry("cpu")
+                        .or_insert_with(|| Value::Object(Default::default()))
+                        .as_object_mut()
+                })
+                .ok_or_else(|| io::Error::other("invalid OCI CPU resources"))?;
+            cpu.insert("shares".into(), shares.into());
+        }
+        Ok(config)
+    }
+
     fn youki(&self) -> Command {
         let mut c = Command::new(&self.inner.youki);
         c.arg("--root").arg(self.inner.root.join("youki"));
@@ -762,6 +788,13 @@ impl Native {
     }
 
     async fn run_launch(&self, id: &str, meta: &Meta, epoch: u64) -> io::Result<()> {
+        if let Some(shares) = meta.cpu_shares_override {
+            let config = self.read_bundle_config(id, Some(shares))?;
+            write_atomic(
+                &self.bundle_config(id),
+                &serde_json::to_vec(&config).map_err(io::Error::other)?,
+            )?;
+        }
         let id = id.to_string();
         let _ = self.youki_status(&["delete", "--force", &id]).await;
         let d = self.dir(&id);
@@ -1300,10 +1333,8 @@ impl Runtime for Native {
         }) else {
             return false;
         };
-        let Ok(raw) = fs::read(self.dir(&entry.meta.id).join("bundle/config.json")) else {
-            return false;
-        };
-        let Ok(oci) = serde_json::from_slice::<Value>(&raw) else {
+        let Ok(oci) = self.read_bundle_config(&entry.meta.id, entry.meta.cpu_shares_override)
+        else {
             return false;
         };
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -1313,6 +1344,69 @@ impl Runtime for Native {
                 &oci["linux"]["resources"],
                 page_size as u64,
             )
+    }
+
+    fn update_cpu_request(
+        &self,
+        info: &mut ContainerInfo,
+        update: CpuRequestUpdate,
+    ) -> io::Result<()> {
+        if !cfg!(target_os = "linux") || !(2..=262_144).contains(&update.shares) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "CPU request update requires Linux cgroup v2",
+            ));
+        }
+        let cgroup =
+            crate::cgroup::native_cgroup_path(&info.id).ok_or_else(|| not_found(&info.id))?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entries = self.lock();
+        let entry = entries
+            .get_mut(&info.id)
+            .filter(|entry| {
+                !entry.starting
+                    && !entry.stopping
+                    && !entry.removing
+                    && entry.meta.state == "running"
+                    && entry.meta.pid > 0
+                    && entry.meta.pid == info.pid
+                    && entry.meta.started_at == info.started_at
+                    && entry.meta.labels.get("krab.io/uid") == info.labels.get("krab.io/uid")
+                    && entry
+                        .meta
+                        .labels
+                        .get(MANAGED_LABEL)
+                        .is_some_and(|label| label == "true")
+                    && entry.meta.labels.get(STARTUP_RESOURCES_LABEL)
+                        == info.labels.get(STARTUP_RESOURCES_LABEL)
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "container changed before CPU request update",
+                )
+            })?;
+        let config = self.read_bundle_config(&info.id, Some(update.shares))?;
+        let mut updated = entry.meta.clone();
+        updated.cpu_shares_override = Some(update.shares);
+        updated
+            .labels
+            .insert(STARTUP_RESOURCES_LABEL.into(), update.resources);
+        updated
+            .labels
+            .insert(CONTAINER_SPEC_HASH_LABEL.into(), update.spec_hash);
+        crate::cgroup::update_cpu_weight(
+            &Path::new(CGROUP_ROOT).join(cgroup),
+            &config["linux"]["resources"],
+            page_size as u64,
+            || self.persist(&updated),
+        )?;
+        info.labels = updated.labels.clone();
+        entry.meta = updated;
+        Ok(())
     }
 
     async fn logs(

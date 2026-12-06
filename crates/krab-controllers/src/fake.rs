@@ -1,4 +1,7 @@
-use krab_runtime::{ContainerInfo, ContainerSpec, LogOpts, Runtime};
+use krab_runtime::{
+    CONTAINER_SPEC_HASH_LABEL, ContainerInfo, ContainerSpec, CpuRequestUpdate, LogOpts, Runtime,
+    STARTUP_RESOURCES_LABEL,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Mutex;
@@ -127,6 +130,28 @@ impl Runtime for Fake {
 
     fn startup_resources_verified(&self, _: &ContainerInfo) -> bool {
         self.st.lock().unwrap().startup_resources_verified
+    }
+
+    fn update_cpu_request(
+        &self,
+        info: &mut ContainerInfo,
+        update: CpuRequestUpdate,
+    ) -> io::Result<()> {
+        let mut st = self.st.lock().unwrap();
+        if !st.startup_resources_verified {
+            return Err(io::Error::other("cgroup readback failed"));
+        }
+        let container = st.containers.get_mut(&info.id).ok_or_else(nf)?;
+        container
+            .labels
+            .insert(STARTUP_RESOURCES_LABEL.into(), update.resources);
+        container
+            .labels
+            .insert(CONTAINER_SPEC_HASH_LABEL.into(), update.spec_hash);
+        info.labels = container.labels.clone();
+        st.calls
+            .push(format!("update_cpu_request {}", update.shares));
+        Ok(())
     }
 
     async fn logs(

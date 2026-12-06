@@ -200,6 +200,14 @@ pub fn effective_caps(add: &[String], drop: &[String]) -> Vec<String> {
 }
 
 pub const MANAGED_LABEL: &str = "krab.io/managed";
+pub const STARTUP_RESOURCES_LABEL: &str = "krab.io/startup-resources";
+pub const CONTAINER_SPEC_HASH_LABEL: &str = "krab.io/spec-hash";
+
+pub struct CpuRequestUpdate {
+    pub shares: u64,
+    pub resources: String,
+    pub spec_hash: String,
+}
 pub const NAME_PREFIX: &str = "krab_";
 
 pub const POD_IP_TOKEN: &str = "\u{1}krab-pod-ip\u{1}";
@@ -237,6 +245,13 @@ pub trait Runtime: Send + Sync + 'static {
     fn inspect(&self, info: &mut ContainerInfo) -> impl Future<Output = io::Result<()>> + Send;
     fn startup_resources_verified(&self, _info: &ContainerInfo) -> bool {
         false
+    }
+    fn update_cpu_request(
+        &self,
+        _info: &mut ContainerInfo,
+        _update: CpuRequestUpdate,
+    ) -> io::Result<()> {
+        Err(unsupported())
     }
     fn logs(
         &self,

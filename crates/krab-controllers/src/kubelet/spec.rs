@@ -28,7 +28,7 @@ pub struct Ctx<'a> {
     pub allow_privileged: bool,
 }
 
-pub const SPEC_HASH: &str = "krab.io/spec-hash";
+pub const SPEC_HASH: &str = krab_runtime::CONTAINER_SPEC_HASH_LABEL;
 
 pub fn spec_hash(c: &Value) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1087,7 +1087,7 @@ fn truncate_hostname(pod: &str, hostname: &str) -> Result<String, String> {
     }
 }
 
-fn cpu_shares(c: &Value) -> u64 {
+pub(super) fn cpu_shares(c: &Value) -> u64 {
     let cpu = c
         .pointer("/resources/requests/cpu")
         .or_else(|| c.pointer("/resources/limits/cpu"))

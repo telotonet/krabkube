@@ -240,6 +240,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   minimum shares when both are absent.
 - Report startup CPU and memory allocations for native containers after
   verifying their configured limits and CPU weight in cgroup v2.
+- Apply CPU and memory request changes in place for regular native
+  containers when their resize policy allows it. The agent verifies the
+  cgroup weight before publishing the allocation.
 
 - Publish a terminal Pod phase after tearing down an evicted workload so
   controllers can process the disruption and continue cleanup.

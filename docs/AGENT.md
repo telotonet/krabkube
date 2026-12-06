@@ -202,6 +202,10 @@ that publish a nodePort are covered too.
 - Linux native workers support Pod image volumes for layered OCI container
   images, with the volume's `Always`, `IfNotPresent` and `Never` pull
   policies. They mount image content read-only with execution disabled.
+- For regular native containers on Linux cgroup v2, the agent can apply
+  request-only CPU and memory resizes with the `NotRequired` restart policy.
+  The agent checks CPU weight and configured limits before publishing the
+  new requests in Pod status.
 - Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
   `spec.podCIDRs` and falls back to `spec.podCIDR`. `--native-pod6-cidr auto`

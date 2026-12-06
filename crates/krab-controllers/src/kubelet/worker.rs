@@ -1,6 +1,6 @@
 use super::probe::{self, Kind};
 use super::spec::{
-    Ctx, SPEC_HASH, VolSrc, container_spec_with_volume_paths, default_pull_policy,
+    Ctx, SPEC_HASH, VolSrc, container_spec_with_volume_paths, cpu_shares, default_pull_policy,
     forbidden_sysctl, has_pod_certificate, prepare_volume_sources, pull_credentials, real_dir,
     spec_hash, uid_ok, unsupported_pod_feature,
 };
@@ -9,7 +9,8 @@ use crate::util::{self, name, ns, quantity, s, set_condition, terminating, uid};
 use krab_runtime::policy::dns_label;
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
 use krab_runtime::{
-    ContainerInfo, ContainerSpec, ImageVolumePull, LogOpts, RestartPolicy, Runtime, is_managed,
+    ContainerInfo, ContainerSpec, CpuRequestUpdate, ImageVolumePull, LogOpts, RestartPolicy,
+    Runtime, STARTUP_RESOURCES_LABEL as STARTUP_RESOURCES, is_managed,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -26,7 +27,6 @@ const HOOK_TIMEOUT: u64 = 30;
 const GATE_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_SYNC: u64 = 15;
 const SERVICE_ENV_WAIT: u64 = 60;
-const STARTUP_RESOURCES: &str = "krab.io/startup-resources";
 
 fn startup_resources(container: &Value, spec: &ContainerSpec) -> Value {
     let request = &container["resources"]["requests"];
@@ -69,6 +69,72 @@ fn startup_resources(container: &Value, spec: &ContainerSpec) -> Value {
         resources.insert("limits".into(), Value::Object(limits));
     }
     Value::Object(resources)
+}
+
+fn with_requests(container: &Value, requests: &Value) -> Value {
+    let mut container = container.clone();
+    if requests.is_null() {
+        if let Some(resources) = container["resources"].as_object_mut() {
+            resources.remove("requests");
+            if resources.is_empty() {
+                container
+                    .as_object_mut()
+                    .expect("container object")
+                    .remove("resources");
+            }
+        } else if let Some(container) = container.as_object_mut() {
+            container.remove("resources");
+        }
+    } else {
+        container["resources"]["requests"] = requests.clone();
+    }
+    container
+}
+
+fn updates_only_requests(current: &Value, desired: &Value) -> bool {
+    let old = &current["resources"]["requests"];
+    let new = &desired["resources"]["requests"];
+    let supported = |requests: &Value| {
+        requests.is_null()
+            || requests.as_object().is_some_and(|requests| {
+                requests.iter().all(|(name, value)| {
+                    matches!(name.as_str(), "cpu" | "memory")
+                        && value
+                            .as_str()
+                            .and_then(quantity)
+                            .or_else(|| value.as_f64())
+                            .is_some_and(|n| n.is_finite() && n >= 0.0)
+                })
+            })
+    };
+    old != new
+        && [current, desired]
+            .iter()
+            .all(|c| c["resources"].is_null() || c["resources"].is_object())
+        && supported(old)
+        && supported(new)
+        && with_requests(current, &Value::Null) == with_requests(desired, &Value::Null)
+        && !desired["resizePolicy"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|policy| {
+                let resource = s(policy, "/resourceName");
+                s(policy, "/restartPolicy") == "RestartContainer" && old[resource] != new[resource]
+            })
+}
+
+fn applied_before_request_update(info: &ContainerInfo, desired: &Value) -> Option<Value> {
+    let hash = info.labels.get(SPEC_HASH)?;
+    let snapshot: Value = serde_json::from_str(info.labels.get(STARTUP_RESOURCES)?).ok()?;
+    let mut previous = with_requests(desired, &snapshot["requests"]);
+    if !updates_only_requests(&previous, desired) {
+        return None;
+    }
+    if spec_hash(&previous) != *hash && previous.get("resources").is_none() {
+        previous["resources"] = json!({});
+    }
+    (spec_hash(&previous) == *hash).then_some(previous)
 }
 
 fn pod_ips(primary: &str, ipv6: &str) -> Vec<Value> {
@@ -566,7 +632,14 @@ impl<R: Runtime> Worker<R> {
                 }
                 continue;
             };
+            let previous =
+                if role == Role::Main && self.cid_scheme == "native" && c.state == "running" {
+                    applied_before_request_update(&c, &slots[i].spec)
+                } else {
+                    None
+                };
             if role != Role::Ephemeral
+                && previous.is_none()
                 && c.labels
                     .get(SPEC_HASH)
                     .is_some_and(|h| *h != spec_hash(&slots[i].spec))
@@ -604,6 +677,9 @@ impl<R: Runtime> Worker<R> {
                 && c.labels.contains_key(STARTUP_RESOURCES)
                 && self.sh.rt.startup_resources_verified(&c);
             let slot = self.slot(role, i);
+            if let Some(previous) = previous {
+                slot.spec = previous;
+            }
             slot.startup_resources_verified = verified;
             slot.restarts = prev.saturating_sub(c.restart_count);
             slot.docker_restarts = c.restart_count;
@@ -1679,6 +1755,45 @@ impl<R: Runtime> Worker<R> {
         if !same_name || !changed {
             return true;
         }
+        if role == Role::Main && self.cid_scheme == "native" {
+            let rt = self.sh.rt.clone();
+            let c = self.slot(role, i);
+            if c.state() == "running"
+                && updates_only_requests(&c.spec, &desired)
+                && let Some(info) = c.info.as_mut()
+                && let Some(snapshot) = info.labels.get(STARTUP_RESOURCES)
+                && let Ok(Value::Object(mut resources)) = serde_json::from_str::<Value>(snapshot)
+            {
+                if let Some(requests) = desired
+                    .pointer("/resources/requests")
+                    .filter(|r| !r.is_null())
+                {
+                    resources.insert("requests".into(), requests.clone());
+                } else {
+                    resources.remove("requests");
+                }
+                let update = CpuRequestUpdate {
+                    shares: cpu_shares(&desired),
+                    resources: Value::Object(resources).to_string(),
+                    spec_hash: spec_hash(&desired),
+                };
+                match rt.update_cpu_request(info, update) {
+                    Ok(()) => {
+                        c.startup_resources_verified = true;
+                        c.spec = desired;
+                    }
+                    Err(error) => {
+                        c.startup_resources_verified = rt.startup_resources_verified(info);
+                        self.event(
+                            "FailedResize",
+                            &format!("cannot update requests for container {name}: {error}"),
+                            true,
+                        );
+                    }
+                }
+                return true;
+            }
+        }
         if let Some(id) = self.slot(role, i).id.clone() {
             self.event(
                 "Killing",
@@ -2614,5 +2729,73 @@ mod tests {
         rt.st.lock().unwrap().startup_resources_verified = true;
         worker.refresh(Role::Main, 0).await;
         assert!(worker.main[0].startup_resources_verified);
+    }
+
+    #[tokio::test]
+    async fn request_resize_keeps_the_running_container_and_restores_its_prior_spec() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let current = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"cpu":"100m", "memory":"32Mi"}, "limits":{"memory":"128Mi"}
+        }});
+        let mut desired = current.clone();
+        desired["resources"]["requests"] = json!({"cpu":"750m", "memory":"64Mi"});
+        let info = ContainerInfo {
+            id: "c1".into(),
+            state: "running".into(),
+            labels: [
+                (SPEC_HASH.into(), spec_hash(&current)),
+                (STARTUP_RESOURCES.into(), current["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            applied_before_request_update(&info, &desired),
+            Some(current.clone())
+        );
+        let mut replaced = desired.clone();
+        replaced["image"] = json!("app:2");
+        assert!(applied_before_request_update(&info, &replaced).is_none());
+        replaced = desired.clone();
+        replaced["resources"]["limits"]["memory"] = json!("256Mi");
+        assert!(!updates_only_requests(&current, &replaced));
+        let mut requires_restart = current.clone();
+        requires_restart["resizePolicy"] =
+            json!([{"resourceName":"memory","restartPolicy":"RestartContainer"}]);
+        let mut new_request = requires_restart.clone();
+        new_request["resources"]["requests"]["memory"] = json!("64Mi");
+        assert!(!updates_only_requests(&requires_restart, &new_request));
+
+        let pod = json!({"metadata":{"uid":"u1"}, "spec":{"containers":[desired.clone()]}});
+        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        worker.cid_scheme = "native".into();
+        worker.main[0].spec = current.clone();
+        worker.main[0].id = Some(info.id.clone());
+        worker.main[0].info = Some(info.clone());
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(worker.main[0].spec, current);
+        assert_eq!(worker.main[0].id.as_deref(), Some("c1"));
+
+        rt.st.lock().unwrap().startup_resources_verified = true;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(worker.main[0].spec, desired);
+        let status = Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native");
+        assert_eq!(status["containerID"], "native://c1");
+        assert_eq!(status["restartCount"], 0);
+        assert_eq!(status["resources"], desired["resources"]);
+        assert_eq!(rt.count("update_cpu_request 768"), 1);
+        assert_eq!(rt.count("stop"), 0);
     }
 }
