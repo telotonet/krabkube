@@ -978,11 +978,15 @@ pub fn nft_script(
     for p in &cfg.host_ports {
         dns.push_str(&format!("\t\tiifname \"{br}\" tcp dport {p} accept\n"));
     }
-    let nomasq = if cfg.cluster.is_empty() {
+    let mut nomasq: BTreeSet<String> = cfg.cluster.iter().map(|c| c.to_string()).collect();
+    nomasq.extend(node_ips.iter().map(Ipv4Addr::to_string));
+    let nomasq = if nomasq.is_empty() {
         String::new()
     } else {
-        let set: Vec<String> = cfg.cluster.iter().map(|c| c.to_string()).collect();
-        format!(" ip daddr != {{ {} }}", set.join(", "))
+        format!(
+            " ip daddr != {{ {} }}",
+            nomasq.into_iter().collect::<Vec<_>>().join(", ")
+        )
     };
     let service_hairpin = if cfg.cluster.is_empty() {
         String::new()
@@ -2748,8 +2752,16 @@ table inet x {
         let idx = |p: &str| s.find(p).unwrap();
         assert!(idx("oifname \"krab0\" ct state invalid drop") < idx("ip saddr { 172.32.89"));
         assert!(idx("ip saddr { 172.32.89") < idx("oifname \"krab0\" drop"));
+        // The pod's reply back to a cluster node must keep the pod IP: a
+        // masqueraded answer carries the wrong address and the node's socket
+        // rejects it, so the node addresses join the masquerade exclusion.
+        assert!(
+            s.contains("oifname != \"krab0\" ip daddr != { 172.32.89.2, 172.32.89.5 } masquerade"),
+            "{s}"
+        );
         let plain = nft_script(&c, &[], &[], &[], &[]);
         assert!(!plain.contains("ip saddr { 172"));
+        assert!(!plain.contains("ip daddr != {"));
     }
 
     #[test]

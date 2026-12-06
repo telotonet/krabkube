@@ -167,6 +167,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The answer a Pod sends to a connection opened by another cluster node is
+  no longer masqueraded: the cluster node addresses join the masquerade
+  exclusion, so the reply carries the Pod's own address and the initiating
+  node's socket accepts it instead of seeing a foreign source and letting the
+  flow die half-open. With `--wireguard` this completes the node-to-Pod path
+  across the mesh.
 - Every Pod status update now mirrors `metadata.generation` into
   `status.observedGeneration`, the way the kubelet reports progress: the
   `[Conformance]` Pod generation checks see the agent converge on each spec
