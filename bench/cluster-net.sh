@@ -471,6 +471,18 @@ if [[ "$NODEAUTH" == 1 ]]; then
     exit 1
   fi
   echo "Passed CPU request weights: 100m=$lower, 750m=$higher"
+  if [[ "$IMAGE" == *:v1.37.* ]]; then
+    for pair in web:100m web2:750m; do
+      pod=${pair%:*}
+      request=${pair#*:}
+      reported=$(kc get pod "$pod" -o 'jsonpath={.status.containerStatuses[0].resources.requests.cpu}/{.status.containerStatuses[0].allocatedResources.cpu}')
+      if [[ "$reported" != "$request/$request" ]]; then
+        echo "Expected $pod to report applied and allocated CPU of $request, got $reported" >&2
+        exit 1
+      fi
+    done
+    echo "Passed startup CPU resource status: web=100m, web2=750m"
+  fi
 fi
 kc get pods -o wide
 sleep 5
