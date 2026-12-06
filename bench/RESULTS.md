@@ -417,6 +417,20 @@ the commits introducing PodCertificate, startup resource status and
 image volumes together.
 [Exact-commit RSS pair](https://github.com/telotonet/krabkube/actions/runs/47653797651)
 
+## Anon/file split for the December 6 growth step (2026-12-06)
+
+Single-runner pair `ab22506` against baseline `9595f9a`, first run with the
+anon/file split: the candidate measured 7128 KiB idle and 9764 KiB with 20
+Pods, the baseline 6432 and 9180 KiB (+696 idle, +584 under load, restarts
+0/0). The split localises the step: RssFile rose by exactly 448 KiB in both
+snapshots (6084 vs 5636 idle, 6464 vs 6016 under load), the constant offset
+that matches binary text growth over the 94-commit wave, the same signature
+as the recorded layout effect. RssAnon rose 248 KiB idle (1044 vs 796) and
+136 KiB under load (3300 vs 3164); it does not scale with the Pod count, so
+it is steady-state feature state, not a leak. Both budgets hold (10240 idle,
+15360 with Pods) and the baseline re-pins at the 0.2.10 release.
+[Anon/file RSS pair](https://github.com/telotonet/krabkube/actions/runs/47669138877)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
