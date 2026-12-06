@@ -1515,6 +1515,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
             if reconcile_flows && !conntrack_off {
                 match list_udp_flows().await {
                     Ok(flows) => {
+                        list_fails = 0;
                         if let Some((rules, _)) = applied.as_ref() {
                             let nodeports = served_udp_nodeports(&services, &slices);
                             pending_flows.extend(stale_udp_flows(rules, &nodeports, &flows));
