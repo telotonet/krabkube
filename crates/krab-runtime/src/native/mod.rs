@@ -1300,11 +1300,9 @@ impl Native {
             let Ok(mtime) = ent.metadata().and_then(|m| m.modified()) else {
                 continue;
             };
-            if mtime
-                .elapsed()
-                .is_ok_and(|a| a < Duration::from_secs(IMAGE_GC_MIN_AGE))
-            {
-                continue;
+            match mtime.elapsed() {
+                Ok(age) if age >= Duration::from_secs(IMAGE_GC_MIN_AGE) => {}
+                _ => continue,
             }
             if fs::remove_file(&path).is_ok() {
                 swept += 1;
@@ -2266,16 +2264,22 @@ mod tests {
         let abandoned = blobs.join(format!("{hex}.tmp{foreign}"));
         let in_flight = blobs.join(format!("{hex}.tmp{}", std::process::id()));
         let recent = blobs.join(format!("{}d.tmp{foreign}", &hex[..63]));
+        let bad_stem = blobs.join(format!("{}z.tmp{foreign}", &hex[..63]));
+        let future = blobs.join(format!("{}e.tmp{foreign}", &hex[..63]));
         let blob = blobs.join(&hex);
-        for p in [&abandoned, &in_flight, &recent, &blob] {
+        for p in [&abandoned, &in_flight, &recent, &bad_stem, &future, &blob] {
             fs::write(p, b"x").unwrap();
         }
-        for p in [&abandoned, &in_flight] {
+        for p in [&abandoned, &in_flight, &bad_stem] {
             fs::File::open(p)
                 .unwrap()
                 .set_modified(UNIX_EPOCH + Duration::from_secs(86_400))
                 .unwrap();
         }
+        fs::File::open(&future)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(4_102_444_800))
+            .unwrap();
         let removed =
             Native::collect_unused_images(&dir, BTreeSet::new(), BTreeSet::new(), || false)
                 .unwrap();
@@ -2283,6 +2287,8 @@ mod tests {
         assert!(!abandoned.exists());
         assert!(in_flight.exists());
         assert!(recent.exists());
+        assert!(bad_stem.exists());
+        assert!(future.exists());
         assert!(blob.exists());
         fs::remove_dir_all(dir).unwrap();
     }
