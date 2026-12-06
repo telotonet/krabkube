@@ -317,6 +317,18 @@ mod tests {
         assert!(realign_startup_resources(&dir, &resources, 4096).is_err());
         assert!(!weight.exists());
 
+        // A committed file the cgroup does not have is refused before any
+        // write: a missing path must not be repaired by creating it, so each
+        // file has its own leg (a hand-rolled "write then read back" would
+        // create it and silently pass).
+        fs::write(&weight, "17\n").unwrap();
+        assert!(realign_startup_resources(&dir, &resources, 4096).is_err());
+        assert!(!dir.join("memory.max").exists());
+        assert!(!dir.join("cpu.max").exists());
+        fs::write(dir.join("memory.max"), "16777216\n").unwrap();
+        assert!(realign_startup_resources(&dir, &resources, 4096).is_err());
+        assert!(!dir.join("cpu.max").exists());
+
         fs::write(&weight, "17\n").unwrap();
         fs::write(dir.join("memory.max"), "16777216\n").unwrap();
         fs::write(dir.join("cpu.max"), "50000 100000\n").unwrap();
@@ -347,5 +359,32 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
         assert!(realign_startup_resources(&dir, &resources, 4096).is_err());
+    }
+
+    #[test]
+    fn native_cgroup_path_only_accepts_ids_naming_a_managed_cgroup() {
+        assert_eq!(
+            native_cgroup_path("krab_default_web_nginx").as_deref(),
+            Some("krab/default_web/nginx")
+        );
+        for bad in [
+            "",                             // no prefix at all
+            "docker_deadbeef",              // not a native id
+            "krab_default_web",             // no container part
+            "krab__web_nginx",              // empty namespace
+            "krab_default__nginx",          // empty pod
+            "krab_._web_nginx",             // "." component
+            "krab_.._web_nginx",            // parent directory
+            "krab_default_.._nginx",        // parent directory, later part
+            "krab_default_web_Nginx",       // uppercase
+            "krab_default_web_ng inx",      // whitespace
+            "krab_default_web_ng/inx",      // path separator
+            "krab_default_web_ng\\b_nginx", // backslash
+        ] {
+            assert_eq!(native_cgroup_path(bad), None, "must reject {bad:?}");
+        }
+        // A container part with further underscores splits short of the id:
+        // the third splitn part would carry '_' and is rejected.
+        assert_eq!(native_cgroup_path("krab_default_web_ng_b"), None);
     }
 }
