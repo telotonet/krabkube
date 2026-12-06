@@ -84,6 +84,13 @@ fn affinity(svc: &Value) -> Option<u32> {
     }
 }
 
+/// 64-bit FNV-1a of the NUL-terminated parts, as hex. The parts encode the
+/// identity injectively, so only a hash collision can merge two objects: two
+/// different (service, proto, port, endpoint) tuples would share one chain
+/// and route one's clients to the other's endpoint. The keys are
+/// cluster-assigned, never attacker-chosen, and per-node object counts stay
+/// far below the 2^32 birthday bound of 64 bits; kube-proxy hashes the same
+/// identity with sha256.
 fn fnv_hash(parts: &[String]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
