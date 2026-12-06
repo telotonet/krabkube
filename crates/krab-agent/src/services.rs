@@ -536,7 +536,8 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool)
                 "create set {family} {TABLE} {set} {{ type {atype}; flags dynamic, timeout; timeout {timeout}s; }}\ncreate chain {chain_ref}\n"
             ));
             aff_chains.push_str(&format!(
-                "flush chain {chain_ref}\nadd rule {chain_ref} update @{set} {{ {saddr} }} {}\n",
+                "flush chain {chain_ref}\nadd rule {chain_ref} update @{set} {{ {saddr} }}\nadd rule {chain_ref} meta l4proto {} {}\n",
+                r.proto,
                 target(&[*ep], v6)
             ));
             dnat.push(format!(
@@ -2027,7 +2028,7 @@ mod tests {
             );
             assert!(
                 s.contains(&format!(
-                    "flush chain ip krab_svc {chain}\nadd rule ip krab_svc {chain} update @{set} {{ ip saddr }} dnat to {ep0}:{ep1}\n",
+                    "flush chain ip krab_svc {chain}\nadd rule ip krab_svc {chain} update @{set} {{ ip saddr }}\nadd rule ip krab_svc {chain} meta l4proto tcp dnat to {ep0}:{ep1}\n",
                     ep0 = ep.0,
                     ep1 = ep.1
                 )),
@@ -2073,7 +2074,7 @@ mod tests {
             "create set ip6 krab_svc {set} {{ type ipv6_addr; flags dynamic, timeout; timeout 60s; }}\ncreate chain ip6 krab_svc {chain}\n"
         )));
         assert!(s.contains(&format!(
-            "add rule ip6 krab_svc {chain} update @{set} {{ ip6 saddr }} dnat to [fd00:42::2]:8080\n"
+            "add rule ip6 krab_svc {chain} update @{set} {{ ip6 saddr }}\nadd rule ip6 krab_svc {chain} meta l4proto tcp dnat to [fd00:42::2]:8080\n"
         )));
         assert!(s.contains(&format!(
             "ip6 daddr fd00:96::9 tcp dport 80 ip6 saddr @{set} goto {chain}\n"
