@@ -29,6 +29,14 @@ on:
         description: Measure RSS with --static-pods manifests on the same runner
         type: boolean
         default: false
+      install_lifecycle:
+        description: Install the release, upgrade the live worker to this commit, and uninstall it
+        type: boolean
+        default: false
+      install_from:
+        description: Published release tag for the installation lifecycle test
+        type: string
+        default: v0.2.9
   push:
     branches: ['bench/**']
 permissions:
@@ -36,19 +44,19 @@ permissions:
 jobs:
   vm:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.port_forward && 70 || ((inputs.candidate || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods) && 55 || 35) }}
+    timeout-minutes: ${{ inputs.port_forward && 70 || ((inputs.candidate || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle) && 55 || 35) }}
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
+        variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        if: inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods
+        if: inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle
         with:
           targets: x86_64-unknown-linux-musl
       - name: Build krab candidate
-        if: inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods
+        if: inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle
         run: |
           sudo apt-get update && sudo apt-get install -y musl-tools
           cargo build --locked --release -p krabkube --target x86_64-unknown-linux-musl
@@ -87,6 +95,10 @@ jobs:
         env:
           VARIANT: ${{ matrix.variant }}
           PF_RSS: ${{ inputs.port_forward && '1' || '0' }}
+          INSTALL_LIFECYCLE: ${{ inputs.install_lifecycle && '1' || '0' }}
+          KRAB_VERSION: ${{ inputs.install_lifecycle && inputs.install_from || '' }}
+          PODS: ${{ inputs.install_lifecycle && '1' || '20' }}
+          SETTLE: ${{ inputs.install_lifecycle && '5' || '180' }}
         run: bash bench/vm-worker.sh
       - name: Measure the worker with the IPv6 pod CIDR
         if: inputs.pod6

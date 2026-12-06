@@ -58,8 +58,16 @@ if [[ $STATIC_PODS == 1 ]]; then
   [[ $VARIANT == krab && -n $KRAB && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 && $DUAL_STACK == 0 ]] ||
     { echo "STATIC_PODS requires a candidate KRAB for the krab variant and no other feature toggles" >&2; exit 1; }
 fi
+INSTALL_LIFECYCLE=${INSTALL_LIFECYCLE:-0}
+if [[ $INSTALL_LIFECYCLE != [01] ]]; then echo "INSTALL_LIFECYCLE must be 0 or 1" >&2; exit 1; fi
+if [[ $INSTALL_LIFECYCLE == 1 ]]; then
+  [[ $VARIANT == krab && -n $KRAB && $PODS == 1 && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 && $DUAL_STACK == 0 && $STATIC_PODS == 0 ]] ||
+    { echo "INSTALL_LIFECYCLE requires a candidate KRAB, one Pod and no other feature toggles" >&2; exit 1; }
+  [[ $KRAB_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    { echo "INSTALL_LIFECYCLE requires a published release tag in KRAB_VERSION" >&2; exit 1; }
+fi
 KUBELET_PROXY=0
-if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER || $SHUTDOWN_LOGIND == 1 || $DUAL_STACK == 1 ]]; then KUBELET_PROXY=1; fi
+if [[ $PF_RSS == 1 || -n $CSI_SYSTEMD_DRIVER || $SHUTDOWN_LOGIND == 1 || $DUAL_STACK == 1 || $INSTALL_LIFECYCLE == 1 ]]; then KUBELET_PROXY=1; fi
 VM_MEM=${VM_MEM:-1024}
 OUT=${OUT:-$PWD/vm-$VARIANT.txt}
 NODE=worker-1gb
@@ -258,7 +266,7 @@ EOY
     fi
     printf 'KRAB_SERVER=https://%s:6443\nKRAB_CA_HASH=%s\nKRAB_CLUSTER_CIDR=10.244.0.0/16\nKRAB_ARGS=--node-name %s --native-allow-cidr %s/32%s\n' "$CPIP" "$HASH" "$NODE" "$CPIP" "$krab_args" | vm 'sudo sh -c "umask 077; cat > /etc/krab/agent.env"'
     printf '%s' "$TOKEN" | vm 'sudo sh -c "umask 077; cat > /etc/krab/join-token"'
-    if [[ -n $KRAB ]]; then
+    if [[ -n $KRAB && $INSTALL_LIFECYCLE == 0 ]]; then
       candidate_hash=$(sha256sum < "$KRAB")
       installed_hash=$(vm 'sudo tee /usr/local/bin/krab >/dev/null && sha256sum < /usr/local/bin/krab' < "$KRAB")
       [[ "$candidate_hash" == "$installed_hash" ]] || { echo "Candidate binary checksum mismatch" >&2; exit 1; }
@@ -462,6 +470,10 @@ EOY
 kc rollout status deployment/bb --timeout=420s >/dev/null
 sleep "$SETTLE"
 snapshot pods
+if [[ $INSTALL_LIFECYCLE == 1 ]]; then
+  source ./agent-install-lifecycle.sh
+  exit
+fi
 if [[ $DUAL_SVC == 1 ]]; then
   vm 'sudo systemctl stop krab-agent && sudo nft list table ip6 krab_svc >/dev/null'
   kc delete service dual --wait=true >/dev/null
