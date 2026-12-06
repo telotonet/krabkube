@@ -2,6 +2,7 @@ use crate::client::Client;
 use krab_controllers::util::{self, name, ns, s, uid};
 use krab_runtime::policy::rel_path_ok;
 use krab_store::MemStore;
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -55,6 +56,26 @@ fn release(m: &mut BTreeMap<RefKey, BTreeSet<String>>, pod_uid: &str) -> Vec<Str
 
 fn encode_b64(data: &[u8]) -> String {
     krab_tls::b64::encode_std(data)
+}
+
+fn normalize_bundle(pem: &str) -> Option<Vec<u8>> {
+    let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .map(|cert| cert.map(|cert| cert.as_ref().to_vec()))
+        .collect::<Result<BTreeSet<_>, _>>()
+        .ok()?;
+    if certs.is_empty() {
+        return None;
+    }
+    let mut bundle = Vec::new();
+    for cert in certs {
+        bundle.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+        for line in encode_b64(&cert).as_bytes().chunks(64) {
+            bundle.extend_from_slice(line);
+            bundle.push(b'\n');
+        }
+        bundle.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    }
+    Some(bundle)
 }
 
 fn put_cm(
@@ -218,6 +239,25 @@ impl Projector {
         }
     }
 
+    async fn fetch_trust_bundle(&self, name: &str) -> Fetched {
+        for version in ["v1", "v1beta1", "v1alpha1"] {
+            let path = format!("/apis/certificates.k8s.io/{version}/clustertrustbundles/{name}");
+            match self.client.get(&path).await {
+                Ok((200, obj)) => return Fetched::Found(obj),
+                Ok((404, status)) => {
+                    if s(&status, "/details/name") == name
+                        && s(&status, "/details/kind") == "clustertrustbundles"
+                        && s(&status, "/details/group") == "certificates.k8s.io"
+                    {
+                        return Fetched::NotFound;
+                    }
+                }
+                _ => return Fetched::Unavailable,
+            }
+        }
+        Fetched::Unavailable
+    }
+
     fn refresh_delay(out: &Value, seconds: u64) -> Duration {
         let tail = seconds * 20 / 100;
         match util::parse_rfc3339(s(out, "/status/expirationTimestamp")) {
@@ -334,6 +374,7 @@ impl Projector {
                 .unwrap_or_default();
             let pod_key = format!("pods/{namespace}/{}", name(&snapshot));
             let mut fetched: HashMap<usize, Value> = HashMap::new();
+            let mut bundles: HashMap<usize, Vec<u8>> = HashMap::new();
             let mut rejected: Option<String> = None;
             let mut unavailable = false;
             for (i, src) in sources.iter().enumerate() {
@@ -373,6 +414,46 @@ impl Projector {
                         }
                         Fetched::NotFound => {}
                         Fetched::Unavailable => unavailable = true,
+                    }
+                } else if let Some(bundle) = src.get("clusterTrustBundle").filter(|b| b.is_object())
+                {
+                    let name = s(bundle, "/name");
+                    if !s(bundle, "/signerName").is_empty() {
+                        rejected.get_or_insert_with(|| {
+                            "ClusterTrustBundle signerName selection is unsupported".into()
+                        });
+                    } else if !name
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                        || !name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+                        || !rel_path_ok(s(bundle, "/path"))
+                    {
+                        rejected.get_or_insert_with(|| {
+                            "invalid ClusterTrustBundle name or projection path".into()
+                        });
+                    } else {
+                        match self.fetch_trust_bundle(name).await {
+                            Fetched::Found(obj) => {
+                                if let Some(bytes) = normalize_bundle(s(&obj, "/spec/trustBundle"))
+                                {
+                                    bundles.insert(i, bytes);
+                                } else {
+                                    unavailable = true;
+                                }
+                            }
+                            Fetched::NotFound if bundle["optional"].as_bool() == Some(true) => {
+                                bundles.insert(i, Vec::new());
+                            }
+                            Fetched::NotFound => {
+                                rejected.get_or_insert_with(|| {
+                                    format!("ClusterTrustBundle {name:?} not found")
+                                });
+                            }
+                            Fetched::Unavailable => unavailable = true,
+                        }
                     }
                 } else if src["downwardAPI"].is_object() {
                     for item in src["downwardAPI"]["items"].as_array().into_iter().flatten() {
@@ -503,6 +584,12 @@ impl Projector {
                                 modes.insert(p.clone(), m);
                             }
                         }
+                    }
+                } else if let Some(bytes) = bundles.remove(&i) {
+                    let path = s(src, "/clusterTrustBundle/path");
+                    put(path, bytes);
+                    if snapshot["spec"]["securityContext"]["fsGroup"].is_i64() {
+                        modes.insert(path.to_string(), 0o600);
                     }
                 } else if src["downwardAPI"].is_object() {
                     for i in src["downwardAPI"]["items"].as_array().into_iter().flatten() {
@@ -838,10 +925,20 @@ mod tests {
                 &json!({"kind": "Status", "code": 503, "message": "etcdserver: request timed out"}),
             ));
         }
-        match api.objects.lock().unwrap().get(&path) {
-            Some(o) => Ok(json_response(200, o)),
-            None => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
+        let objects = api.objects.lock().unwrap();
+        if let Some(o) = objects.get(&path) {
+            return Ok(json_response(200, o));
         }
+        let mut status = json!({"kind": "Status", "code": 404});
+        if let Some((collection, name)) = path.rsplit_once('/')
+            && collection.ends_with("/clustertrustbundles")
+            && objects.contains_key(collection)
+        {
+            status["details"] = json!({
+                "name": name, "group": "certificates.k8s.io", "kind": "clustertrustbundles"
+            });
+        }
+        Ok(json_response(404, &status))
     }
 
     async fn serve_api(
@@ -903,6 +1000,93 @@ mod tests {
                 ]}}],
                 "containers": [{"name": "c"}]}
         })
+    }
+
+    fn trust_bundle_pod(optional: bool) -> Value {
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] = json!([{"clusterTrustBundle": {
+            "name": "example.org:signer:root", "path": "certs/root.pem", "optional": optional
+        }}]);
+        pod
+    }
+
+    #[tokio::test]
+    async fn named_trust_bundle_projects_normalized_certs_and_refreshes() {
+        let (dir, client, api) = api_fixture().await;
+        let path = "/apis/certificates.k8s.io/v1beta1/clustertrustbundles/example.org:signer:root";
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let pem = pki.ca_cert_pem;
+        api.objects.lock().unwrap().insert(
+            path.into(),
+            json!({"spec": {"trustBundle": format!("{pem}{pem}")}}),
+        );
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = trust_bundle_pod(false);
+        pod["spec"]["securityContext"]["fsGroup"] = json!(2000);
+        crate::mirror::admit(&store, &proj, pod.clone()).await;
+        let key = "configmaps/d/krab-proj-u1-cfg";
+        assert_eq!(
+            util::get(&store, key).unwrap()["data"]["certs/root.pem"],
+            pem
+        );
+        let mounted = util::get(&store, "pods/d/p").unwrap();
+        assert_eq!(
+            mounted["spec"]["volumes"][0]["configMap"]["items"][0]["mode"],
+            0o600,
+        );
+
+        api.unavailable.lock().unwrap().push(path.into());
+        proj.convert(&store, &mut pod.clone(), true).await;
+        assert_eq!(
+            util::get(&store, key).unwrap()["data"]["certs/root.pem"],
+            pem
+        );
+
+        api.unavailable.lock().unwrap().clear();
+        let replacement = krab_tls::pki::ensure(&dir.path().join("replacement"), "agent", &[])
+            .unwrap()
+            .ca_cert_pem;
+        api.objects
+            .lock()
+            .unwrap()
+            .insert(path.into(), json!({"spec": {"trustBundle": replacement}}));
+        proj.convert(&store, &mut pod, true).await;
+        assert_eq!(
+            util::get(&store, key).unwrap()["data"]["certs/root.pem"],
+            replacement
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_trust_bundle_requires_a_confirmed_missing_object() {
+        let (dir, client, api) = api_fixture().await;
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let key = "configmaps/d/krab-proj-u1-cfg";
+        let mut optional = trust_bundle_pod(true);
+        proj.prepare(&store, &mut optional).await;
+        assert!(util::get(&store, key).is_none());
+        assert!(optional["spec"]["volumes"][0]["projected"].is_object());
+
+        api.objects.lock().unwrap().insert(
+            "/apis/certificates.k8s.io/v1/clustertrustbundles".into(),
+            json!({"items": []}),
+        );
+        let mut required = trust_bundle_pod(false);
+        proj.prepare(&store, &mut required).await;
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        assert_eq!(
+            required["spec"]["volumes"][0][reject],
+            "ClusterTrustBundle \"example.org:signer:root\" not found"
+        );
+        assert!(util::get(&store, key).is_none());
+
+        proj.prepare(&store, &mut optional).await;
+        assert_eq!(
+            util::get(&store, key).unwrap()["data"]["certs/root.pem"],
+            ""
+        );
     }
 
     fn late_cm() -> Value {

@@ -27,6 +27,13 @@
 
 ## 2. Версии: что можно подавать сейчас и пересертификация
 
+**First submission target: Kubernetes v1.37.** Use the complete
+`certified-conformance` suite for that minor on the kubeadm cluster with
+two krab workers. The fixture currently pins `kindest/node:v1.37.0`.
+The v1.37 suite includes ClusterTrustBundle, PodCertificate and ImageVolume
+coverage. Keep these tests in the release gate and confirm that the submitted
+minor is still eligible when preparing the package.
+
 - Правило: сертифицируется **текущий релиз Kubernetes и два предыдущих** minor [подтв.] https://github.com/cncf/k8s-conformance/blob/master/faq.md#what-versions-of-kubernetes-can-be-certified и Terms, «Eligible Versions» (пример: после выхода v1.11 можно 1.11/1.10/1.9, но не 1.8) [подтв.] https://github.com/cncf/k8s-conformance/blob/master/terms-conditions/Certified_Kubernetes_Terms.md.
 - Фактическое окно на **2026-12-05**: актуальный релиз **v1.37** (1.37.3 от 2026-11-25), также поддерживаются **v1.36, v1.35** — «release branches for the most recent three minor releases (1.37, 1.36, 1.35)» [подтв.] https://kubernetes.io/releases/. Автопроверка PR отклонит подачу вне окна (требование №10, со ссылкой на Terms) [подтв.] instructions.md.
 - **Для krab это блокер**: проект поддерживает kubeadm 1.30–1.34 / k3s 1.34 (README, Compatibility). 1.34 и старее в окно подачи уже не попадают [вывод]. В репозитории есть каталог v1.37 с ~49 свежими подачами (k3s, talos, rke2, ...) — это и есть целевой каталог подачи [подтв.] https://api.github.com/repos/cncf/k8s-conformance/contents/v1.37. **Закрыто 05.12**: матрица agent-compat расширена на k3s v1.35.11/v1.36.7/v1.37.3 и kubeadm v1.35.8/v1.36.4/v1.37.0 (10b1078; теги сверены через Docker Hub API), глубокие гейты NODEAUTH/SECURITY_CASES/RSS_PODS/POLICY_BURST переведены на 1.37 (8ada002); dispatch-прогоны 47487344777 и 47488606317 зелёные целиком, без единой правки продукта (фикстура kubeadm v1beta4/MINOR>=31 пережила 1.35–1.37). README Compatibility и CHANGELOG обновлены, сертифицирующий стенд по умолчанию идёт на kindest/node:v1.37.0.

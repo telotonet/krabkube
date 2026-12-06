@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The agent can project a ClusterTrustBundle by name into a Pod volume.
+  It refreshes the PEM bundle from the control plane and creates an empty
+  file when an optional bundle is absent.
+
 - `--service-proxy` now DNATs NodePorts on the node's own addresses
   (`fib daddr type local`), both address families, TCP and UDP: `Cluster`
   (the default policy) balances across every ready endpoint and
