@@ -961,6 +961,8 @@ pub(super) mod tests {
     pub(crate) struct FakeApi {
         pub(crate) objects: Arc<std::sync::Mutex<HashMap<String, Value>>>,
         pub(crate) unavailable: Arc<std::sync::Mutex<Vec<String>>>,
+        pub(crate) pcr_posts: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) deny_created_pcrs: Arc<std::sync::atomic::AtomicUsize>,
         token_posts: Arc<std::sync::atomic::AtomicUsize>,
         token_expiry: Arc<std::sync::Mutex<Option<String>>>,
     }
@@ -990,7 +992,13 @@ pub(super) mod tests {
             == Some("Bearer test");
         let method = req.method().clone();
         let path = req.uri().path_and_query().unwrap().as_str().to_string();
-        let _ = req.into_body().collect().await;
+        let mut body = Vec::new();
+        if let Ok(collected) = req.into_body().collect().await {
+            use bytes::Buf;
+            let mut buf = collected.aggregate();
+            body.resize(buf.remaining(), 0);
+            buf.copy_to_slice(&mut body);
+        }
         if !authed {
             return Ok(json_response(401, &json!({"kind": "Status", "code": 401})));
         }
@@ -1014,6 +1022,41 @@ pub(super) mod tests {
                 503,
                 &json!({"kind": "Status", "code": 503, "message": "etcdserver: request timed out"}),
             ));
+        }
+        if method == hyper::Method::POST && path.ends_with("/podcertificaterequests") {
+            let parsed: Result<Value, _> = serde_json::from_slice(&body);
+            let empty = match parsed.as_ref() {
+                Err(_) => true,
+                Ok(object) => object["metadata"]["name"]
+                    .as_str()
+                    .is_none_or(str::is_empty),
+            };
+            if empty {
+                return Ok(json_response(400, &json!({"kind": "Status", "code": 400})));
+            }
+            let mut object = parsed.expect("parsed above");
+            let ordinal = api
+                .pcr_posts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            object["metadata"]["uid"] = json!(format!("request-uid-{ordinal}"));
+            if api
+                .deny_created_pcrs
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                api.deny_created_pcrs
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                object["status"] = json!({
+                    "conditions": [{"type": "Denied", "status": "True", "reason": "policy"}]
+                });
+            }
+            let stored = format!(
+                "{path}/{}",
+                object["metadata"]["name"].as_str().expect("name")
+            );
+            api.objects.lock().unwrap().insert(stored, object.clone());
+            return Ok(json_response(201, &object));
         }
         let objects = api.objects.lock().unwrap();
         if let Some(o) = objects.get(&path) {
@@ -1066,6 +1109,8 @@ pub(super) mod tests {
         let api = FakeApi {
             objects: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unavailable: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pcr_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            deny_created_pcrs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             token_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             token_expiry: Arc::new(std::sync::Mutex::new(None)),
         };

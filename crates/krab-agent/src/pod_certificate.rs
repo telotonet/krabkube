@@ -20,6 +20,18 @@ use std::time::{Duration, Instant};
 
 const API: &str = "certificates.k8s.io/v1";
 const PENDING: &str = "waiting for PodCertificateRequest issuance";
+// The identity a returned request must carry. Other spec fields are not compared:
+// stubPKCS10Request is self-referential (the chain is validated against the local
+// private key) and server-side defaulting into spec must not fail every issuance.
+const IDENTITY_FIELDS: [&str; 7] = [
+    "podName",
+    "podUID",
+    "nodeName",
+    "nodeUID",
+    "serviceAccountName",
+    "serviceAccountUID",
+    "signerName",
+];
 
 struct Request {
     body: Value,
@@ -30,10 +42,27 @@ struct Request {
     issued: Option<Issued>,
 }
 
+const ISSUANCE_RETRY: Duration = Duration::from_secs(2);
+const ISSUANCE_RETRY_MAX: Duration = Duration::from_secs(300);
+
 #[derive(Default)]
 struct Projection {
     request: Option<Request>,
     mounted: Option<Mounted>,
+    retry_at: Option<Instant>,
+    backoff: Duration,
+}
+
+impl Projection {
+    fn issuance_rejected(&mut self) {
+        self.backoff = if self.backoff.is_zero() {
+            ISSUANCE_RETRY
+        } else {
+            (self.backoff * 2).min(ISSUANCE_RETRY_MAX)
+        };
+        self.request = None;
+        self.retry_at = Some(Instant::now() + self.backoff);
+    }
 }
 
 struct Mounted {
@@ -230,6 +259,9 @@ impl Mounter {
             state.request = None;
         }
         if state.request.is_none() {
+            if state.retry_at.is_some_and(|at| Instant::now() < at) {
+                return Err("PodCertificate issuance is backing off after a rejection".into());
+            }
             let request = self.request(pod, sources.certificate).await?;
             self.volumes
                 .entry(volume_name.to_string())
@@ -238,12 +270,40 @@ impl Mounter {
         }
         let state = self.volumes.get_mut(volume_name).expect("volume inserted");
         let request = state.request.as_mut().expect("request inserted");
-        if request.issued.is_none() {
-            let Some(response) = request.poll(&self.client).await? else {
-                state.request = None;
-                return Err("PodCertificateRequest disappeared; retrying issuance".into());
-            };
-            request.issued = Some(issued_chain(&response, &request.private_key)?);
+        let rejection = if request.issued.is_some() {
+            // A signer may flip an already-issued request to Denied/Failed while the
+            // publish retries (for example on a ClusterTrustBundle outage). Upstream
+            // signers treat Issued as final, but krab re-reads the object anyway so a
+            // revocation is never published over. A missing object keeps the chain.
+            request
+                .check_rejection(&self.client)
+                .await
+                .err()
+                .map(|error| (error, true))
+        } else {
+            match request.poll(&self.client).await {
+                Ok(Some(response)) => match issued_chain(&response, &request.private_key) {
+                    Ok(issued) => {
+                        request.issued = Some(issued);
+                        None
+                    }
+                    Err(error) => {
+                        let terminal = is_rejection(&error);
+                        Some((error, terminal))
+                    }
+                },
+                Ok(None) => {
+                    state.request = None;
+                    return Err("PodCertificateRequest disappeared; retrying issuance".into());
+                }
+                Err(error) => Some((error, request.terminal.is_some())),
+            }
+        };
+        if let Some((error, terminal)) = rejection {
+            if terminal {
+                state.issuance_rejected();
+            }
+            return Err(error);
         }
         let issued = request.issued.as_ref().expect("certificate validated");
         let trust = sources.fetch_trust(&self.projector).await?;
@@ -268,6 +328,8 @@ impl Mounter {
         };
         let source = mounted.source();
         state.request = None;
+        state.retry_at = None;
+        state.backoff = Duration::ZERO;
         state.mounted = Some(mounted);
         Ok(source)
     }
@@ -280,6 +342,33 @@ impl PodCertificateMounter for Mounter {
 }
 
 impl Request {
+    async fn check_rejection(&mut self, client: &Client) -> Result<(), String> {
+        if Instant::now() < self.next_poll {
+            return Ok(());
+        }
+        self.next_poll = Instant::now() + Duration::from_secs(2);
+        let path = format!(
+            "/apis/{API}/namespaces/{}/podcertificaterequests/{}",
+            ns(&self.body),
+            name(&self.body)
+        );
+        let (code, response) = client
+            .get(&path)
+            .await
+            .map_err(|_| "PodCertificateRequest API is unavailable")?;
+        if code != 200 {
+            // A deleted object or an API blip must not tear down an already issued
+            // chain; kubelet keeps the credential until the request is re-issued.
+            return Ok(());
+        }
+        if let Some(rejection) = rejection(&response["status"]) {
+            self.terminal = Some(rejection);
+            self.private_key = String::new();
+            return Err(rejection.into());
+        }
+        Ok(())
+    }
+
     async fn poll(&mut self, client: &Client) -> Result<Option<Value>, String> {
         if let Some(rejection) = self.terminal {
             return Err(rejection.into());
@@ -312,10 +401,9 @@ impl Request {
             && ns(&response) == ns(&self.body)
             && !uid(&response).is_empty()
             && self.uid.as_deref().is_none_or(|u| uid(&response) == u)
-            && self.body["spec"].as_object().is_some_and(|spec| {
-                spec.iter()
-                    .all(|(field, value)| response["spec"][field] == *value)
-            });
+            && IDENTITY_FIELDS
+                .iter()
+                .all(|field| response["spec"][field] == self.body["spec"][field]);
         if !identity_matches {
             return Err("PodCertificateRequest identity changed".into());
         }
@@ -344,6 +432,10 @@ fn rejection(status: &Value) -> Option<&'static str> {
         "Failed" => Some("PodCertificateRequest issuance failed"),
         _ => None,
     })
+}
+
+fn is_rejection(error: &str) -> bool {
+    error == "PodCertificateRequest was denied" || error == "PodCertificateRequest issuance failed"
 }
 
 struct Sources<'a> {
@@ -1146,6 +1238,206 @@ mod tests {
                 .get("tls")
                 .and_then(|state| state.request.as_ref())
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn denied_issuance_is_retried_with_a_fresh_request_after_backoff() {
+        let (dir, client, api) = crate::projected::tests::api_fixture().await;
+        api.objects.lock().unwrap().insert(
+            "/api/v1/namespaces/d/serviceaccounts/default".into(),
+            json!({"metadata": {"name": "default", "namespace": "d", "uid": "sa-uid"}}),
+        );
+        api.deny_created_pcrs
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut mounter = Mounter::new(
+            client.clone(),
+            Projector::new(client, dir.path().into()),
+            dir.path().into(),
+            "n".into(),
+            "node-uid".into(),
+        );
+        let pod = json!({"metadata": {"name": "p", "uid": "pod-uid", "namespace": "d"},
+                         "spec": {"nodeName": "n"}});
+        let volume = json!({"name": "tls", "projected": {"sources": [
+            {"podCertificate": {"keyType": "ECDSAP256", "credentialBundlePath": "tls.pem"}}
+        ]}});
+
+        assert_eq!(
+            mounter.prepare(&pod, &volume).await.err().unwrap(),
+            "PodCertificateRequest was denied"
+        );
+        let state = mounter.volumes.get("tls").expect("volume tracked");
+        assert!(state.request.is_none(), "denied request is discarded");
+        assert!(state.retry_at.is_some(), "issuance retry is scheduled");
+        assert_eq!(state.backoff, ISSUANCE_RETRY);
+
+        let posts = api.pcr_posts.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            mounter.prepare(&pod, &volume).await.err().unwrap(),
+            "PodCertificate issuance is backing off after a rejection"
+        );
+        assert_eq!(
+            api.pcr_posts.load(std::sync::atomic::Ordering::SeqCst),
+            posts,
+            "the backoff window must not create another request"
+        );
+
+        mounter.volumes.get_mut("tls").unwrap().retry_at = Some(Instant::now());
+        assert_eq!(mounter.prepare(&pod, &volume).await.err().unwrap(), PENDING);
+        assert_eq!(
+            api.pcr_posts.load(std::sync::atomic::Ordering::SeqCst),
+            posts + 1,
+            "after the backoff a brand-new request object is created"
+        );
+        let request = mounter
+            .volumes
+            .get("tls")
+            .unwrap()
+            .request
+            .as_ref()
+            .expect("fresh request tracked");
+        assert!(request.terminal.is_none());
+        assert_eq!(request.uid.as_deref(), Some("request-uid-2"));
+    }
+
+    #[tokio::test]
+    async fn a_denial_after_issuance_stops_the_cached_chain() {
+        let (dir, client, api) = crate::projected::tests::api_fixture().await;
+        let mut mounter = Mounter::new(
+            client.clone(),
+            Projector::new(client, dir.path().into()),
+            dir.path().into(),
+            "n".into(),
+            "node-uid".into(),
+        );
+        let pod = json!({"metadata": {"name": "p", "uid": "pod-uid", "namespace": "d"},
+                         "spec": {"nodeName": "n"}});
+        let volume = json!({"name": "tls", "projected": {"sources": [
+            {"podCertificate": {"keyType": "ECDSAP256", "credentialBundlePath": "tls.pem"}},
+            {"clusterTrustBundle": {"name": "ca", "path": "ca.pem"}}
+        ]}});
+        let (certificate, private_key) =
+            krab_tls::csr::self_signed_serving("n", &["n".into()]).unwrap();
+        let now = now_secs();
+        let mut response = json!({
+            "metadata": {"namespace": "d", "name": "req", "uid": "request-uid"},
+            "spec": {"podUID": "pod-uid"}
+        });
+        mounter.volumes.entry("tls".into()).or_default().request = Some(Request {
+            body: response.clone(),
+            private_key,
+            uid: Some("request-uid".into()),
+            next_poll: Instant::now(),
+            terminal: None,
+            issued: None,
+        });
+        response["status"] = json!({
+            "certificateChain": certificate,
+            "notBefore": rfc3339(now - 60),
+            "beginRefreshAt": rfc3339(now + 30),
+            "notAfter": rfc3339(now + 60),
+            "conditions": [{"type": "Issued", "status": "True"}]
+        });
+        let request_path = format!("/apis/{API}/namespaces/d/podcertificaterequests/req");
+        api.objects
+            .lock()
+            .unwrap()
+            .insert(request_path.clone(), response);
+        api.unavailable
+            .lock()
+            .unwrap()
+            .push(format!("/apis/{API}/clustertrustbundles/ca"));
+
+        assert!(
+            mounter
+                .prepare(&pod, &volume)
+                .await
+                .is_err_and(|error| error.contains("ClusterTrustBundle"))
+        );
+        let state = mounter.volumes.get("tls").expect("volume tracked");
+        assert!(state.request.as_ref().unwrap().issued.is_some());
+
+        // The signer flips the already-issued request within the publish-retry window.
+        {
+            let mut objects = api.objects.lock().unwrap();
+            objects.get_mut(&request_path).expect("stored request")["status"]["conditions"] =
+                json!([{"type": "Denied", "status": "True", "reason": "policy"}]);
+        }
+        mounter
+            .volumes
+            .get_mut("tls")
+            .unwrap()
+            .request
+            .as_mut()
+            .unwrap()
+            .next_poll = Instant::now();
+        assert_eq!(
+            mounter.prepare(&pod, &volume).await.err().unwrap(),
+            "PodCertificateRequest was denied"
+        );
+        let state = mounter.volumes.get("tls").expect("volume tracked");
+        assert!(
+            state.request.is_none(),
+            "the rejected request and its cached chain are discarded"
+        );
+        assert!(state.retry_at.is_some(), "issuance retries with backoff");
+    }
+
+    #[tokio::test]
+    async fn server_defaulted_spec_fields_do_not_fail_identity() {
+        let (_dir, client, api) = crate::projected::tests::api_fixture().await;
+        let body = json!({
+            "apiVersion": API,
+            "kind": "PodCertificateRequest",
+            "metadata": {"namespace": "d", "name": "req"},
+            "spec": {
+                "podName": "p", "podUID": "pod-uid", "nodeName": "n", "nodeUID": "node-uid",
+                "serviceAccountName": "sa", "serviceAccountUID": "sa-uid",
+                "signerName": "signer.example.org/root", "stubPKCS10Request": "stub",
+            }
+        });
+        let mut response = json!({
+            "metadata": {"namespace": "d", "name": "req", "uid": "request-uid"},
+            "spec": body["spec"].clone()
+        });
+        // A future server may default new spec fields and re-encode the stub.
+        response["spec"]["stubPKCS10Request"] = json!("re-encoded stub");
+        response["spec"]["someFutureDefaultedField"] = json!("default");
+        let path = format!("/apis/{API}/namespaces/d/podcertificaterequests/req");
+        api.objects.lock().unwrap().insert(path.clone(), response);
+        let mut request = Request {
+            body: body.clone(),
+            private_key: "k".into(),
+            uid: Some("request-uid".into()),
+            next_poll: Instant::now(),
+            terminal: None,
+            issued: None,
+        };
+        assert!(
+            request
+                .poll(&client)
+                .await
+                .is_ok_and(|found| found.is_some())
+        );
+
+        // A request for a different signer stays foreign despite the loose spec check.
+        {
+            let mut objects = api.objects.lock().unwrap();
+            objects.get_mut(&path).expect("stored request")["spec"]["signerName"] =
+                json!("evil.example.org/x");
+        }
+        let mut foreign = Request {
+            body,
+            private_key: "k".into(),
+            uid: Some("request-uid".into()),
+            next_poll: Instant::now(),
+            terminal: None,
+            issued: None,
+        };
+        assert_eq!(
+            foreign.poll(&client).await.unwrap_err(),
+            "PodCertificateRequest identity changed"
         );
     }
 }
