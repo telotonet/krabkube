@@ -63,9 +63,12 @@ wait_until() {
   done
 }
 
-docker build -q -t krab-node:dev - >/dev/null <<EOD
-FROM alpine:latest
-RUN apk add --no-cache nftables iproute2 wireguard-tools conntrack-tools ca-certificates
+docker build -q -t krab-certified-node:dev - >/dev/null <<'EOD'
+FROM debian:trixie-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates conntrack iproute2 nftables systemd wireguard-tools \
+    && journalctl -o json -a --no-pager --since '60 minutes ago' >/dev/null \
+    && rm -rf /var/lib/apt/lists/*
 EOD
 docker network create --subnet $NET_BASE.0/24 "$NET" >/dev/null
 
@@ -192,7 +195,7 @@ run_krab_worker() {
   local container=$1 name=$2 ip=$3 volume=$4
   docker run -d --name "$container" --privileged --cgroupns=private --network "$NET" --ip "$ip" --hostname "$name" --label krab.io/bench=1 \
     "${DNS_ARGS[@]}" \
-    -v "$TMP/cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v "$volume":/data krab-node:dev \
+    -v "$TMP/cfg":/cfg:ro -v "$KRAB":/usr/local/bin/krab:ro -v "$YOUKI":/usr/local/bin/youki:ro -v "$volume":/data krab-certified-node:dev \
     sh -ec 'mkdir /sys/fs/cgroup/agent; mkdir -p /var/lib/sonobuoy; printf "nameserver 8.8.8.8\nnameserver 1.1.1.1\n" > /etc/resolv.conf; echo "$$" > /sys/fs/cgroup/agent/cgroup.procs; exec "$@"' sh \
     krab agent join --server "https://$NET_BASE.2:6443" --token-file /cfg/token --ca-hash "$HASH" --data-dir /data/agent \
     --node-name "$name" --runtime native --youki /usr/local/bin/youki --native-root /data/native --volume-root /data/volumes \
