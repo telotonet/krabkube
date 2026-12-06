@@ -227,6 +227,14 @@ impl CState {
         self.info.as_ref().map(|i| i.state.as_str()).unwrap_or("")
     }
 
+    fn has_started(&self) -> bool {
+        self.state() == "running" && (self.started || !self.spec[Kind::Startup.field()].is_object())
+    }
+
+    fn is_ready(&self) -> bool {
+        self.has_started() && (self.ready || !self.spec[Kind::Readiness.field()].is_object())
+    }
+
     fn reset_probes(&mut self) {
         self.started_at = Instant::now();
         self.started = false;
@@ -2208,7 +2216,6 @@ impl<R: Runtime> Worker<R> {
     }
 
     fn container_status(c: &CState, scheme: &str) -> Value {
-        let running = c.state() == "running";
         let state = match (c.id.as_ref(), c.state()) {
             (None, _) => {
                 let (r, m) = c
@@ -2236,8 +2243,8 @@ impl<R: Runtime> Worker<R> {
             "name": c.name(),
             "image": s(&c.spec, "/image"),
             "imageID": info.map(|i| i.image_id.as_str()).unwrap_or(""),
-            "ready": c.ready && running,
-            "started": running && c.started,
+            "ready": c.is_ready(),
+            "started": c.has_started(),
             "restartCount": c.restarts + c.docker_restarts,
             "state": state,
             "lastState": c.last_term.clone().unwrap_or(json!({}))
@@ -2303,13 +2310,13 @@ impl<R: Runtime> Worker<R> {
         let mut unready: Vec<&str> = self
             .main
             .iter()
-            .filter(|c| !(c.ready && c.state() == "running"))
+            .filter(|c| !c.is_ready())
             .map(|c| c.name())
             .collect();
         unready.extend(
             self.init
                 .iter()
-                .filter(|c| c.sidecar && !(c.ready && c.state() == "running"))
+                .filter(|c| c.sidecar && !c.is_ready())
                 .map(|c| c.name()),
         );
         let ready = unready.is_empty() && phase == "Running";
@@ -2693,6 +2700,71 @@ mod tests {
         let mut hold = Some(t0);
         assert!(!service_env_wait(&mut hold, true, true, t0));
         assert!(hold.is_none());
+    }
+
+    #[tokio::test]
+    async fn restarted_running_container_reports_readiness_in_the_same_status() {
+        for (probe, started, ready) in [
+            ("", true, true),
+            ("readinessProbe", true, false),
+            ("startupProbe", false, false),
+        ] {
+            let rt = Arc::new(crate::fake::Fake::default());
+            let sh = Arc::new(Shared {
+                store: krab_store::MemStore::new(1 << 20, 16),
+                rt: rt.clone(),
+                rec: Arc::new(crate::Recorder::default()),
+                cfg: super::super::Config::new("node"),
+                net: tokio::sync::Mutex::new(false),
+            });
+            let mut app = json!({"name":"app", "image":"app:1"});
+            if !probe.is_empty() {
+                app[probe] = json!({"exec":{"command":["true"]}});
+            }
+            let key = "pods/default/p";
+            let pod = json!({
+                "metadata":{"namespace":"default", "name":"p", "uid":"u1"},
+                "spec":{"enableServiceLinks":false, "restartPolicy":"Always", "containers":[app]}
+            });
+            util::create(&sh.store, key, pod.clone());
+            let mut worker = Worker::new(sh.clone(), key.into(), pod);
+            worker.adopted = true;
+            rt.st.lock().unwrap().containers.insert(
+                "c1".into(),
+                ContainerInfo {
+                    id: "c1".into(),
+                    state: "exited".into(),
+                    ..Default::default()
+                },
+            );
+            worker.main[0].id = Some("c1".into());
+            worker.main[0].restarts = 1;
+            worker.main[0].next_start = Some(Instant::now());
+
+            worker.sync().await;
+
+            let current = util::get(&sh.store, key).unwrap();
+            let status = &current["status"];
+            let container = &status["containerStatuses"][0];
+            assert_eq!(status["phase"], "Running", "{probe}");
+            assert_eq!(container["restartCount"], 2, "{probe}");
+            assert!(container["state"]["running"].is_object(), "{probe}");
+            assert_eq!(container["ready"], ready, "{probe}");
+            assert_eq!(container["started"], started, "{probe}");
+            for kind in ["Ready", "ContainersReady"] {
+                let condition = status["conditions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["type"] == kind)
+                    .unwrap();
+                assert_eq!(
+                    condition["status"],
+                    if ready { "True" } else { "False" },
+                    "{probe} {kind}"
+                );
+            }
+        }
     }
 
     #[test]
