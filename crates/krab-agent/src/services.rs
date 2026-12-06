@@ -797,7 +797,10 @@ async fn apply_proxy_rules(
         if let Err(e) = crate::wg::run_cmd("nft", &["-f", "-"], Some(cleanup.as_bytes())).await
             && !missing_binary(&e)
         {
-            eprintln!("krab-agent: service proxy: affinity cleanup failed, retrying: {e}");
+            eprintln!(
+                "krab-agent: service proxy: affinity cleanup rolled back, {} stale objects retried at the next resync: {e}",
+                stale.len()
+            );
         }
     }
     Ok(())
