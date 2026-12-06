@@ -704,6 +704,15 @@ impl Native {
         sys::mount_overlay(&lower, &d.join("upper"), &d.join("work"), &rootfs)
     }
 
+    fn mount_rootfs_for_create(&self, id: &str, layers: &[String]) -> io::Result<()> {
+        let _gc = self
+            .inner
+            .image_volume_gc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.mount_rootfs(id, layers)
+    }
+
     fn shim_alive(&self, dir: &Path) -> Option<i32> {
         let (pid, start) = shim::read_shim_pid(dir)?;
         if shim::proc_starttime(pid)? != start {
@@ -1696,7 +1705,7 @@ impl Runtime for Native {
                 fs::create_dir_all(d.join(sub))?;
             }
             fs::set_permissions(d.join("bundle"), fs::Permissions::from_mode(0o700))?;
-            self.mount_rootfs(&id, &rec.layers)?;
+            self.mount_rootfs_for_create(&id, &rec.layers)?;
             let rootfs = self.rootfs(&id);
             let mut process = oci::merge(spec, &rec.config)?;
             let rd = |p| {
@@ -2239,6 +2248,50 @@ mod tests {
         assert_eq!(collect(BTreeSet::new()), 1);
         assert!(!old_dir.exists() && new_dir.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rootfs_creation_mount_waits_for_the_image_gc_lock() {
+        let dir = root("image-gc-mount-lock");
+        let runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
+        fs::create_dir(dir.join("layers").join("a".repeat(64).as_str())).unwrap();
+        runtime
+            .save_image_record(&ImageRecord {
+                image: "fixture:latest".into(),
+                layers: vec!["a".repeat(64)],
+                ..Default::default()
+            })
+            .unwrap();
+        let gc = runtime.inner.image_volume_gc.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let creator = runtime.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let spec = ContainerSpec {
+                name: "krab_default_p_c".into(),
+                image: "fixture:latest".into(),
+                labels: [(MANAGED_LABEL.into(), "true".into())].into(),
+                ..Default::default()
+            };
+            let _ = tx.send(rt.block_on(creator.create_container(&spec)));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(1000))
+                .is_err(),
+            "create_container mounted the rootfs while image GC held the lock"
+        );
+        drop(gc);
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("create_container must resume once image GC releases the lock");
+        let _ = fs::remove_dir_all(dir);
+        assert!(
+            result.is_err(),
+            "the overlay mount must fail without privileges"
+        );
     }
 
     #[cfg(target_os = "linux")]

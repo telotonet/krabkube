@@ -202,6 +202,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multicast-destined packets that are marked but not masqueraded too), so the
   mark cannot collide with fwmark users on the host.
 
+- Mount a native container's root filesystem under the image-GC lock, so
+  disk pressure can no longer delete image layers between the GC snapshot
+  and the overlay mount of a container being created. Layers of a finished
+  mount are already protected through the mount table, like image volumes.
+
 - Order memory-eviction victims by `spec.priority`, then QoS class, then
   newest first. This static order approximates the kubelet's ranking, which
   additionally weighs each workload's usage against its memory request
