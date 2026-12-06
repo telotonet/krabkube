@@ -392,6 +392,10 @@ configz_ready() {
   [[ "$output" == *'"kind":"KubeletConfiguration"'* && "$output" == *'"mode":"Webhook"'* ]]
 }
 wait_until configz_ready
+kubelet_healthz() { kc get --raw "/api/v1/nodes/$1/proxy/healthz" >/dev/null 2>&1; }
+for n in node-a node-b; do
+  wait_until kubelet_healthz "$n"
+done
 if [[ -n "$CSI_BENCH" ]]; then
   source ./csi-agent.sh
   exit
