@@ -58,6 +58,10 @@ fn candidate(pod: &Value, node: &str) -> Option<Qos> {
     Some(qos(pod)).filter(|q| *q != Qos::Guaranteed)
 }
 
+/// Eviction victim order: `spec.priority` first, then QoS class, newest first
+/// on a tie. The kubelet's `rankMemoryPressure` ranks workloads that exceed
+/// their memory request above the rest before priority; without per-container
+/// usage here this static order is an approximation of that ranking.
 pub fn pick(pods: &[(String, Value)], node: &str) -> Option<String> {
     pods.iter()
         .filter_map(|(k, p)| {
