@@ -549,6 +549,32 @@ done
 probe 'Example Domain' wget -qO- -T 5 http://example.com
 echo "Passed two-node application traffic and DNS checks"
 for n in a b; do echo "RSS node-$n during network checks: $(rss ${NODE}-$n) KiB"; done
+# sessionAffinity: ClientIP pins a client to one backend for the timeout window:
+# 20 new connections from the one client pod must answer from a single hostname,
+# where the numgen spread above needed both. The [Conformance] "switch session
+# affinity" specs exercise this nft path through the agent's service chains.
+kc apply -f - <<'EOY'
+apiVersion: v1
+kind: Service
+metadata: {name: web-aff}
+spec:
+  selector: {app: web}
+  sessionAffinity: ClientIP
+  ports: [{name: http, port: 80, targetPort: http}]
+EOY
+AFFVIP=$(kc get svc web-aff -o jsonpath='{.spec.clusterIP}')
+aff=""
+for _ in $(seq 20); do
+  aff="$aff$(kc exec client -- wget -qO- -T 5 "http://$AFFVIP/hostname")"$'\n'
+done
+backend=$(printf '%s' "$aff" | sort -u | tr '\n' ' ')
+if [[ "$backend" != "web " && "$backend" != "web2 " ]]; then
+  echo "Expected session affinity to one backend, got: $backend" >&2
+  kc describe svc web-aff >&2 || true
+  exit 1
+fi
+kc delete svc web-aff --wait=true
+echo "Passed sessionAffinity ClientIP stickiness over 20 connections from one client"
 if ! reply=$(kc exec client -- wget -qO- -T 5 --no-check-certificate https://kubernetes.default.svc.cluster.local/healthz 2>&1); then
   if [[ "$reply" != *"HTTP/1.1 401 Unauthorized"* ]]; then
     echo "Kubernetes API Service probe failed: $reply" >&2
