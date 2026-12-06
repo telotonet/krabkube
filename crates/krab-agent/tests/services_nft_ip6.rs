@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use krab_agent::services::{build_rules, nft_script};
+use krab_agent::services::{build_node_rules, build_rules, nft_script_with_nodes};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -139,9 +139,51 @@ fn dual_stack_service_script_passes_nft_check() {
             &[("fd00:10:244:2::6", false)],
         ),
     );
+    services.insert(
+        "default/np".to_string(),
+        json!({
+            "metadata": {"namespace": "default", "name": "np"},
+            "spec": {
+                "clusterIP": "None",
+                "type": "NodePort",
+                "externalTrafficPolicy": "Cluster",
+                "ports": [{"name": "nphttp", "protocol": "TCP", "port": 80, "nodePort": 30300}]
+            }
+        }),
+    );
+    let mut np_slice = |addr_type: &str, addrs: &[&str]| {
+        slices.insert(
+            format!("np-{addr_type}"),
+            json!({
+                "metadata": {
+                    "namespace": "default",
+                    "name": format!("np-{addr_type}"),
+                    "labels": {"kubernetes.io/service-name": "np"}
+                },
+                "addressType": addr_type,
+                "ports": [{"name": "nphttp", "protocol": "TCP", "port": 8090}],
+                "endpoints": addrs
+                    .iter()
+                    .map(|a| json!({"addresses": [a], "conditions": {"ready": true}, "nodeName": "node-b"}))
+                    .collect::<Vec<_>>()
+            }),
+        );
+    };
+    np_slice("IPv4", &["10.42.9.9"]);
+    np_slice("IPv6", &["fd00:10:244:9::9"]);
     let rules = build_rules(&services, &slices);
     assert!(rules.iter().any(|r| r.ip.is_ipv6()), "built {rules:?}");
-    let script = nft_script(&rules);
+    let nodes = build_node_rules(&services, &slices, "node-a");
+    assert_eq!(nodes.len(), 2, "built {nodes:?}");
+    let script = nft_script_with_nodes(&rules, &nodes);
+    assert!(
+        script.contains("fib daddr type local tcp dport 30300 dnat to 10.42.9.9:8090"),
+        "missing v4 nodeport line"
+    );
+    assert!(
+        script.contains("fib daddr type local tcp dport 30300 dnat to [fd00:10:244:9::9]:8090"),
+        "missing v6 nodeport line"
+    );
     assert!(script.contains("table ip6 krab_svc"));
     assert!(script.contains("dnat to [fd00:10:244:2::5]:9000"));
     assert!(script.contains("ct state new ip daddr { 10.96.10.1, 10.96.10.2, 10.96.10.3 } reject"));

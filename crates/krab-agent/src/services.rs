@@ -18,6 +18,19 @@ pub struct Opts {
     pub proxy: bool,
     pub dns: Option<(Ipv4Addr, String)>,
     pub dns6: Option<Ipv6Addr>,
+    pub node: String,
+}
+
+/// One NodePort service port DNATed on this node's own addresses.
+/// `externalTrafficPolicy: Cluster` maps every ready endpoint, `Local` only
+/// those running on this node; with no such endpoint no rule is rendered and
+/// the connection is refused by the kernel, as an empty kube-proxy chain does.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct NodeRule {
+    pub proto: &'static str,
+    pub port: u16,
+    pub v6: bool,
+    pub eps: Vec<(IpAddr, u16)>,
 }
 
 /// One ClusterIP service port. Empty `eps` marks a port with no ready
@@ -161,6 +174,101 @@ pub fn build_rules(
     rules
 }
 
+fn node_port_addrs(
+    slices: &BTreeMap<String, Value>,
+    namespace: &str,
+    svc: &str,
+    local_node: &str,
+    local_only: bool,
+) -> Vec<(IpAddr, Vec<SlicePort>)> {
+    let mut out = Vec::new();
+    for sl in slices.values() {
+        if ns(sl) != namespace || s(sl, "/metadata/labels/kubernetes.io~1service-name") != svc {
+            continue;
+        }
+        let ports: Vec<SlicePort> = sl["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                Some((
+                    p["name"].as_str().unwrap_or("").to_string(),
+                    u16::try_from(p["port"].as_u64()?).ok()?,
+                    p["protocol"].as_str().unwrap_or("TCP").to_string(),
+                ))
+            })
+            .collect();
+        for e in sl["endpoints"].as_array().into_iter().flatten() {
+            if e["conditions"]["ready"] == false {
+                continue;
+            }
+            if local_only && e["nodeName"].as_str().unwrap_or("") != local_node {
+                continue;
+            }
+            if let Some(ip) = e["addresses"][0]
+                .as_str()
+                .and_then(|a| a.parse::<IpAddr>().ok())
+            {
+                out.push((ip, ports.clone()));
+            }
+        }
+    }
+    out.sort_by_key(|(ip, _)| *ip);
+    out
+}
+
+pub fn build_node_rules(
+    services: &BTreeMap<String, Value>,
+    slices: &BTreeMap<String, Value>,
+    local_node: &str,
+) -> Vec<NodeRule> {
+    let mut rules = Vec::new();
+    for svc in services.values() {
+        if s(svc, "/spec/type") == "ExternalName" {
+            continue;
+        }
+        let local_only = s(svc, "/spec/externalTrafficPolicy") == "Local";
+        let addrs = node_port_addrs(slices, ns(svc), name(svc), local_node, local_only);
+        for sp in svc["spec"]["ports"].as_array().into_iter().flatten() {
+            let proto = match sp["protocol"].as_str().unwrap_or("TCP") {
+                "TCP" => "tcp",
+                "UDP" => "udp",
+                _ => continue,
+            };
+            let Some(port) = sp["nodePort"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+                continue;
+            };
+            let pname = sp["name"].as_str().unwrap_or("");
+            let want_proto = proto.to_uppercase();
+            for v6 in [false, true] {
+                let mut eps: Vec<(IpAddr, u16)> = addrs
+                    .iter()
+                    .filter(|(ip, _)| is_v6(ip) == v6)
+                    .filter_map(|(ip, ports)| {
+                        ports
+                            .iter()
+                            .find(|(n, _, p)| n == pname && *p == want_proto)
+                            .map(|(_, tp, _)| (*ip, *tp))
+                    })
+                    .collect();
+                eps.sort();
+                eps.dedup();
+                if eps.is_empty() {
+                    continue;
+                }
+                rules.push(NodeRule {
+                    proto,
+                    port,
+                    v6,
+                    eps,
+                });
+            }
+        }
+    }
+    rules.sort_by_key(|r| (r.v6, r.proto, r.port));
+    rules
+}
+
 fn target(eps: &[(IpAddr, u16)], v6: bool) -> String {
     if eps.len() == 1 {
         let (ip, port) = &eps[0];
@@ -190,10 +298,18 @@ fn target(eps: &[(IpAddr, u16)], v6: bool) -> String {
     }
 }
 
-fn table_script(family: &str, rules: &[&Rule]) -> String {
+fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
     let v6 = family == "ip6";
     let key = if v6 { "ip6 daddr" } else { "ip daddr" };
     let mut body = String::new();
+    for n in nodes {
+        body.push_str(&format!(
+            "\t\tfib daddr type local {} dport {} {}\n",
+            n.proto,
+            n.port,
+            target(&n.eps, v6)
+        ));
+    }
     for r in rules.iter().filter(|r| !r.eps.is_empty()) {
         body.push_str(&format!(
             "\t\t{key} {} {} dport {} {}\n",
@@ -225,11 +341,17 @@ fn table_script(family: &str, rules: &[&Rule]) -> String {
 }
 
 pub fn nft_script(rules: &[Rule]) -> String {
+    nft_script_with_nodes(rules, &[])
+}
+
+pub fn nft_script_with_nodes(rules: &[Rule], nodes: &[NodeRule]) -> String {
     let v4: Vec<&Rule> = rules.iter().filter(|r| !is_v6(&r.ip)).collect();
-    let mut out = table_script("ip", &v4);
+    let n4: Vec<&NodeRule> = nodes.iter().filter(|n| !n.v6).collect();
+    let mut out = table_script("ip", &v4, &n4);
     let v6: Vec<&Rule> = rules.iter().filter(|r| is_v6(&r.ip)).collect();
-    if !v6.is_empty() {
-        out.push_str(&table_script("ip6", &v6));
+    let n6: Vec<&NodeRule> = nodes.iter().filter(|n| n.v6).collect();
+    if !v6.is_empty() || !n6.is_empty() {
+        out.push_str(&table_script("ip6", &v6, &n6));
     }
     out
 }
@@ -249,12 +371,19 @@ fn script_with_cleanup(had_ip6: bool, script: &str) -> std::borrow::Cow<'_, str>
     }
 }
 
-async fn apply_proxy_rules(previous: Option<&[Rule]>, rules: &[Rule]) -> std::io::Result<()> {
+async fn apply_proxy_rules(
+    previous: Option<(&[Rule], &[NodeRule])>,
+    rules: &[Rule],
+    nodes: &[NodeRule],
+) -> std::io::Result<()> {
     let had_ip6 = match previous {
-        Some(previous) => previous.iter().any(|rule| is_v6(&rule.ip)),
+        Some((previous_rules, previous_nodes)) => {
+            previous_rules.iter().any(|rule| is_v6(&rule.ip))
+                || previous_nodes.iter().any(|rule| rule.v6)
+        }
         None => has_ip6_table(&crate::wg::run_cmd("nft", &["list", "tables"], None).await?),
     };
-    let script = nft_script(rules);
+    let script = nft_script_with_nodes(rules, nodes);
     let transaction = script_with_cleanup(had_ip6, &script);
     crate::wg::run_cmd("nft", &["-f", "-"], Some(transaction.as_bytes()))
         .await
@@ -856,7 +985,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let mut slices: BTreeMap<String, Value> = BTreeMap::new();
     let mut services_loaded = false;
     let mut slices_loaded = false;
-    let mut applied_rules: Option<Vec<Rule>> = None;
+    let mut applied: Option<(Vec<Rule>, Vec<NodeRule>)> = None;
     let mut pending_flows: Vec<UdpFlow> = Vec::new();
     let mut reconcile_flows = false;
     let mut list_fails = 0u32;
@@ -881,19 +1010,28 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
         }
         sync_store(&store, &services);
         if o.proxy && services_loaded && slices_loaded {
-            let rules = build_rules(&services, &slices);
-            if applied_rules.as_ref() != Some(&rules) {
-                match apply_proxy_rules(applied_rules.as_deref(), &rules).await {
+            let next = (
+                build_rules(&services, &slices),
+                build_node_rules(&services, &slices, &o.node),
+            );
+            if applied.as_ref() != Some(&next) {
+                match apply_proxy_rules(
+                    applied.as_ref().map(|(r, n)| (r.as_slice(), n.as_slice())),
+                    &next.0,
+                    &next.1,
+                )
+                .await
+                {
                     Ok(()) => {
-                        match applied_rules.as_deref() {
-                            Some(previous) => {
-                                pending_flows.extend(removed_udp_flows(previous, &rules))
+                        match applied.as_ref() {
+                            Some((previous, _)) => {
+                                pending_flows.extend(removed_udp_flows(previous, &next.0))
                             }
                             None => reconcile_flows = true,
                         }
                         pending_flows.sort();
                         pending_flows.dedup();
-                        applied_rules = Some(rules);
+                        applied = Some(next);
                     }
                     Err(e) => eprintln!("krab-agent: service proxy: {e}"),
                 }
@@ -901,7 +1039,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
             if reconcile_flows && !conntrack_off {
                 match list_udp_flows().await {
                     Ok(flows) => {
-                        if let Some(rules) = applied_rules.as_deref() {
+                        if let Some((rules, _)) = applied.as_ref() {
                             pending_flows.extend(stale_udp_flows(rules, &flows));
                             pending_flows.sort();
                             pending_flows.dedup();
@@ -1178,6 +1316,118 @@ mod tests {
         assert!(s.starts_with("table ip krab_svc {}\ndelete table ip krab_svc\n"));
         assert_eq!(s.matches("dnat to numgen").count(), 2);
         assert!(!s.contains("ip6"));
+    }
+
+    fn np_svc(n: &str, policy: &str) -> Value {
+        let mut s = json!({"metadata": {"name": n, "namespace": "d"}, "spec": {
+            "clusterIP": "10.43.0.9", "type": "NodePort",
+            "ports": [{"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30080}]}});
+        if !policy.is_empty() {
+            s["spec"]["externalTrafficPolicy"] = json!(policy);
+        }
+        s
+    }
+
+    fn np_slice(svcname: &str, addrs: Value) -> Value {
+        slice(
+            "np-a",
+            svcname,
+            addrs,
+            json!([{"name": "http", "port": 8080, "protocol": "TCP"}]),
+        )
+    }
+
+    fn np_maps(policy: &str) -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {
+        let mut sv = BTreeMap::new();
+        sv.insert("d/web".into(), np_svc("web", policy));
+        let mut sl = BTreeMap::new();
+        sl.insert(
+            "d/np-a".into(),
+            np_slice(
+                "web",
+                json!([
+                    {"addresses": ["10.42.1.3"], "conditions": {"ready": true}, "nodeName": "n1"},
+                    {"addresses": ["10.42.2.4"], "conditions": {"ready": true}, "nodeName": "n2"},
+                    {"addresses": ["10.42.2.9"], "conditions": {"ready": false}, "nodeName": "n1"}
+                ]),
+            ),
+        );
+        (sv, sl)
+    }
+
+    #[test]
+    fn node_port_rules_follow_traffic_policy_and_ready_state() {
+        let (sv, sl) = np_maps("");
+        let all = build_node_rules(&sv, &sl, "n1");
+        assert_eq!(
+            all,
+            vec![NodeRule {
+                proto: "tcp",
+                port: 30080,
+                v6: false,
+                eps: vec![
+                    (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080),
+                    (IpAddr::from(Ipv4Addr::new(10, 42, 2, 4)), 8080),
+                ],
+            }]
+        );
+        let (sv, sl) = np_maps("Local");
+        let local = build_node_rules(&sv, &sl, "n1");
+        assert_eq!(
+            local[0].eps,
+            vec![(IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080)]
+        );
+        // Local on a node without a ready endpoint renders no rule: the kernel
+        // then refuses, as an unprogrammed kube-proxy chain does.
+        assert!(build_node_rules(&sv, &sl, "n3").is_empty());
+    }
+
+    #[test]
+    fn node_port_rules_render_with_fib_local_before_cluster_ips() {
+        let (sv, sl) = np_maps("");
+        let nodes = build_node_rules(&sv, &sl, "n1");
+        let s = nft_script_with_nodes(&build_rules(&sv, &sl), &nodes);
+        let node_line = "\t\tfib daddr type local tcp dport 30080 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }\n";
+        assert!(s.contains(node_line), "missing node line in\n{s}");
+        let vip_line = s.find("ip daddr 10.43.0.9 tcp dport 80").expect("vip line");
+        assert!(
+            s.find(node_line).unwrap() < vip_line,
+            "a post-DNAT local endpoint could be re-matched otherwise"
+        );
+        // NodePort services without ClusterIP endpoints still publish the port.
+        let only = nft_script_with_nodes(&[], &nodes);
+        assert!(only.contains(node_line));
+        // An empty node list keeps the script byte-identical to nft_script.
+        assert_eq!(
+            nft_script_with_nodes(&build_rules(&sv, &sl), &[]),
+            nft_script(&build_rules(&sv, &sl))
+        );
+    }
+
+    #[test]
+    fn v6_only_node_port_opens_the_ip6_table() {
+        let mut sv = BTreeMap::new();
+        sv.insert(
+            "d/web".into(),
+            json!({"metadata": {"name": "web", "namespace": "d"}, "spec": {
+                "clusterIP": "None", "type": "ClusterIP",
+                "ports": [{"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30081}]}}),
+        );
+        let mut sl = BTreeMap::new();
+        sl.insert(
+            "d/web-a".into(),
+            json!({"metadata": {"name": "web-a", "namespace": "d",
+                    "labels": {"kubernetes.io/service-name": "web"}},
+                "addressType": "IPv6",
+                "endpoints": [{"addresses": ["fd00:42::3"], "conditions": {"ready": true}}],
+                "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}]}),
+        );
+        let nodes = build_node_rules(&sv, &sl, "n1");
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].v6);
+        let s = nft_script_with_nodes(&build_rules(&sv, &sl), &nodes);
+        assert!(s.contains("table ip6 krab_svc"));
+        assert!(s.contains("fib daddr type local tcp dport 30081 dnat to [fd00:42::3]:8080"));
     }
 
     #[test]

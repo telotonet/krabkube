@@ -330,6 +330,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
                 proxy: cl.service_proxy,
                 dns: cl.dns.map(|ip| (ip, opts.cluster_domain.clone())),
                 dns6: cl.dns6,
+                node: opts.node_name.clone(),
             },
         ));
     }
