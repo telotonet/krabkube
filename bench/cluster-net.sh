@@ -573,8 +573,36 @@ if [[ "$backend" != "web " && "$backend" != "web2 " ]]; then
   kc describe svc web-aff >&2 || true
   exit 1
 fi
+# kube-proxy keys affinity by the ServicePort, not by the address the client
+# used, so the same service reached through a NodePort must keep the clients
+# the ClusterIP path recorded. The agent applies its ruleset as one atomic
+# transaction: once the first NodePort connection answers, the membership
+# rules are in place and every connection continues to the same backend.
+kci apply -f - >/dev/null <<'EOY'
+apiVersion: v1
+kind: Service
+metadata: {name: web-aff}
+spec:
+  type: NodePort
+  selector: {app: web}
+  sessionAffinity: ClientIP
+  ports: [{name: http, port: 80, targetPort: http, nodePort: 30080}]
+EOY
+NA=$(docker inspect "${NODE}-a" -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")
+nodeport_ready() { kc exec client -- wget -qO- -T 5 "http://$NA:30080/hostname" >/dev/null; }
+wait_until nodeport_ready
+aff=""
+for _ in $(seq 20); do
+  aff="$aff$(kc exec client -- wget -qO- -T 5 "http://$NA:30080/hostname")"$'\n'
+done
+np_backend=$(printf '%s' "$aff" | sort -u | tr '\n' ' ')
+if [[ "$np_backend" != "$backend" ]]; then
+  echo "Expected the NodePort path to keep the backend '$backend' the ClusterIP path recorded, got: '$np_backend'" >&2
+  kc describe svc web-aff >&2 || true
+  exit 1
+fi
 kc delete svc web-aff --wait=true
-echo "Passed sessionAffinity ClientIP stickiness over 20 connections from one client"
+echo "Passed sessionAffinity ClientIP stickiness over 20 connections from one client, shared with the NodePort path"
 if ! reply=$(kc exec client -- wget -qO- -T 5 --no-check-certificate https://kubernetes.default.svc.cluster.local/healthz 2>&1); then
   if [[ "$reply" != *"HTTP/1.1 401 Unauthorized"* ]]; then
     echo "Kubernetes API Service probe failed: $reply" >&2

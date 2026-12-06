@@ -37,12 +37,19 @@ pub enum NodePortGap {
 /// source. With no endpoint to serve here `eps` is empty and `gap` carries the
 /// verdict, as the upstream `@no-endpoint-nodeports` map does; without one the
 /// packet would reach a listening host process instead of the service.
+/// `svc` and `svc_port` identify the ServicePort the NodePort forwards to
+/// (the upstream `ServicePortName` without the port name, which the number
+/// replaces); `aff` is that service's stickiness age, so the NodePort path
+/// shares the endpoint chains and affinity sets of the ClusterIP path.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct NodeRule {
+    pub svc: String,
     pub proto: &'static str,
     pub port: u16,
+    pub svc_port: u16,
     pub v6: bool,
     pub masq: bool,
+    pub aff: Option<u32>,
     pub eps: Vec<(IpAddr, u16)>,
     pub gap: Option<NodePortGap>,
 }
@@ -54,6 +61,7 @@ pub struct NodeRule {
 /// straight from `sessionAffinityConfig.clientIP.timeoutSeconds`.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Rule {
+    pub svc: String,
     pub ip: IpAddr,
     pub proto: &'static str,
     pub port: u16,
@@ -87,41 +95,79 @@ fn fnv_hash(parts: &[String]) -> String {
 }
 
 /// Names of the affinity set and endpoint chain of one endpoint of one
-/// service port. Identity is the endpoint itself, not its position, so adding
-/// or removing an endpoint never re-points the stickiness recorded for
-/// another one; the timeout enters the set name (the chain needs none), so a
-/// timeout change rotates the set and resets the recorded clients, the way
-/// replacing the set does in kube-proxy.
-fn affinity_names(r: &Rule, ep: &(IpAddr, u16)) -> (String, String) {
+/// service port. Like the upstream `newEndpointInfo` the identity is the
+/// ServicePort (`namespace/name`, protocol, service port) plus the endpoint,
+/// not the address the client used: the ClusterIP and NodePort paths of one
+/// service share the recorded clients, as they do in kube-proxy ("without
+/// regard to which service IP was used"). Adding or removing an endpoint
+/// never re-points the stickiness recorded for another one; the timeout
+/// enters the set name (the chain needs none), so a timeout change rotates
+/// the set and resets the recorded clients, the way replacing the set does
+/// in kube-proxy.
+fn affinity_names(
+    svc: &str,
+    proto: &str,
+    port: u16,
+    ep: &(IpAddr, u16),
+    aff: Option<u32>,
+) -> (String, String) {
     let chain = format!(
         "a-{}",
         fnv_hash(&[
-            r.ip.to_string(),
-            r.proto.to_string(),
-            r.port.to_string(),
+            svc.to_string(),
+            proto.to_string(),
+            port.to_string(),
             ep.0.to_string(),
             ep.1.to_string(),
         ])
     );
     let set = format!(
         "aff-{}",
-        fnv_hash(&[chain.clone(), r.aff.unwrap_or(0).to_string()])
+        fnv_hash(&[chain.clone(), aff.unwrap_or(0).to_string()])
     );
     (set, chain)
 }
 
-/// Every (family, chain, set) an applied rule list owns, sorted.
-fn affinity_objects(rules: &[Rule]) -> BTreeSet<(bool, String, String)> {
-    rules
+/// Whether one rule (ClusterIP or NodePort) owns affinity objects.
+fn sticky<S: AsRef<str>>(
+    svc: S,
+    proto: &str,
+    port: u16,
+    aff: Option<u32>,
+    eps: &[(IpAddr, u16)],
+) -> Vec<((String, String), (IpAddr, u16))> {
+    match aff {
+        Some(timeout) if !eps.is_empty() => eps
+            .iter()
+            .map(|ep| {
+                (
+                    affinity_names(svc.as_ref(), proto, port, ep, Some(timeout)),
+                    *ep,
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every (family, chain, set) an applied rule list owns, sorted. The same
+/// object can be claimed by a service's ClusterIP rule and its NodePort rule;
+/// the set collapses them to one owner.
+fn affinity_objects(rules: &[Rule], nodes: &[NodeRule]) -> BTreeSet<(bool, String, String)> {
+    let mut out: BTreeSet<(bool, String, String)> = rules
         .iter()
-        .filter(|r| r.aff.is_some() && !r.eps.is_empty())
         .flat_map(|r| {
-            r.eps
-                .iter()
-                .map(move |ep| (is_v6(&r.ip), affinity_names(r, ep)))
+            sticky(&r.svc, r.proto, r.port, r.aff, &r.eps)
+                .into_iter()
+                .map(move |((set, chain), _)| (is_v6(&r.ip), chain, set))
         })
-        .map(|(v6, (set, chain))| (v6, chain, set))
-        .collect()
+        .collect();
+    out.extend(nodes.iter().flat_map(|n| {
+        sticky(&n.svc, n.proto, n.svc_port, n.aff, &n.eps)
+            .into_iter()
+            .map(move |((set, chain), _)| (n.v6, chain, set))
+    }));
+    out
 }
 
 /// Delete lines for affinity objects the previous apply owned but the new
@@ -130,11 +176,17 @@ fn affinity_objects(rules: &[Rule]) -> BTreeSet<(bool, String, String)> {
 /// survive. Endpoint chains go before sets: a chain holds one of the only
 /// references (`update @set`) an affinity set can have, the other ones living
 /// in service rules this reconciliation has just rebuilt.
-fn stale_affinity_lines(previous: &[Rule], rules: &[Rule], ip6_table: bool) -> Vec<String> {
-    let current = affinity_objects(rules);
+fn stale_affinity_lines(
+    previous_rules: &[Rule],
+    previous_nodes: &[NodeRule],
+    rules: &[Rule],
+    nodes: &[NodeRule],
+    ip6_table: bool,
+) -> Vec<String> {
+    let current = affinity_objects(rules, nodes);
     let mut chains = Vec::new();
     let mut sets = Vec::new();
-    for (v6, chain, set) in affinity_objects(previous) {
+    for (v6, chain, set) in affinity_objects(previous_rules, previous_nodes) {
         if v6 && !ip6_table {
             continue;
         }
@@ -181,8 +233,8 @@ fn listed_stale_lines(
     lines
 }
 
-async fn listed_stale_affinity_lines(rules: &[Rule]) -> Vec<String> {
-    let current = affinity_objects(rules);
+async fn listed_stale_affinity_lines(rules: &[Rule], nodes: &[NodeRule]) -> Vec<String> {
+    let current = affinity_objects(rules, nodes);
     let chains: BTreeSet<&str> = current.iter().map(|(_, c, _)| c.as_str()).collect();
     let sets: BTreeSet<&str> = current.iter().map(|(_, _, s)| s.as_str()).collect();
     let mut lines = Vec::new();
@@ -320,6 +372,7 @@ pub fn build_rules(
                 eps.sort();
                 eps.dedup();
                 rules.push(Rule {
+                    svc: key(svc),
                     ip: *vip,
                     proto,
                     port,
@@ -404,6 +457,8 @@ pub fn build_node_rules(
         }
         let local_only = s(svc, "/spec/externalTrafficPolicy") == "Local";
         let publish = publish_not_ready(svc);
+        let svc_id = key(svc);
+        let aff = affinity(svc);
         let addrs = node_port_addrs(slices, ns(svc), name(svc), local_node, local_only, publish);
         let all_addrs = if local_only {
             node_port_addrs(slices, ns(svc), name(svc), local_node, false, publish)
@@ -417,6 +472,9 @@ pub fn build_node_rules(
                 _ => continue,
             };
             let Some(port) = sp["nodePort"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+                continue;
+            };
+            let Some(svc_port) = sp["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
                 continue;
             };
             let pname = sp["name"].as_str().unwrap_or("");
@@ -443,10 +501,13 @@ pub fn build_node_rules(
                             && ports.iter().any(|(n, _, p)| n == pname && *p == want_proto)
                     });
                     rules.push(NodeRule {
+                        svc: svc_id.clone(),
                         proto,
                         port,
+                        svc_port,
                         v6,
                         masq: false,
+                        aff: None,
                         eps: Vec::new(),
                         gap: Some(if has_cluster_eps {
                             NodePortGap::Drop
@@ -457,10 +518,13 @@ pub fn build_node_rules(
                     continue;
                 }
                 rules.push(NodeRule {
+                    svc: svc_id.clone(),
                     proto,
                     port,
+                    svc_port,
                     v6,
                     masq: !local_only,
+                    aff,
                     eps,
                     gap: None,
                 });
@@ -500,12 +564,19 @@ fn target(eps: &[(IpAddr, u16)], v6: bool) -> String {
     }
 }
 
+type AffObject = (String, u32, &'static str, (IpAddr, u16));
+
 fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool) -> String {
     let v6 = family == "ip6";
     let key = if v6 { "ip6 daddr" } else { "ip daddr" };
+    let saddr = if v6 { "ip6 saddr" } else { "ip saddr" };
+    let atype = if v6 { "ipv6_addr" } else { "ipv4_addr" };
     let mut dnat = Vec::new();
-    let mut aff_setup = String::new();
-    let mut aff_chains = String::new();
+    // Endpoint chains and affinity sets, keyed by chain name. One ServicePort
+    // is claimed by its ClusterIP rule and, when it has a NodePort, by the
+    // NodePort rule too; the map emits each object once, as upstream writes
+    // one endpoint chain per endpoint that every service path jumps into.
+    let mut aff_objects: BTreeMap<String, AffObject> = BTreeMap::new();
     let mut gaps = Vec::new();
     let mut masq = false;
     for n in nodes {
@@ -527,12 +598,22 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool)
         } else {
             ""
         };
+        let head = format!("fib daddr type local {} dport {} {}", n.proto, n.port, mark);
+        let Some(timeout) = n.aff else {
+            dnat.push(format!("{head}{}", target(&n.eps, v6)));
+            continue;
+        };
+        let mut pick = Vec::new();
+        for (i, ep) in n.eps.iter().enumerate() {
+            let (set, chain) = affinity_names(&n.svc, n.proto, n.svc_port, ep, Some(timeout));
+            aff_objects.insert(chain.clone(), (set.clone(), timeout, n.proto, *ep));
+            dnat.push(format!("{head}{saddr} @{set} goto {chain}"));
+            pick.push(format!("{i} : goto {chain}"));
+        }
         dnat.push(format!(
-            "fib daddr type local {} dport {} {}{}",
-            n.proto,
-            n.port,
-            mark,
-            target(&n.eps, v6)
+            "{head}numgen random mod {} vmap {{ {} }}",
+            n.eps.len(),
+            pick.join(", ")
         ));
     }
     for r in rules.iter().filter(|r| !r.eps.is_empty()) {
@@ -546,20 +627,10 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool)
             ));
             continue;
         };
-        let saddr = if v6 { "ip6 saddr" } else { "ip saddr" };
-        let atype = if v6 { "ipv6_addr" } else { "ipv4_addr" };
         let mut pick = Vec::new();
         for (i, ep) in r.eps.iter().enumerate() {
-            let (set, chain) = affinity_names(r, ep);
-            let chain_ref = format!("{family} {TABLE} {chain}");
-            aff_setup.push_str(&format!(
-                "add set {family} {TABLE} {set} {{ type {atype}; flags dynamic, timeout; timeout {timeout}s; }}\nadd chain {chain_ref}\n"
-            ));
-            aff_chains.push_str(&format!(
-                "flush chain {chain_ref}\nadd rule {chain_ref} update @{set} {{ {saddr} }}\nadd rule {chain_ref} meta l4proto {} {}\n",
-                r.proto,
-                target(&[*ep], v6)
-            ));
+            let (set, chain) = affinity_names(&r.svc, r.proto, r.port, ep, Some(timeout));
+            aff_objects.insert(chain.clone(), (set.clone(), timeout, r.proto, *ep));
             dnat.push(format!(
                 "{key} {} {} dport {} {saddr} @{set} goto {chain}",
                 r.ip, r.proto, r.port
@@ -573,6 +644,18 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool)
             r.port,
             r.eps.len(),
             pick.join(", ")
+        ));
+    }
+    let mut aff_setup = String::new();
+    let mut aff_chains = String::new();
+    for (chain, (set, timeout, proto, ep)) in &aff_objects {
+        let chain_ref = format!("{family} {TABLE} {chain}");
+        aff_setup.push_str(&format!(
+            "add set {family} {TABLE} {set} {{ type {atype}; flags dynamic, timeout; timeout {timeout}s; }}\nadd chain {chain_ref}\n"
+        ));
+        aff_chains.push_str(&format!(
+            "flush chain {chain_ref}\nadd rule {chain_ref} update @{set} {{ {saddr} }}\nadd rule {chain_ref} meta l4proto {proto} {}\n",
+            target(&[*ep], v6)
         ));
     }
     let mut vips: Vec<IpAddr> = rules.iter().map(|r| r.ip).collect();
@@ -700,10 +783,14 @@ async fn apply_proxy_rules(
     let transaction = script_with_cleanup(had_ip6, &script);
     crate::wg::run_cmd("nft", &["-f", "-"], Some(transaction.as_bytes())).await?;
     let stale = match previous {
-        Some((previous_rules, _)) => {
-            stale_affinity_lines(previous_rules, rules, has_ip6_table(&script))
-        }
-        None => listed_stale_affinity_lines(rules).await,
+        Some((previous_rules, previous_nodes)) => stale_affinity_lines(
+            previous_rules,
+            previous_nodes,
+            rules,
+            nodes,
+            has_ip6_table(&script),
+        ),
+        None => listed_stale_affinity_lines(rules, nodes).await,
     };
     if !stale.is_empty() {
         let cleanup = format!("{}\n", stale.join("\n"));
@@ -1695,6 +1782,7 @@ mod tests {
         assert_eq!(
             r[1],
             Rule {
+                svc: "d/none".into(),
                 ip: IpAddr::from(Ipv4Addr::new(10, 43, 0, 6)),
                 proto: "tcp",
                 port: 80,
@@ -1755,10 +1843,13 @@ mod tests {
             // The slices are IPv4-only: no v6 rule, so the ip6 table stays
             // closed on a single-stack node, as without the v6 proxier.
             vec![NodeRule {
+                svc: "d/web".into(),
                 proto: "tcp",
                 port: 30080,
+                svc_port: 80,
                 v6: false,
                 masq: true,
+                aff: None,
                 eps: vec![
                     (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080),
                     (IpAddr::from(Ipv4Addr::new(10, 42, 2, 4)), 8080),
@@ -1779,10 +1870,13 @@ mod tests {
         assert_eq!(
             build_node_rules(&sv, &sl, "n3"),
             vec![NodeRule {
+                svc: "d/web".into(),
                 proto: "tcp",
                 port: 30080,
+                svc_port: 80,
                 v6: false,
                 masq: false,
+                aff: None,
                 eps: vec![],
                 gap: Some(NodePortGap::Drop),
             }]
@@ -1807,10 +1901,13 @@ mod tests {
             assert_eq!(
                 build_node_rules(&sv, &sl, "n1"),
                 vec![NodeRule {
+                    svc: "d/web".into(),
                     proto: "tcp",
                     port: 30080,
+                    svc_port: 80,
                     v6: false,
                     masq: false,
+                    aff: None,
                     eps: vec![],
                     gap: Some(NodePortGap::Reject),
                 }]
@@ -1966,6 +2063,7 @@ mod tests {
     #[test]
     fn single_endpoint_is_plain_dnat() {
         let s = nft_script(&[Rule {
+            svc: "d/dns".into(),
             ip: IpAddr::from(Ipv4Addr::new(10, 43, 0, 1)),
             proto: "udp",
             port: 53,
@@ -1978,6 +2076,7 @@ mod tests {
     #[test]
     fn v6_single_endpoint_uses_brackets() {
         let s = nft_script(&[Rule {
+            svc: "d/dns".into(),
             ip: IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 5)),
             proto: "udp",
             port: 53,
@@ -1995,12 +2094,21 @@ mod tests {
 
     fn sticky_rule(eps: Vec<(IpAddr, u16)>, timeout: Option<u32>) -> Rule {
         Rule {
+            svc: "d/sticky".into(),
             ip: IpAddr::from(Ipv4Addr::new(10, 43, 0, 9)),
             proto: "tcp",
             port: 80,
             eps,
             aff: timeout,
         }
+    }
+
+    fn names(r: &Rule, ep: &(IpAddr, u16)) -> (String, String) {
+        affinity_names(&r.svc, r.proto, r.port, ep, r.aff)
+    }
+
+    fn stale(previous: &[Rule], current: &[Rule]) -> Vec<String> {
+        stale_affinity_lines(previous, &[], current, &[], false)
     }
 
     #[test]
@@ -2039,7 +2147,7 @@ mod tests {
             (IpAddr::from(Ipv4Addr::new(10, 42, 0, 3)), 80),
         ];
         let r = sticky_rule(eps.clone(), Some(30));
-        let names: Vec<(String, String)> = eps.iter().map(|ep| affinity_names(&r, ep)).collect();
+        let names: Vec<(String, String)> = eps.iter().map(|ep| names(&r, ep)).collect();
         let s = nft_script(&[r]);
         for (ep, (set, chain)) in eps.iter().zip(&names) {
             assert!(
@@ -2084,13 +2192,14 @@ mod tests {
             8080,
         );
         let r = Rule {
+            svc: "d/sticky".into(),
             ip: IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 9)),
             proto: "tcp",
             port: 80,
             eps: vec![ep],
             aff: Some(60),
         };
-        let (set, chain) = affinity_names(&r, &ep);
+        let (set, chain) = names(&r, &ep);
         let s = nft_script(&[r]);
         assert!(s.contains(&format!(
             "add set ip6 krab_svc {set} {{ type ipv6_addr; flags dynamic, timeout; timeout 60s; }}\nadd chain ip6 krab_svc {chain}\n"
@@ -2108,20 +2217,19 @@ mod tests {
         let kept = (IpAddr::from(Ipv4Addr::new(10, 42, 0, 2)), 80);
         let gone = (IpAddr::from(Ipv4Addr::new(10, 42, 0, 3)), 80);
         let previous = sticky_rule(vec![kept, gone], Some(30));
-        let (gone_set, gone_chain) = affinity_names(&previous, &gone);
-        let (kept_set, kept_chain) = affinity_names(&previous, &kept);
+        let (gone_set, gone_chain) = names(&previous, &gone);
+        let (kept_set, kept_chain) = names(&previous, &kept);
         let current = sticky_rule(vec![kept], Some(30));
         assert_eq!(
-            stale_affinity_lines(&[previous], &[current], false),
+            stale(&[previous], &[current]),
             vec![
                 format!("delete chain ip krab_svc {gone_chain}"),
                 format!("delete set ip krab_svc {gone_set}"),
             ]
         );
-        let lines = stale_affinity_lines(
+        let lines = stale(
             &[sticky_rule(vec![kept, gone], Some(30))],
             &[sticky_rule(vec![kept], Some(30))],
-            false,
         );
         assert!(
             lines
@@ -2134,13 +2242,12 @@ mod tests {
     #[test]
     fn timeout_change_rotates_the_set_but_keeps_the_chain() {
         let eps = vec![(IpAddr::from(Ipv4Addr::new(10, 42, 0, 2)), 80)];
-        let (old_set, chain) = affinity_names(&sticky_rule(eps.clone(), Some(60)), &eps[0]);
-        let (new_set, _) = affinity_names(&sticky_rule(eps.clone(), Some(30)), &eps[0]);
+        let (old_set, chain) = names(&sticky_rule(eps.clone(), Some(60)), &eps[0]);
+        let (new_set, _) = names(&sticky_rule(eps.clone(), Some(30)), &eps[0]);
         assert_ne!(old_set, new_set, "the timeout must enter the set name");
-        let lines = stale_affinity_lines(
+        let lines = stale(
             &[sticky_rule(eps.clone(), Some(60))],
             &[sticky_rule(eps, Some(30))],
-            false,
         );
         assert_eq!(lines, vec![format!("delete set ip krab_svc {old_set}")]);
         assert!(
@@ -2152,12 +2259,11 @@ mod tests {
     #[test]
     fn clearing_affinity_clears_its_objects() {
         let eps = vec![(IpAddr::from(Ipv4Addr::new(10, 42, 0, 2)), 80)];
-        let (set, chain) = affinity_names(&sticky_rule(eps.clone(), Some(30)), &eps[0]);
+        let (set, chain) = names(&sticky_rule(eps.clone(), Some(30)), &eps[0]);
         assert_eq!(
-            stale_affinity_lines(
+            stale(
                 &[sticky_rule(eps.clone(), Some(30))],
                 &[sticky_rule(eps, None)],
-                false,
             ),
             vec![
                 format!("delete chain ip krab_svc {chain}"),
@@ -2167,15 +2273,111 @@ mod tests {
     }
 
     #[test]
+    fn node_port_stickiness_shares_the_service_port_objects() {
+        let mut svc = np_svc("web", "");
+        svc["spec"]["sessionAffinity"] = json!("ClientIP");
+        svc["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"] = json!(60);
+        let (mut sv, sl) = np_maps("");
+        sv.insert("d/web".to_string(), svc);
+        let rules = build_rules(&sv, &sl);
+        let nodes = build_node_rules(&sv, &sl, "n1");
+        assert_eq!(
+            (nodes[0].svc.as_str(), nodes[0].svc_port, nodes[0].aff),
+            ("d/web", 80, Some(60)),
+            "the NodePort rule carries the ServicePort identity kube-proxy names by"
+        );
+        let eps = nodes[0].eps.clone();
+        assert_eq!(eps, rules[0].eps, "Cluster policy serves both paths");
+        let s = nft_script_with_nodes(&rules, &nodes);
+        let vip_vmap = "ip daddr 10.43.0.9 tcp dport 80 numgen random mod 2 vmap {";
+        let node_vmap = "fib daddr type local tcp dport 30080 meta mark set mark or 0x4000 numgen random mod 2 vmap {";
+        assert!(s.contains(vip_vmap), "missing the VIP pick in\n{s}");
+        assert!(s.contains(node_vmap), "missing the NodePort pick in\n{s}");
+        let mut pick = String::new();
+        for (i, ep) in eps.iter().enumerate() {
+            let (set, chain) = affinity_names("d/web", "tcp", 80, ep, Some(60));
+            assert_eq!(
+                s.matches(&format!("add set ip krab_svc {set} ")).count(),
+                1,
+                "both paths claim one object: it must be created once"
+            );
+            assert_eq!(
+                s.matches(&format!("flush chain ip krab_svc {chain}"))
+                    .count(),
+                1,
+                "one endpoint chain serves both paths in\n{s}"
+            );
+            assert!(
+                s.contains(&format!(
+                    "ip daddr 10.43.0.9 tcp dport 80 ip saddr @{set} goto {chain}\n"
+                )),
+                "the VIP path must consult the recorded clients of {set}"
+            );
+            assert!(
+                s.contains(&format!(
+                    "fib daddr type local tcp dport 30080 meta mark set mark or 0x4000 ip saddr @{set} goto {chain}\n"
+                )),
+                "the NodePort path must consult the same set {set}"
+            );
+            pick.push_str(&format!("{i} : goto {chain}"));
+            if i + 1 < eps.len() {
+                pick.push_str(", ");
+            }
+        }
+        assert!(s.contains(&format!("{node_vmap} {pick} }}")));
+        assert!(s.contains(&format!("{vip_vmap} {pick} }}")));
+    }
+
+    #[test]
+    fn losing_either_path_of_a_sticky_service_keeps_the_shared_objects() {
+        let eps = vec![(IpAddr::from(Ipv4Addr::new(10, 42, 0, 2)), 80)];
+        let (set, chain) = affinity_names("d/sticky", "tcp", 80, &eps[0], Some(30));
+        let rule = sticky_rule(eps.clone(), Some(30));
+        let node = NodeRule {
+            svc: "d/sticky".into(),
+            proto: "tcp",
+            port: 30080,
+            svc_port: 80,
+            v6: false,
+            masq: true,
+            aff: Some(30),
+            eps: eps.clone(),
+            gap: None,
+        };
+        // The NodePort goes away (type back to ClusterIP): the VIP still
+        // records the same clients, so nothing may be deleted.
+        assert_eq!(
+            stale_affinity_lines(
+                std::slice::from_ref(&rule),
+                std::slice::from_ref(&node),
+                std::slice::from_ref(&rule),
+                &[],
+                false,
+            ),
+            Vec::<String>::new()
+        );
+        // The whole service goes away: each shared object is deleted once.
+        let lines = stale_affinity_lines(&[rule], &[node], &[], &[], false);
+        assert_eq!(
+            lines,
+            vec![
+                format!("delete chain ip krab_svc {chain}"),
+                format!("delete set ip krab_svc {set}"),
+            ],
+            "one owner, one delete line per object"
+        );
+    }
+
+    #[test]
     fn affinity_cleanup_skips_the_ipv6_objects_after_its_table_is_removed() {
         let v4 = sticky_rule(vec![("10.42.0.2".parse().unwrap(), 80)], Some(30));
         let mut v6 = sticky_rule(vec![("fd00:42::2".parse().unwrap(), 80)], Some(30));
         v6.ip = "fd00:96::9".parse().unwrap();
         let previous = [v4, v6];
-        let cleanup = stale_affinity_lines(&previous, &[], false);
+        let cleanup = stale(&previous, &[]);
         assert_eq!(cleanup.len(), 2);
         assert!(cleanup.iter().all(|line| line.contains(" ip krab_svc ")));
-        let cleanup_with_retained_table = stale_affinity_lines(&previous, &[], true);
+        let cleanup_with_retained_table = stale_affinity_lines(&previous, &[], &[], &[], true);
         assert_eq!(cleanup_with_retained_table.len(), 4);
         assert!(
             cleanup_with_retained_table
@@ -2246,6 +2448,7 @@ mod tests {
         assert_eq!(
             dual[0],
             &Rule {
+                svc: "d/dual".into(),
                 ip: IpAddr::from(Ipv4Addr::new(10, 43, 0, 7)),
                 proto: "tcp",
                 port: 80,
@@ -2256,6 +2459,7 @@ mod tests {
         assert_eq!(
             dual[1],
             &Rule {
+                svc: "d/dual".into(),
                 ip: IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 7)),
                 proto: "tcp",
                 port: 80,
@@ -2298,6 +2502,7 @@ mod tests {
         assert_eq!(
             v6rule,
             &Rule {
+                svc: "d/v6only".into(),
                 ip: IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 8)),
                 proto: "tcp",
                 port: 80,
@@ -2314,6 +2519,7 @@ mod tests {
     #[test]
     fn losing_all_v6_rules_destroys_the_ip6_table() {
         let v4 = Rule {
+            svc: "d/a".into(),
             ip: IpAddr::from(Ipv4Addr::new(10, 43, 0, 1)),
             proto: "tcp",
             port: 80,
@@ -2321,6 +2527,7 @@ mod tests {
             aff: None,
         };
         let v6 = Rule {
+            svc: "d/b".into(),
             ip: IpAddr::from(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, 1)),
             proto: "tcp",
             port: 80,
@@ -2776,6 +2983,7 @@ mod tests {
 
     fn udp_rule(ip: &str, port: u16, eps: &[(&str, u16)]) -> Rule {
         Rule {
+            svc: format!("d/{ip}"),
             ip: ip.parse().unwrap(),
             proto: "udp",
             port,
@@ -2876,10 +3084,13 @@ mod tests {
         assert_eq!(
             build_node_rules(&sv, &sl, "n1"),
             vec![NodeRule {
+                svc: "d/web".into(),
                 proto: "tcp",
                 port: 30080,
+                svc_port: 80,
                 v6: false,
                 masq: true,
+                aff: None,
                 eps: vec![
                     (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080),
                     (IpAddr::from(Ipv4Addr::new(10, 42, 2, 4)), 8080),
