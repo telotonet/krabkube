@@ -1988,9 +1988,13 @@ impl<R: Runtime> Worker<R> {
             st["containerStatuses"] = json!(statuses);
             if !init_statuses.is_empty() {
                 st["initContainerStatuses"] = json!(init_statuses);
+            } else if st["initContainerStatuses"].is_array() {
+                st["initContainerStatuses"] = json!([]);
             }
             if !eph_statuses.is_empty() {
                 st["ephemeralContainerStatuses"] = json!(eph_statuses);
+            } else if st["ephemeralContainerStatuses"].is_array() {
+                st["ephemeralContainerStatuses"] = json!([]);
             }
             set_condition(p, "PodScheduled", true, "", "");
             if init_done {

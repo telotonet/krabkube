@@ -167,6 +167,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A Pod whose `initContainers` were removed from its spec in place — which
+  static Pod file edits and `krab serve` allow, while a real API server
+  rejects it — no longer keeps the removed init containers in
+  `.status.initContainerStatuses` (and the same for
+  `.status.ephemeralContainerStatuses`): the agent clears a field once the
+  Pod has no such containers, the way the kubelet's whole-status update
+  replaces it.
 - A projected volume whose `items[]` reference a key the `ConfigMap` or
   `Secret` does not have now fails the mount with the kubelet's own reason —
   `volume <name>: configmap references non-existent config key: <key>`

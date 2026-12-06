@@ -1718,6 +1718,57 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn removed_init_containers_clear_their_status_entries() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["busybox:1", "app:1"]));
+        let _t = start(&st, &rt, cfg("init-del"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-idel",
+                json!({
+                    "initContainers": [{"name": "i1", "image": "busybox:1"}],
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_i1")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        rt.set_state("krab_default_p_i1", "exited", 0);
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        assert_eq!(
+            status(&st, "pods/default/p")["initContainerStatuses"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"].as_object_mut().unwrap().remove("initContainers");
+            true
+        });
+        wait(|| {
+            status(&st, "pods/default/p")["initContainerStatuses"]
+                .as_array()
+                .is_some_and(|a| a.is_empty())
+        })
+        .await;
+        assert_eq!(
+            util::condition(&util::get(&st, "pods/default/p").unwrap(), "Initialized").unwrap()["status"],
+            "True"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn restartable_init_gates_main_and_survives_crash() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["side:1", "app:1"]));
