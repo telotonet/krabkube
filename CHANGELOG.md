@@ -177,6 +177,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kubectl logs --limit-bytes` now caps the streamed response in bytes and
+  ends a followed log stream when it reaches the limit.
+
 - With `--wireguard`, the agent now relaxes the kernel's reverse-path filter
   (`rp_filter` on the tunnel interface and on `all`) for the lifetime of the
   tunnel and restores it on exit (ADR 0017): a connection opened from a

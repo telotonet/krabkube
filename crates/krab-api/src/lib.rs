@@ -145,6 +145,7 @@ struct Query {
     tail: Option<usize>,
     timestamps: bool,
     since_seconds: Option<u64>,
+    log_limit_bytes: Option<String>,
     limit: Option<usize>,
     cont: Option<String>,
     bookmarks: bool,
@@ -211,6 +212,7 @@ fn parse_query(q: Option<&str>) -> Query {
             "tailLines" => out.tail = v.parse().ok(),
             "timestamps" => out.timestamps = v == "true",
             "sinceSeconds" => out.since_seconds = v.parse().ok(),
+            "limitBytes" => out.log_limit_bytes = Some(v),
             "limit" => out.limit = v.parse().ok().filter(|n| *n > 0),
             "continue" => out.cont = Some(v).filter(|s| !s.is_empty()),
             "allowWatchBookmarks" => out.bookmarks = v == "true" || v == "1",
@@ -1076,6 +1078,13 @@ fn start_watch<R: Runtime>(
 }
 
 async fn pod_log<R: Runtime>(app: &Arc<App<R>>, ns: &str, name: &str, q: &Query) -> Response<Body> {
+    let remaining = match q.log_limit_bytes.as_deref() {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(n) if n > 0 => Some(n as u64),
+            _ => return failure(400, "BadRequest", "limitBytes must be a positive integer"),
+        },
+        None => None,
+    };
     let Some(obj) = app.store.get(&format!("pods/{ns}/{name}")) else {
         return not_found_kind("Pod", name);
     };
@@ -1094,7 +1103,13 @@ async fn pod_log<R: Runtime>(app: &Arc<App<R>>, ns: &str, name: &str, q: &Query)
         Ok(rx) => Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "text/plain")
-            .body(Body::Chan(rx))
+            .body(match remaining {
+                Some(remaining) => Body::Limited {
+                    receiver: rx,
+                    remaining,
+                },
+                None => Body::Chan(rx),
+            })
             .unwrap(),
         Err(e) => failure(500, "InternalError", &format!("log stream failed: {e}")),
     }
@@ -1254,6 +1269,14 @@ mod tests {
         ));
         assert_eq!(q.timeout, MAX_WATCH_SECS);
         assert_eq!(q.container.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn log_byte_limit_is_independent_of_list_limit() {
+        let q = parse_query(Some("tailLines=2&limitBytes=1&limit=5"));
+        assert_eq!(q.log_limit_bytes.as_deref(), Some("1"));
+        assert_eq!(q.tail, Some(2));
+        assert_eq!(q.limit, Some(5));
     }
 
     #[test]
