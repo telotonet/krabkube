@@ -514,6 +514,17 @@ probe APIVersions sh -ec '
 '
 echo "Passed authenticated Kubernetes API Service check"
 
+dump_net_state() {
+  local n
+  for n in a b; do
+    if docker inspect --type container "${NODE}-$n" >/dev/null 2>&1; then
+      echo "node-$n net state:"
+      docker exec "${NODE}-$n" sh -c 'ip -4 addr show; ip -4 route show; wg show; nft list ruleset' 2>&1 \
+        | sed "s/^/[node-$n] /"
+    fi
+  done
+}
+
 # Node to pod across workers: a connection opened from one worker's host must
 # reach a pod running on the other, the [Conformance] "node-pod communication"
 # checks. Before the agent published the cluster Node addresses into its
@@ -525,7 +536,13 @@ for src in a b; do
   node_to_pod() {
     [[ "$(docker exec "${NODE}-$src" wget -qO- -T 5 "http://$tip:8080/hostname" 2>/dev/null)" == "$tpod" ]]
   }
-  WAIT=${WAIT:-60} wait_until node_to_pod
+  if ! WAIT=${WAIT:-60} wait_until node_to_pod; then
+    echo "node_to_pod failed: node-$src -> $tip ($tpod on node-$dst)" >&2
+    docker exec "${NODE}-$src" wget -qO- -T 5 "http://$tip:8080/hostname" 2>&1 \
+      | sed "s/^/[node-$src] /" >&2 || true
+    dump_net_state
+    exit 1
+  fi
 done
 echo "Passed node-to-pod connectivity between the krab workers"
 

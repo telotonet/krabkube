@@ -172,7 +172,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exclusion, so the reply carries the Pod's own address and the initiating
   node's socket accepts it instead of seeing a foreign source and letting the
   flow die half-open. With `--wireguard` this completes the node-to-Pod path
-  across the mesh.
+  across the mesh. The Pod's reply to a node address is likewise no longer
+  dropped by the forward chain's blocked private ranges: traffic addressed to
+  cluster node addresses is accepted ahead of those drops, so node-originated
+  flows get their answer back.
 - Every Pod status update now mirrors `metadata.generation` into
   `status.observedGeneration`, the way the kubelet reports progress: the
   `[Conformance]` Pod generation checks see the agent converge on each spec

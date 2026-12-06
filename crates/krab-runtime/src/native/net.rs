@@ -913,6 +913,13 @@ pub fn nft_script(
     for n in &cfg.allow {
         filt.push_str(&format!("\t\tiifname \"{br}\" ip daddr {n} accept\n"));
     }
+    if !node_ips.is_empty() {
+        let addrs: Vec<String> = node_ips.iter().map(Ipv4Addr::to_string).collect();
+        filt.push_str(&format!(
+            "\t\tiifname \"{br}\" ip daddr {{ {} }} accept\n",
+            addrs.join(", ")
+        ));
+    }
     let mut block: Vec<Subnet> = DEFAULT_BLOCK
         .iter()
         .filter_map(|c| Subnet::parse(c).ok())
@@ -2759,9 +2766,23 @@ table inet x {
             s.contains("oifname != \"krab0\" ip daddr != { 172.32.89.2, 172.32.89.5 } masquerade"),
             "{s}"
         );
+        // The pod's reply to a node address must also survive the forward
+        // chain itself: node addresses usually sit in a blocked private
+        // range, so the accept for them has to precede those drops.
+        assert!(
+            s.contains("iifname \"krab0\" ip daddr { 172.32.89.2, 172.32.89.5 } accept\n"),
+            "{s}"
+        );
+        let idx = |p: &str| s.find(p).unwrap();
+        assert!(
+            idx("ip daddr { 172.32.89.2, 172.32.89.5 } accept")
+                < idx("iifname \"krab0\" ip daddr 172.16.0.0/12 drop")
+        );
+        assert!(idx("iifname \"krab0\" ip daddr { 172.32.89") < idx("iifname \"krab0\" accept\n"));
         let plain = nft_script(&c, &[], &[], &[], &[]);
         assert!(!plain.contains("ip saddr { 172"));
         assert!(!plain.contains("ip daddr != {"));
+        assert!(!plain.contains("ip daddr { 172"));
     }
 
     #[test]
