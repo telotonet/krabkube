@@ -248,10 +248,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Apply CPU and memory request changes in place for regular native
   containers when their resize policy allows it. The agent verifies the
   cgroup weight before publishing the allocation.
-- Realign the cgroup CPU weight to the committed checkpoint after an agent
-  restart, including a kill between writing the weight and persisting the
-  checkpoint. A rolled-back request then converges to the committed spec,
-  and allocations stay hidden while the readback still disagrees.
+- Realign the whole committed startup contract (CPU weight and quota, memory
+  limit) to the checkpoint after an agent restart, including a kill between
+  writing the cgroup and persisting the checkpoint, and repair files an
+  outside writer tampered with. A rolled-back request then converges to the
+  committed spec, and allocations stay hidden while the readback still
+  disagrees.
 
 - Publish a terminal Pod phase after tearing down an evicted workload so
   controllers can process the disruption and continue cleanup.
