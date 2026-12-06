@@ -1064,6 +1064,48 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn host_port_conflict_fails_the_pod() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        rt.set_create_fail(
+            std::io::ErrorKind::AddrInUse,
+            "hostPort 21017/tcp is already used by another krab pod",
+        );
+        let _t = start(&st, &rt, cfg("hostport"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-hp",
+                json!({"containers": [{"name": "c", "image": "app:1",
+                    "ports": [{"hostPort": 21017, "containerPort": 21017, "protocol": "TCP"}]}]}),
+            ),
+        );
+        wait(|| {
+            let p = util::get(&st, "pods/default/p").unwrap();
+            p["status"]["phase"] == "Failed"
+                && p["status"]["reason"] == "UnexpectedAdmissionError"
+                && p["status"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("hostPort 21017/tcp"))
+        })
+        .await;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let p = util::get(&st, "pods/default/p").unwrap();
+        assert_eq!(p["status"]["phase"], "Failed");
+        assert_eq!(
+            reasons(&st)
+                .iter()
+                .filter(|r| r.as_str() == "UnexpectedAdmissionError")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shared_process_namespace_terminates_containers_from_before_the_gate() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

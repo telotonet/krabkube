@@ -649,6 +649,23 @@ impl<R: Runtime> Worker<R> {
         true
     }
 
+    async fn rejected_host_port(&mut self, err: String) {
+        let msg = format!("Pod was rejected: {err}");
+        self.event("UnexpectedAdmissionError", &msg, true);
+        self.teardown(false).await;
+        let uid = self.uid.clone();
+        util::update(&self.sh.store, &self.key, |p| {
+            if util::uid(p) != uid {
+                return false;
+            }
+            p["status"]["phase"] = json!("Failed");
+            p["status"]["reason"] = json!("UnexpectedAdmissionError");
+            p["status"]["message"] = json!(msg);
+            true
+        });
+        self.terminal = true;
+    }
+
     async fn evicted(&mut self) -> bool {
         let msg = s(&self.pod, "/metadata/annotations/krab.io~1evict").to_string();
         if msg.is_empty() {
@@ -1093,6 +1110,12 @@ impl<R: Runtime> Worker<R> {
                 );
             }
             _ => {}
+        }
+        if role != Role::Ephemeral
+            && let Err(e) = &res
+            && e.kind() == io::ErrorKind::AddrInUse
+        {
+            return self.rejected_host_port(e.to_string()).await;
         }
         let id = match res {
             Ok(id) => id,
@@ -1889,6 +1912,9 @@ impl<R: Runtime> Worker<R> {
     }
 
     fn write_status(&mut self) {
+        if self.terminal {
+            return;
+        }
         let init_done = self
             .init
             .iter()

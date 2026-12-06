@@ -12,6 +12,7 @@ pub struct State {
     pub pulls: Vec<String>,
     pub calls: Vec<String>,
     pub exec_code: HashMap<String, i64>,
+    pub create_fail: Option<(io::ErrorKind, String)>,
     pub stop_timeouts: Vec<(String, u64)>,
     pub networks: Vec<String>,
     pub aliases: HashMap<String, Vec<String>>,
@@ -63,6 +64,10 @@ impl Fake {
 
     pub fn set_exec(&self, name: &str, code: i64) {
         self.st.lock().unwrap().exec_code.insert(name.into(), code);
+    }
+
+    pub fn set_create_fail(&self, kind: io::ErrorKind, msg: &str) {
+        self.st.lock().unwrap().create_fail = Some((kind, msg.into()));
     }
 
     pub fn set_ip6(&self, name: &str, ip6: &str) {
@@ -145,6 +150,9 @@ impl Runtime for Fake {
         let mut st = self.st.lock().unwrap();
         if !st.images.contains(&spec.image) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "No such image"));
+        }
+        if let Some((kind, msg)) = &st.create_fail {
+            return Err(io::Error::new(*kind, msg.clone()));
         }
         if st.containers.values().any(|c| c.name == spec.name) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "conflict"));

@@ -182,6 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fail a Pod with `UnexpectedAdmissionError` when a hostPort is already taken
+  instead of retrying the container forever, so owning controllers recreate it.
+
 - Apply explicit CPU requests as scheduler shares when creating containers.
 
 - Publish a terminal Pod phase after tearing down an evicted workload so
