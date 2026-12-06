@@ -270,11 +270,11 @@ fn dual_stack_service_script_passes_nft_check() {
         "missing v4 nodeport line"
     );
     assert!(
-        script.contains("meta mark and 0x4000 == 0x4000 ip daddr != 224.0.0.0/4 masquerade"),
+        script.contains("meta mark and 0x4000 == 0x4000 ip daddr != 224.0.0.0/4 meta mark set mark xor 0x4000 masquerade"),
         "Cluster NodePort must masquerade in a postrouting chain"
     );
     assert!(
-        script.contains("meta mark and 0x4000 == 0x4000 ip6 daddr != ff00::/8 masquerade"),
+        script.contains("meta mark and 0x4000 == 0x4000 ip6 daddr != ff00::/8 meta mark set mark xor 0x4000 masquerade"),
         "the v6 table needs its own postrouting masquerade"
     );
     assert!(
