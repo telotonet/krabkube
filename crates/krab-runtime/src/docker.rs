@@ -54,8 +54,10 @@ struct Port {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct NetSettings {
+    // Docker writes `"Networks": null` for a detached container, so null and a
+    // missing key both mean "no networks" here.
     #[serde(default)]
-    networks: BTreeMap<String, Net>,
+    networks: Option<BTreeMap<String, Net>>,
 }
 
 #[derive(Deserialize)]
@@ -69,10 +71,8 @@ struct Net {
     aliases: Option<Vec<String>>,
 }
 
-fn endpoint_aliases(nets: &BTreeMap<String, Net>) -> Option<Vec<String>> {
-    if nets.is_empty() {
-        return None;
-    }
+fn endpoint_aliases(nets: Option<&BTreeMap<String, Net>>) -> Option<Vec<String>> {
+    let nets = nets.filter(|n| !n.is_empty())?;
     let mut aliases: Vec<String> = nets
         .values()
         .flat_map(|n| n.aliases.clone().unwrap_or_default())
@@ -465,10 +465,9 @@ impl Runtime for Docker {
                 let ip = i
                     .network_settings
                     .and_then(|n| {
-                        n.networks
-                            .into_values()
-                            .map(|n| n.ip)
-                            .find(|ip| !ip.is_empty())
+                        n.networks.and_then(|nets| {
+                            nets.into_values().map(|n| n.ip).find(|ip| !ip.is_empty())
+                        })
                     })
                     .unwrap_or_default();
                 ContainerInfo {
@@ -527,14 +526,12 @@ impl Runtime for Docker {
             info.labels = i.config.labels.unwrap_or_default();
         }
         if let Some(n) = i.network_settings {
-            if let Some(aliases) = endpoint_aliases(&n.networks) {
+            if let Some(aliases) = endpoint_aliases(n.networks.as_ref()) {
                 info.aliases = Some(aliases);
             }
             if let Some(ip) = n
                 .networks
-                .into_values()
-                .map(|n| n.ip)
-                .find(|ip| !ip.is_empty())
+                .and_then(|nets| nets.into_values().map(|n| n.ip).find(|ip| !ip.is_empty()))
             {
                 info.ip = ip;
             }
@@ -979,14 +976,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            endpoint_aliases(&n.networks),
+            endpoint_aliases(n.networks.as_ref()),
             Some(vec![
                 "web".to_string(),
                 "web.default.svc.cluster.local".to_string()
             ])
         );
         let empty: NetSettings = serde_json::from_value(json!({ "Networks": {} })).unwrap();
-        assert_eq!(endpoint_aliases(&empty.networks), None);
+        assert_eq!(endpoint_aliases(empty.networks.as_ref()), None);
+        // A detached container answers `"Networks": null`, which must parse as
+        // "no networks" instead of failing the whole response.
+        let null: NetSettings = serde_json::from_value(json!({ "Networks": null })).unwrap();
+        assert_eq!(endpoint_aliases(null.networks.as_ref()), None);
+        let item: ListItem = serde_json::from_value(json!({
+            "Id": "abc",
+            "NetworkSettings": { "Networks": null }
+        }))
+        .unwrap();
+        assert!(item.network_settings.unwrap().networks.is_none());
     }
 
     #[test]

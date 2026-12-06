@@ -167,6 +167,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Listing and inspecting containers works again on daemons that answer
+  `"Networks": null` (older or forked Docker builds): the network settings
+  deserialized that field as a map, so a single detached container — not
+  even a krab one — failed the whole `docker ps`/`inspect` parse, the same
+  class as the `Aliases` fix in 0.2.9. `null` now reads as "no networks",
+  like a missing key.
 - `status.containerStatuses[].containerID` now carries the running runtime's
   scheme (`docker://` with Docker, `native://` with the built-in runtime)
   instead of always claiming `docker://`.
