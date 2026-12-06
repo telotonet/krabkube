@@ -27,6 +27,7 @@ struct Request {
     uid: Option<String>,
     next_poll: Instant,
     terminal: Option<&'static str>,
+    issued: Option<Issued>,
 }
 
 #[derive(Default)]
@@ -136,6 +137,7 @@ impl Mounter {
             uid: None,
             next_poll: Instant::now(),
             terminal: None,
+            issued: None,
         })
     }
 
@@ -157,25 +159,28 @@ impl Mounter {
             .volumes
             .get(volume_name)
             .and_then(|state| state.mounted.as_ref());
-        if let Some(current) = current.filter(|m| m.available(m.refresh_at)) {
-            if !sources.trust.is_empty() {
-                sources
-                    .refresh_trust(&self.projector, &current.path, settings)
-                    .await?;
+        let renewal_error = if current.is_some_and(|m| m.available(m.refresh_at)) {
+            None
+        } else {
+            match self.renew(pod, volume_name, &sources, settings).await {
+                Ok(source) => return Ok(source),
+                Err(error) => Some(error),
             }
-            return Ok(current.source());
+        };
+        let current = self
+            .volumes
+            .get(volume_name)
+            .and_then(|state| state.mounted.as_ref())
+            .filter(|m| m.available(m.expires_at))
+            .ok_or_else(|| {
+                renewal_error.unwrap_or_else(|| "PodCertificate mount disappeared".into())
+            })?;
+        if !sources.trust.is_empty() {
+            sources
+                .refresh_trust(&self.projector, &current.path, settings)
+                .await?;
         }
-        let result = self.renew(pod, volume_name, &sources, settings).await;
-        if result.is_err()
-            && let Some(current) = self
-                .volumes
-                .get(volume_name)
-                .and_then(|state| state.mounted.as_ref())
-            && current.available(current.expires_at)
-        {
-            return Ok(current.source());
-        }
-        result
+        Ok(current.source())
     }
 
     async fn renew(
@@ -185,11 +190,16 @@ impl Mounter {
         sources: &Sources<'_>,
         settings: BundleMode,
     ) -> Result<VolSrc, String> {
-        if self
-            .volumes
-            .get(volume_name)
-            .is_none_or(|state| state.request.is_none())
+        let state = self.volumes.entry(volume_name.to_string()).or_default();
+        if state
+            .request
+            .as_ref()
+            .and_then(|r| r.issued.as_ref())
+            .is_some_and(|i| now_secs() >= i.expires_at)
         {
+            state.request = None;
+        }
+        if state.request.is_none() {
             let request = self.request(pod, sources.certificate).await?;
             self.volumes
                 .entry(volume_name.to_string())
@@ -198,12 +208,19 @@ impl Mounter {
         }
         let state = self.volumes.get_mut(volume_name).expect("volume inserted");
         let request = state.request.as_mut().expect("request inserted");
-        let Some(response) = request.poll(&self.client).await? else {
-            state.request = None;
-            return Err("PodCertificateRequest disappeared; retrying issuance".into());
-        };
-        let issued = issued_chain(&response, &request.private_key)?;
+        if request.issued.is_none() {
+            let Some(response) = request.poll(&self.client).await? else {
+                state.request = None;
+                return Err("PodCertificateRequest disappeared; retrying issuance".into());
+            };
+            request.issued = Some(issued_chain(&response, &request.private_key)?);
+        }
+        let issued = request.issued.as_ref().expect("certificate validated");
         let trust = sources.fetch_trust(&self.projector).await?;
+        if now_secs() >= issued.expires_at {
+            state.request = None;
+            return Err("PodCertificate expired before projection".into());
+        }
         let path = mount_dir(&self.root, uid(pod), volume_name)
             .map_err(|e| format!("could not prepare private PodCertificate mount: {e}"))?;
         let credentials = [request.private_key.as_bytes(), issued.pem.as_bytes()];
@@ -678,6 +695,78 @@ mod tests {
         response["status"]["conditions"] = json!([{"type": "Issued", "status": "True"}]);
         response["status"]["notAfter"] = json!(rfc3339(now - 1));
         assert!(issued_chain(&response, &key).is_err());
+    }
+
+    #[tokio::test]
+    async fn issued_certificate_survives_trust_lookup_failure_and_request_deletion() {
+        let (dir, client, api) = crate::projected::tests::api_fixture().await;
+        let mut mounter = Mounter::new(
+            client.clone(),
+            Projector::new(client, dir.path().into()),
+            dir.path().into(),
+            "n".into(),
+            "node-uid".into(),
+        );
+        let pod = json!({"metadata": {"name": "p", "uid": "pod-uid", "namespace": "d"},
+                         "spec": {"nodeName": "n"}});
+        let volume = json!({"name": "tls", "projected": {"sources": [
+            {"podCertificate": {"keyType": "ECDSAP256", "credentialBundlePath": "tls.pem"}},
+            {"clusterTrustBundle": {"name": "ca", "path": "ca.pem"}}
+        ]}});
+        let (certificate, private_key) =
+            krab_tls::csr::self_signed_serving("n", &["n".into()]).unwrap();
+        let now = now_secs();
+        let mut response = json!({
+            "metadata": {"namespace": "d", "name": "req", "uid": "request-uid"},
+            "spec": {"podUID": "pod-uid"}
+        });
+        mounter.volumes.entry("tls".into()).or_default().request = Some(Request {
+            body: response.clone(),
+            private_key,
+            uid: Some("request-uid".into()),
+            next_poll: Instant::now(),
+            terminal: None,
+            issued: None,
+        });
+        response["status"] = json!({
+            "certificateChain": certificate,
+            "notBefore": rfc3339(now - 60),
+            "beginRefreshAt": rfc3339(now + 30),
+            "notAfter": rfc3339(now + 60),
+            "conditions": [{"type": "Issued", "status": "True"}]
+        });
+        let request_path = format!("/apis/{API}/namespaces/d/podcertificaterequests/req");
+        api.objects
+            .lock()
+            .unwrap()
+            .insert(request_path.clone(), response);
+        api.unavailable
+            .lock()
+            .unwrap()
+            .push(format!("/apis/{API}/clustertrustbundles/ca"));
+
+        assert!(
+            mounter
+                .prepare(&pod, &volume)
+                .await
+                .is_err_and(|error| error.contains("ClusterTrustBundle"))
+        );
+        api.objects.lock().unwrap().remove(&request_path);
+        let request = mounter
+            .volumes
+            .get_mut("tls")
+            .unwrap()
+            .request
+            .as_mut()
+            .unwrap();
+        assert!(request.issued.is_some());
+        request.next_poll = Instant::now();
+        assert!(
+            mounter
+                .prepare(&pod, &volume)
+                .await
+                .is_err_and(|error| error.contains("ClusterTrustBundle"))
+        );
     }
 
     #[test]

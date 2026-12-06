@@ -896,7 +896,7 @@ impl Projector {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -958,9 +958,9 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct FakeApi {
-        objects: Arc<std::sync::Mutex<HashMap<String, Value>>>,
-        unavailable: Arc<std::sync::Mutex<Vec<String>>>,
+    pub(crate) struct FakeApi {
+        pub(crate) objects: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+        pub(crate) unavailable: Arc<std::sync::Mutex<Vec<String>>>,
         token_posts: Arc<std::sync::atomic::AtomicUsize>,
         token_expiry: Arc<std::sync::Mutex<Option<String>>>,
     }
@@ -1057,7 +1057,7 @@ mod tests {
         }
     }
 
-    async fn api_fixture() -> (tempfile::TempDir, Arc<Client>, FakeApi) {
+    pub(crate) async fn api_fixture() -> (tempfile::TempDir, Arc<Client>, FakeApi) {
         let dir = tempfile::tempdir().unwrap();
         let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
         let acceptor = krab_tls::tls::acceptor(&pki).unwrap();
