@@ -2038,6 +2038,67 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore]
+    async fn cached_image_volume_mounts_read_only_without_execution() {
+        use crate::ImageVolumePull;
+
+        let dir = root("image-volume-mount");
+        let runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
+        let image = "unused.invalid/krab-volume:fixture";
+        let target = dir.join("mount");
+        fs::create_dir(&target).unwrap();
+        let missing = runtime
+            .mount_image_volume(image, ImageVolumePull::Never, None, &target)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(!sys::is_mounted(&target));
+
+        let layer = "a".repeat(64);
+        let layer_dir = dir.join("layers").join(&layer);
+        fs::create_dir(&layer_dir).unwrap();
+        fs::write(layer_dir.join("data"), b"fixture").unwrap();
+        fs::copy("/bin/true", layer_dir.join("program")).unwrap();
+        let record = ImageRecord {
+            layers: vec![layer],
+            ..Default::default()
+        };
+        fs::write(
+            runtime.image_path(image),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        runtime
+            .mount_image_volume(image, ImageVolumePull::IfNotPresent, None, &target)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(target.join("data")).unwrap(), b"fixture");
+        assert_eq!(
+            fs::write(target.join("write"), b"must be read only")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS),
+        );
+        assert_eq!(
+            std::process::Command::new(target.join("program"))
+                .status()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        sys::umount(&target).unwrap();
+        runtime
+            .mount_image_volume(image, ImageVolumePull::Never, None, &target)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(target.join("data")).unwrap(), b"fixture");
+        sys::umount(&target).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn existing_kubelet_containers_leave_restarts_to_the_worker() {
         let mut meta = Meta {

@@ -21,7 +21,7 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets --features krabkube/logind -- -D warnings
           cargo test --locked --workspace --features krabkube/logind
-      - name: Native pod network integration
+      - name: Native pod network and image volume integration
         run: |
           set -o pipefail
           sudo apt-get install -y iproute2 nftables
@@ -30,7 +30,8 @@ jobs:
           test -x "$binary"
           sudo unshare --net --mount --propagation private bash -euc '
             ip link set lo up
-            exec "$1" --ignored --exact native::net::tests::pod_network_end_to_end
+            "$1" --ignored --exact native::net::tests::pod_network_end_to_end
+            exec "$1" --ignored --exact native::tests::cached_image_volume_mounts_read_only_without_execution
           ' bash "$binary"
       - name: Dual-stack service proxy nft validation
         run: |

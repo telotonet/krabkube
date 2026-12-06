@@ -407,6 +407,16 @@ budget. The restart scenario added the stale-table check and it passed:
 removes krab_svc ip6 rules for services deleted while the agent was down.
 [Dual-stack restart run](https://github.com/telotonet/krabkube/actions/runs/47504562149)
 
+## Exact baseline for the December 6 conformance changes (2026-12-06)
+
+The same runner measured 7032 KiB idle and 9584 KiB with 20 Pods for
+`14eec23`, and 6988 KiB idle and 9596 KiB with 20 Pods for `57cab4f`.
+The change was -44 KiB idle and +12 KiB under load, with zero restarts
+on both sides. Both fit the idle and 20-Pod budgets. This pair measures
+the commits introducing PodCertificate, startup resource status and
+image volumes together.
+[Exact-commit RSS pair](https://github.com/telotonet/krabkube/actions/runs/47653797651)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
