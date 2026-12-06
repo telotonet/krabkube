@@ -1,7 +1,7 @@
 use super::probe::{self, Kind};
 use super::spec::{
-    Ctx, SPEC_HASH, VolSrc, container_spec, default_pull_policy, forbidden_sysctl,
-    prepare_volume_sources, pull_credentials, spec_hash, unsupported_pod_feature,
+    Ctx, SPEC_HASH, VolSrc, container_spec_with_volume_paths, default_pull_policy,
+    forbidden_sysctl, prepare_volume_sources, pull_credentials, spec_hash, unsupported_pod_feature,
 };
 use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
 use crate::util::{self, name, ns, s, set_condition, terminating, uid};
@@ -984,13 +984,14 @@ impl<R: Runtime> Worker<R> {
         let Some(vols) = self.vols.as_ref() else {
             return;
         };
-        let mut spec = match container_spec(
+        let mut spec = match container_spec_with_volume_paths(
             &ctx,
             &cjson,
             role == Role::Init,
             vols,
             &sh.cfg.network,
             aliases.clone(),
+            &|name| sh.rt.local_volume_path(name),
         ) {
             Ok(s) => s,
             Err(e) => return self.fail_create(role, i, "CreateContainerConfigError", e),

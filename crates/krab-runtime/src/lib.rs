@@ -319,6 +319,9 @@ pub trait Runtime: Send + Sync + 'static {
     fn remove_volume(&self, _name: &str) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(unsupported()) }
     }
+    fn local_volume_path(&self, _name: &str) -> io::Result<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
     fn exec_run(
         &self,
         _id: &str,

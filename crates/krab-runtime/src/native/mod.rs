@@ -1069,7 +1069,12 @@ fn to_info(m: &Meta) -> ContainerInfo {
 fn ensure_volume(v: &Path) -> io::Result<()> {
     match fs::create_dir(v) {
         Ok(()) => fs::set_permissions(v, fs::Permissions::from_mode(0o777)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && v.is_dir() => Ok(()),
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(v).is_ok_and(|m| m.is_dir()) =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e),
     }
 }
@@ -1741,6 +1746,18 @@ impl Runtime for Native {
 
     async fn disconnect_network(&self, container: &str, _network: &str) -> io::Result<()> {
         self.ensure_managed(container).map(|_| ())
+    }
+
+    fn local_volume_path(&self, name: &str) -> io::Result<Option<PathBuf>> {
+        if !name.starts_with("krab_") || !crate::policy::data_key_ok(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid volume name",
+            ));
+        }
+        let path = self.inner.root.join("volumes").join(name);
+        ensure_volume(&path)?;
+        Ok(Some(path))
     }
 
     async fn remove_volume(&self, name: &str) -> io::Result<()> {

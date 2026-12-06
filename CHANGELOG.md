@@ -182,6 +182,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Expand `subPathExpr` from container environment variables and mount the
+  selected directory within the same native EmptyDir volume. Missing variables
+  and paths that could escape the volume block container creation.
+
 - `kubectl logs --limit-bytes` now caps the streamed response in bytes and
   ends a followed log stream when it reaches the limit.
 

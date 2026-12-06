@@ -8,7 +8,7 @@ use krab_runtime::{
 };
 use krab_store::MemStore;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
@@ -437,6 +437,16 @@ pub fn mounts_in(
     vols: &HashMap<String, VolSrc>,
     pin: Option<&Path>,
 ) -> Result<Vec<Mount>, String> {
+    mounts_with_env(c, vols, pin, &[], &|_| Ok(None))
+}
+
+fn mounts_with_env(
+    c: &Value,
+    vols: &HashMap<String, VolSrc>,
+    pin: Option<&Path>,
+    env: &[(String, String)],
+    local_volume: &impl Fn(&str) -> std::io::Result<Option<PathBuf>>,
+) -> Result<Vec<Mount>, String> {
     let mut out = Vec::new();
     for (i, m) in c["volumeMounts"]
         .as_array()
@@ -449,9 +459,20 @@ pub fn mounts_in(
             return Err(format!("invalid mountPath {dst:?}"));
         }
         let ro = m["readOnly"].as_bool() == Some(true);
-        let sub = s(m, "/subPath");
+        let raw_sub = s(m, "/subPath");
+        let expression = s(m, "/subPathExpr");
         let Some(v) = vols.get(s(m, "/name")) else {
             continue;
+        };
+        let expanded;
+        let sub = if expression.is_empty() {
+            raw_sub
+        } else {
+            if !raw_sub.is_empty() {
+                return Err("subPath and subPathExpr are mutually exclusive".into());
+            }
+            expanded = expand_sub_path(expression, env)?;
+            expanded.as_str()
         };
         out.push(match v {
             VolSrc::Bind(p) => Mount::Bind {
@@ -464,17 +485,33 @@ pub fn mounts_in(
                 dst,
                 read_only: true,
             },
-            VolSrc::Named(_) if !sub.is_empty() => {
-                return Err(format!(
-                    "subPath {sub:?} is not supported for emptyDir volume {:?}",
-                    s(m, "/name")
-                ));
+            VolSrc::Named(name) if !sub.is_empty() => {
+                let path = local_volume(name)
+                    .map_err(|e| format!("volume {:?}: {e}", s(m, "/name")))?
+                    .ok_or_else(|| {
+                        format!(
+                            "subPath {sub:?} is not supported for emptyDir volume {:?}",
+                            s(m, "/name")
+                        )
+                    })?;
+                let base = path.to_str().ok_or("volume path is not valid UTF-8")?;
+                Mount::Bind {
+                    src: pinned(base, sub, pin, i)?,
+                    dst,
+                    read_only: ro,
+                }
             }
             VolSrc::Named(n) => Mount::Volume {
                 name: n.clone(),
                 dst,
                 read_only: ro,
             },
+            VolSrc::Tmpfs if !sub.is_empty() => {
+                return Err(format!(
+                    "subPath is not supported for volume {:?}",
+                    s(m, "/name")
+                ));
+            }
             VolSrc::Tmpfs => Mount::Tmpfs { dst },
         });
     }
@@ -550,33 +587,63 @@ fn service_env_for_domain(
     out
 }
 
-fn expand(v: &str, env: &[(String, String)]) -> String {
+fn expand_refs(v: &str, mut resolve: impl FnMut(&str, &mut String)) -> String {
     let mut out = String::with_capacity(v.len());
     let mut rest = v;
-    while let Some(i) = rest.find("$(") {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i + 2..];
-        match tail.find(')') {
-            Some(j) => {
-                let key = &tail[..j];
-                match env.iter().rev().find(|(k, _)| k == key) {
-                    Some((_, val)) => out.push_str(val),
-                    None => {
-                        out.push_str("$(");
-                        out.push_str(key);
-                        out.push(')');
-                    }
-                }
-                rest = &tail[j + 1..];
-            }
-            None => {
-                out.push_str(&rest[i..]);
-                rest = "";
-            }
+    while let Some((head, tail)) = rest.split_once('$') {
+        out.push_str(head);
+        if let Some(after) = tail.strip_prefix('$') {
+            out.push('$');
+            rest = after;
+        } else if let Some((key, after)) = tail.strip_prefix('(').and_then(|v| v.split_once(')')) {
+            resolve(key, &mut out);
+            rest = after;
+        } else {
+            out.push('$');
+            rest = tail;
         }
     }
     out.push_str(rest);
     out
+}
+
+fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn expand(v: &str, env: &[(String, String)]) -> String {
+    expand_refs(v, |key, out| match env_value(env, key) {
+        Some(value) => out.push_str(value),
+        None => {
+            out.push_str("$(");
+            out.push_str(key);
+            out.push(')');
+        }
+    })
+}
+
+fn expand_sub_path(expression: &str, env: &[(String, String)]) -> Result<String, String> {
+    let mut missing = BTreeSet::new();
+    let expanded = expand_refs(expression, |key, out| {
+        if let Some(value) = env_value(env, key).filter(|v| !v.is_empty()) {
+            out.push_str(value);
+        } else {
+            missing.insert(key.to_string());
+        }
+    });
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing value for {}",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !rel_path_ok(&expanded) {
+        return Err("expanded subPath must be relative and stay within the volume".into());
+    }
+    Ok(expanded)
 }
 
 fn field_ref(ctx: &Ctx, path: &str) -> Option<String> {
@@ -1007,6 +1074,18 @@ pub fn container_spec(
     network: &str,
     aliases: Vec<String>,
 ) -> Result<ContainerSpec, String> {
+    container_spec_with_volume_paths(ctx, c, init, vols, network, aliases, &|_| Ok(None))
+}
+
+pub(super) fn container_spec_with_volume_paths(
+    ctx: &Ctx,
+    c: &Value,
+    init: bool,
+    vols: &HashMap<String, VolSrc>,
+    network: &str,
+    aliases: Vec<String>,
+    local_volume: &impl Fn(&str) -> std::io::Result<Option<PathBuf>>,
+) -> Result<ContainerSpec, String> {
     let pod = ctx.pod;
     let env = build_env(ctx, c)?;
     let strs = |v: &Value| -> Vec<String> {
@@ -1118,7 +1197,7 @@ pub fn container_spec(
         restart: RestartPolicy::Never,
         memory_bytes: limit("memory").map(|m| m as i64),
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
-        mounts: mounts_in(c, vols, ctx.subpaths)?,
+        mounts: mounts_with_env(c, vols, ctx.subpaths, &env, local_volume)?,
         hostname: Some(truncate_hostname(name(pod), hostname)?),
         hostname_domain,
         dns_search: dns.search,
@@ -1291,6 +1370,84 @@ mod tests {
         assert_eq!(
             build(&pod(json!({})), &local).unwrap().seccomp.as_deref(),
             Some("Localhost")
+        );
+    }
+
+    #[test]
+    fn sub_path_expr_reuses_the_empty_dir_and_retries_with_updated_annotations() {
+        let store = MemStore::new(1 << 20, 16);
+        let root = std::env::temp_dir().join(format!("krab-subpath-expr-{}", util::rand_suffix(8)));
+        fs::create_dir(&root).unwrap();
+        let mut pod = json!({
+            "metadata": {"name": "p", "namespace": "default", "uid": "u1"},
+            "spec": {"volumes": [{"name": "data", "emptyDir": {}}]}
+        });
+        let container = json!({
+            "name": "c",
+            "env": [
+                {"name": "POD", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+                {"name": "DIR", "valueFrom": {"fieldRef": {"fieldPath": "metadata.annotations['dir']"}}}
+            ],
+            "volumeMounts": [
+                {"name": "data", "mountPath": "/path", "subPathExpr": "$(DIR)/$(POD)"},
+                {"name": "data", "mountPath": "/whole"}
+            ],
+        });
+        let vols = prepare_volumes(&store, &pod, &root, &[], false).unwrap();
+        let build = |pod: &Value| {
+            let ctx = Ctx {
+                store: &store,
+                pod,
+                node: "n1",
+                cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
+                pod_ip: "",
+                pod_ip6: "",
+                host_ip: "",
+                subpaths: None,
+                allow_host_network: false,
+                allow_caps: &[],
+                allow_privileged: false,
+            };
+            container_spec_with_volume_paths(
+                &ctx,
+                &container,
+                false,
+                &vols,
+                "krab",
+                vec![],
+                &|name| {
+                    assert_eq!(name, "krab_u1_data");
+                    Ok(Some(root.clone()))
+                },
+            )
+        };
+        assert_eq!(build(&pod).unwrap_err(), "missing value for DIR");
+        for invalid in ["/tmp", "..", "safe/../other"] {
+            pod["metadata"]["annotations"]["dir"] = json!(invalid);
+            assert!(build(&pod).unwrap_err().contains("stay within the volume"));
+        }
+        pod["metadata"]["annotations"]["dir"] = json!("ready");
+        let spec = build(&pod).unwrap();
+        let expected = fs::canonicalize(&root).unwrap().join("ready/p");
+        assert!(expected.is_dir());
+        assert!(
+            matches!(&spec.mounts[0], Mount::Bind { src, dst, read_only: false }
+            if Path::new(src) == expected && dst == "/path")
+        );
+        assert!(matches!(&spec.mounts[1], Mount::Volume { name, dst, .. }
+            if name == "krab_u1_data" && dst == "/whole"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sub_path_expr_preserves_escaped_references() {
+        assert_eq!(
+            expand_sub_path("$$(MISSING)/literal", &[]).unwrap(),
+            "$(MISSING)/literal"
+        );
+        assert_eq!(
+            expand_sub_path("$(B)/$(A)/$(B)", &[]).unwrap_err(),
+            "missing value for A, B"
         );
     }
 
