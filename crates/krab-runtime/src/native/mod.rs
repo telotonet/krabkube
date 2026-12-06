@@ -779,6 +779,17 @@ impl Native {
 
     async fn launch_inner(&self, id: String, expect: Option<u64>) -> io::Result<()> {
         let (meta, epoch) = {
+            // The restart mount must not overlap the image GC's window between its
+            // in-use snapshot and the layer deletions: a GC that snapshotted before
+            // this entry reached the map could otherwise remove the layers of a rootfs
+            // this mount is about to establish. The GC re-checks under this lock in the
+            // opposite direction (gc -> state), so taking it before the state lock
+            // keeps the one legal order.
+            let _gc = self
+                .inner
+                .image_volume_gc
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut g = self.lock();
             let e = g.get_mut(&id).ok_or_else(|| not_found(&id))?;
             if e.removing && expect.is_none() {
@@ -2373,6 +2384,59 @@ mod tests {
         let result = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("create_container must resume once image GC releases the lock");
+        let _ = fs::remove_dir_all(dir);
+        assert!(
+            result.is_err(),
+            "the overlay mount must fail without privileges"
+        );
+    }
+
+    #[test]
+    fn rootfs_restart_mount_waits_for_the_image_gc_lock() {
+        let dir = root("image-gc-restart-lock");
+        let runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
+        let id = "krab_default_p_c";
+        fs::create_dir(dir.join("layers").join("a".repeat(64).as_str())).unwrap();
+        for part in ["rootfs", "upper", "work"] {
+            fs::create_dir_all(runtime.dir(id).join(part)).unwrap();
+        }
+        runtime.lock().insert(
+            id.into(),
+            Entry {
+                meta: Meta {
+                    id: id.into(),
+                    image: "fixture:latest".into(),
+                    layers: vec!["a".repeat(64)],
+                    state: "exited".into(),
+                    ..Default::default()
+                },
+                stopping: false,
+                epoch: 0,
+                backoff_ms: 0,
+                launched: None,
+                starting: false,
+                removing: false,
+            },
+        );
+        let gc = runtime.inner.image_volume_gc.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let restarter = runtime.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = tx.send(rt.block_on(restarter.launch(id, Some(0))));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(1000))
+                .is_err(),
+            "restart mounted the rootfs while image GC held the lock"
+        );
+        drop(gc);
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("restart must resume once image GC releases the lock");
         let _ = fs::remove_dir_all(dir);
         assert!(
             result.is_err(),
