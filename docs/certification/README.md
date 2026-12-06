@@ -159,21 +159,25 @@ mkdir ./results; tar xzf "$outfile" -C ./results
 sonobuoy delete --wait --all
 ```
 
-The `--non-blocking-taints` argument lets the Sonobuoy e2e runner report while the
-control-plane node stays tainted; all conformance workload pods still run on the krab
-workers (verified during the run: the tainted control plane reports
-`Unschedulable`/taints and workload pods land only on `krab1`/`krab2`).
+The `--non-blocking-taints` argument lets the e2e suite start while the control
+plane keeps its `NoSchedule` taint. Before Sonobuoy starts, the automated
+fixture verifies that a two-replica workload lands on `krab1` and `krab2`
+and that both pods can serve requests.
 
 ## Automated reproduction
 
-The exact recorded run was produced by a single GitHub Actions job (360-min
-`ubuntu-latest`): it builds krab with the Rust stable toolchain
+The GitHub Actions job uses an `ubuntu-latest` runner with a 360-minute
+timeout. It builds krab with the Rust stable toolchain
 (`x86_64-unknown-linux-musl`), downloads youki v0.8.0 and Sonobuoy v0.57.6 (both
 pinned by sha256, as above), then executes `bench/kubeadm-certified.sh` from the krab
-v0.2.10 source tree with `KRAB`, `YOUKI`, `SONOBUOY` environment variables pointing at
+source tree with `KRAB`, `YOUKI`, `SONOBUOY` environment variables pointing at
 those binaries. The script creates the whole cluster described above inside Docker
 (one control-plane node, two krab workers, the `spread` two-pod anti-affinity
 placement check that asserts both pods land on `krab1`/`krab2`, cross-node HTTP
 checks, then the `sonobuoy run --mode=certified-conformance` command above with
 `--wait=340 --timeout=19800`), and writes `e2e.log`, `junit_01.xml` and
 `results.tar.gz` as job artifacts.
+
+The worker image includes `journalctl` for Sonobuoy's built-in `systemd-logs`
+plugin. The worker journals are empty in this fixture. Agent output is
+available in the Docker container logs.
