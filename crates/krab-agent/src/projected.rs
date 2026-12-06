@@ -76,8 +76,24 @@ fn put_cm(
     }
 }
 
-fn downward(pod: &Value, field: &str) -> String {
-    match field {
+fn downward(pod: &Value, field: &str) -> Option<String> {
+    if let Some(rest) = field.strip_suffix("']")
+        && let Some((path, key)) = rest.split_once("['")
+    {
+        let map = match path {
+            "metadata.labels" => "labels",
+            "metadata.annotations" => "annotations",
+            _ => return None,
+        };
+        return Some(
+            pod["metadata"][map]
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        );
+    }
+    Some(match field {
         "metadata.name" => name(pod).to_string(),
         "metadata.namespace" => ns(pod).to_string(),
         "metadata.uid" => uid(pod).to_string(),
@@ -94,8 +110,8 @@ fn downward(pod: &Value, field: &str) -> String {
             lines.sort();
             lines.join("\n")
         }
-        _ => String::new(),
-    }
+        _ => return None,
+    })
 }
 
 fn mirror_object(store: &MemStore, kind: &str, mut obj: Value) {
@@ -321,6 +337,26 @@ impl Projector {
                     };
                     match self.fetch(kind, &namespace, s(body, "/name")).await {
                         Some(o) => {
+                            if body["optional"].as_bool() != Some(true)
+                                && let Some(items) = body["items"].as_array()
+                            {
+                                for item in items {
+                                    let key = s(item, "/key");
+                                    if o["data"].get(key).is_none()
+                                        && o["binaryData"].get(key).is_none()
+                                    {
+                                        rejected.get_or_insert_with(|| {
+                                            if kind == "secrets" {
+                                                format!("references non-existent secret key: {key}")
+                                            } else {
+                                                format!(
+                                                    "configmap references non-existent config key: {key}"
+                                                )
+                                            }
+                                        });
+                                    }
+                                }
+                            }
                             fetched.insert(i, o);
                         }
                         None if body["optional"].as_bool() != Some(true) => {
@@ -328,6 +364,21 @@ impl Projector {
                             rejected.get_or_insert_with(|| format!("{kind} {name:?} not found"));
                         }
                         None => {}
+                    }
+                } else if src["downwardAPI"].is_object() {
+                    for item in src["downwardAPI"]["items"].as_array().into_iter().flatten() {
+                        if item["fieldRef"].is_object() {
+                            let field = s(item, "/fieldRef/fieldPath");
+                            if downward(&snapshot, field).is_none() {
+                                rejected.get_or_insert_with(|| {
+                                    if field.contains("['") {
+                                        format!("fieldPath {field:?} does not support subscript")
+                                    } else {
+                                        format!("unsupported fieldPath: {field}")
+                                    }
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -400,7 +451,7 @@ impl Projector {
                     let Some(o) = fetched.get(&i) else {
                         continue;
                     };
-                    let all: Vec<(String, Vec<u8>)> = o["data"]
+                    let mut all: Vec<(String, Vec<u8>)> = o["data"]
                         .as_object()
                         .into_iter()
                         .flatten()
@@ -414,6 +465,14 @@ impl Projector {
                             (k.clone(), bytes)
                         })
                         .collect();
+                    for (k, val) in o["binaryData"].as_object().into_iter().flatten() {
+                        if !all.iter().any(|(n, _)| n == k) {
+                            all.push((
+                                k.clone(),
+                                util::base64_decode(val.as_str().unwrap_or("")).unwrap_or_default(),
+                            ));
+                        }
+                    }
                     let items: Vec<(String, String)> = match body["items"].as_array() {
                         Some(items) => items
                             .iter()
@@ -437,7 +496,10 @@ impl Projector {
                     for i in src["downwardAPI"]["items"].as_array().into_iter().flatten() {
                         let field = s(i, "/fieldRef/fieldPath");
                         if !field.is_empty() {
-                            put(s(i, "/path"), downward(&snapshot, field).into_bytes());
+                            put(
+                                s(i, "/path"),
+                                downward(&snapshot, field).unwrap_or_default().into_bytes(),
+                            );
                         } else if i["resourceFieldRef"].is_object() {
                             let want = s(i, "/resourceFieldRef/containerName");
                             let found = ["containers", "initContainers"]
@@ -694,10 +756,16 @@ mod tests {
     #[test]
     fn downward_fields() {
         let pod = json!({"metadata": {"name": "p", "namespace": "n", "uid": "u", "labels": {"a": "b"}}, "spec": {"nodeName": "node"}});
-        assert_eq!(downward(&pod, "metadata.namespace"), "n");
-        assert_eq!(downward(&pod, "spec.nodeName"), "node");
-        assert_eq!(downward(&pod, "metadata.labels"), "a=\"b\"");
-        assert_eq!(downward(&pod, "nope"), "");
+        assert_eq!(downward(&pod, "metadata.namespace").as_deref(), Some("n"));
+        assert_eq!(downward(&pod, "spec.nodeName").as_deref(), Some("node"));
+        assert_eq!(
+            downward(&pod, "metadata.labels").as_deref(),
+            Some("a=\"b\"")
+        );
+        assert_eq!(downward(&pod, "metadata.labels['a']").as_deref(), Some("b"));
+        assert_eq!(downward(&pod, "metadata.labels['zz']").as_deref(), Some(""));
+        assert_eq!(downward(&pod, "metadata.name['a']"), None);
+        assert_eq!(downward(&pod, "nope"), None);
     }
 
     #[derive(Clone)]
@@ -978,6 +1046,189 @@ mod tests {
         assert!(
             vol.get(reject).is_none(),
             "a resolved projection must drop the rejection"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_projection_names_a_missing_key() {
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        let (dir, client, api) = api_fixture().await;
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] =
+            json!([{"configMap": {"name": "late", "items": [{"key": "absent", "path": "a"}]}}]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert!(vol["projected"].is_object());
+        assert_eq!(
+            vol[reject],
+            json!("configmap references non-existent config key: absent"),
+            "a missing item key must fail the volume with the reason the kubelet reports"
+        );
+        assert!(
+            util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none(),
+            "a rejected projection must not publish a synthetic ConfigMap"
+        );
+        api.objects.lock().unwrap().insert(
+            "/api/v1/namespaces/d/configmaps/late".into(),
+            json!({"metadata": {"name": "late", "namespace": "d"}, "data": {"absent": "x"}}),
+        );
+        let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        proj.convert(&store, &mut scratch, true).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        assert!(vol.get(reject).is_none());
+        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        assert_eq!(cm["data"]["a"], "x");
+    }
+
+    #[tokio::test]
+    async fn rejected_projection_names_the_empty_key() {
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        let (dir, client, api) = api_fixture().await;
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] =
+            json!([{"configMap": {"name": "late", "items": [{"key": "", "path": "e"}]}}]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(
+            vol[reject],
+            json!("configmap references non-existent config key: "),
+            "an empty key is never found and says so with the kubelet's message"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_secret_projection_names_the_missing_key() {
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        let (dir, client, api) = api_fixture().await;
+        api.objects.lock().unwrap().insert(
+            "/api/v1/namespaces/d/secrets/s1".into(),
+            json!({"metadata": {"name": "s1", "namespace": "d"}, "data": {"present": "cHJlc2VudA=="}}),
+        );
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] =
+            json!([{"secret": {"name": "s1", "items": [{"key": "gone", "path": "g"}]}}]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(
+            vol[reject],
+            json!("references non-existent secret key: gone"),
+            "the secret payload reports the secret's own wording"
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_projection_skips_a_missing_key() {
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        let (dir, client, api) = api_fixture().await;
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] = json!([
+            {"configMap": {"name": "late", "optional": true,
+                "items": [{"key": "gone", "path": "g"}, {"key": "k", "path": "k"}]}}
+        ]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        assert!(vol.get(reject).is_none());
+        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        assert_eq!(cm["data"]["k"], "v");
+        assert!(cm["data"].get("g").is_none());
+    }
+
+    #[tokio::test]
+    async fn binary_data_projected_key_is_published() {
+        let (dir, client, api) = api_fixture().await;
+        let raw = [0xffu8, 0xfeu8];
+        api.objects.lock().unwrap().insert(
+            "/api/v1/namespaces/d/configmaps/late".into(),
+            json!({"metadata": {"name": "late", "namespace": "d"},
+                   "binaryData": {"b": encode_b64(&raw)}}),
+        );
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] =
+            json!([{"configMap": {"name": "late", "items": [{"key": "b", "path": "b"}]}}]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        assert_eq!(cm["binaryData"]["b"], encode_b64(&raw));
+    }
+
+    #[tokio::test]
+    async fn rejected_projection_names_an_unknown_field_path() {
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        let (dir, client, _api) = api_fixture().await;
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client.clone(), dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] = json!([
+            {"downwardAPI": {"items": [{"path": "x", "fieldRef": {"fieldPath": "spec.podIP"}}]}}
+        ]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(
+            vol[reject],
+            json!("unsupported fieldPath: spec.podIP"),
+            "an unknown field path must fail the volume with the kubelet's message"
+        );
+        assert!(util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none());
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj2"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] = json!([
+            {"downwardAPI": {"items": [
+                {"path": "x", "fieldRef": {"fieldPath": "metadata.name['a']"}}
+            ]}}
+        ]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(
+            vol[reject],
+            json!("fieldPath \"metadata.name['a']\" does not support subscript")
+        );
+    }
+
+    #[tokio::test]
+    async fn subscripted_label_projection_publishes_values() {
+        let (dir, client, _api) = api_fixture().await;
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["metadata"]["labels"] = json!({"app": "prod"});
+        pod["spec"]["volumes"][0]["projected"]["sources"] = json!([
+            {"downwardAPI": {"items": [
+                {"path": "app", "fieldRef": {"fieldPath": "metadata.labels['app']"}},
+                {"path": "none", "fieldRef": {"fieldPath": "metadata.labels['nope']"}}
+            ]}}
+        ]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").expect("published");
+        assert_eq!(cm["data"]["app"], "prod");
+        assert_eq!(
+            cm["data"]["none"], "",
+            "a valid subscript naming an absent label is an empty file, not an error"
         );
     }
 

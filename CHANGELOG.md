@@ -167,6 +167,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A projected volume whose `items[]` reference a key the `ConfigMap` or
+  `Secret` does not have now fails the mount with the kubelet's own reason —
+  `volume <name>: configmap references non-existent config key: <key>`
+  (the same wording for a missing `Secret` key and for an unknown
+  `downwardAPI` `fieldPath`, which previously produced an empty file) —
+  instead of silently omitting the file and reporting the Pod as running.
+  Keys found only in a `ConfigMap`'s `binaryData` project correctly now, and
+  a subscripted `metadata.labels['key']` / `metadata.annotations['key']`
+  path carries the label value, empty when the label is absent, as the
+  kubelet writes it. `optional` sources keep skipping missing keys silently.
 - A projected volume whose `ConfigMap` or `Secret` source cannot be resolved
   now says which source is missing: the `FailedMount` reads
   `volume <name>: configmaps "<name>" not found`, the error the kubelet
