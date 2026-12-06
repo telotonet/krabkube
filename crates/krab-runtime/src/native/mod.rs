@@ -646,6 +646,36 @@ impl Native {
         Ok(rec)
     }
 
+    fn save_image_record(&self, record: &ImageRecord) -> io::Result<()> {
+        let _gc = self
+            .inner
+            .image_volume_gc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let path = self.image_path(&record.image);
+        match fs::read(&path) {
+            Ok(previous)
+                if serde_json::from_slice::<ImageRecord>(&previous)
+                    .is_ok_and(|old| !old.layers.is_empty() && old.layers != record.layers) =>
+            {
+                let retired = self
+                    .inner
+                    .root
+                    .join("images")
+                    .join(format!("retired-{}.json", registry::sha256_hex(&previous)));
+                if !retired.try_exists()? {
+                    write_atomic(&retired, &previous)?;
+                }
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        write_atomic(
+            &path,
+            &serde_json::to_vec(record).map_err(io::Error::other)?,
+        )
+    }
+
     fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut m = self
             .inner
@@ -1014,10 +1044,7 @@ impl Native {
             layers: hexes,
             config: cfg,
         };
-        write_atomic(
-            &self.image_path(image),
-            &serde_json::to_vec(&rec).map_err(io::Error::other)?,
-        )
+        self.save_image_record(&rec)
     }
 
     fn exec_cmd(&self, m: &Meta, cmd: &[String], tty: bool) -> io::Result<Command> {
@@ -1223,21 +1250,18 @@ impl Native {
             .image_volume_gc
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (used_imgs, used_layers) = {
+        let (used_imgs, in_use): (_, BTreeSet<Vec<String>>) = {
             let g = self.lock();
             (
                 g.values().map(|e| self.image_path(&e.meta.image)).collect(),
-                g.values()
-                    .flat_map(|e| e.meta.layers.iter().cloned())
-                    .collect(),
+                g.values().map(|e| e.meta.layers.clone()).collect(),
             )
         };
         #[cfg(target_os = "linux")]
-        let mounted_images: BTreeSet<_> =
-            mounted_image_layers(&fs::read_to_string("/proc/self/mountinfo")?).collect();
-        #[cfg(not(target_os = "linux"))]
-        let mounted_images = BTreeSet::<Vec<String>>::new();
-        Self::collect_unused_images(&root, used_imgs, used_layers, mounted_images, || {
+        let in_use = mounted_image_layers(&fs::read_to_string("/proc/self/mountinfo")?)
+            .chain(in_use)
+            .collect();
+        Self::collect_unused_images(&root, used_imgs, in_use, || {
             free().is_none_or(|f| f >= high)
         })
     }
@@ -1245,11 +1269,10 @@ impl Native {
     fn collect_unused_images(
         root: &Path,
         used_imgs: BTreeSet<PathBuf>,
-        mut used_layers: BTreeSet<String>,
-        mounted_images: BTreeSet<Vec<String>>,
+        in_use: BTreeSet<Vec<String>>,
         enough_free_space: impl Fn() -> bool,
     ) -> io::Result<usize> {
-        used_layers.extend(mounted_images.iter().flatten().cloned());
+        let mut used_layers: BTreeSet<_> = in_use.iter().flatten().cloned().collect();
         let mut recs: Vec<(SystemTime, PathBuf, ImageRecord)> = Vec::new();
         for ent in fs::read_dir(root.join("images"))?.flatten() {
             let path = ent.path();
@@ -1264,7 +1287,7 @@ impl Native {
             let fresh = mtime
                 .elapsed()
                 .is_ok_and(|a| a < Duration::from_secs(IMAGE_GC_MIN_AGE));
-            if used_imgs.contains(&path) || fresh || mounted_images.contains(&rec.layers) {
+            if used_imgs.contains(&path) || fresh || in_use.contains(&rec.layers) {
                 used_layers.extend(rec.layers.iter().cloned());
             } else {
                 recs.push((mtime, path, rec));
@@ -2127,13 +2150,55 @@ mod tests {
             .set_modified(UNIX_EPOCH + Duration::from_secs(86_400))
             .unwrap();
         let collect = |mounts| {
-            Native::collect_unused_images(&dir, BTreeSet::new(), BTreeSet::new(), mounts, || false)
-                .unwrap()
+            Native::collect_unused_images(&dir, BTreeSet::new(), mounts, || false).unwrap()
         };
         assert_eq!(collect(BTreeSet::from([record.layers])), 0);
         assert!(image.exists() && layer_dir.exists());
         assert_eq!(collect(BTreeSet::new()), 1);
         assert!(!image.exists() && !layer_dir.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retagged_image_layers_remain_collectable_after_the_last_mount() {
+        let dir = root("image-gc-retag");
+        let runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
+        let old_layer = "a".repeat(64);
+        let new_layer = "b".repeat(64);
+        let old_dir = dir.join("layers").join(&old_layer);
+        let new_dir = dir.join("layers").join(&new_layer);
+        fs::create_dir(&old_dir).unwrap();
+        fs::create_dir(&new_dir).unwrap();
+        let mut record = ImageRecord {
+            image: "fixture:latest".into(),
+            layers: vec![old_layer.clone()],
+            ..Default::default()
+        };
+        runtime.save_image_record(&record).unwrap();
+        record.layers = vec![new_layer];
+        runtime.save_image_record(&record).unwrap();
+        assert_eq!(runtime.load_image(&record.image).unwrap(), record);
+        let retired = fs::read_dir(dir.join("images"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("retired-")
+            })
+            .unwrap();
+        fs::File::open(&retired)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(86_400))
+            .unwrap();
+        let collect = |mounts| {
+            Native::collect_unused_images(&dir, BTreeSet::new(), mounts, || false).unwrap()
+        };
+        assert_eq!(collect(BTreeSet::from([vec![old_layer]])), 0);
+        assert!(old_dir.exists());
+        assert_eq!(collect(BTreeSet::new()), 1);
+        assert!(!old_dir.exists() && new_dir.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
