@@ -70,15 +70,16 @@ pub struct Rule {
 }
 
 /// `SessionAffinityConfig.clientIP.timeoutSeconds` as kube-proxy reads it:
-/// the apiserver defaults it to 10800 and validates the range, so anything
-/// unusable falls back to that default. The bound is what a kernel
-/// `u32`-millisecond set timeout can hold.
+/// the apiserver defaults it to 10800 and only rejects negative values, so
+/// anything unusable falls back to that default. The value reaches the nft
+/// set timeout verbatim, and the kernel keeps set timeouts as `u64`
+/// milliseconds, so every non-negative `int32` the API can carry fits.
 fn affinity(svc: &Value) -> Option<u32> {
     if s(svc, "/spec/sessionAffinity") != "ClientIP" {
         return None;
     }
     match svc["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"].as_u64() {
-        Some(t) if (1..=4_294_967).contains(&t) => Some(t as u32),
+        Some(t) if (1..=u64::from(u32::MAX)).contains(&t) => Some(t as u32),
         _ => Some(10_800),
     }
 }
@@ -2122,6 +2123,9 @@ mod tests {
             ("sticky", "10.43.0.20", json!(60)),
             ("defaulted", "10.43.0.21", Value::Null),
             ("clamped", "10.43.0.22", json!(0)),
+            ("pastms", "10.43.0.23", json!(4_294_968)),
+            ("int32max", "10.43.0.24", json!(2_147_483_647)),
+            ("pastu32", "10.43.0.25", json!(4_294_967_296u64)),
         ] {
             let mut spec = json!({"metadata": {"name": name, "namespace": "d"},
                 "spec": {"clusterIP": ip, "sessionAffinity": "ClientIP",
@@ -2141,6 +2145,9 @@ mod tests {
         assert_eq!(aff("10.43.0.20"), Some(60));
         assert_eq!(aff("10.43.0.21"), Some(10_800));
         assert_eq!(aff("10.43.0.22"), Some(10_800));
+        assert_eq!(aff("10.43.0.23"), Some(4_294_968));
+        assert_eq!(aff("10.43.0.24"), Some(2_147_483_647));
+        assert_eq!(aff("10.43.0.25"), Some(10_800));
         assert_eq!(aff("10.43.0.5"), None);
     }
 
