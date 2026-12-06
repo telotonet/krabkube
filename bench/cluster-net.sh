@@ -553,7 +553,7 @@ for n in a b; do echo "RSS node-$n during network checks: $(rss ${NODE}-$n) KiB"
 # 20 new connections from the one client pod must answer from a single hostname,
 # where the numgen spread above needed both. The [Conformance] "switch session
 # affinity" specs exercise this nft path through the agent's service chains.
-kc apply -f - <<'EOY'
+kci apply -f - >/dev/null <<'EOY'
 apiVersion: v1
 kind: Service
 metadata: {name: web-aff}
