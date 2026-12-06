@@ -579,6 +579,66 @@ for src in a b; do
 done
 echo "Passed node-to-pod connectivity between the krab workers"
 
+# NodePorts must answer on the node's own addresses on both workers: with
+# kube-proxy removed from krab nodes the agent's DNAT is the only one there.
+# web runs on node-b, web2 on node-a, so Cluster policy answers from either
+# node with either pod and Local policy answers only with the local pod.
+kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Service
+metadata: {name: web-np}
+spec:
+  type: NodePort
+  selector: {app: web}
+  ports: [{name: http, port: 80, targetPort: http, nodePort: 31313}]
+EOY
+NPA=$(kc get node node-a -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+NPB=$(kc get node node-b -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+np_answer() {
+  local output
+  if ! output=$(docker exec "${NODE}-$1" wget -qO- -T 5 "$2" 2>&1); then
+    echo "node-$1 -> $2 failed: $output" >&2
+    return 1
+  fi
+  if [[ "$output" != *"$3"* ]]; then
+    echo "node-$1 -> $2 answered '$output', want '$3'" >&2
+    return 1
+  fi
+}
+np_refused() {
+  local output
+  if output=$(docker exec "${NODE}-$1" wget -qO- -T 5 "$2" 2>&1); then
+    echo "node-$1 -> $2 answered despite Local policy: $output" >&2
+    return 1
+  fi
+  if [[ "$output" != *"Connection refused"* ]]; then
+    echo "node-$1 -> $2 did not refuse: $output" >&2
+    return 1
+  fi
+}
+np_gate() {
+  if ! WAIT=${WAIT:-60} wait_until "$@"; then
+    echo "NodePort gate failed: node-$2 -> $3 (want $4)" >&2
+    kc describe svc web-np >&2 || true
+    dump_net_state
+    exit 1
+  fi
+}
+np_gate np_answer a "http://$NPA:31313/hostname" web
+np_gate np_answer a "http://$NPB:31313/hostname" web
+np_gate np_answer b "http://$NPA:31313/hostname" web
+np_gate np_answer b "http://$NPB:31313/hostname" web
+probe web wget -qO- -T 5 "http://$NPA:31313/hostname" || {
+  echo "NodePort failed: in-cluster client to node-a" >&2
+  exit 1
+}
+kc patch svc web-np -p '{"spec":{"externalTrafficPolicy":"Local"}}' >/dev/null
+np_gate np_answer a "http://$NPA:31313/hostname" web2
+np_gate np_answer b "http://$NPB:31313/hostname" web
+np_gate np_refused b "http://$NPA:31313/hostname" _
+kc delete svc web-np --wait=true
+echo "Passed NodePort DNAT on the krab workers"
+
 # A ClusterIP whose Service has no ready endpoints must refuse connections at
 # once (kube-proxy REJECT), not time out: without the reject rule the SYN is
 # routed via the default gateway and leaves the node masqueraded.

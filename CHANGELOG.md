@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--service-proxy` now DNATs NodePorts on the node's own addresses
+  (`fib daddr type local`), both address families, TCP and UDP: `Cluster`
+  (the default policy) balances across every ready endpoint and
+  masquerades the connection so remote endpoints answer through this
+  node, while `Local` DNATs only the endpoints running on this node and
+  keeps the client address. A NodePort with no endpoint to serve gets no
+  rule and the kernel refuses it, as an unprogrammed kube-proxy chain
+  does; headless Services publishing a nodePort are covered too. This is
+  the `[Conformance]` "functioning NodePort service" path on clusters
+  where kube-proxy runs on no krab worker.
 - The agent now honours `spec.hostnameOverride`: it takes precedence over
   `spec.hostname` and the Pod name, is validated as a lowercase RFC 1123
   subdomain (invalid values fail the Pod with a clear message, like the

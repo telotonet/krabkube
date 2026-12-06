@@ -177,6 +177,19 @@ from the node resolver. The mode is IPv4-primary: IPv6 between pods on
 different workers is not routed yet (cross-node traffic stays IPv4), and
 IPv6-only nodes and IPv6 hostPort are not supported (ADR 0011).
 
+## NodePort
+
+With `--service-proxy` the agent also DNATs NodePorts on the node's own
+addresses (`fib daddr type local`), both families, TCP and UDP, resolving
+the endpoint by the port name and `targetPort` like the ClusterIP rules.
+`externalTrafficPolicy: Cluster` (the default) balances across every ready
+endpoint and masquerades the connection, so an endpoint on another worker
+answers through this node; `externalTrafficPolicy: Local` DNATs only the
+endpoints running on this node and keeps the client address. A NodePort
+with no endpoint to serve gets no rule and the kernel refuses the
+connection, as an unprogrammed kube-proxy chain does. Headless Services
+that publish a nodePort are covered too.
+
 ## Limitations
 - Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
@@ -203,4 +216,5 @@ IPv6-only nodes and IPv6 hostPort are not supported (ADR 0011).
 - No per-pod seccomp profiles (the operator profile is set with `--native-seccomp-profile`); no `subPath` on disk-backed emptyDir.
 - Service-name aliases (`<svc>`, `<svc>.<ns>.svc.<domain>` as Docker network aliases and managed `/etc/hosts` entries for endpoint Pods) are opt-in via `--service-aliases` (off by default): they resolve straight to endpoint Pod IPs, bypassing ClusterIP balancing and the `port → targetPort` mapping, and on native workers the `/etc/hosts` entries shadow cluster DNS answers for those names. Cluster DNS (`--cluster-dns`) is the supported discovery path. With the flag set, the agent watches core/v1 `Endpoints` and reconnects endpoint Pods with the new alias list whenever the Service endpoints change (a short network break, the address may change); without it the agent never reads `Endpoints`.
 - Cluster DNS (`--cluster-dns`) answers `A`/`AAAA` for Service names (ClusterIP and headless, with the full ready-endpoint list), `SRV` for named Service ports, `PTR` for ClusterIPs and `CNAME` for ExternalName Services; an `A`/`AAAA` query for an ExternalName Service carries the target's addresses behind the CNAME, followed through in-zone records first and through the upstream resolver otherwise. Out-of-zone queries go to the `kube-system/kube-dns` Service's ready endpoints while it has them (so cluster DNS configuration — Corefile forwards, stub domains — applies to pods scheduled on krab), and to the node's own resolver otherwise (a cluster without cluster DNS, or one whose DNS is not up yet). Headless Services also serve per-endpoint address records: each ready endpoint answers at `<hostname>.<service>.<namespace>.svc.<domain>` (or its dotted-dashed address when the endpoint has no hostname), like CoreDNS, so a Pod's `<hostname>.<subdomain>.<namespace>.svc.<domain>` FQDN resolves both through DNS and through the managed `/etc/hosts`. Pods not published through a headless Service have no address records (CoreDNS `pods insecure`-style `<ip>.<namespace>.pod.<domain>` names are not served).
+- NodePort with `externalTrafficPolicy: Cluster` is always masqueraded, so the endpoint Pod never sees the client address there (kube-proxy preserves it in-cluster); the stale UDP flow cleanup above covers ClusterIP flows only, NodePort UDP flows age out on their own; SCTP is not proxied on NodePorts, as it is not on ClusterIPs.
 - Not CNCF-certified; see `bench/RESULTS.md` for the `[NodeConformance]` results.
