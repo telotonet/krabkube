@@ -643,6 +643,9 @@ fn pick_resolver(text: &str) -> Option<SocketAddr> {
         } else if v6.is_none()
             && let Ok(a) = raw.parse::<Ipv6Addr>()
             && !a.is_unspecified()
+            // Link-local without a scope is not a send-to target either (Linux
+            // wants `%iface`); skipping it keeps the fallback reachable.
+            && !a.is_unicast_link_local()
         {
             v6 = Some(a);
         }
@@ -1061,6 +1064,13 @@ mod tests {
         );
         assert_eq!(pick_resolver("nameserver 0.0.0.0\nnameserver ::\n"), None);
         assert_eq!(pick_resolver("nameserver fe80::1%eth0\n"), None);
+        // glibc allows an unscoped link-local; forwarding there can never
+        // connect, so it must not beat the fallback either.
+        assert_eq!(pick_resolver("nameserver fe80::1\n"), None);
+        assert_eq!(
+            pick_resolver("nameserver fe80::abcd\nnameserver 2001:db8::1\n").unwrap(),
+            SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 53))
+        );
         assert_eq!(pick_resolver(""), None);
     }
 
