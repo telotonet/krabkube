@@ -200,6 +200,10 @@ mod tests {
         assert!(!matches_startup_resources(path, &resources, 4096));
         fs::write(path.join("memory.max"), "16773120\n").unwrap();
         assert!(!matches_startup_resources(path, &resources, 4096));
+        fs::write(path.join("memory.max"), "16777217\n").unwrap();
+        assert!(!matches_startup_resources(path, &resources, 4096));
+        fs::write(path.join("memory.max"), "16781311\n").unwrap();
+        assert!(!matches_startup_resources(path, &resources, 4096));
         fs::write(path.join("memory.max"), "16777216\n").unwrap();
         fs::write(path.join("cpu.weight"), "80\n").unwrap();
         assert!(!matches_startup_resources(path, &resources, 4096));
