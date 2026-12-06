@@ -304,27 +304,17 @@ fn target(eps: &[(IpAddr, u16)], v6: bool) -> String {
 fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
     let v6 = family == "ip6";
     let key = if v6 { "ip6 daddr" } else { "ip daddr" };
-    let mut body = String::new();
+    let mut dnat = Vec::new();
     let mut masq = false;
     for n in nodes {
-        // The kernel accepts `masquerade` only in a postrouting chain, so mark
-        // the Cluster-policy packet with kube-proxy's masquerade bit here and
-        // SNAT in the postrouting chain below. The endpoint's answer then
-        // returns to the node that opened the flow, whose conntrack undoes
-        // both NATs; this is the SNAT kube-proxy applies to Cluster NodePort
-        // traffic. Without it an answer from a remote endpoint would reach the
-        // client with a Pod source while the socket waits for the node
-        // address. Local keeps the client source and skips the mark, as
-        // upstream: its answer always crosses this node's conntrack. The mark
-        // also keeps ClusterIP flows to the same endpoints unsnatted.
         let mark = if n.masq {
             masq = true;
             "meta mark set mark or 0x4000 "
         } else {
             ""
         };
-        body.push_str(&format!(
-            "\t\tfib daddr type local {} dport {} {}{}\n",
+        dnat.push(format!(
+            "fib daddr type local {} dport {} {}{}",
             n.proto,
             n.port,
             mark,
@@ -332,8 +322,8 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
         ));
     }
     for r in rules.iter().filter(|r| !r.eps.is_empty()) {
-        body.push_str(&format!(
-            "\t\t{key} {} {} dport {} {}\n",
+        dnat.push(format!(
+            "{key} {} {} dport {} {}",
             r.ip,
             r.proto,
             r.port,
@@ -343,30 +333,54 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
     let mut vips: Vec<IpAddr> = rules.iter().map(|r| r.ip).collect();
     vips.sort();
     vips.dedup();
-    let filters = if vips.is_empty() {
-        String::new()
+    let reject = if vips.is_empty() {
+        Vec::new()
     } else {
         let list = vips
             .iter()
             .map(|ip| ip.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let reject = format!("\t\tct state new {key} {{ {list} }} reject\n");
-        format!(
-            "\tchain filter-input {{\n\t\ttype filter hook input priority filter; policy accept;\n{reject}\t}}\n\tchain filter-forward {{\n\t\ttype filter hook forward priority filter; policy accept;\n{reject}\t}}\n\tchain filter-output {{\n\t\ttype filter hook output priority filter; policy accept;\n{reject}\t}}\n"
-        )
+        vec![format!("ct state new {key} {{ {list} }} reject")]
     };
     let postrouting = if masq {
         let mcast = if v6 { "ff00::/8" } else { "224.0.0.0/4" };
-        format!(
-            "\tchain postrouting {{\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tmeta mark and 0x4000 == 0x4000 {key} != {mcast} masquerade\n\t}}\n"
-        )
+        vec![format!(
+            "meta mark and 0x4000 == 0x4000 {key} != {mcast} masquerade"
+        )]
     } else {
-        String::new()
+        Vec::new()
     };
-    format!(
-        "table {family} {TABLE} {{}}\ndelete table {family} {TABLE}\ntable {family} {TABLE} {{\n\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{body}\t}}\n\tchain output {{\n\t\ttype nat hook output priority -100; policy accept;\n{body}\t}}\n{postrouting}{filters}}}\n"
-    )
+    let mut script = format!("table {family} {TABLE} {{}}\n");
+    for (chain, hook, rules) in [
+        ("prerouting", "nat hook prerouting priority dstnat", &dnat),
+        ("output", "nat hook output priority -100", &dnat),
+        (
+            "postrouting",
+            "nat hook postrouting priority srcnat",
+            &postrouting,
+        ),
+        ("filter-input", "filter hook input priority filter", &reject),
+        (
+            "filter-forward",
+            "filter hook forward priority filter",
+            &reject,
+        ),
+        (
+            "filter-output",
+            "filter hook output priority filter",
+            &reject,
+        ),
+    ] {
+        let chain = format!("{family} {TABLE} {chain}");
+        script.push_str(&format!(
+            "add chain {chain} {{ type {hook}; policy accept; }}\nflush chain {chain}\n"
+        ));
+        for rule in rules {
+            script.push_str(&format!("add rule {chain} {rule}\n"));
+        }
+    }
+    script
 }
 
 pub fn nft_script(rules: &[Rule]) -> String {
@@ -1342,7 +1356,7 @@ mod tests {
         );
         let s = nft_script(&r);
         assert!(s.contains("ip daddr 10.43.0.5 tcp dport 80 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }"));
-        assert!(s.starts_with("table ip krab_svc {}\ndelete table ip krab_svc\n"));
+        assert!(s.starts_with("table ip krab_svc {}\nadd chain ip krab_svc prerouting"));
         assert_eq!(s.matches("dnat to numgen").count(), 2);
         assert!(!s.contains("ip6"));
     }
@@ -1418,8 +1432,8 @@ mod tests {
         let (sv, sl) = np_maps("");
         let nodes = build_node_rules(&sv, &sl, "n1");
         let s = nft_script_with_nodes(&build_rules(&sv, &sl), &nodes);
-        let node_line = "\t\tfib daddr type local tcp dport 30080 meta mark set mark or 0x4000 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }\n";
-        let masq_chain = "\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tmeta mark and 0x4000 == 0x4000 ip daddr != 224.0.0.0/4 masquerade\n\t}\n";
+        let node_line = "add rule ip krab_svc prerouting fib daddr type local tcp dport 30080 meta mark set mark or 0x4000 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }\n";
+        let masq_chain = "add chain ip krab_svc postrouting { type nat hook postrouting priority srcnat; policy accept; }\nflush chain ip krab_svc postrouting\nadd rule ip krab_svc postrouting meta mark and 0x4000 == 0x4000 ip daddr != 224.0.0.0/4 masquerade\n";
         assert!(s.contains(node_line), "missing node line in\n{s}");
         assert!(
             s.contains(masq_chain),
@@ -1487,7 +1501,7 @@ mod tests {
         for hook in ["input", "forward", "output"] {
             assert!(
                 s.contains(&format!(
-                    "\tchain filter-{hook} {{\n\t\ttype filter hook {hook} priority filter; policy accept;\n\t\t{reject}"
+                    "add chain ip krab_svc filter-{hook} {{ type filter hook {hook} priority filter; policy accept; }}\nflush chain ip krab_svc filter-{hook}\nadd rule ip krab_svc filter-{hook} {reject}"
                 )),
                 "expected a reject chain on the {hook} hook"
             );
@@ -1517,7 +1531,8 @@ mod tests {
             )],
         }]);
         assert!(s.contains("ip6 daddr fd00:96::5 udp dport 53 dnat to [fd00:42::2]:5353\n"));
-        assert!(s.contains("table ip6 krab_svc {}\ndelete table ip6 krab_svc\n"));
+        assert!(s.contains("table ip6 krab_svc {}\nadd chain ip6 krab_svc prerouting"));
+        assert!(!s.contains("delete table"));
         assert!(s.starts_with("table ip krab_svc"));
     }
 

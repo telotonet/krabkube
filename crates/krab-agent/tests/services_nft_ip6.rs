@@ -3,8 +3,7 @@
 use krab_agent::services::{build_node_rules, build_rules, nft_script_with_nodes};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 fn service(name: &str, v4: &str, v6: &str, pname: &str, port: u16) -> Value {
     json!({
@@ -41,27 +40,44 @@ fn slice(
     })
 }
 
-fn nft_check(script: &str) {
-    // `nft -c` only validates userspace parsing; the hook restrictions that
-    // matter here (masquerade is accepted only in a postrouting chain, dnat
-    // only in prerouting/output) are enforced by the kernel. The script must
-    // therefore be committed for real, in a private net namespace so the
-    // host's netfilter is never touched.
-    let mut child = Command::new("unshare")
-        .args(["--net", "nft", "-f", "-"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("spawn unshare nft");
-    child
-        .stdin
-        .as_mut()
-        .expect("nft stdin")
-        .write_all(script.as_bytes())
-        .expect("write script");
-    let out = child.wait_with_output().expect("wait nft");
+fn nft_check(initial: &str, updated: &str, cleaned: &str) {
+    let out = Command::new("unshare")
+        .args([
+            "--net",
+            "sh",
+            "-eu",
+            "-c",
+            r#"
+                printf '%s' "$1" | nft -f -
+                nft 'add set ip krab_svc sticky { type ipv4_addr; flags timeout; }'
+                nft 'add element ip krab_svc sticky { 192.0.2.10 timeout 1h }'
+                printf '%s' "$2" | nft -f -
+                nft list set ip krab_svc sticky | grep -F '192.0.2.10'
+                for family in ip ip6; do
+                    rules=$(nft list table "$family" krab_svc)
+                    if printf '%s' "$rules" | grep -E '30300|masquerade'; then
+                        exit 1
+                    fi
+                    [ "$(printf '%s' "$rules" | grep -c 'dnat')" -gt 0 ]
+                done
+                printf '%s' "$3" | nft -f -
+                tables=$(nft list tables)
+                if printf '%s' "$tables" | grep -Fx 'table ip6 krab_svc'; then
+                    exit 1
+                fi
+                nft list set ip krab_svc sticky | grep -F '192.0.2.10'
+            "#,
+            "nft-service-proxy",
+            initial,
+            updated,
+            cleaned,
+        ])
+        .output()
+        .expect("run nft in a private network namespace");
     assert!(
         out.status.success(),
-        "the kernel rejected the script:\n{script}\n{}",
+        "nft reconciliation failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -205,6 +221,12 @@ fn dual_stack_service_script_passes_nft_check() {
             "ct state new ip6 daddr { fd00:10:96::1, fd00:10:96::2, fd00:10:96::3 } reject"
         )
     );
-    nft_check(&script);
-    nft_check(&format!("destroy table ip6 krab_svc\n{script}"));
+    let without_nodeports = nft_script_with_nodes(&rules, &[]);
+    let v4_rules: Vec<_> = rules.into_iter().filter(|r| r.ip.is_ipv4()).collect();
+    let v4_script = nft_script_with_nodes(&v4_rules, &[]);
+    nft_check(
+        &script,
+        &without_nodeports,
+        &format!("destroy table ip6 krab_svc\n{v4_script}"),
+    );
 }
