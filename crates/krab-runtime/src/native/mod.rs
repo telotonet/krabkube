@@ -1128,7 +1128,7 @@ fn host_resolv() -> String {
 const SUPPORTED_SECCOMP: &[&str] = &["Unconfined"];
 
 #[cfg(any(test, target_os = "linux"))]
-fn mounted_image_layers(mountinfo: &str) -> impl Iterator<Item = String> + '_ {
+fn mounted_image_layers(mountinfo: &str) -> impl Iterator<Item = Vec<String>> + '_ {
     mountinfo
         .lines()
         .filter_map(|line| {
@@ -1142,13 +1142,17 @@ fn mounted_image_layers(mountinfo: &str) -> impl Iterator<Item = String> + '_ {
                 .split(',')
                 .find_map(|option| option.strip_prefix("lowerdir="))
         })
-        .flat_map(|dirs| dirs.split(':'))
-        .filter_map(|dir| {
-            let (parent, digest) = dir.rsplit_once('/')?;
-            (parent.ends_with("/layers")
-                && registry::digest_hex(&format!("sha256:{digest}")).is_ok())
-            .then(|| digest.to_string())
+        .map(|dirs| {
+            dirs.rsplit(':')
+                .filter_map(|dir| {
+                    let (parent, digest) = dir.rsplit_once('/')?;
+                    (parent.ends_with("/layers")
+                        && registry::digest_hex(&format!("sha256:{digest}")).is_ok())
+                    .then(|| digest.to_string())
+                })
+                .collect::<Vec<_>>()
         })
+        .filter(|layers| !layers.is_empty())
 }
 
 impl Native {
@@ -1181,7 +1185,7 @@ impl Native {
             .image_volume_gc
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (used_imgs, mut used_layers): (BTreeSet<PathBuf>, BTreeSet<String>) = {
+        let (used_imgs, used_layers) = {
             let g = self.lock();
             (
                 g.values().map(|e| self.image_path(&e.meta.image)).collect(),
@@ -1191,9 +1195,23 @@ impl Native {
             )
         };
         #[cfg(target_os = "linux")]
-        used_layers.extend(mounted_image_layers(&fs::read_to_string(
-            "/proc/self/mountinfo",
-        )?));
+        let mounted_images: BTreeSet<_> =
+            mounted_image_layers(&fs::read_to_string("/proc/self/mountinfo")?).collect();
+        #[cfg(not(target_os = "linux"))]
+        let mounted_images = BTreeSet::<Vec<String>>::new();
+        Self::collect_unused_images(&root, used_imgs, used_layers, mounted_images, || {
+            free().is_none_or(|f| f >= high)
+        })
+    }
+
+    fn collect_unused_images(
+        root: &Path,
+        used_imgs: BTreeSet<PathBuf>,
+        mut used_layers: BTreeSet<String>,
+        mounted_images: BTreeSet<Vec<String>>,
+        enough_free_space: impl Fn() -> bool,
+    ) -> io::Result<usize> {
+        used_layers.extend(mounted_images.iter().flatten().cloned());
         let mut recs: Vec<(SystemTime, PathBuf, ImageRecord)> = Vec::new();
         for ent in fs::read_dir(root.join("images"))?.flatten() {
             let path = ent.path();
@@ -1208,7 +1226,7 @@ impl Native {
             let fresh = mtime
                 .elapsed()
                 .is_ok_and(|a| a < Duration::from_secs(IMAGE_GC_MIN_AGE));
-            if used_imgs.contains(&path) || fresh {
+            if used_imgs.contains(&path) || fresh || mounted_images.contains(&rec.layers) {
                 used_layers.extend(rec.layers.iter().cloned());
             } else {
                 recs.push((mtime, path, rec));
@@ -1218,7 +1236,7 @@ impl Native {
         let mut removed = 0;
         let mut remaining: Vec<_> = recs.iter().collect();
         for (_, path, rec) in &recs {
-            if free().is_none_or(|f| f >= high) {
+            if enough_free_space() {
                 break;
             }
             if fs::remove_file(path).is_err() {
@@ -1983,13 +2001,42 @@ mod tests {
             "1 0 0:1 / /volume rw - overlay overlay ro,lowerdir=/store/layers/{b}:/store/layers/{a}:/other/{foreign}\n\
              2 0 0:2 / /tmp rw - tmpfs tmpfs rw,lowerdir=/store/layers/{foreign}\n"
         );
-        assert_eq!(
-            super::mounted_image_layers(&info).collect::<Vec<_>>(),
-            vec![b, a]
-        );
+        let mounts: BTreeSet<_> = mounted_image_layers(&info).collect();
+        assert!(mounts.contains(&vec![a.clone(), b]));
+        assert!(!mounts.contains(&vec![a]));
+        assert!(!mounts.contains(&vec![foreign]));
     }
 
     use super::*;
+
+    #[test]
+    fn image_gc_can_reclaim_a_volume_after_unmount() {
+        let dir = root("image-gc-volume");
+        let images = dir.join("images");
+        let layer = "a".repeat(64);
+        let layer_dir = dir.join("layers").join(&layer);
+        fs::create_dir_all(&images).unwrap();
+        fs::create_dir_all(&layer_dir).unwrap();
+        let record = ImageRecord {
+            layers: vec![layer],
+            ..Default::default()
+        };
+        let image = images.join("volume.json");
+        fs::write(&image, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::File::open(&image)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(86_400))
+            .unwrap();
+        let collect = |mounts| {
+            Native::collect_unused_images(&dir, BTreeSet::new(), BTreeSet::new(), mounts, || false)
+                .unwrap()
+        };
+        assert_eq!(collect(BTreeSet::from([record.layers])), 0);
+        assert!(image.exists() && layer_dir.exists());
+        assert_eq!(collect(BTreeSet::new()), 1);
+        assert!(!image.exists() && !layer_dir.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn existing_kubelet_containers_leave_restarts_to_the_worker() {
