@@ -167,6 +167,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The kubelet API authorizes streaming endpoints (`exec`, `attach`,
+  `portForward`, `run`) like the kubelet does: the `SubjectAccessReview`
+  verb follows the HTTP method — a WebSocket upgrade arrives as `GET`, so
+  `get` on `nodes/proxy` — and the API server still enforces `pods/exec`
+  `create` on the proxy path before the request reaches the node. The
+  previous hardening required `create` on every streaming request, which
+  rejected valid RBAC configurations that work against a real kubelet, and
+  accepted the inverse. `/spec` now authorizes as `nodes/proxy` too, where
+  the kubelet has no dedicated subresource for it.
 - Listing and inspecting containers works again on daemons that answer
   `"Networks": null` (older or forked Docker builds): the network settings
   deserialized that field as a map, so a single detached container — not

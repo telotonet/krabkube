@@ -71,7 +71,6 @@ fn subresource(path: &str) -> &'static str {
         "stats" => "stats",
         "metrics" => "metrics",
         "logs" => "log",
-        "spec" => "spec",
         "checkpoint" => "checkpoint",
         _ => "proxy",
     }
@@ -88,11 +87,8 @@ fn verb(m: &Method) -> &'static str {
     }
 }
 
-fn required_verb(path: &str, m: &Method) -> &'static str {
-    match path.trim_start_matches('/').split('/').next().unwrap_or("") {
-        "exec" | "attach" | "portForward" | "run" => "create",
-        _ => verb(m),
-    }
+fn request_attributes(path: &str, m: &Method) -> (&'static str, &'static str) {
+    (verb(m), subresource(path))
 }
 
 fn bearer(req: &Request<Incoming>) -> Option<String> {
@@ -209,8 +205,7 @@ async fn handle<R: Runtime + Clone>(
             None => return status(401, "Unauthorized", "Unauthorized"),
         },
     };
-    let sub = subresource(&path);
-    let v = required_verb(&path, req.method());
+    let (v, sub) = request_attributes(&path, req.method());
     if !cx.allowed(&id, v, sub).await {
         return status(
             403,
@@ -683,25 +678,35 @@ mod tests {
     }
 
     #[test]
-    fn streaming_endpoints_always_need_create() {
+    fn streaming_endpoints_authorize_like_kubelet() {
         for p in [
             "/exec/d/p/c",
             "/attach/d/p/c",
             "/portForward/d/p",
             "/run/d/p/c",
         ] {
-            assert_eq!(required_verb(p, &Method::GET), "create", "{p}");
-            assert_eq!(required_verb(p, &Method::POST), "create", "{p}");
+            assert_eq!(request_attributes(p, &Method::GET), ("get", "proxy"), "{p}");
+            assert_eq!(
+                request_attributes(p, &Method::POST),
+                ("create", "proxy"),
+                "{p}"
+            );
         }
-        assert_eq!(required_verb("/containerLogs/d/p/c", &Method::GET), "get");
-        assert_eq!(required_verb("/pods", &Method::DELETE), "delete");
+        assert_eq!(
+            request_attributes("/containerLogs/d/p/c", &Method::GET),
+            ("get", "proxy")
+        );
+        assert_eq!(request_attributes("/spec", &Method::GET), ("get", "proxy"));
+        assert_eq!(
+            request_attributes("/pods", &Method::DELETE),
+            ("delete", "proxy")
+        );
     }
 
     #[test]
     fn metrics_endpoints_use_nodes_metrics() {
         for path in ["/metrics", "/metrics/resource"] {
-            assert_eq!(subresource(path), "metrics");
-            assert_eq!(required_verb(path, &Method::GET), "get");
+            assert_eq!(request_attributes(path, &Method::GET), ("get", "metrics"));
         }
     }
 }
