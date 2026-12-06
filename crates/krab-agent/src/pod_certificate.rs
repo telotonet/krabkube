@@ -159,6 +159,13 @@ impl Mounter {
             .volumes
             .get(volume_name)
             .and_then(|state| state.mounted.as_ref());
+        if !current.is_some_and(|m| m.available(m.refresh_at)) {
+            self.adopt(volume_name, uid(pod), sources.bundle_path);
+        }
+        let current = self
+            .volumes
+            .get(volume_name)
+            .and_then(|state| state.mounted.as_ref());
         let renewal_error = if current.is_some_and(|m| m.available(m.refresh_at)) {
             None
         } else {
@@ -181,6 +188,29 @@ impl Mounter {
                 .await?;
         }
         Ok(current.source())
+    }
+
+    fn adopt(&mut self, volume_name: &str, pod_uid: &str, bundle: &str) {
+        let state = self.volumes.entry(volume_name.to_string()).or_default();
+        if state.mounted.is_some() {
+            return;
+        }
+        let Ok(dir) = fs::canonicalize(
+            self.root
+                .join(pod_uid)
+                .join(POD_CERTIFICATES)
+                .join(volume_name),
+        ) else {
+            return;
+        };
+        let Ok(Some((refresh_at, expires_at))) = adopt_local(&dir, bundle) else {
+            return;
+        };
+        state.mounted = Some(Mounted {
+            path: dir,
+            refresh_at,
+            expires_at,
+        });
     }
 
     async fn renew(
@@ -230,6 +260,7 @@ impl Mounter {
             publish_mixed(&path, sources.bundle_path, &credentials, &trust, settings)
         };
         published.map_err(|e| format!("could not publish private PodCertificate bundle: {e}"))?;
+        persist_state(&path, sources.bundle_path, &credentials.concat(), issued);
         let mounted = Mounted {
             path,
             refresh_at: issued.refresh_at,
@@ -422,6 +453,77 @@ fn nonce() -> io::Result<String> {
         .fill(&mut random)
         .map_err(|_| io::Error::other("could not generate random projection identifier"))?;
     Ok(format!("{:032x}", u128::from_be_bytes(random)))
+}
+
+fn bundle_digest(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn persist_state(dir: &Path, bundle: &str, bundle_bytes: &[u8], issued: &Issued) {
+    let Ok(state) = serde_json::to_vec(&json!({
+        "bundle": bundle,
+        "digest": bundle_digest(bundle_bytes),
+        "refreshAt": issued.refresh_at,
+        "expiresAt": issued.expires_at,
+    })) else {
+        return;
+    };
+    let staged = dir.join("..state.next");
+    let _ = fs::remove_file(&staged);
+    if fs::write(&staged, &state)
+        .and_then(|()| fs::rename(&staged, dir.join("..state")))
+        .is_err()
+    {
+        let _ = fs::remove_file(staged);
+    }
+}
+
+fn adopt_local(dir: &Path, bundle: &str) -> io::Result<Option<(i64, i64)>> {
+    let state = match fs::read(dir.join("..state")) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let (Some(stored), Some(refresh_at), Some(expires_at)) = (
+        state["bundle"].as_str(),
+        state["refreshAt"].as_i64(),
+        state["expiresAt"].as_i64(),
+    ) else {
+        return Ok(None);
+    };
+    if stored != bundle || refresh_at >= expires_at || now_secs() >= expires_at {
+        return Ok(None);
+    }
+    let Some(generation) = current_generation(dir)? else {
+        return Ok(None);
+    };
+    let Ok(bytes) = fs::read(dir.join(generation).join(bundle)) else {
+        return Ok(None);
+    };
+    if state["digest"].as_str() != Some(bundle_digest(&bytes).as_str()) {
+        return Ok(None);
+    }
+    let Ok(key) = PrivateKeyDer::from_pem_slice(&bytes) else {
+        return Ok(None);
+    };
+    let Ok(chain) = CertificateDer::pem_slice_iter(&bytes).collect::<Result<Vec<_>, _>>() else {
+        return Ok(None);
+    };
+    if chain.is_empty()
+        || rustls::sign::CertifiedKey::from_der(
+            chain,
+            key,
+            &rustls::crypto::ring::default_provider(),
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some((refresh_at, expires_at)))
 }
 
 #[derive(Debug)]
@@ -867,5 +969,134 @@ mod tests {
         assert_eq!(fs::read(root.join(credentials)).unwrap(), b"second");
         assert_eq!(fs::read(root.join(trust)).unwrap(), b"ca2");
         assert!(!root.join(first).exists());
+    }
+
+    fn write_published_bundle(
+        dir: &Path,
+        bundle: &str,
+        credentials: &[u8],
+        refresh_at: i64,
+        expires_at: i64,
+    ) {
+        let generation = "..gen-0123456789abcdef0123456789abcdef";
+        let _ = fs::remove_file(dir.join("..data"));
+        let _ = fs::remove_dir_all(dir.join(generation));
+        let _ = fs::remove_file(dir.join(bundle));
+        fs::create_dir(dir.join(generation)).unwrap();
+        fs::write(dir.join(generation).join(bundle), credentials).unwrap();
+        symlink(generation, dir.join("..data")).unwrap();
+        symlink(format!("..data/{bundle}"), dir.join(bundle)).unwrap();
+        fs::write(
+            dir.join("..state"),
+            serde_json::to_vec(&json!({
+                "bundle": bundle,
+                "digest": bundle_digest(credentials),
+                "refreshAt": refresh_at,
+                "expiresAt": expires_at,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn readoption_requires_an_unexpired_matching_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path();
+        let (certificate, key) = krab_tls::csr::self_signed_serving("n", &["n".into()]).unwrap();
+        let bundle = [key.as_bytes(), certificate.as_bytes()].concat();
+        let now = now_secs();
+        write_published_bundle(mount, "tls.pem", &bundle, now + 30, now + 60);
+        assert_eq!(
+            adopt_local(mount, "tls.pem").unwrap(),
+            Some((now + 30, now + 60))
+        );
+        fs::write(
+            mount.join("..state"),
+            serde_json::to_vec(&json!({
+                "bundle": "tls.pem",
+                "digest": bundle_digest(&bundle),
+                "refreshAt": now - 1,
+                "expiresAt": now + 60,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            adopt_local(mount, "tls.pem").unwrap(),
+            Some((now - 1, now + 60))
+        );
+        fs::write(mount.join("..state"), b"not json").unwrap();
+        assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
+        fs::remove_file(mount.join("..state")).unwrap();
+        assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
+        write_published_bundle(mount, "other.pem", &bundle, now + 30, now + 60);
+        assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
+        fs::remove_dir_all(mount.join("..gen-0123456789abcdef0123456789abcdef")).unwrap();
+        fs::remove_file(mount.join("..data")).unwrap();
+        write_published_bundle(mount, "tls.pem", &bundle, now, now);
+        assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
+        write_published_bundle(mount, "tls.pem", &bundle, now + 30, now + 60);
+        let mut tampered = bundle.clone();
+        tampered[10] ^= 0x20;
+        write_published_bundle(mount, "tls.pem", &tampered, now + 30, now + 60);
+        assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn prepare_readopts_the_published_generation_without_the_api() {
+        let (dir, client, api) = crate::projected::tests::api_fixture().await;
+        let mount = dir
+            .path()
+            .join("pod-uid")
+            .join(POD_CERTIFICATES)
+            .join("tls");
+        fs::create_dir_all(&mount).unwrap();
+        let (certificate, key) = krab_tls::csr::self_signed_serving("n", &["n".into()]).unwrap();
+        let bundle = [key.as_bytes(), certificate.as_bytes()].concat();
+        let now = now_secs();
+        write_published_bundle(&mount, "tls.pem", &bundle, now + 30, now + 60);
+        let mut mounter = Mounter::new(
+            client.clone(),
+            Projector::new(client, dir.path().into()),
+            dir.path().into(),
+            "n".into(),
+            "node-uid".into(),
+        );
+        let pod = json!({"metadata": {"name": "p", "uid": "pod-uid", "namespace": "d"},
+                         "spec": {"nodeName": "n"}});
+        let volume = json!({"name": "tls", "projected": {"sources": [
+            {"podCertificate": {"keyType": "ECDSAP256", "credentialBundlePath": "tls.pem"}}
+        ]}});
+        let VolSrc::ReadOnly(path) = mounter.prepare(&pod, &volume).await.unwrap() else {
+            panic!("expected a read-only mount source");
+        };
+        assert_eq!(
+            fs::canonicalize(&path).unwrap(),
+            fs::canonicalize(&mount).unwrap()
+        );
+        assert!(fs::read(Path::new(&path).join("tls.pem")).is_ok_and(|bytes| bytes == bundle));
+        assert_eq!(
+            mounter
+                .volumes
+                .get("tls")
+                .and_then(|state| state.mounted.as_ref())
+                .map(|mounted| (mounted.refresh_at, mounted.expires_at)),
+            Some((now + 30, now + 60))
+        );
+        assert!(
+            api.objects
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|key| !key.contains("podcertificaterequests"))
+        );
+        assert!(
+            mounter
+                .volumes
+                .get("tls")
+                .and_then(|state| state.request.as_ref())
+                .is_none()
+        );
     }
 }
