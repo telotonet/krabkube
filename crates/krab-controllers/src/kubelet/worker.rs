@@ -30,6 +30,11 @@ const STARTUP_RESOURCES: &str = "krab.io/startup-resources";
 
 fn startup_resources(container: &Value, spec: &ContainerSpec) -> Value {
     let request = &container["resources"]["requests"];
+    let cpu_request = request["cpu"]
+        .as_str()
+        .and_then(quantity)
+        .or_else(|| request["cpu"].as_f64())
+        .is_some_and(|cpu| cpu.is_finite() && cpu >= 0.0);
     let memory_request = request["memory"]
         .as_str()
         .and_then(quantity)
@@ -37,7 +42,7 @@ fn startup_resources(container: &Value, spec: &ContainerSpec) -> Value {
         .is_some_and(|bytes| bytes.is_finite() && bytes >= 0.0);
     let limit = &container["resources"]["limits"];
     let requests: Map<_, _> = [
-        ("cpu", &request["cpu"], spec.cpu_shares.is_some()),
+        ("cpu", &request["cpu"], cpu_request),
         ("memory", &request["memory"], memory_request),
     ]
     .into_iter()

@@ -236,7 +236,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fail a Pod with `UnexpectedAdmissionError` when a hostPort is already taken
   instead of retrying the container forever, so owning controllers recreate it.
 
-- Apply explicit CPU requests as scheduler shares when creating containers.
+- Derive container CPU shares from the request, then the limit, and use
+  minimum shares when both are absent.
 - Report startup CPU and memory allocations for native containers after
   verifying their configured limits and CPU weight in cgroup v2.
 

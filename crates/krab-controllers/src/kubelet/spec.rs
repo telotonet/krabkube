@@ -1081,17 +1081,25 @@ fn truncate_hostname(pod: &str, hostname: &str) -> Result<String, String> {
     }
 }
 
-fn cpu_shares(c: &Value) -> Option<u64> {
-    let request = c.pointer("/resources/requests/cpu")?;
-    let cpu = request
+fn cpu_shares(c: &Value) -> u64 {
+    let cpu = c
+        .pointer("/resources/requests/cpu")
+        .or_else(|| c.pointer("/resources/limits/cpu"))
+        .unwrap_or(&Value::Null);
+    let milli_cpu = cpu
         .as_str()
-        .and_then(quantity)
-        .or_else(|| request.as_f64())?;
-    if !cpu.is_finite() || cpu < 0.0 {
-        return None;
-    }
-    let milli_cpu = (cpu * 1000.0).ceil() as u64;
-    Some((milli_cpu.saturating_mul(1024) / 1000).clamp(2, 262_144))
+        .and_then(|value| {
+            if let Some(milli) = value.strip_suffix('m') {
+                milli.parse::<f64>().ok()
+            } else {
+                quantity(value).map(|cpu| cpu * 1000.0)
+            }
+        })
+        .or_else(|| cpu.as_f64().map(|cpu| cpu * 1000.0))
+        .filter(|milli| milli.is_finite() && *milli >= 0.0)
+        .unwrap_or_default();
+    let milli_cpu = milli_cpu.ceil() as u64;
+    (milli_cpu.saturating_mul(1024) / 1000).clamp(2, 262_144)
 }
 
 pub fn container_spec(
@@ -1225,7 +1233,7 @@ pub(super) fn container_spec_with_volume_paths(
         restart: RestartPolicy::Never,
         memory_bytes: limit("memory").map(|m| m as i64),
         nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
-        cpu_shares: cpu_shares(c),
+        cpu_shares: Some(cpu_shares(c)),
         mounts: mounts_with_env(c, vols, ctx.subpaths, &env, local_volume)?,
         hostname: Some(truncate_hostname(name(pod), hostname)?),
         hostname_domain,
@@ -1348,15 +1356,27 @@ mod tests {
     #[test]
     fn cpu_request_shares_use_the_kubelet_scale_and_bounds() {
         let shares = |request| cpu_shares(&json!({"resources": {"requests": {"cpu": request}}}));
-        assert_eq!(shares("0"), Some(2));
-        assert_eq!(shares("1m"), Some(2));
-        assert_eq!(shares("1"), Some(1024));
-        assert_eq!(shares("512"), Some(262_144));
+        assert_eq!(shares("0"), 2);
+        assert_eq!(shares("1m"), 2);
+        assert_eq!(shares("9m"), 9);
+        assert_eq!(shares("175m"), 179);
+        assert_eq!(shares("1"), 1024);
+        assert_eq!(shares("512"), 262_144);
         assert_eq!(
             cpu_shares(&json!({"resources": {"requests": {"cpu": 0.25}}})),
-            Some(256)
+            256
         );
-        assert_eq!(cpu_shares(&json!({})), None);
+        assert_eq!(cpu_shares(&json!({})), 2);
+        assert_eq!(
+            cpu_shares(&json!({"resources": {"limits": {"cpu": "500m"}}})),
+            512
+        );
+        assert_eq!(
+            cpu_shares(&json!({"resources": {
+                "requests": {"cpu": "100m"}, "limits": {"cpu": "500m"}
+            }})),
+            102
+        );
     }
 
     #[test]
