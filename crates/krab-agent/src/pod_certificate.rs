@@ -1041,6 +1041,23 @@ mod tests {
         tampered[10] ^= 0x20;
         write_published_bundle(mount, "tls.pem", &tampered, now + 30, now + 60);
         assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
+        let (foreign_cert, _) = krab_tls::csr::self_signed_serving("m", &["m".into()]).unwrap();
+        let crossed = [key.as_bytes(), foreign_cert.as_bytes()].concat();
+        write_published_bundle(mount, "tls.pem", &crossed, now + 30, now + 60);
+        assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
+        write_published_bundle(mount, "tls.pem", &bundle, now + 30, now + 60);
+        fs::write(
+            mount.join("..state"),
+            serde_json::to_vec(&json!({
+                "bundle": "tls.pem",
+                "digest": "0".repeat(64),
+                "refreshAt": now + 30,
+                "expiresAt": now + 60,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
     }
 
     #[cfg(not(target_os = "linux"))]
