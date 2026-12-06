@@ -961,6 +961,7 @@ pub(super) mod tests {
     pub(crate) struct FakeApi {
         pub(crate) objects: Arc<std::sync::Mutex<HashMap<String, Value>>>,
         pub(crate) unavailable: Arc<std::sync::Mutex<Vec<String>>>,
+        pub(crate) disconnect: Arc<std::sync::Mutex<Option<String>>>,
         pub(crate) pcr_posts: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) deny_created_pcrs: Arc<std::sync::atomic::AtomicUsize>,
         token_posts: Arc<std::sync::atomic::AtomicUsize>,
@@ -1001,6 +1002,9 @@ pub(super) mod tests {
         }
         if !authed {
             return Ok(json_response(401, &json!({"kind": "Status", "code": 401})));
+        }
+        if api.disconnect.lock().unwrap().as_deref() == Some(path.as_str()) {
+            return Err(std::io::ErrorKind::ConnectionReset.into());
         }
         if method == hyper::Method::POST && path.ends_with("/token") {
             api.token_posts
@@ -1109,6 +1113,7 @@ pub(super) mod tests {
         let api = FakeApi {
             objects: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unavailable: Arc::new(std::sync::Mutex::new(Vec::new())),
+            disconnect: Arc::new(std::sync::Mutex::new(None)),
             pcr_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             deny_created_pcrs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             token_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

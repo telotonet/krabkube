@@ -271,15 +271,10 @@ impl Mounter {
         let state = self.volumes.get_mut(volume_name).expect("volume inserted");
         let request = state.request.as_mut().expect("request inserted");
         let rejection = if request.issued.is_some() {
-            // A signer may flip an already-issued request to Denied/Failed while the
-            // publish retries (for example on a ClusterTrustBundle outage). Upstream
-            // signers treat Issued as final, but krab re-reads the object anyway so a
-            // revocation is never published over. A missing object keeps the chain.
             request
                 .check_rejection(&self.client)
                 .await
-                .err()
-                .map(|error| (error, true))
+                .map(|error| (error.into(), true))
         } else {
             match request.poll(&self.client).await {
                 Ok(Some(response)) => match issued_chain(&response, &request.private_key) {
@@ -342,9 +337,9 @@ impl PodCertificateMounter for Mounter {
 }
 
 impl Request {
-    async fn check_rejection(&mut self, client: &Client) -> Result<(), String> {
+    async fn check_rejection(&mut self, client: &Client) -> Option<&'static str> {
         if Instant::now() < self.next_poll {
-            return Ok(());
+            return None;
         }
         self.next_poll = Instant::now() + Duration::from_secs(2);
         let path = format!(
@@ -352,21 +347,13 @@ impl Request {
             ns(&self.body),
             name(&self.body)
         );
-        let (code, response) = client
-            .get(&path)
-            .await
-            .map_err(|_| "PodCertificateRequest API is unavailable")?;
-        if code != 200 {
-            // A deleted object or an API blip must not tear down an already issued
-            // chain; kubelet keeps the credential until the request is re-issued.
-            return Ok(());
+        let (200, response) = client.get(&path).await.ok()? else {
+            return None;
+        };
+        if self.uid.as_deref() != Some(uid(&response)) {
+            return None;
         }
-        if let Some(rejection) = rejection(&response["status"]) {
-            self.terminal = Some(rejection);
-            self.private_key = String::new();
-            return Err(rejection.into());
-        }
-        Ok(())
+        rejection(&response["status"])
     }
 
     async fn poll(&mut self, client: &Client) -> Result<Option<Value>, String> {
@@ -899,7 +886,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issued_certificate_survives_trust_lookup_failure_and_request_deletion() {
+    async fn issued_certificate_survives_transport_failure_and_request_deletion() {
         let (dir, client, api) = crate::projected::tests::api_fixture().await;
         let mut mounter = Mounter::new(
             client.clone(),
@@ -952,7 +939,6 @@ mod tests {
                 .await
                 .is_err_and(|error| error.contains("ClusterTrustBundle"))
         );
-        api.objects.lock().unwrap().remove(&request_path);
         let request = mounter
             .volumes
             .get_mut("tls")
@@ -960,6 +946,20 @@ mod tests {
             .request
             .as_mut()
             .unwrap();
+        assert!(request.issued.is_some());
+        request.next_poll = Instant::now();
+        *api.disconnect.lock().unwrap() = Some(request_path.clone());
+        assert!(
+            mounter
+                .prepare(&pod, &volume)
+                .await
+                .is_err_and(|error| error.contains("ClusterTrustBundle"))
+        );
+        *api.disconnect.lock().unwrap() = None;
+        api.objects.lock().unwrap().remove(&request_path);
+        let state = mounter.volumes.get_mut("tls").unwrap();
+        assert!(state.retry_at.is_none());
+        let request = state.request.as_mut().unwrap();
         assert!(request.issued.is_some());
         request.next_poll = Instant::now();
         assert!(
@@ -1358,11 +1358,31 @@ mod tests {
         let state = mounter.volumes.get("tls").expect("volume tracked");
         assert!(state.request.as_ref().unwrap().issued.is_some());
 
-        // The signer flips the already-issued request within the publish-retry window.
         {
             let mut objects = api.objects.lock().unwrap();
-            objects.get_mut(&request_path).expect("stored request")["status"]["conditions"] =
+            let response = objects.get_mut(&request_path).expect("stored request");
+            response["metadata"]["uid"] = json!("replacement-uid");
+            response["status"]["conditions"] =
                 json!([{"type": "Denied", "status": "True", "reason": "policy"}]);
+        }
+        mounter
+            .volumes
+            .get_mut("tls")
+            .unwrap()
+            .request
+            .as_mut()
+            .unwrap()
+            .next_poll = Instant::now();
+        assert!(
+            mounter
+                .prepare(&pod, &volume)
+                .await
+                .is_err_and(|error| error.contains("ClusterTrustBundle"))
+        );
+        {
+            let mut objects = api.objects.lock().unwrap();
+            objects.get_mut(&request_path).expect("stored request")["metadata"]["uid"] =
+                json!("request-uid");
         }
         mounter
             .volumes
