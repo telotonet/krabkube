@@ -167,6 +167,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Mounted bound ServiceAccount tokens are refreshed on the lifetime the
+  API server actually granted, not the requested one: on clusters capped by
+  `--service-account-max-token-expiration` the agent kept serving the expired
+  token until 80% of the requested duration had passed, so workloads got
+  `401 Unauthorized` until the next reschedule. The schedule now anchors on
+  the API server's `status.expirationTimestamp` and refreshes in its final
+  fifth, as the kubelet's token manager does.
 - The kubelet API authorizes streaming endpoints (`exec`, `attach`,
   `portForward`, `run`) like the kubelet does: the `SubjectAccessReview`
   verb follows the HTTP method — a WebSocket upgrade arrives as `GET`, so

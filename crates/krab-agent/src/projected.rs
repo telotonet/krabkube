@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_SECONDS: u64 = 3607;
 const MIN_SECONDS: u64 = 600;
@@ -24,6 +24,7 @@ struct Token {
     seconds: u64,
     mode: u32,
     issued: Instant,
+    refresh: Duration,
 }
 
 pub struct Projector {
@@ -194,7 +195,21 @@ impl Projector {
         }
     }
 
-    async fn token(&self, t: &Token) -> Option<(String, u64)> {
+    fn refresh_delay(out: &Value, seconds: u64) -> Duration {
+        let tail = seconds * 20 / 100;
+        match util::parse_rfc3339(s(out, "/status/expirationTimestamp")) {
+            Some(exp) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                Duration::from_secs((exp - now).saturating_sub(tail as i64 + 10).max(0) as u64)
+            }
+            None => Duration::from_secs(seconds.saturating_sub(tail)),
+        }
+    }
+
+    async fn token(&self, t: &Token) -> Option<(String, Duration)> {
         let mut spec = json!({
             "expirationSeconds": t.seconds,
             "boundObjectRef": {"apiVersion": "v1", "kind": "Pod", "name": t.pod, "uid": t.uid}
@@ -211,7 +226,10 @@ impl Projector {
         match self.client.post(&path, &body).await {
             Ok((200 | 201, out)) => {
                 let tok = s(&out, "/status/token").to_string();
-                (!tok.is_empty()).then_some((tok, t.seconds))
+                if tok.is_empty() {
+                    return None;
+                }
+                Some((tok, Self::refresh_delay(&out, t.seconds)))
             }
             Ok((code, out)) => {
                 eprintln!(
@@ -341,7 +359,7 @@ impl Projector {
                     if refresh && !deferred {
                         continue;
                     }
-                    let tok = Token {
+                    let mut tok = Token {
                         sa: sa.clone(),
                         pod: name(&snapshot).to_string(),
                         namespace: namespace.clone(),
@@ -360,9 +378,12 @@ impl Projector {
                         mode: v["projected"]["defaultMode"].as_u64().unwrap_or(0o644) as u32
                             & 0o777,
                         issued: Instant::now(),
+                        refresh: Duration::from_secs(DEFAULT_SECONDS * 4 / 5),
                     };
-                    if let Some((token, _)) = self.token(&tok).await {
+                    if let Some((token, refresh)) = self.token(&tok).await {
                         put(&tok.path, token.into_bytes());
+                        tok.issued = Instant::now();
+                        tok.refresh = refresh;
                         token_state = Some(tok);
                     }
                 } else if src["configMap"].is_object() || src["secret"].is_object() {
@@ -560,7 +581,7 @@ impl Projector {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .filter(|(_, t)| t.issued.elapsed().as_secs() * 5 >= t.seconds * 4)
+                .filter(|(_, t)| t.issued.elapsed() >= t.refresh)
                 .map(|(k, _)| k.clone())
                 .collect();
             for key in due {
@@ -577,10 +598,11 @@ impl Projector {
                         seconds: t.seconds,
                         mode: t.mode,
                         issued: t.issued,
+                        refresh: t.refresh,
                     })
                 };
                 let Some(t) = snapshot else { continue };
-                let Some((token, _)) = self.token(&t).await else {
+                let Some((token, refresh)) = self.token(&t).await else {
                     continue;
                 };
                 if !rel_path_ok(&t.path) {
@@ -611,6 +633,7 @@ impl Projector {
                         .get_mut(&key)
                 {
                     e.issued = Instant::now();
+                    e.refresh = refresh;
                 }
             }
         }
@@ -677,6 +700,7 @@ mod tests {
     struct FakeApi {
         objects: Arc<std::sync::Mutex<HashMap<String, Value>>>,
         token_posts: Arc<std::sync::atomic::AtomicUsize>,
+        token_expiry: Arc<std::sync::Mutex<Option<String>>>,
     }
 
     fn json_response(
@@ -711,7 +735,11 @@ mod tests {
         if method == hyper::Method::POST && path.ends_with("/token") {
             api.token_posts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return Ok(json_response(201, &json!({"status": {"token": "tok-1"}})));
+            let mut status = json!({"token": "tok-1"});
+            if let Some(exp) = api.token_expiry.lock().unwrap().clone() {
+                status["expirationTimestamp"] = json!(exp);
+            }
+            return Ok(json_response(201, &json!({"status": status})));
         }
         match api.objects.lock().unwrap().get(&path) {
             Some(o) => Ok(json_response(200, o)),
@@ -754,6 +782,7 @@ mod tests {
         let api = FakeApi {
             objects: Arc::new(std::sync::Mutex::new(HashMap::new())),
             token_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            token_expiry: Arc::new(std::sync::Mutex::new(None)),
         };
         tokio::spawn(serve_api(listener, acceptor, api.clone()));
         let kc = format!(
@@ -785,6 +814,94 @@ mod tests {
 
     fn token_posts(api: &FakeApi) -> usize {
         api.token_posts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn refresh_delay_anchors_on_the_granted_expiration() {
+        let out = |grant: i64| {
+            json!({"status": {
+                "token": "t",
+                "expirationTimestamp": util::rfc3339(util::now_secs() + grant)
+            }})
+        };
+        let capped = Projector::refresh_delay(&out(900), 3607);
+        assert!(
+            (140..=180).contains(&capped.as_secs()),
+            "a 900 s grant against 3607 requested must refresh right after two minutes: {capped:?}"
+        );
+        let full = Projector::refresh_delay(&out(3607), 3607);
+        assert!(
+            (2866..=2886).contains(&full.as_secs()),
+            "a full grant must refresh in the final fifth, like the kubelet: {full:?}"
+        );
+        let gone = Projector::refresh_delay(&out(100), 3607);
+        assert_eq!(
+            gone,
+            Duration::ZERO,
+            "a grant inside the refresh tail is due now"
+        );
+        let missing = json!({"status": {"token": "t"}});
+        assert_eq!(
+            Projector::refresh_delay(&missing, 3607).as_secs(),
+            2886,
+            "without an expirationTimestamp the requested lifetime keeps the old schedule"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_entry_past_its_refresh_deadline_is_reissued() {
+        let (dir, client, api) = api_fixture().await;
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        crate::mirror::admit(&store, &proj, proj_pod()).await;
+        assert_eq!(token_posts(&api), 1);
+        proj.tokens
+            .lock()
+            .unwrap()
+            .get_mut("u1/cfg")
+            .unwrap()
+            .refresh = Duration::ZERO;
+        tokio::spawn(proj.clone().refresh_loop(store.clone()));
+        for _ in 0..40 {
+            if token_posts(&api) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(
+            token_posts(&api) >= 2,
+            "an entry past its refresh deadline must be reissued"
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_grant_refreshes_before_it_expires() {
+        let (dir, client, api) = api_fixture().await;
+        *api.token_expiry.lock().unwrap() = Some(util::rfc3339(util::now_secs() + 900));
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        crate::mirror::admit(&store, &proj, proj_pod()).await;
+        let (age, refresh) = proj
+            .tokens
+            .lock()
+            .unwrap()
+            .get("u1/cfg")
+            .map(|t| (t.issued.elapsed(), t.refresh))
+            .expect("issued token tracked");
+        assert!(age < Duration::from_secs(30));
+        assert!(
+            (140..=180).contains(&refresh.as_secs()),
+            "the API server capped the 3600 s request to 900 s: {}",
+            refresh.as_secs()
+        );
     }
 
     #[tokio::test]

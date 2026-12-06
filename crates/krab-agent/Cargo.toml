@@ -33,6 +33,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"], 
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 csi = ["dep:libc", "dep:serde", "krab-controllers/csi"]
