@@ -348,7 +348,7 @@ fn dual_stack_service_script_passes_nft_check() {
     }
     assert!(script.contains("dnat to [fd00:10:244:2::5]:9000"));
     assert!(
-        script.contains("flags dynamic, timeout; timeout 45;"),
+        script.contains("flags dynamic, timeout; timeout 45s;"),
         "the sticky service must create its affinity sets in\n{script}"
     );
     assert!(

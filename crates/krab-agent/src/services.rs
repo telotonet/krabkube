@@ -533,7 +533,7 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool)
             let (set, chain) = affinity_names(r, ep);
             let chain_ref = format!("{family} {TABLE} {chain}");
             aff_setup.push_str(&format!(
-                "create set {family} {TABLE} {set} {{ type {atype}; flags dynamic, timeout; timeout {timeout}; }}\ncreate chain {chain_ref}\n"
+                "create set {family} {TABLE} {set} {{ type {atype}; flags dynamic, timeout; timeout {timeout}s; }}\ncreate chain {chain_ref}\n"
             ));
             aff_chains.push_str(&format!(
                 "flush chain {chain_ref}\nadd rule {chain_ref} update @{set} {{ {saddr} }} {}\n",
@@ -2021,7 +2021,7 @@ mod tests {
         for (ep, (set, chain)) in eps.iter().zip(&names) {
             assert!(
                 s.contains(&format!(
-                    "create set ip krab_svc {set} {{ type ipv4_addr; flags dynamic, timeout; timeout 30; }}\ncreate chain ip krab_svc {chain}\n"
+                    "create set ip krab_svc {set} {{ type ipv4_addr; flags dynamic, timeout; timeout 30s; }}\ncreate chain ip krab_svc {chain}\n"
                 )),
                 "missing set and chain creation for {set} in\n{s}"
             );
@@ -2070,7 +2070,7 @@ mod tests {
         let (set, chain) = affinity_names(&r, &ep);
         let s = nft_script(&[r]);
         assert!(s.contains(&format!(
-            "create set ip6 krab_svc {set} {{ type ipv6_addr; flags dynamic, timeout; timeout 60; }}\ncreate chain ip6 krab_svc {chain}\n"
+            "create set ip6 krab_svc {set} {{ type ipv6_addr; flags dynamic, timeout; timeout 60s; }}\ncreate chain ip6 krab_svc {chain}\n"
         )));
         assert!(s.contains(&format!(
             "add rule ip6 krab_svc {chain} update @{set} {{ ip6 saddr }} dnat to [fd00:42::2]:8080\n"
