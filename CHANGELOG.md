@@ -204,6 +204,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   startup or liveness probe was never restarted — the behaviour the
   `[NodeConformance]` "Probing restartable init container" tests check.
 
+- A running container that needs no probe result is reported ready in the
+  same status that first reports it running, restartable init containers
+  included. Before, the tick that restarted a container showed a probe-less
+  container as not ready until the next reconcile and held the Pod's
+  `Ready`/`ContainersReady` down for that tick, delaying the Pod's return
+  to Service endpoints after a crash.
+
 - Honor `sessionAffinity: ClientIP` on ClusterIP traffic the way kube-proxy's
   nft backend does: instead of a random endpoint for every new connection, the
   client address is recorded in a kernel set per service port and endpoint

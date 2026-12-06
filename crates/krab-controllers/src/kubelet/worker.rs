@@ -2201,9 +2201,10 @@ impl<R: Runtime> Worker<R> {
 
     fn container_status(c: &CState, scheme: &str, role: Role) -> Value {
         let running = c.state() == "running";
-        let (ready, started) = match role {
-            Role::Main => (c.is_ready(), c.has_started()),
-            _ => (c.ready && running, c.started && running),
+        let (ready, started) = if role == Role::Main || (role == Role::Init && c.sidecar) {
+            (c.is_ready(), c.has_started())
+        } else {
+            (c.ready && running, c.started && running)
         };
         let state = match (c.id.as_ref(), c.state()) {
             (None, _) => {
@@ -2305,7 +2306,7 @@ impl<R: Runtime> Worker<R> {
         unready.extend(
             self.init
                 .iter()
-                .filter(|c| c.sidecar && !(c.ready && c.state() == "running"))
+                .filter(|c| c.sidecar && !c.is_ready())
                 .map(|c| c.name()),
         );
         let ready = unready.is_empty() && phase == "Running";
@@ -2842,10 +2843,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_sidecar_kill_honours_the_probe_grace_period_override() {
-        for (field, probe_grace, want) in [
-            ("livenessProbe", Some(5), 5),
-            ("startupProbe", Some(5), 5),
-            ("livenessProbe", None, 500),
+        for (field, probe_grace, want, started_after_kill) in [
+            ("livenessProbe", Some(5), 5, true),
+            ("startupProbe", Some(5), 5, false),
+            ("livenessProbe", None, 500, true),
         ] {
             let (rt, sh) = sidecar_shared();
             let mut probe = json!({
@@ -2886,7 +2887,10 @@ mod tests {
                 status["initContainerStatuses"][0]["restartCount"], 1,
                 "{field} with probe grace {probe_grace:?}"
             );
-            assert_eq!(status["initContainerStatuses"][0]["started"], false);
+            assert_eq!(
+                status["initContainerStatuses"][0]["started"], started_after_kill,
+                "{field}: a restarted container without a startup probe is started while running"
+            );
             assert_eq!(status["conditions"][1]["type"], "Initialized");
             assert_eq!(status["conditions"][1]["status"], "False");
             assert!(!status["initContainerStatuses"][0]["containerID"].is_null());
@@ -2971,6 +2975,64 @@ mod tests {
         assert!(!status["containerStatuses"][0]["containerID"].is_null());
         assert_eq!(rt.st.lock().unwrap().containers.len(), 2);
         assert!(rt.st.lock().unwrap().stop_timeouts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_sidecar_reports_readiness_in_the_same_status() {
+        for (probe, ready, started) in [
+            ("", true, true),
+            ("readinessProbe", false, true),
+            ("startupProbe", false, false),
+        ] {
+            let (rt, sh) = sidecar_shared();
+            let mut sidecar = json!({"name": "web", "image": "web:1", "restartPolicy": "Always"});
+            if !probe.is_empty() {
+                sidecar[probe] = json!({"exec": {"command": ["true"]}});
+            }
+            let pod = json!({
+                "metadata": {"namespace": "default", "name": "p", "uid": "u1"},
+                "spec": {
+                    "enableServiceLinks": false,
+                    "restartPolicy": "Always",
+                    "initContainers": [sidecar],
+                    "containers": [{"name": "app", "image": "app:1"}]
+                }
+            });
+            let key = "pods/default/p";
+            util::create(&sh.store, key, pod.clone());
+            let mut worker = Worker::new(sh.clone(), key.into(), pod);
+            worker.adopted = true;
+            running_sidecar(&rt, &mut worker);
+
+            worker.sync().await;
+            let first = util::get(&sh.store, key).unwrap()["status"].clone();
+            assert_eq!(first["initContainerStatuses"][0]["ready"], true, "{probe}");
+
+            rt.st
+                .lock()
+                .unwrap()
+                .containers
+                .get_mut("c1")
+                .unwrap()
+                .state = "exited".into();
+            worker.init[0].next_start = Some(Instant::now());
+            worker.sync().await;
+
+            let status = util::get(&sh.store, key).unwrap()["status"].clone();
+            let sidecar = &status["initContainerStatuses"][0];
+            assert_eq!(status["phase"], "Running", "{probe}");
+            assert_eq!(sidecar["restartCount"], 1, "{probe}");
+            assert!(sidecar["state"]["running"].is_object(), "{probe}");
+            assert_eq!(sidecar["ready"], ready, "{probe}");
+            assert_eq!(sidecar["started"], started, "{probe}");
+            let condition = status["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == "ContainersReady")
+                .unwrap();
+            assert_eq!(condition["status"] == "True", ready, "{probe}");
+        }
     }
 
     #[test]
