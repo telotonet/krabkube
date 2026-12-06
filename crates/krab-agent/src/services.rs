@@ -40,11 +40,16 @@ fn key(o: &Value) -> String {
 
 type SlicePort = (String, u16, String);
 
+fn publish_not_ready(svc: &Value) -> bool {
+    svc["spec"]["publishNotReadyAddresses"].as_bool() == Some(true)
+}
+
 fn ready_addrs(
     slices: &BTreeMap<String, Value>,
     namespace: &str,
     svc: &str,
     address_type: &str,
+    publish: bool,
 ) -> Vec<(IpAddr, Vec<SlicePort>)> {
     let mut out = Vec::new();
     for sl in slices.values() {
@@ -67,7 +72,7 @@ fn ready_addrs(
             })
             .collect();
         for e in sl["endpoints"].as_array().into_iter().flatten() {
-            if e["conditions"]["ready"] == false {
+            if e["conditions"]["ready"] == false && !publish {
                 continue;
             }
             if let Some(ip) = e["addresses"][0]
@@ -108,14 +113,17 @@ pub fn build_rules(
         if s(svc, "/spec/type") == "ExternalName" {
             continue;
         }
-        let v4: Vec<(IpAddr, Vec<SlicePort>)> = ready_addrs(slices, ns(svc), name(svc), "IPv4")
-            .into_iter()
-            .filter(|(ip, _)| !is_v6(ip))
-            .collect();
-        let v6: Vec<(IpAddr, Vec<SlicePort>)> = ready_addrs(slices, ns(svc), name(svc), "IPv6")
-            .into_iter()
-            .filter(|(ip, _)| is_v6(ip))
-            .collect();
+        let publish = publish_not_ready(svc);
+        let v4: Vec<(IpAddr, Vec<SlicePort>)> =
+            ready_addrs(slices, ns(svc), name(svc), "IPv4", publish)
+                .into_iter()
+                .filter(|(ip, _)| !is_v6(ip))
+                .collect();
+        let v6: Vec<(IpAddr, Vec<SlicePort>)> =
+            ready_addrs(slices, ns(svc), name(svc), "IPv6", publish)
+                .into_iter()
+                .filter(|(ip, _)| is_v6(ip))
+                .collect();
         for sp in svc["spec"]["ports"].as_array().into_iter().flatten() {
             let proto = match sp["protocol"].as_str().unwrap_or("TCP") {
                 "TCP" => "tcp",
@@ -430,15 +438,16 @@ pub fn dns_records(
         let fqdn = format!("{}.{}.svc.{domain}", name(svc), ns(svc));
         match s(svc, "/spec/clusterIP") {
             "None" => {
+                let publish = publish_not_ready(svc);
                 let ips: BTreeSet<IpAddr> = ["IPv4", "IPv6"]
                     .iter()
-                    .flat_map(|t| ready_addrs(slices, ns(svc), name(svc), t))
+                    .flat_map(|t| ready_addrs(slices, ns(svc), name(svc), t, publish))
                     .map(|(ip, _)| ip)
                     .collect();
                 if !ips.is_empty() {
                     out.insert(fqdn.clone(), ips.into_iter().collect());
                 }
-                for (ip, host) in endpoint_hosts(slices, ns(svc), name(svc)) {
+                for (ip, host) in endpoint_hosts(slices, ns(svc), name(svc), publish) {
                     out.entry(format!("{host}.{fqdn}")).or_default().push(ip);
                 }
             }
@@ -495,6 +504,7 @@ fn endpoint_hosts(
     slices: &BTreeMap<String, Value>,
     namespace: &str,
     svc: &str,
+    publish: bool,
 ) -> Vec<(IpAddr, String)> {
     let mut out: Vec<(IpAddr, String)> = Vec::new();
     for sl in slices.values() {
@@ -502,7 +512,7 @@ fn endpoint_hosts(
             continue;
         }
         for e in sl["endpoints"].as_array().into_iter().flatten() {
-            if e["conditions"]["ready"] == false {
+            if e["conditions"]["ready"] == false && !publish {
                 continue;
             }
             let host = e["hostname"]
@@ -530,6 +540,7 @@ fn headless_targets(
     slices: &BTreeMap<String, Value>,
     namespace: &str,
     svc: &str,
+    publish: bool,
 ) -> Vec<(String, SlicePort)> {
     let mut out: Vec<(String, SlicePort)> = Vec::new();
     for sl in slices.values() {
@@ -549,7 +560,7 @@ fn headless_targets(
             })
             .collect();
         for e in sl["endpoints"].as_array().into_iter().flatten() {
-            if e["conditions"]["ready"] == false {
+            if e["conditions"]["ready"] == false && !publish {
                 continue;
             }
             let Some(addr) = e["addresses"][0].as_str() else {
@@ -583,7 +594,12 @@ pub fn dns_srv_records(
         let fqdn = format!("{}.{}.svc.{domain}", name(svc), ns(svc));
         let headless = s(svc, "/spec/clusterIP") == "None";
         let targets = if headless {
-            Some(headless_targets(slices, ns(svc), name(svc)))
+            Some(headless_targets(
+                slices,
+                ns(svc),
+                name(svc),
+                publish_not_ready(svc),
+            ))
         } else {
             None
         };
@@ -692,7 +708,7 @@ fn cluster_upstream(
         return None;
     }
     ["IPv4", "IPv6"].iter().find_map(|family| {
-        ready_addrs(slices, "kube-system", "kube-dns", family)
+        ready_addrs(slices, "kube-system", "kube-dns", family, false)
             .first()
             .map(|(ip, _)| (*ip, 53).into())
     })
@@ -1480,6 +1496,91 @@ mod tests {
         less.remove("d/none");
         sync_store(&st, &less);
         assert_eq!(util::list(&st, "services/").len(), 2);
+    }
+
+    #[test]
+    fn publish_not_ready_addresses_widen_rules_and_dns() {
+        let mut sv = BTreeMap::new();
+        sv.insert(
+            "d/pub".into(),
+            json!({"metadata": {"name": "pub", "namespace": "d"},
+                "spec": {"clusterIP": "None", "publishNotReadyAddresses": true,
+                    "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}),
+        );
+        sv.insert(
+            "d/pubip".into(),
+            json!({"metadata": {"name": "pubip", "namespace": "d"},
+                "spec": {"clusterIP": "10.43.0.9", "publishNotReadyAddresses": true,
+                    "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}),
+        );
+        let mut sl = BTreeMap::new();
+        for name in ["pub", "pubip"] {
+            sl.insert(
+                format!("d/{name}-a"),
+                slice(
+                    name,
+                    name,
+                    json!([
+                        {"addresses": ["10.42.9.1"], "hostname": "up", "conditions": {"ready": true}},
+                        {"addresses": ["10.42.9.2"], "hostname": "starting", "conditions": {"ready": false}}
+                    ]),
+                    json!([{"name": "http", "port": 8080, "protocol": "TCP"}]),
+                ),
+            );
+        }
+        let r = build_rules(&sv, &sl);
+        let rule = r
+            .iter()
+            .find(|x| x.ip == IpAddr::from(Ipv4Addr::new(10, 43, 0, 9)))
+            .expect("a publishNotReady service must get a rule");
+        assert_eq!(
+            rule.eps,
+            vec![
+                (IpAddr::from(Ipv4Addr::new(10, 42, 9, 1)), 8080),
+                (IpAddr::from(Ipv4Addr::new(10, 42, 9, 2)), 8080)
+            ]
+        );
+        let d = dns_records(&sv, &sl, "cluster.local");
+        assert_eq!(
+            d["pub.d.svc.cluster.local"],
+            vec![
+                IpAddr::from(Ipv4Addr::new(10, 42, 9, 1)),
+                IpAddr::from(Ipv4Addr::new(10, 42, 9, 2))
+            ]
+        );
+        assert_eq!(
+            d["starting.pub.d.svc.cluster.local"],
+            vec![IpAddr::from(Ipv4Addr::new(10, 42, 9, 2))]
+        );
+        let srv = dns_srv_records(&sv, &sl, "cluster.local");
+        assert_eq!(srv["_http._tcp.pub.d.svc.cluster.local"].len(), 2);
+        sv.insert(
+            "d/pub".into(),
+            json!({"metadata": {"name": "pub", "namespace": "d"},
+                "spec": {"clusterIP": "None",
+                    "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}),
+        );
+        sv.insert(
+            "d/pubip".into(),
+            json!({"metadata": {"name": "pubip", "namespace": "d"},
+                "spec": {"clusterIP": "10.43.0.9",
+                    "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]}}),
+        );
+        let r = build_rules(&sv, &sl);
+        let rule = r
+            .iter()
+            .find(|x| x.ip == IpAddr::from(Ipv4Addr::new(10, 43, 0, 9)))
+            .expect("the ready endpoint still gets a rule without the flag");
+        assert_eq!(
+            rule.eps,
+            vec![(IpAddr::from(Ipv4Addr::new(10, 42, 9, 1)), 8080)]
+        );
+        let d = dns_records(&sv, &sl, "cluster.local");
+        assert_eq!(
+            d["pub.d.svc.cluster.local"],
+            vec![IpAddr::from(Ipv4Addr::new(10, 42, 9, 1))]
+        );
+        assert!(!d.contains_key("starting.pub.d.svc.cluster.local"));
     }
 
     #[test]

@@ -167,6 +167,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A Service with `publishNotReadyAddresses` now counts its not-ready endpoints
+  in DNAT rules and in headless DNS records, as kube-proxy and CoreDNS do, so
+  the members of a database or etcd cluster can resolve and reach each other
+  while starting. Services without the flag keep routing to ready endpoints
+  only.
 - A ClusterIP whose Service has no ready endpoints now refuses connections
   immediately (`Connection refused`, as kube-proxy's REJECT does) instead of
   silently blackholing them: the request SYN previously found no DNAT rule,
