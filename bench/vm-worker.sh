@@ -79,7 +79,7 @@ chmod 700 "$TMP"
 kc() { docker exec "$CP" kubectl "$@"; }
 kci() { docker exec -i "$CP" kubectl "$@"; }
 vm() { ssh -q -i "$TMP/key" -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 ubuntu@127.0.0.1 "$@"; }
-RSS_CMD='pid=$(systemctl show -p MainPID --value krab-agent); test "$pid" -gt 0 && grep "^VmRSS:" "/proc/$pid/status"'
+RSS_CMD='pid=$(systemctl show -p MainPID --value krab-agent); test "$pid" -gt 0 && grep -E "^(VmRSS|RssAnon|RssFile):" "/proc/$pid/status"'
 
 cleanup() {
   local status=$? j
