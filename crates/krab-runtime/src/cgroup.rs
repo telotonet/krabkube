@@ -41,8 +41,11 @@ pub(crate) fn matches_startup_resources(dir: &Path, resources: &Value, page_size
     }
     let read = |file: &str| fs::read_to_string(dir.join(file)).ok();
     let memory = resources["memory"]["limit"].as_u64().is_none_or(|limit| {
-        let expected = limit.saturating_add(page_size - 1) / page_size * page_size;
-        read("memory.max").and_then(|actual| actual.trim().parse::<u64>().ok()) == Some(expected)
+        let down = limit / page_size * page_size;
+        let up = limit.saturating_add(page_size - 1) / page_size * page_size;
+        read("memory.max")
+            .and_then(|actual| actual.trim().parse::<u64>().ok())
+            .is_some_and(|actual| actual == down || actual == up)
     });
     let cpu = &resources["cpu"];
     let quota = cpu["quota"].as_u64().is_none_or(|quota| {
@@ -187,13 +190,17 @@ mod tests {
             "memory": {"limit": 16 * 1024 * 1024 + 128},
             "cpu": {"shares": 102, "quota": 50000, "period": 100000},
         });
-        fs::write(path.join("memory.max"), "16781312\n").unwrap();
+        fs::write(path.join("memory.max"), "16777216\n").unwrap();
         fs::write(path.join("cpu.max"), "50000 100000\n").unwrap();
         fs::write(path.join("cpu.weight"), "17\n").unwrap();
         assert!(matches_startup_resources(path, &resources, 4096));
-        fs::write(path.join("memory.max"), "16777216\n").unwrap();
-        assert!(!matches_startup_resources(path, &resources, 4096));
         fs::write(path.join("memory.max"), "16781312\n").unwrap();
+        assert!(matches_startup_resources(path, &resources, 4096));
+        fs::write(path.join("memory.max"), "16785408\n").unwrap();
+        assert!(!matches_startup_resources(path, &resources, 4096));
+        fs::write(path.join("memory.max"), "16773120\n").unwrap();
+        assert!(!matches_startup_resources(path, &resources, 4096));
+        fs::write(path.join("memory.max"), "16777216\n").unwrap();
         fs::write(path.join("cpu.weight"), "80\n").unwrap();
         assert!(!matches_startup_resources(path, &resources, 4096));
         fs::write(path.join("cpu.weight"), "17\n").unwrap();
