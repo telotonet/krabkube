@@ -635,7 +635,14 @@ probe web wget -qO- -T 5 "http://$NPA:31313/hostname" || {
 kc patch svc web-np -p '{"spec":{"externalTrafficPolicy":"Local"}}' >/dev/null
 np_gate np_answer a "http://$NPA:31313/hostname" web2
 np_gate np_answer b "http://$NPB:31313/hostname" web
-np_gate np_refused b "http://$NPA:31313/hostname" _
+# Local filters endpoints by the served node's locality, not the client's:
+# node-a answers every client with its local web2, like kube-proxy.
+np_gate np_answer b "http://$NPA:31313/hostname" web2
+# Only a node without any ready local endpoint gets no rule at all: the
+# kernel refuses the NodePort there, as an unprogrammed kube-proxy chain does.
+kc patch svc web-np -p '{"spec":{"selector":{"app":"web"}}}' >/dev/null
+np_gate np_refused a "http://$NPA:31313/hostname" _
+np_gate np_answer b "http://$NPB:31313/hostname" web
 kc delete svc web-np --wait=true
 echo "Passed NodePort DNAT on the krab workers"
 
