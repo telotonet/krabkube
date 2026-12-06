@@ -8,19 +8,46 @@ use krab_controllers::util::name;
 use krab_runtime::Runtime;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-pub fn internal_ips(nodes: &BTreeMap<String, Value>) -> BTreeSet<Ipv4Addr> {
-    nodes
-        .values()
-        .flat_map(|n| n["status"]["addresses"].as_array().into_iter().flatten())
-        .filter(|a| a["type"] == "InternalIP")
-        .filter_map(|a| a["address"].as_str())
-        .filter_map(|a| a.parse().ok())
-        .collect()
+/// Internal IPs the forward chain can accept: IPv4 only, IPv6 and malformed
+/// addresses are reported once so an IPv6-only node is visible in the log
+/// instead of silently missing from node-to-pod flows.
+pub fn internal_ips(
+    nodes: &BTreeMap<String, Value>,
+    reported: &mut BTreeSet<String>,
+) -> BTreeSet<Ipv4Addr> {
+    let mut out = BTreeSet::new();
+    for (n, node) in nodes {
+        for a in node["status"]["addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["type"] == "InternalIP")
+        {
+            let Some(text) = a["address"].as_str() else {
+                continue;
+            };
+            match text.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => {
+                    out.insert(ip);
+                }
+                Ok(IpAddr::V6(_)) | Err(_) => {
+                    let key = format!("{n} {text}");
+                    if reported.insert(key) {
+                        eprintln!(
+                            "krab-agent: node sources: node {n} reports InternalIP {text:?}, \
+                             only IPv4 addresses cross the forward chain"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn replace(nodes: &mut BTreeMap<String, Value>, items: Vec<Value>) {
@@ -36,6 +63,7 @@ pub async fn run<R: Runtime>(c: Arc<Client>, rt: Arc<R>) -> Result<(), String> {
     let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut reported: BTreeSet<String> = BTreeSet::new();
     loop {
         tokio::select! {
             m = rx.recv() => {
@@ -58,7 +86,7 @@ pub async fn run<R: Runtime>(c: Arc<Client>, rt: Arc<R>) -> Result<(), String> {
             }
             _ = tick.tick() => {}
         }
-        let addrs: Vec<Ipv4Addr> = internal_ips(&nodes).into_iter().collect();
+        let addrs: Vec<Ipv4Addr> = internal_ips(&nodes, &mut reported).into_iter().collect();
         if let Err(e) = rt.set_node_sources(addrs).await {
             eprintln!("krab-agent: node sources: {e}");
         }
@@ -98,12 +126,22 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        let mut reported = BTreeSet::new();
         assert_eq!(
-            internal_ips(&nodes),
+            internal_ips(&nodes, &mut reported),
             ["172.32.89.2", "172.32.89.5"]
                 .into_iter()
                 .map(|a| a.parse().unwrap())
                 .collect()
         );
+        assert_eq!(
+            reported,
+            ["worker fd00::5".to_string(), "broken not-an-ip".to_string()].into()
+        );
+        let mut again = BTreeSet::new();
+        again.insert("worker fd00::5".to_string());
+        internal_ips(&nodes, &mut again);
+        assert!(again.contains("broken not-an-ip"));
+        assert_eq!(again.len(), 2);
     }
 }

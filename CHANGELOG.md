@@ -182,6 +182,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Format WireGuard endpoints for nodes with an IPv6 address in bracket form
+  so the peer is configured instead of silently dropped, prefer the node's
+  IPv4 address when it has both, and log a peer dropped for an unusable
+  endpoint or pod CIDR once until the node annotation is fixed. A node
+  InternalIP that cannot cross the forward chain is now reported once too.
+
 - Re-apply the service proxy's nftables rules every 30 seconds, so a table
   flushed by an external actor (a `firewalld` reload, a manual `nft flush`) is
   rebuilt without waiting for the next Service or EndpointSlice event.

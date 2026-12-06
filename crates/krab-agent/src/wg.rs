@@ -97,11 +97,16 @@ pub fn peers_from_nodes(nodes: &BTreeMap<String, Value>, me: &str, port: u16) ->
             &format!("/metadata/annotations/{}", ENDPOINT.replace('/', "~1")),
         ) {
             "" => {
-                let ip = ips.first().copied().unwrap_or("");
+                let ip = ips
+                    .iter()
+                    .copied()
+                    .find(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
+                    .or_else(|| ips.first().copied())
+                    .unwrap_or("");
                 if ip.is_empty() {
                     continue;
                 }
-                format!("{ip}:{port}")
+                socket_addr(ip, port)
             }
             e => e.to_string(),
         };
@@ -165,6 +170,14 @@ fn key_ok(k: &str) -> bool {
         && k.ends_with('=')
         && k.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+fn socket_addr(ip: &str, port: u16) -> String {
+    if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{ip}]:{port}")
+    } else {
+        format!("{ip}:{port}")
+    }
 }
 
 fn endpoint_ok(e: &str) -> bool {
@@ -364,12 +377,28 @@ fn allowed_ips(p: &Peer) -> String {
     out.join(",")
 }
 
-pub async fn reconcile(iface: &str, want: &[Peer]) -> io::Result<()> {
+fn split_valid(want: &[Peer]) -> (Vec<&Peer>, Vec<&Peer>) {
+    want.iter()
+        .partition(|p| key_ok(&p.key) && endpoint_ok(&p.endpoint) && cidr_ok(&p.cidr))
+}
+
+pub async fn reconcile(
+    iface: &str,
+    want: &[Peer],
+    warned: &mut BTreeSet<String>,
+) -> io::Result<()> {
     let (have_peers, have_routes) = current(iface).await?;
-    let want: Vec<&Peer> = want
-        .iter()
-        .filter(|p| key_ok(&p.key) && endpoint_ok(&p.endpoint) && cidr_ok(&p.cidr))
-        .collect();
+    let (want, bad) = split_valid(want);
+    for p in want.iter() {
+        warned.remove(&p.key);
+    }
+    for p in bad.iter().filter(|p| warned.insert(p.key.clone())) {
+        eprintln!(
+            "krab-agent: wireguard: peer {} has an unusable endpoint {:?} or pod CIDR {:?}, \
+             ignoring it until the node annotation is fixed",
+            p.key, p.endpoint, p.cidr
+        );
+    }
     for p in &want {
         let allowed = allowed_ips(p);
         run_cmd(
@@ -407,7 +436,7 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
     let endpoint = o
         .endpoint
         .clone()
-        .unwrap_or_else(|| format!("{}:{}", o.node_ip, o.port));
+        .unwrap_or_else(|| socket_addr(&o.node_ip, o.port));
     let patch = json!({"metadata": {"annotations": {PUBKEY: public, ENDPOINT: endpoint}}});
     loop {
         match c
@@ -430,6 +459,7 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
     let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
     let pins_path = o.dir.join("wg-pins.json");
     let mut pins = load_pins(&pins_path);
+    let mut warned: BTreeSet<String> = BTreeSet::new();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -453,7 +483,7 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
         }
         let mut peers = peers_from_nodes(&nodes, &o.node, o.port);
         peers.retain(|p| peer_cidr_ok(&p.cidr, o.cluster_subnet, o.local_subnet));
-        if let Err(e) = reconcile(&o.iface, &peers).await {
+        if let Err(e) = reconcile(&o.iface, &peers, &mut warned).await {
             eprintln!("krab-agent: wireguard: {e}");
         }
     }
@@ -520,6 +550,53 @@ mod tests {
         let p = peers_from_nodes(&m, "me", 51820);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].src, "");
+    }
+
+    #[test]
+    fn endpoints_format_ipv6_in_brackets_and_prefer_the_v4_address() {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "v6".into(),
+            json!({"metadata": {"name": "v6", "annotations": {PUBKEY: K}},
+            "spec": {"podCIDR": "10.42.1.0/24"},
+            "status": {"addresses": [{"type": "InternalIP", "address": "fd00::2"}]}}),
+        );
+        m.insert(
+            "dual".into(),
+            json!({"metadata": {"name": "dual", "annotations": {PUBKEY: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="}},
+            "spec": {"podCIDR": "10.42.2.0/24"},
+            "status": {"addresses": [
+                {"type": "InternalIP", "address": "fd00::3"},
+                {"type": "InternalIP", "address": "10.0.0.3"}
+            ]}}),
+        );
+        let p = peers_from_nodes(&m, "me", 51820);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].endpoint, "10.0.0.3:51820");
+        assert_eq!(p[1].endpoint, "[fd00::2]:51820");
+        assert!(endpoint_ok(&p[1].endpoint));
+    }
+
+    #[test]
+    fn split_valid_separates_peers_with_unusable_endpoints() {
+        let mk = |k: &str, cidr: &str, endpoint: &str| Peer {
+            key: k.into(),
+            endpoint: endpoint.into(),
+            cidr: cidr.into(),
+            src: String::new(),
+        };
+        let peers = vec![
+            mk(K, "10.42.1.0/24", "[fd00::2]:51820"),
+            mk(
+                "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                "10.42.2.0/24",
+                "fd00::2:51820",
+            ),
+        ];
+        let (ok, bad) = split_valid(&peers);
+        assert_eq!(ok.len(), 1);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].endpoint, "fd00::2:51820");
     }
 
     #[test]
