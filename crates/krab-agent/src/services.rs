@@ -148,11 +148,12 @@ fn stale_affinity_lines(previous: &[Rule], rules: &[Rule]) -> Vec<String> {
 }
 
 /// Delete lines for affinity objects left in the tables by a previous agent
-/// process, parsed out of `nft -t list chains|sets` output ("<family>
-/// <table> <name>" per line; the unqualified list is the grammar the CLI
-/// accepts everywhere, a table spec is not). After a restart there is no
-/// history to diff, and entries of a service deleted while the agent was
-/// down, or a timeout changed then, must not survive into the new ruleset.
+/// process, parsed out of `nft -t list chains|sets` output: terse lines carry
+/// the table name flanked by its family and the object name (and may carry a
+/// leading kind word), and the unqualified list is the grammar every nft
+/// accepts, a table spec is not. After a restart there is no history to diff,
+/// and entries of a service deleted while the agent was down, or a timeout
+/// changed then, must not survive into the new ruleset.
 fn listed_stale_lines(
     listing: &str,
     kind: &str,
@@ -161,13 +162,15 @@ fn listed_stale_lines(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for term in listing.lines() {
-        let mut fields = term.split_whitespace();
-        let (Some(family), Some(table), Some(name), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
+        let tokens: Vec<&str> = term.split_whitespace().collect();
+        let Some(at) = tokens.iter().position(|t| *t == TABLE) else {
+            continue;
+        };
+        let (Some(family), Some(name)) = (at.checked_sub(1).map(|i| tokens[i]), tokens.get(at + 1))
         else {
             continue;
         };
-        if table != TABLE || !name.starts_with(prefix) || keep.contains(name) {
+        if !name.starts_with(prefix) || keep.contains(name) {
             continue;
         }
         lines.push(format!("delete {kind} {family} {TABLE} {name}"));
@@ -2159,11 +2162,15 @@ mod tests {
     fn listed_stale_lines_takes_foreign_krab_svc_objects_only() {
         let keep: BTreeSet<&str> = ["a-0000000000000000"].into_iter().collect();
         let listing = "ip krab_svc a-0000000000000000\nip krab_svc a-1111111111111111\n\
+                       chain ip krab_svc a-4444444444444444\n\
                        ip6 krab_svc aff-2222222222222222\nip other_tab a-3333333333333333\n\
                        ip krab_svc prerouting\n";
         assert_eq!(
             listed_stale_lines(listing, "chain", "a-", &keep),
-            vec!["delete chain ip krab_svc a-1111111111111111"]
+            vec![
+                "delete chain ip krab_svc a-1111111111111111",
+                "delete chain ip krab_svc a-4444444444444444",
+            ]
         );
         assert_eq!(
             listed_stale_lines(listing, "set", "aff-", &BTreeSet::new()),

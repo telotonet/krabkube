@@ -56,7 +56,7 @@ fn nft_check(initial: &str, updated: &str, cleaned: &str) {
                     exit 1
                 fi
                 nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
-                aff=$(nft -t list sets | grep -E ' krab_svc aff-[0-9a-f]{16}$' | head -1 | awk '{print $NF}')
+                aff=$(printf '%s' "$1" | grep -oE 'aff-[0-9a-f]+' | head -1)
                 test -n "$aff"
                 nft "add element ip krab_svc $aff { 192.0.2.7 }"
                 printf '%s' "$1" | nft -f -
@@ -65,7 +65,7 @@ fn nft_check(initial: &str, updated: &str, cleaned: &str) {
                 fi
                 nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
                 nft "list set ip krab_svc $aff" | grep -F '192.0.2.7'
-                chain=$(nft -t list chains | grep -E ' krab_svc a-[0-9a-f]{16}$' | head -1 | awk '{print $NF}')
+                chain=$(printf '%s' "$1" | grep -oE ' a-[0-9a-f]+' | head -1 | tr -d ' ')
                 test -n "$chain"
                 nft -y "list chain ip krab_svc $chain" | grep -F 'update @'
                 nft 'add set ip krab_svc sticky { type ipv4_addr; flags timeout; }'
