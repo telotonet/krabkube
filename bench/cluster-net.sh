@@ -482,6 +482,27 @@ if [[ "$NODEAUTH" == 1 ]]; then
       fi
     done
     echo "Passed startup CPU resource status: web=100m, web2=750m"
+    original_id=$(kc get pod web -o 'jsonpath={.status.containerStatuses[0].containerID}')
+    test -n "$original_id"
+    resize_observed() {
+      local request=$1 current generation observed id reported restarts
+      current=$(kc get pod web -o 'jsonpath={.metadata.generation} {.status.observedGeneration} {.status.containerStatuses[0].containerID} {.status.containerStatuses[0].resources.requests.cpu}/{.status.containerStatuses[0].allocatedResources.cpu} {.status.containerStatuses[0].restartCount}') || return
+      read -r generation observed id reported restarts <<<"$current"
+      [[ "$generation" == "$observed" && "$id" == "$original_id" && "$reported" == "$request/$request" && "$restarts" == 0 ]]
+    }
+    for pair in "750m:$higher" "100m:$lower"; do
+      request=${pair%:*}
+      weight=${pair#*:}
+      kc patch pod web --subresource=resize --type=strategic \
+        -p "{\"spec\":{\"containers\":[{\"name\":\"c\",\"resources\":{\"requests\":{\"cpu\":\"$request\"}}}]}}" >/dev/null
+      wait_until resize_observed "$request"
+      actual=$(kc exec web -- cat /sys/fs/cgroup/cpu.weight)
+      if [[ "$actual" != "$weight" ]]; then
+        echo "Expected resized CPU weight of $weight for $request, got $actual" >&2
+        exit 1
+      fi
+    done
+    echo "Passed CPU resize 100m → 750m → 100m on the original container without restarts"
   fi
 fi
 kc get pods -o wide
