@@ -56,17 +56,26 @@ fn nft_check(initial: &str, updated: &str, cleaned: &str) {
                     exit 1
                 fi
                 nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
+                aff=$(nft -t list sets ip krab_svc | grep -oE 'aff-[0-9a-f]+' | head -1)
+                test -n "$aff"
+                nft "add element ip krab_svc $aff { 192.0.2.7 }"
                 printf '%s' "$1" | nft -f -
                 if nft list chain ip krab_svc filter-forward 2>/dev/null; then
                     exit 1
                 fi
                 nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
+                nft "list set ip krab_svc $aff" | grep -F '192.0.2.7'
+                chain=$(nft -t list chains ip krab_svc | grep -oE '\ba-[0-9a-f]+' | head -1)
+                test -n "$chain"
+                nft -y "list chain ip krab_svc $chain" | grep -F 'update @'
                 nft 'add set ip krab_svc sticky { type ipv4_addr; flags timeout; }'
                 nft 'add element ip krab_svc sticky { 192.0.2.10 timeout 1h }'
                 printf '%s' "$2" | nft -f -
                 nft list set ip krab_svc sticky | grep -F '192.0.2.10'
+                nft "list set ip krab_svc $aff" | grep -F '192.0.2.7'
                 printf '%s' "$2" | nft -f -
                 nft list set ip krab_svc sticky | grep -F '192.0.2.10'
+                nft "list set ip krab_svc $aff" | grep -F '192.0.2.7'
                 nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
                 for family in ip ip6; do
                     rules=$(nft list table "$family" krab_svc)
@@ -260,6 +269,41 @@ fn dual_stack_service_script_passes_nft_check() {
             "endpoints": [{"addresses": ["10.42.9.12"], "conditions": {"ready": false}, "nodeName": "node-a"}]
         }),
     );
+    // sessionAffinity: ClientIP — the affinity sets hold live stickiness and
+    // must survive every reapply of a script that still serves the service.
+    services.insert(
+        "default/sticky".to_string(),
+        json!({
+            "metadata": {"namespace": "default", "name": "sticky"},
+            "spec": {
+                "clusterIPs": ["10.96.10.4", "fd00:10:96::4"],
+                "type": "ClusterIP",
+                "sessionAffinity": "ClientIP",
+                "sessionAffinityConfig": {"clientIP": {"timeoutSeconds": 45}},
+                "ports": [{"name": "http", "protocol": "TCP", "port": 80}]
+            }
+        }),
+    );
+    slices.insert(
+        "sticky-IPv4".to_string(),
+        slice(
+            "sticky",
+            "IPv4",
+            "http",
+            8080,
+            &[("10.42.1.5", true), ("10.42.2.7", true)],
+        ),
+    );
+    slices.insert(
+        "sticky-IPv6".to_string(),
+        slice(
+            "sticky",
+            "IPv6",
+            "http",
+            8080,
+            &[("fd00:10:244:2::5", true), ("fd00:10:244:3::7", true)],
+        ),
+    );
     let rules = build_rules(&services, &slices);
     assert!(rules.iter().any(|r| r.ip.is_ipv6()), "built {rules:?}");
     let nodes = build_node_rules(&services, &slices, "node-a");
@@ -303,10 +347,20 @@ fn dual_stack_service_script_passes_nft_check() {
         assert!(script.contains(line), "missing {line} in\n{script}");
     }
     assert!(script.contains("dnat to [fd00:10:244:2::5]:9000"));
-    assert!(script.contains("ct state new ip daddr { 10.96.10.1, 10.96.10.2, 10.96.10.3 } reject"));
+    assert!(
+        script.contains("flags dynamic, timeout; timeout 45;"),
+        "the sticky service must create its affinity sets in\n{script}"
+    );
+    assert!(
+        script.contains(" numgen random mod 2 vmap { 0 : goto a-"),
+        "the sticky service must pick through a vmap of endpoint chains in\n{script}"
+    );
+    assert!(script.contains(
+        "ct state new ip daddr { 10.96.10.1, 10.96.10.2, 10.96.10.3, 10.96.10.4 } reject"
+    ));
     assert!(
         script.contains(
-            "ct state new ip6 daddr { fd00:10:96::1, fd00:10:96::2, fd00:10:96::3 } reject"
+            "ct state new ip6 daddr { fd00:10:96::1, fd00:10:96::2, fd00:10:96::3, fd00:10:96::4 } reject"
         )
     );
     let without_nodeports = nft_script_with_nodes(&rules, &[]);

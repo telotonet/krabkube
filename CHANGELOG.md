@@ -182,6 +182,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Honor `sessionAffinity: ClientIP` on ClusterIP traffic the way kube-proxy's
+  nft backend does: instead of a random endpoint for every new connection, the
+  client address is recorded in a kernel set per service port and endpoint
+  (`sessionAffinityConfig.clientIP.timeoutSeconds`, the apiserver default
+  10800 s) and later connections go to the same endpoint. The records survive
+  rule reconciles and agent restarts, and reset when the endpoint is removed,
+  the timeout changes, or affinity is switched off, as kube-proxy resets its
+  affinity tables then. NodePort traffic is still load-balanced per
+  connection.
+
 - Clear the NodePort masquerade mark from every marked packet as it leaves
   the agent's ruleset, the way kube-proxy's masquerade chain does (clearing
   multicast-destined packets that are marked but not masqueraded too), so the
