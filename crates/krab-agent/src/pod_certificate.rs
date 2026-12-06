@@ -474,10 +474,17 @@ fn persist_state(dir: &Path, bundle: &str, bundle_bytes: &[u8], issued: &Issued)
     };
     let staged = dir.join("..state.next");
     let _ = fs::remove_file(&staged);
-    if fs::write(&staged, &state)
-        .and_then(|()| fs::rename(&staged, dir.join("..state")))
-        .is_err()
-    {
+    let result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)?;
+        file.write_all(&state)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        fs::rename(&staged, dir.join("..state"))
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(staged);
     }
 }
@@ -1058,6 +1065,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(adopt_local(mount, "tls.pem").unwrap(), None);
+    }
+
+    #[test]
+    fn persisted_state_is_private_and_leaves_no_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let issued = Issued {
+            pem: String::new(),
+            refresh_at: now_secs() + 30,
+            expires_at: now_secs() + 60,
+        };
+        persist_state(dir.path(), "tls.pem", b"bundle", &issued);
+        let state = dir.path().join("..state");
+        assert_eq!(
+            fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!dir.path().join("..state.next").exists());
+        fs::write(dir.path().join("..state.next"), b"crash residue").unwrap();
+        persist_state(dir.path(), "tls.pem", b"bundle", &issued);
+        assert!(!dir.path().join("..state.next").exists());
+        assert_eq!(
+            fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[cfg(not(target_os = "linux"))]
