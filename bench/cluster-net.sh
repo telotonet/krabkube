@@ -110,7 +110,7 @@ csi_packages=
 [[ "$CSI_BENCH" == mounted ]] && csi_packages="mount umount"
 docker build -q -t krab-node:dev - >/dev/null <<EOD
 FROM alpine:latest
-RUN apk add --no-cache nftables iproute2 wireguard-tools conntrack-tools ca-certificates $csi_packages
+RUN apk add --no-cache nftables iproute2 wireguard-tools conntrack-tools ca-certificates busybox-extras $csi_packages
 EOD
 net_args=()
 [[ "$TOP" == 1 ]] && net_args=(--subnet 172.31.77.0/24)
@@ -666,13 +666,13 @@ np_gate np_answer b "http://$NPA:31313/hostname" web2
 # not answer in its place: busybox httpd takes the port on node-b.
 kc patch svc web-np -p '{"spec":{"selector":{"app":"web","endpoint":"local"}}}' >/dev/null
 np_gate np_answer a "http://$NPA:31313/hostname" web2
-docker exec "${NODE}-b" busybox httpd -p 31313 -h /etc
+docker exec "${NODE}-b" httpd -p 31313 -h /etc
 np_gate np_timeout b "http://$NPB:31313/hostname" _
 # With no ready endpoint left anywhere the verdict flips to reject: the node
 # answers with RST, while the httpd on the same port still gets nothing.
 kc patch svc web-np -p '{"spec":{"selector":{"app":"web","endpoint":"none"}}}' >/dev/null
 np_gate np_refused b "http://$NPB:31313/hostname" _
-docker exec "${NODE}-b" pkill httpd
+docker exec "${NODE}-b" killall httpd
 kc delete svc web-np --wait=true
 echo "Passed NodePort DNAT on the krab workers"
 
