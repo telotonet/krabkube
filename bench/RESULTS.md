@@ -441,6 +441,16 @@ does not scale with the Pod count), the same signature recorded for the
 94-commit wave. Both budgets hold (10240 idle, 15360 with Pods).
 [RSS release pair](https://github.com/telotonet/krabkube/actions/runs/47710409159)
 
+## Release candidate b392218 against the v0.2.9 baseline (2026-12-07)
+
+The second release pair, on one runner at the candidate carrying the
+sidecar status fix: baseline v0.2.9 measured 5824 KiB idle and 8672 KiB
+with 20 Pods, candidate `b392218` 7036 and 9644 KiB, restarts 0/0. The
+step repeats the localised wave signature: RssFile +960/+912 (binary text
+layout) and RssAnon +252/+60 (steady-state feature state, not scaling with
+the Pod count). Both budgets hold (10240 idle, 15360 with Pods).
+[RSS release pair](https://github.com/telotonet/krabkube/actions/runs/47714896326)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
