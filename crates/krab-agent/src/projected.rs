@@ -848,7 +848,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_entry_past_its_refresh_deadline_is_reissued() {
         let (dir, client, api) = api_fixture().await;
         api.objects
@@ -866,11 +866,11 @@ mod tests {
             .unwrap()
             .refresh = Duration::ZERO;
         tokio::spawn(proj.clone().refresh_loop(store.clone()));
-        for _ in 0..40 {
+        for _ in 0..200 {
             if token_posts(&api) >= 2 {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
             token_posts(&api) >= 2,
