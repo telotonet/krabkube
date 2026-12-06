@@ -431,6 +431,16 @@ it is steady-state feature state, not a leak. Both budgets hold (10240 idle,
 15360 with Pods) and the baseline re-pins at the 0.2.10 release.
 [Anon/file RSS pair](https://github.com/telotonet/krabkube/actions/runs/47669138877)
 
+## Release candidate 3374b9a against the v0.2.9 baseline (2026-12-07)
+
+The release pair on one runner: baseline v0.2.9 measured 5860 KiB idle and
+8664 KiB with 20 Pods, candidate `3374b9a` 7028 and 9724 KiB, restarts 0/0.
+The +1168/+1060 KiB step carries the already-localised wave: RssFile +960/+912
+(binary text layout) and RssAnon +208/+148 (steady-state feature state that
+does not scale with the Pod count), the same signature recorded for the
+94-commit wave. Both budgets hold (10240 idle, 15360 with Pods).
+[RSS release pair](https://github.com/telotonet/krabkube/actions/runs/47710409159)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
