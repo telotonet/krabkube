@@ -130,11 +130,14 @@ fn affinity_objects(rules: &[Rule]) -> BTreeSet<(bool, String, String)> {
 /// survive. Endpoint chains go before sets: a chain holds one of the only
 /// references (`update @set`) an affinity set can have, the other ones living
 /// in service rules this reconciliation has just rebuilt.
-fn stale_affinity_lines(previous: &[Rule], rules: &[Rule]) -> Vec<String> {
+fn stale_affinity_lines(previous: &[Rule], rules: &[Rule], ip6_table: bool) -> Vec<String> {
     let current = affinity_objects(rules);
     let mut chains = Vec::new();
     let mut sets = Vec::new();
     for (v6, chain, set) in affinity_objects(previous) {
+        if v6 && !ip6_table {
+            continue;
+        }
         let family = if v6 { "ip6" } else { "ip" };
         if !current.iter().any(|(c6, c, _)| *c6 == v6 && *c == chain) {
             chains.push(format!("delete chain {family} {TABLE} {chain}"));
@@ -697,7 +700,9 @@ async fn apply_proxy_rules(
     let transaction = script_with_cleanup(had_ip6, &script);
     crate::wg::run_cmd("nft", &["-f", "-"], Some(transaction.as_bytes())).await?;
     let stale = match previous {
-        Some((previous_rules, _)) => stale_affinity_lines(previous_rules, rules),
+        Some((previous_rules, _)) => {
+            stale_affinity_lines(previous_rules, rules, has_ip6_table(&script))
+        }
         None => listed_stale_affinity_lines(rules).await,
     };
     if !stale.is_empty() {
@@ -2107,7 +2112,7 @@ mod tests {
         let (kept_set, kept_chain) = affinity_names(&previous, &kept);
         let current = sticky_rule(vec![kept], Some(30));
         assert_eq!(
-            stale_affinity_lines(&[previous], &[current]),
+            stale_affinity_lines(&[previous], &[current], false),
             vec![
                 format!("delete chain ip krab_svc {gone_chain}"),
                 format!("delete set ip krab_svc {gone_set}"),
@@ -2116,6 +2121,7 @@ mod tests {
         let lines = stale_affinity_lines(
             &[sticky_rule(vec![kept, gone], Some(30))],
             &[sticky_rule(vec![kept], Some(30))],
+            false,
         );
         assert!(
             lines
@@ -2134,6 +2140,7 @@ mod tests {
         let lines = stale_affinity_lines(
             &[sticky_rule(eps.clone(), Some(60))],
             &[sticky_rule(eps, Some(30))],
+            false,
         );
         assert_eq!(lines, vec![format!("delete set ip krab_svc {old_set}")]);
         assert!(
@@ -2149,12 +2156,31 @@ mod tests {
         assert_eq!(
             stale_affinity_lines(
                 &[sticky_rule(eps.clone(), Some(30))],
-                &[sticky_rule(eps, None)]
+                &[sticky_rule(eps, None)],
+                false,
             ),
             vec![
                 format!("delete chain ip krab_svc {chain}"),
                 format!("delete set ip krab_svc {set}"),
             ]
+        );
+    }
+
+    #[test]
+    fn affinity_cleanup_skips_the_ipv6_objects_after_its_table_is_removed() {
+        let v4 = sticky_rule(vec![("10.42.0.2".parse().unwrap(), 80)], Some(30));
+        let mut v6 = sticky_rule(vec![("fd00:42::2".parse().unwrap(), 80)], Some(30));
+        v6.ip = "fd00:96::9".parse().unwrap();
+        let previous = [v4, v6];
+        let cleanup = stale_affinity_lines(&previous, &[], false);
+        assert_eq!(cleanup.len(), 2);
+        assert!(cleanup.iter().all(|line| line.contains(" ip krab_svc ")));
+        let cleanup_with_retained_table = stale_affinity_lines(&previous, &[], true);
+        assert_eq!(cleanup_with_retained_table.len(), 4);
+        assert!(
+            cleanup_with_retained_table
+                .iter()
+                .any(|line| line.contains(" ip6 krab_svc "))
         );
     }
 
