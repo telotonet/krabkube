@@ -521,6 +521,37 @@ dump_net_state() {
       echo "node-$n net state:"
       docker exec "${NODE}-$n" sh -c 'ip -4 addr show; ip -4 route show; wg show; nft list ruleset' 2>&1 \
         | sed "s/^/[node-$n] /"
+      echo "node-$n reverse-path filters and counters:"
+      docker exec "${NODE}-$n" sh -c \
+        'for d in all default wg-krab krab0 eth0; do for k in rp_filter accept_local; do v=$(cat /proc/sys/net/ipv4/conf/$d/$k 2>/dev/null) || continue; echo "$d.$k=$v"; done; done; grep "^Ip:" /proc/net/snmp; ip -s link show wg-krab 2>/dev/null | tail -4; dmesg 2>/dev/null | tail -8' 2>&1 \
+        | sed "s/^/[node-$n] /"
+    fi
+  done
+}
+
+# The scratch k3s image carries no tcpdump, so capture from the host into
+# each worker's network namespace (nsenter -n keeps the host mount ns).
+CAP_PIDS=()
+capture_flows() {
+  local src=$1 dst=$2 tip=$3 n pid
+  for n in "$src" "$dst"; do
+    pid=$(docker inspect -f '{{.State.Pid}}' "${NODE}-$n" 2>/dev/null) || continue
+    sudo -n nsenter -n -t "$pid" timeout 12 tcpdump -nn -q -l -i any \
+      "host $tip or udp port 51820" -c 80 \
+      >"$TMP/tcpdump-$src-$n.txt" 2>&1 &
+    CAP_PIDS+=("$!")
+  done
+  sleep 1
+}
+
+collect_captures() {
+  local src=$1 pid n
+  for pid in "${CAP_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
+  CAP_PIDS=()
+  for n in a b; do
+    if [ -f "$TMP/tcpdump-$src-$n.txt" ]; then
+      echo "tcpdump node-$n while probing from node-$src:"
+      sed "s/^/[node-$n] /" "$TMP/tcpdump-$src-$n.txt"
     fi
   done
 }
@@ -538,8 +569,10 @@ for src in a b; do
   }
   if ! WAIT=${WAIT:-60} wait_until node_to_pod; then
     echo "node_to_pod failed: node-$src -> $tip ($tpod on node-$dst)" >&2
+    capture_flows "$src" "$dst" "$tip"
     docker exec "${NODE}-$src" wget -qO- -T 5 "http://$tip:8080/hostname" 2>&1 \
       | sed "s/^/[node-$src] /" >&2 || true
+    collect_captures "$src"
     dump_net_state
     exit 1
   fi
