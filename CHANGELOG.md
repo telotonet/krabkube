@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The agent can project a ClusterTrustBundle by name into a Pod volume.
+- The agent can project ClusterTrustBundles into a Pod volume by name or by
+  signer and label selector.
   It refreshes the PEM bundle from the control plane and creates an empty
   file when an optional bundle is absent.
 
