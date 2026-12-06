@@ -56,10 +56,18 @@ fn nft_check(initial: &str, updated: &str, cleaned: &str) {
                     exit 1
                 fi
                 nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
+                printf '%s' "$1" | nft -f -
+                if nft list chain ip krab_svc filter-forward 2>/dev/null; then
+                    exit 1
+                fi
+                nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
                 nft 'add set ip krab_svc sticky { type ipv4_addr; flags timeout; }'
                 nft 'add element ip krab_svc sticky { 192.0.2.10 timeout 1h }'
                 printf '%s' "$2" | nft -f -
                 nft list set ip krab_svc sticky | grep -F '192.0.2.10'
+                printf '%s' "$2" | nft -f -
+                nft list set ip krab_svc sticky | grep -F '192.0.2.10'
+                nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
                 for family in ip ip6; do
                     rules=$(nft list table "$family" krab_svc)
                     if printf '%s' "$rules" | grep -E '30300|masquerade'; then

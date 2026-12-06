@@ -182,6 +182,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Re-apply the service proxy's nftables rules every 30 seconds, so a table
+  flushed by an external actor (a `firewalld` reload, a manual `nft flush`) is
+  rebuilt without waiting for the next Service or EndpointSlice event.
+
 - Fail a Pod with `UnexpectedAdmissionError` when a hostPort is already taken
   instead of retrying the container forever, so owning controllers recreate it.
 

@@ -1055,10 +1055,12 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     let mut last_ptr: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut last_cname: BTreeMap<String, String> = BTreeMap::new();
     let mut last_up: Option<SocketAddr> = dns_upstream.addr();
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
             m = srx.recv() => match m { Some(m) => services_loaded |= apply_all(&mut services, m), None => return },
             m = erx.recv(), if o.proxy || o.dns.is_some() => match m { Some(m) => slices_loaded |= apply_all(&mut slices, m), None => return },
+            _ = tick.tick() => applied = None,
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         while let Ok(m) = srx.try_recv() {
