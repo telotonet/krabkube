@@ -182,6 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Publish a terminal Pod phase after tearing down an evicted workload so
+  controllers can process the disruption and continue cleanup.
+
 - Expand `subPathExpr` from container environment variables and mount the
   selected directory within the same native EmptyDir volume. Missing variables
   and paths that could escape the volume block container creation.

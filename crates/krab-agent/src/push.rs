@@ -35,10 +35,29 @@ fn owned_status(pod: &Value) -> Value {
 
 fn status_patch(pre_uid: &str, status: &Value) -> Value {
     let mut status = status.clone();
-    if let Some(ips) = status["podIPs"].as_array_mut() {
+    if let Some(ips) = status.get_mut("podIPs").and_then(Value::as_array_mut) {
         ips.insert(0, json!({"$patch": "replace"}));
     }
     json!({"metadata": {"uid": pre_uid}, "status": status})
+}
+
+fn terminal_eviction(pod: &Value) -> Option<Value> {
+    if !util::terminating(pod)
+        || matches!(s(pod, "/status/phase"), "Failed" | "Succeeded")
+        || !util::condition(pod, "DisruptionTarget").is_some_and(|c| c["status"] == "True")
+    {
+        return None;
+    }
+    let mut finished = pod.clone();
+    let readiness: Vec<&Value> = ["Ready", "ContainersReady"]
+        .iter()
+        .filter_map(|ty| util::condition(pod, ty))
+        .collect();
+    finished["status"] = json!({"phase": "Failed", "conditions": readiness});
+    for ty in ["Ready", "ContainersReady"] {
+        util::set_condition(&mut finished, ty, false, "PodFailed", "");
+    }
+    Some(finished)
 }
 
 async fn push_pod(
@@ -472,7 +491,15 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                         retry.insert(k);
                     }
                 }
-                for p in std::mem::take(&mut deleted) {
+                for mut p in std::mem::take(&mut deleted) {
+                    if let Some(terminal) = terminal_eviction(&p) {
+                        if !push_pod(&c, &terminal, uid(&p), false, &mut last).await {
+                            deleted.push(p);
+                            continue;
+                        }
+                        last.remove(uid(&p));
+                        p = terminal;
+                    }
                     let path = format!("/api/v1/namespaces/{}/pods/{}", ns(&p), name(&p));
                     match c.delete(&path, &delete_body(uid(&p))).await {
                         Ok((code, _)) if code < 500 && code != 429 => {}
@@ -507,6 +534,31 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishes_terminal_phase_only_for_disrupted_terminating_pods() {
+        let mut pod = json!({
+            "metadata": {"uid": "u1", "namespace": "d", "name": "p"},
+            "status": {"phase": "Running", "conditions": [
+                {"type": "Ready", "status": "True"},
+                {"type": "DisruptionTarget", "status": "True", "reason": "EvictionByEvictionAPI"},
+            ], "containerStatuses": [{"name": "app"}]},
+        });
+        assert!(terminal_eviction(&pod).is_none());
+        pod["metadata"]["deletionTimestamp"] = json!("2026-12-06T00:00:00Z");
+        let finished = terminal_eviction(&pod).unwrap();
+        let patch = status_patch(uid(&finished), &owned_status(&finished));
+        assert_eq!(patch["metadata"]["uid"], "u1");
+        assert_eq!(patch["status"]["phase"], "Failed");
+        assert!(patch["status"].get("containerStatuses").is_none());
+        assert!(patch["status"].get("podIPs").is_none());
+        let conditions = patch["status"]["conditions"].as_array().unwrap();
+        assert_eq!(conditions.len(), 2);
+        assert!(conditions.iter().all(|c| c["status"] == "False"));
+        assert!(terminal_eviction(&finished).is_none());
+        pod["status"]["phase"] = json!("Succeeded");
+        assert!(terminal_eviction(&pod).is_none());
+    }
 
     #[test]
     fn pod_ips_are_replaced_not_merged() {

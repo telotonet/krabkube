@@ -37,16 +37,14 @@ pub(crate) fn owns_condition(ty: &str) -> bool {
     )
 }
 
-fn sync_gate_conditions(local: &mut Value, observed: &Value) -> bool {
-    let Some(gates) = observed["spec"]["readinessGates"].as_array() else {
-        return false;
-    };
+fn sync_external_conditions(local: &mut Value, observed: &Value) -> bool {
+    let gates = observed["spec"]["readinessGates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|gate| gate["conditionType"].as_str());
     let mut changed = false;
-    for ty in gates
-        .iter()
-        .filter_map(|gate| gate["conditionType"].as_str())
-        .filter(|ty| !owns_condition(ty))
-    {
+    for ty in std::iter::once("DisruptionTarget").chain(gates.filter(|ty| !owns_condition(ty))) {
         let next = util::condition(observed, ty);
         if util::condition(local, ty) == next {
             continue;
@@ -113,6 +111,9 @@ pub fn apply(store: &MemStore, mut pod: Value) {
                 pod["metadata"]["deletionGracePeriodSeconds"].clone(),
             );
             util::update(store, &k, |p| {
+                if uid(p) != uid(&pod) {
+                    return false;
+                }
                 let before = (p["spec"].clone(), p["metadata"].clone());
                 let volumes = p["spec"]["volumes"].clone();
                 p["spec"] = spec.clone();
@@ -123,8 +124,8 @@ pub fn apply(store: &MemStore, mut pod: Value) {
                 p["metadata"]["annotations"] = annotations.clone();
                 p["metadata"]["deletionTimestamp"] = dts.clone();
                 p["metadata"]["deletionGracePeriodSeconds"] = dgs.clone();
-                let gates_changed = sync_gate_conditions(p, &pod);
-                gates_changed || (p["spec"].clone(), p["metadata"].clone()) != before
+                let conditions_changed = sync_external_conditions(p, &pod);
+                conditions_changed || (p["spec"].clone(), p["metadata"].clone()) != before
             });
             return;
         }
@@ -320,6 +321,25 @@ mod tests {
         let mut p = pod("u1", "a");
         sanitize(&mut p);
         assert!(p["metadata"]["managedFields"].is_null());
+    }
+
+    #[test]
+    fn mirror_keeps_a_disruption_condition_without_a_readiness_gate() {
+        let store = MemStore::new(1 << 20, 16);
+        let mut remote = pod("u1", "a");
+        let k = key(&remote);
+        apply(&store, remote.clone());
+        remote["status"]["conditions"] = json!([
+            {"type": "DisruptionTarget", "status": "True", "reason": "EvictionByEvictionAPI"}
+        ]);
+        remote["metadata"]["deletionTimestamp"] = json!("2026-12-06T00:00:00Z");
+        apply(&store, remote.clone());
+        let local = util::get(&store, &k).unwrap();
+        assert!(util::terminating(&local));
+        assert_eq!(
+            util::condition(&local, "DisruptionTarget"),
+            util::condition(&remote, "DisruptionTarget")
+        );
     }
 
     #[tokio::test]
