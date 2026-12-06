@@ -167,6 +167,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After an agent restart, a probe's `initialDelaySeconds` for an adopted
+  running container is measured from the container's own start again, the way
+  the kubelet does it: a Pod that was Ready before the restart re-probes
+  immediately instead of waiting out the delay from the restart, and a
+  liveness failure is noticed in the same window.
 - A Pod whose `initContainers` were removed from its spec in place — which
   static Pod file edits and `krab serve` allow, while a real API server
   rejects it — no longer keeps the removed init containers in

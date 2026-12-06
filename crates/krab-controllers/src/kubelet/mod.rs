@@ -649,6 +649,49 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn adopt_counts_initial_delay_from_the_container_start() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        {
+            // The container has been running for an hour from the old agent;
+            // its readinessProbe initial delay was already spent.
+            let mut s = rt.st.lock().unwrap();
+            let mut labels = BTreeMap::new();
+            labels.insert("krab.io/managed".into(), "true".into());
+            labels.insert("krab.io/uid".into(), "u-delay".into());
+            labels.insert("krab.io/container".into(), "c".into());
+            s.containers.insert(
+                "old".into(),
+                krab_runtime::ContainerInfo {
+                    id: "old".into(),
+                    name: "krab_default_p_c".into(),
+                    image: "app:1".into(),
+                    state: "running".into(),
+                    started_at: util::rfc3339(util::now_secs() - 3600),
+                    labels,
+                    ..Default::default()
+                },
+            );
+        }
+        let _t = start(&st, &rt, cfg("delay"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-delay",
+                json!({"containers": [{"name": "c", "image": "app:1",
+                "readinessProbe": {
+                    "exec": {"command": ["true"]}, "initialDelaySeconds": 120
+                }}]}),
+            ),
+        );
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+        assert_eq!(rt.count("create"), 0, "the adopted container stays");
+        assert_eq!(rt.count("stop"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn added_container_restarts_the_pod_like_kubelet() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1", "app:2"]));

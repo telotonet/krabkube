@@ -553,6 +553,18 @@ impl<R: Runtime> Worker<R> {
                 slot.started = true;
                 slot.gate_passed = true;
             }
+            if c.state == "running"
+                && let Some(secs) = util::parse_rfc3339(&c.started_at)
+                && secs > 0
+            {
+                // initialDelay runs from the container's own start, not from
+                // this agent's restart: an adopted container has already sat
+                // through the delay it spent running.
+                let elapsed = util::now_secs().saturating_sub(secs).max(0);
+                slot.started_at = Instant::now()
+                    .checked_sub(Duration::from_secs(elapsed as u64))
+                    .unwrap_or_else(Instant::now);
+            }
             slot.info = Some(c);
         }
         ok
