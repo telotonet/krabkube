@@ -195,9 +195,10 @@ that publish a nodePort are covered too.
 
 - PodCertificate projection on the native Linux worker uses the v1
   PodCertificateRequest API. A projected volume can contain one ECDSAP256
-  PodCertificate with a `credentialBundlePath`. Mixed sources, separate key
-  and chain paths, custom projection user fields and other key types are
-  unsupported.
+  PodCertificate with a `credentialBundlePath` and ClusterTrustBundle sources
+  with distinct output paths. Mount the whole volume when combining these
+  sources. Separate key and chain paths, custom projection user fields,
+  other key types and other source combinations are unsupported.
 - Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
   `spec.podCIDRs` and falls back to `spec.podCIDR`. `--native-pod6-cidr auto`

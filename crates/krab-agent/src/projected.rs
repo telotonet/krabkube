@@ -266,6 +266,44 @@ impl Projector {
         Fetched::Unavailable
     }
 
+    pub(crate) async fn cluster_trust_bundle(
+        &self,
+        bundle: &Value,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let name = s(bundle, "/name");
+        let signer = s(bundle, "/signerName");
+        let labels = &bundle["labelSelector"];
+        let valid_name = name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+        if !rel_path_ok(s(bundle, "/path")) {
+            return Err("invalid ClusterTrustBundle projection path".into());
+        }
+        let lookup = if valid_name && signer.is_empty() && labels.is_null() {
+            self.fetch_trust_bundle(name).await
+        } else if name.is_empty() && !signer.is_empty() && (labels.is_object() || labels.is_null())
+        {
+            self.fetch_selected_trust_bundle(signer, labels).await
+        } else {
+            return Err("invalid ClusterTrustBundle name, signerName or labelSelector".into());
+        };
+        match lookup {
+            Fetched::Found(bytes) => Ok(Some(bytes)),
+            Fetched::NotFound if bundle["optional"].as_bool() == Some(true) => Ok(Some(Vec::new())),
+            Fetched::NotFound if signer.is_empty() => {
+                Err(format!("ClusterTrustBundle {name:?} not found"))
+            }
+            Fetched::NotFound => Err(format!(
+                "no ClusterTrustBundles match signerName {signer:?} and labelSelector"
+            )),
+            Fetched::Unavailable => Ok(None),
+        }
+    }
+
     async fn fetch_selected_trust_bundle(&self, signer: &str, labels: &Value) -> Fetched<Vec<u8>> {
         let selector = crate::mirror::encode(&format!("spec.signerName={signer}"));
         for version in CTB_VERSIONS {
@@ -498,52 +536,14 @@ impl Projector {
                     }
                 } else if let Some(bundle) = src.get("clusterTrustBundle").filter(|b| b.is_object())
                 {
-                    let name = s(bundle, "/name");
-                    let signer = s(bundle, "/signerName");
-                    let labels = &bundle["labelSelector"];
-                    let valid_name = name
-                        .as_bytes()
-                        .first()
-                        .is_some_and(u8::is_ascii_alphanumeric)
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
-                    if !rel_path_ok(s(bundle, "/path")) {
-                        rejected.get_or_insert_with(|| {
-                            "invalid ClusterTrustBundle projection path".into()
-                        });
-                        continue;
-                    }
-                    let lookup = if valid_name && signer.is_empty() && labels.is_null() {
-                        self.fetch_trust_bundle(name).await
-                    } else if name.is_empty()
-                        && !signer.is_empty()
-                        && (labels.is_object() || labels.is_null())
-                    {
-                        self.fetch_selected_trust_bundle(signer, labels).await
-                    } else {
-                        rejected.get_or_insert_with(|| {
-                            "invalid ClusterTrustBundle name, signerName or labelSelector".into()
-                        });
-                        continue;
-                    };
-                    match lookup {
-                        Fetched::Found(bytes) => {
+                    match self.cluster_trust_bundle(bundle).await {
+                        Ok(Some(bytes)) => {
                             bundles.insert(i, bytes);
                         }
-                        Fetched::NotFound if bundle["optional"].as_bool() == Some(true) => {
-                            bundles.insert(i, Vec::new());
+                        Ok(None) => unavailable = true,
+                        Err(error) => {
+                            rejected.get_or_insert(error);
                         }
-                        Fetched::NotFound => {
-                            rejected.get_or_insert_with(|| {
-                                if signer.is_empty() {
-                                    format!("ClusterTrustBundle {name:?} not found")
-                                } else {
-                                    format!("no ClusterTrustBundles match signerName {signer:?} and labelSelector")
-                                }
-                            });
-                        }
-                        Fetched::Unavailable => unavailable = true,
                     }
                 } else if src["downwardAPI"].is_object() {
                     for item in src["downwardAPI"]["items"].as_array().into_iter().flatten() {
