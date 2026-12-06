@@ -167,6 +167,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With `--wireguard`, the agent now relaxes the kernel's reverse-path filter
+  (`rp_filter` on the tunnel interface and on `all`) for the lifetime of the
+  tunnel and restores it on exit (ADR 0017): a connection opened from a
+  cluster node arrives decrypted on the tunnel with a source that routes out
+  the default interface, and strict filtering dropped it before any firewall
+  rule could see it, so the `[Conformance]` "node-pod communication" flows
+  timed out without a trace. WireGuard's per-peer allowed-ips whitelist
+  already authenticates every inner source by key.
 - The answer a Pod sends to a connection opened by another cluster node is
   no longer masqueraded: the cluster node addresses join the masquerade
   exclusion, so the reply carries the Pod's own address and the initiating

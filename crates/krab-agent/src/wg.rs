@@ -4,6 +4,7 @@ use krab_controllers::util::{name, s};
 use krab_runtime::native::net::Subnet;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -184,6 +185,63 @@ fn peer_cidr_ok(cidr: &str, cluster: Subnet, local: Subnet) -> bool {
     })
 }
 
+fn rp_filter_path(dev: &str) -> PathBuf {
+    std::path::Path::new("/proc/sys/net/ipv4/conf")
+        .join(dev)
+        .join("rp_filter")
+}
+
+fn rp_state_path(dir: &std::path::Path) -> PathBuf {
+    dir.join("wg-rp-filter.json")
+}
+
+/// Strict `rp_filter` is the effective value of `all` and the incoming
+/// device. A node-IP flow arriving decrypted on the tunnel is rejected
+/// before netfilter ever sees it because its reverse route leaves on the
+/// default interface, which breaks the [Conformance] "node-pod
+/// communication" checks. Record the value unless the tunnel already runs
+/// relaxed or the agent already owns it, so a crash mid-session never
+/// buries the operator's own setting under ours.
+fn should_record_rp(current: &str, already_saved: bool) -> bool {
+    current.trim() != "0" && !already_saved
+}
+
+/// Return the previous value only while the tunnel's `0` is still there;
+/// if the operator changed it meanwhile, their value wins.
+fn should_restore_rp(current: &str) -> bool {
+    current.trim() == "0"
+}
+
+/// WireGuard already authenticates every inner source through each peer's
+/// cryptographically verified allowed-ips whitelist, a strictly stronger
+/// anti-spoofing check than `rp_filter`, while the tunnel's routes are
+/// asymmetric by design. Relax the filter for the tunnel like other CNIs
+/// (ADR 0017) and restore it on teardown.
+fn disable_rp_filter(iface: &str, dir: &std::path::Path) -> io::Result<()> {
+    if !std::path::Path::new("/proc/sys/net/ipv4/conf").is_dir() {
+        return Ok(());
+    }
+    let state = rp_state_path(dir);
+    let mut saved: BTreeMap<String, String> = fs::read(&state)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for dev in ["all", iface] {
+        let cur = fs::read_to_string(rp_filter_path(dev))?;
+        if should_record_rp(&cur, saved.contains_key(dev)) {
+            saved.insert(dev.to_string(), cur.trim().to_string());
+        }
+    }
+    crate::kubelet_api::write_private(
+        &state,
+        &serde_json::to_vec(&saved).map_err(io::Error::other)?,
+    )?;
+    for dev in saved.keys() {
+        fs::write(rp_filter_path(dev), "0")?;
+    }
+    Ok(())
+}
+
 pub async fn setup(o: &Opts) -> io::Result<String> {
     let keyfile = o.dir.join("wg.key");
     let key = match std::fs::read_to_string(&keyfile) {
@@ -224,10 +282,22 @@ pub async fn setup(o: &Opts) -> io::Result<String> {
     )
     .await?;
     run_cmd("ip", &["link", "set", &o.iface, "up"], None).await?;
+    disable_rp_filter(&o.iface, &o.dir)?;
     Ok(public)
 }
 
-pub async fn teardown(iface: &str) {
+pub async fn teardown(iface: &str, dir: &std::path::Path) {
+    let state = rp_state_path(dir);
+    if let Ok(b) = fs::read(&state) {
+        if let Ok(m) = serde_json::from_slice::<BTreeMap<String, String>>(&b) {
+            for (dev, v) in m {
+                if fs::read_to_string(rp_filter_path(&dev)).is_ok_and(|c| should_restore_rp(&c)) {
+                    let _ = fs::write(rp_filter_path(&dev), v);
+                }
+            }
+        }
+        let _ = fs::remove_file(&state);
+    }
     let _ = run_cmd("ip", &["link", "del", iface], None).await;
 }
 
@@ -551,5 +621,22 @@ mod tests {
         assert!(cidr_ok("10.42.1.0/24"));
         assert!(!cidr_ok("10.42.1.0/33"));
         assert!(!cidr_ok("--evil/1"));
+    }
+
+    #[test]
+    fn rp_filter_records_only_a_foreign_value() {
+        assert!(should_record_rp("1", false));
+        assert!(should_record_rp(" 2\n", false));
+        assert!(!should_record_rp("0", false));
+        assert!(!should_record_rp(" 0\n", false));
+        assert!(!should_record_rp("2", true));
+    }
+
+    #[test]
+    fn rp_filter_is_restored_only_while_ours() {
+        assert!(should_restore_rp("0"));
+        assert!(should_restore_rp("0\n"));
+        assert!(!should_restore_rp("1"));
+        assert!(!should_restore_rp("2"));
     }
 }
