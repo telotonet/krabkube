@@ -1199,11 +1199,16 @@ impl Native {
             return Ok(());
         }
         let record = self.load_image(image)?;
-        let lower: Vec<_> = record
+        let mut lower: Vec<_> = record
             .layers
             .iter()
             .map(|layer| self.inner.root.join("layers").join(layer))
             .collect();
+        if lower.len() == 1 {
+            let empty = self.inner.root.join("image-volume-empty-lower");
+            fs::create_dir_all(&empty)?;
+            lower.insert(0, empty);
+        }
         sys::mount_readonly_overlay(&lower, target)
     }
 
