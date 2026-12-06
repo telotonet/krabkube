@@ -1275,12 +1275,51 @@ impl Native {
         })
     }
 
+    fn sweep_abandoned_blob_temps(root: &Path) -> usize {
+        let Ok(blobs) = fs::read_dir(root.join("blobs")) else {
+            return 0;
+        };
+        let mut swept = 0;
+        for ent in blobs.flatten() {
+            let path = ent.path();
+            let Some((stem, pid)) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.split_once(".tmp"))
+            else {
+                continue;
+            };
+            let Ok(owner) = pid.parse::<u32>() else {
+                continue;
+            };
+            if owner == std::process::id()
+                || registry::digest_hex(&format!("sha256:{stem}")).is_err()
+            {
+                continue;
+            }
+            let Ok(mtime) = ent.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            if mtime
+                .elapsed()
+                .is_ok_and(|a| a < Duration::from_secs(IMAGE_GC_MIN_AGE))
+            {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                swept += 1;
+            }
+        }
+        swept
+    }
+
     fn collect_unused_images(
         root: &Path,
         used_imgs: BTreeSet<PathBuf>,
         in_use: BTreeSet<Vec<String>>,
         enough_free_space: impl Fn() -> bool,
     ) -> io::Result<usize> {
+        let swept = Self::sweep_abandoned_blob_temps(root);
         let mut used_layers: BTreeSet<_> = in_use.iter().flatten().cloned().collect();
         let mut recs: Vec<(SystemTime, PathBuf, ImageRecord)> = Vec::new();
         for ent in fs::read_dir(root.join("images"))?.flatten() {
@@ -1324,7 +1363,7 @@ impl Native {
                 }
             }
         }
-        Ok(removed)
+        Ok(removed + swept)
     }
 }
 
@@ -2204,6 +2243,38 @@ mod tests {
         assert!(image.exists() && layer_dir.exists());
         assert_eq!(collect(BTreeSet::new()), 1);
         assert!(!image.exists() && !layer_dir.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn image_gc_sweeps_abandoned_blob_temp_files() {
+        let dir = root("image-gc-blob-temps");
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(dir.join("images")).unwrap();
+        fs::create_dir_all(&blobs).unwrap();
+        let hex = "c".repeat(64);
+        let foreign = std::process::id() + 1;
+        let abandoned = blobs.join(format!("{hex}.tmp{foreign}"));
+        let in_flight = blobs.join(format!("{hex}.tmp{}", std::process::id()));
+        let recent = blobs.join(format!("{}d.tmp{foreign}", &hex[..63]));
+        let blob = blobs.join(&hex);
+        for p in [&abandoned, &in_flight, &recent, &blob] {
+            fs::write(p, b"x").unwrap();
+        }
+        for p in [&abandoned, &in_flight] {
+            fs::File::open(p)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(86_400))
+                .unwrap();
+        }
+        let removed =
+            Native::collect_unused_images(&dir, BTreeSet::new(), BTreeSet::new(), || false)
+                .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!abandoned.exists());
+        assert!(in_flight.exists());
+        assert!(recent.exists());
+        assert!(blob.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

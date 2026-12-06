@@ -385,7 +385,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
                 tick.tick().await;
                 match rt.gc_images(IMAGE_GC_LOW, IMAGE_GC_HIGH).await {
                     Ok(0) => {}
-                    Ok(n) => eprintln!("krab-agent: removed {n} unused images"),
+                    Ok(n) => eprintln!("krab-agent: removed {n} unused image files"),
                     Err(e) => eprintln!("krab-agent: image gc: {e}"),
                 }
             }
