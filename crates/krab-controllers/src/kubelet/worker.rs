@@ -1035,6 +1035,15 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
+    fn adopted_running(&self) -> bool {
+        self.adopted
+            && self
+                .main
+                .iter()
+                .chain(self.init.iter())
+                .any(|c| c.id.is_some() && c.info.as_ref().is_some_and(|i| i.state == "running"))
+    }
+
     fn hold_for_service_env(&mut self) -> bool {
         let links = self.pod["spec"]["enableServiceLinks"].as_bool() != Some(false);
         let seen = util::get(&self.sh.store, "services/default/kubernetes").is_some();
@@ -1097,7 +1106,9 @@ impl<R: Runtime> Worker<R> {
                         true,
                     );
                     self.write_status();
-                    return;
+                    if !self.adopted_running() {
+                        return;
+                    }
                 }
             }
         }
@@ -2750,6 +2761,81 @@ mod tests {
         rt.st.lock().unwrap().startup_resources_verified = true;
         worker.refresh(Role::Main, 0).await;
         assert!(worker.main[0].startup_resources_verified);
+    }
+
+    #[tokio::test]
+    async fn running_containers_keep_probing_when_volume_setup_fails_after_a_restart() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let app = json!({"name":"app", "image":"app:1"});
+        let pod = json!({
+            "metadata":{"uid":"u1"},
+            "spec":{
+                "enableServiceLinks": false,
+                "volumes":[{"name":"s","secret":{"secretName":"nope"}}],
+                "containers":[app]
+            }
+        });
+        let mut worker = Worker::new(sh.clone(), "pods/default/p".into(), pod);
+        worker.adopted = true;
+        let info = ContainerInfo {
+            id: "c1".into(),
+            state: "running".into(),
+            started_at: "2026-12-06T00:00:00Z".into(),
+            labels: [(SPEC_HASH.into(), spec_hash(&app))].into(),
+            ..Default::default()
+        };
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert("c1".into(), info.clone());
+        worker.main[0].id = Some("c1".into());
+        worker.main[0].info = Some(info);
+        worker.sync().await;
+        assert!(worker.main[0].ready);
+        assert_eq!(rt.count("create app"), 0);
+        assert!(
+            crate::util::list(&sh.store, "events/")
+                .iter()
+                .any(|(_, e)| { e["reason"].as_str() == Some("FailedMount") })
+        );
+    }
+
+    #[tokio::test]
+    async fn pod_without_running_containers_still_waits_for_volume_setup() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let pod = json!({
+            "metadata":{"uid":"u1"},
+            "spec":{
+                "enableServiceLinks": false,
+                "volumes":[{"name":"s","secret":{"secretName":"nope"}}],
+                "containers":[{"name":"app", "image":"app:1"}]
+            }
+        });
+        let mut worker = Worker::new(sh.clone(), "pods/default/p".into(), pod);
+        worker.adopted = true;
+        worker.sync().await;
+        assert!(!worker.main[0].ready);
+        assert_eq!(rt.count("create app"), 0);
+        assert!(
+            crate::util::list(&sh.store, "events/")
+                .iter()
+                .any(|(_, e)| { e["reason"].as_str() == Some("FailedMount") })
+        );
     }
 
     #[tokio::test]
