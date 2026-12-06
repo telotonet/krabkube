@@ -205,7 +205,9 @@ that publish a nodePort are covered too.
 - For regular native containers on Linux cgroup v2, the agent can apply
   request-only CPU and memory resizes with the `NotRequired` restart policy.
   The agent checks CPU weight and configured limits before publishing the
-  new requests in Pod status.
+  new requests in Pod status. After a restart that interrupted a resize,
+  the agent rewrites the committed CPU weight so the cgroup again matches
+  the requests the status reports.
 - Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
   `spec.podCIDRs` and falls back to `spec.podCIDR`. `--native-pod6-cidr auto`

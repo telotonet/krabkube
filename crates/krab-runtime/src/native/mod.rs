@@ -1437,6 +1437,45 @@ impl Runtime for Native {
         Ok(())
     }
 
+    fn realign_cpu_shares(&self, info: &mut ContainerInfo, shares: u64) -> io::Result<()> {
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "CPU request update requires Linux cgroup v2",
+            ));
+        }
+        let Some(cgroup) = crate::cgroup::native_cgroup_path(&info.id) else {
+            return Err(not_found(&info.id));
+        };
+        let entries = self.lock();
+        entries
+            .get(&info.id)
+            .filter(|entry| {
+                !entry.starting
+                    && !entry.stopping
+                    && !entry.removing
+                    && entry.meta.state == "running"
+                    && entry.meta.pid > 0
+                    && entry.meta.pid == info.pid
+                    && entry.meta.started_at == info.started_at
+                    && entry.meta.labels.get("krab.io/uid") == info.labels.get("krab.io/uid")
+                    && entry
+                        .meta
+                        .labels
+                        .get(MANAGED_LABEL)
+                        .is_some_and(|label| label == "true")
+                    && entry.meta.labels.get(STARTUP_RESOURCES_LABEL)
+                        == info.labels.get(STARTUP_RESOURCES_LABEL)
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "container changed before CPU weight realign",
+                )
+            })?;
+        crate::cgroup::realign_cpu_weight(&Path::new(CGROUP_ROOT).join(cgroup), shares)
+    }
+
     async fn logs(
         &self,
         info: &ContainerInfo,

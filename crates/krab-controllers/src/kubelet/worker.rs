@@ -1753,6 +1753,27 @@ impl<R: Runtime> Worker<R> {
             Role::Ephemeral => false,
         };
         if !same_name || !changed {
+            if same_name && role == Role::Main && self.cid_scheme == "native" {
+                let rt = self.sh.rt.clone();
+                let c = self.slot(role, i);
+                if c.state() == "running"
+                    && !c.startup_resources_verified
+                    && let Some(info) = c.info.as_mut()
+                {
+                    match rt.realign_cpu_shares(info, cpu_shares(&desired)) {
+                        Ok(()) => {
+                            c.startup_resources_verified = rt.startup_resources_verified(info);
+                        }
+                        Err(error) => {
+                            self.event(
+                                "FailedResize",
+                                &format!("cannot realign CPU weight for container {name}: {error}"),
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
             return true;
         }
         if role == Role::Main && self.cid_scheme == "native" {
@@ -2797,5 +2818,110 @@ mod tests {
         assert_eq!(status["resources"], desired["resources"]);
         assert_eq!(rt.count("update_cpu_request 768"), 1);
         assert_eq!(rt.count("stop"), 0);
+    }
+
+    #[tokio::test]
+    async fn interrupted_cpu_update_is_finished_after_the_spec_rolls_back() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        // The agent wrote cpu.weight for 750m and was killed before the
+        // checkpoint persisted; the API then rolled the requests back to 100m,
+        // so desired equals the checkpoint and only the cgroup is off.
+        let committed = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"cpu":"100m", "memory":"32Mi"}, "limits":{"memory":"128Mi"}
+        }});
+        let info = ContainerInfo {
+            id: "c1".into(),
+            state: "running".into(),
+            labels: [
+                (SPEC_HASH.into(), spec_hash(&committed)),
+                (STARTUP_RESOURCES.into(), committed["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info.clone());
+        let pod = json!({"metadata":{"uid":"u1"}, "spec":{"containers":[committed.clone()]}});
+        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        worker.cid_scheme = "native".into();
+        worker.main[0].spec = committed.clone();
+        worker.main[0].id = Some(info.id.clone());
+        worker.main[0].info = Some(info);
+        assert!(!worker.main[0].startup_resources_verified);
+
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(rt.count("realign_cpu_shares 102"), 1);
+        assert_eq!(rt.count("update_cpu_request"), 0);
+        assert_eq!(rt.count("stop"), 0);
+        assert_eq!(rt.count("create"), 0);
+        assert_eq!(worker.main[0].spec, committed);
+        assert!(worker.main[0].startup_resources_verified);
+        let status = Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native");
+        assert_eq!(status["containerID"], "native://c1");
+        assert_eq!(status["restartCount"], 0);
+        assert_eq!(status["resources"], committed["resources"]);
+        assert_eq!(
+            status["allocatedResources"],
+            committed["resources"]["requests"]
+        );
+
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(rt.count("realign_cpu_shares 102"), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_cpu_realign_hides_allocated_resources() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let store = krab_store::MemStore::new(1 << 20, 16);
+        let sh = Arc::new(Shared {
+            store: store.clone(),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let committed = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"cpu":"100m"}
+        }});
+        let info = ContainerInfo {
+            id: "gone".into(),
+            state: "running".into(),
+            labels: [
+                (SPEC_HASH.into(), spec_hash(&committed)),
+                (STARTUP_RESOURCES.into(), committed["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let pod = json!({"metadata":{"uid":"u1"}, "spec":{"containers":[committed.clone()]}});
+        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        worker.cid_scheme = "native".into();
+        worker.main[0].spec = committed.clone();
+        worker.main[0].id = Some(info.id.clone());
+        worker.main[0].info = Some(info);
+
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert!(!worker.main[0].startup_resources_verified);
+        let status = Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native");
+        assert!(
+            status.get("resources").is_none() && status.get("allocatedResources").is_none(),
+            "resources stay hidden until the cgroup readback matches: {status}"
+        );
+        assert!(crate::util::list(&store, "events/").iter().any(|(_, e)| {
+            e["reason"] == "FailedResize"
+                && e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("cannot realign CPU weight for container app"))
+        }));
     }
 }

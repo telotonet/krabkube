@@ -107,6 +107,28 @@ pub(crate) fn update_cpu_weight(
     Ok(())
 }
 
+pub(crate) fn realign_cpu_weight(dir: &Path, shares: u64) -> io::Result<()> {
+    let weight = youki_cpu_weight(shares);
+    let path = dir.join("cpu.weight");
+    match fs::read_to_string(&path) {
+        Ok(current) if current.trim().parse::<u64>() == Ok(weight) => return Ok(()),
+        Ok(_) => {}
+        Err(error) => return Err(error),
+    }
+    fs::write(&path, weight.to_string().as_bytes())?;
+    let committed: u64 = fs::read_to_string(&path)
+        .map_err(io::Error::other)?
+        .trim()
+        .parse()
+        .map_err(io::Error::other)?;
+    if committed != weight {
+        return Err(io::Error::other(
+            "cgroup CPU weight did not match the committed shares",
+        ));
+    }
+    Ok(())
+}
+
 fn read_dir(dir: &str) -> Option<Usage> {
     let mem = fs::read_to_string(format!("{dir}/memory.current")).ok()?;
     let cpu = fs::read_to_string(format!("{dir}/cpu.stat")).ok()?;
@@ -220,5 +242,36 @@ mod tests {
         update_cpu_weight(&dir, &resources, 4096, || Ok(())).unwrap();
         assert_eq!(read().trim(), "80");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cpu_weight_realign_writes_the_committed_shares_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "krab-cgroup-realign-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let weight = dir.join("cpu.weight");
+
+        assert!(realign_cpu_weight(&dir, 102).is_err());
+        assert!(!weight.exists());
+
+        fs::write(&weight, "80\n").unwrap();
+        realign_cpu_weight(&dir, 102).unwrap();
+        assert_eq!(fs::read_to_string(&weight).unwrap().trim(), "17");
+
+        realign_cpu_weight(&dir, 102).unwrap();
+        assert_eq!(fs::read_to_string(&weight).unwrap().trim(), "17");
+
+        fs::write(&weight, "not-a-weight\n").unwrap();
+        realign_cpu_weight(&dir, 102).unwrap();
+        assert_eq!(fs::read_to_string(&weight).unwrap().trim(), "17");
+
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(realign_cpu_weight(&dir, 102).is_err());
     }
 }

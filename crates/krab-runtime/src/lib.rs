@@ -253,6 +253,9 @@ pub trait Runtime: Send + Sync + 'static {
     ) -> io::Result<()> {
         Err(unsupported())
     }
+    fn realign_cpu_shares(&self, _info: &mut ContainerInfo, _shares: u64) -> io::Result<()> {
+        Err(unsupported())
+    }
     fn logs(
         &self,
         info: &ContainerInfo,
