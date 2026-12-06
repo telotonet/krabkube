@@ -477,6 +477,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn status_mirrors_the_pod_generation() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("gen"));
+        let mut p = pod(
+            "p",
+            "u-gen",
+            json!({"containers": [{"name": "c", "image": "app:1"}]}),
+        );
+        p["metadata"]["generation"] = json!(1);
+        util::create(&st, "pods/default/p", p);
+        wait(|| status(&st, "pods/default/p")["observedGeneration"] == 1).await;
+        util::update(&st, "pods/default/p", |p| {
+            p["metadata"]["generation"] = json!(2);
+            p["spec"]["activeDeadlineSeconds"] = json!(600);
+            true
+        });
+        wait(|| status(&st, "pods/default/p")["observedGeneration"] == 2).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn creates_and_deletes_containers() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&[]));

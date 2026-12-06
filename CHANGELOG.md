@@ -167,6 +167,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Every Pod status update now mirrors `metadata.generation` into
+  `status.observedGeneration`, the way the kubelet reports progress: the
+  `[Conformance]` Pod generation checks see the agent converge on each spec
+  change instead of reading zero.
 - With `--wireguard`, connections opened from a cluster node now reach Pods on
   another worker across the mesh too: the agent pins each peer's own node
   address into its allowed-ips, so node-originated packets pass the

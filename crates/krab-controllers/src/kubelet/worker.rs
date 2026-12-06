@@ -1971,12 +1971,14 @@ impl<R: Runtime> Worker<R> {
             if util::uid(p) != uid {
                 return false;
             }
+            let observed_generation = p["metadata"]["generation"].as_i64().unwrap_or_default();
             let before = p["status"].clone();
             if !p["status"].is_object() {
                 p["status"] = json!({});
             }
             let st = &mut p["status"];
             st["phase"] = json!(phase);
+            st["observedGeneration"] = json!(observed_generation);
             if !host_ip.is_empty() {
                 st["hostIP"] = json!(host_ip);
                 st["hostIPs"] = json!([{"ip": host_ip}]);
