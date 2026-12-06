@@ -26,6 +26,7 @@ struct Request {
     private_key: String,
     uid: Option<String>,
     next_poll: Instant,
+    terminal: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -134,6 +135,7 @@ impl Mounter {
             private_key,
             uid: None,
             next_poll: Instant::now(),
+            terminal: None,
         })
     }
 
@@ -231,6 +233,9 @@ impl PodCertificateMounter for Mounter {
 
 impl Request {
     async fn poll(&mut self, client: &Client) -> Result<Option<Value>, String> {
+        if let Some(rejection) = self.terminal {
+            return Err(rejection.into());
+        }
         if Instant::now() < self.next_poll {
             return Err(PENDING.into());
         }
@@ -267,8 +272,30 @@ impl Request {
             return Err("PodCertificateRequest identity changed".into());
         }
         self.uid.get_or_insert_with(|| uid(&response).to_string());
+        if let Some(rejection) = rejection(&response["status"]) {
+            self.terminal = Some(rejection);
+            self.private_key = String::new();
+            return Err(rejection.into());
+        }
         Ok(Some(response))
     }
+}
+
+fn true_conditions(status: &Value) -> impl Iterator<Item = &str> {
+    status["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|condition| condition["status"] == "True")
+        .map(|condition| s(condition, "/type"))
+}
+
+fn rejection(status: &Value) -> Option<&'static str> {
+    true_conditions(status).find_map(|kind| match kind {
+        "Denied" => Some("PodCertificateRequest was denied"),
+        "Failed" => Some("PodCertificateRequest issuance failed"),
+        _ => None,
+    })
 }
 
 struct Sources<'a> {
@@ -389,19 +416,10 @@ struct Issued {
 
 fn issued_chain(response: &Value, private_key: &str) -> Result<Issued, String> {
     let status = &response["status"];
-    let mut issued = false;
-    for condition in status["conditions"].as_array().into_iter().flatten() {
-        if condition["status"] != "True" {
-            continue;
-        }
-        match s(condition, "/type") {
-            "Denied" => return Err("PodCertificateRequest was denied".into()),
-            "Failed" => return Err("PodCertificateRequest issuance failed".into()),
-            "Issued" => issued = true,
-            _ => {}
-        }
+    if let Some(reason) = rejection(status) {
+        return Err(reason.into());
     }
-    if !issued {
+    if !true_conditions(status).any(|kind| kind == "Issued") {
         return Err(PENDING.into());
     }
     let now = now_secs();
@@ -652,6 +670,12 @@ mod tests {
         assert_eq!((issued.refresh_at, issued.expires_at), (now + 30, now + 60));
         let (unrelated_key, _) = krab_tls::csr::pod_certificate_request().unwrap();
         assert!(issued_chain(&response, &unrelated_key).is_err());
+        response["status"]["conditions"] = json!([{"type": "Denied", "status": "True"}]);
+        assert_eq!(
+            issued_chain(&response, &key).unwrap_err(),
+            "PodCertificateRequest was denied"
+        );
+        response["status"]["conditions"] = json!([{"type": "Issued", "status": "True"}]);
         response["status"]["notAfter"] = json!(rfc3339(now - 1));
         assert!(issued_chain(&response, &key).is_err());
     }
