@@ -17,6 +17,7 @@ pub struct State {
     pub networks: Vec<String>,
     pub aliases: HashMap<String, Vec<String>>,
     pub pod6: Option<String>,
+    pub startup_resources_verified: bool,
     pub next: u64,
 }
 
@@ -122,6 +123,10 @@ impl Runtime for Fake {
             .ok_or_else(nf)?;
         *info = c.clone();
         Ok(())
+    }
+
+    fn startup_resources_verified(&self, _: &ContainerInfo) -> bool {
+        self.st.lock().unwrap().startup_resources_verified
     }
 
     async fn logs(

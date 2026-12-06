@@ -1053,11 +1053,8 @@ impl<R: Runtime> Worker<R> {
                 });
                 c.startup_resources_verified = role != Role::Ephemeral
                     && info.labels.contains_key(STARTUP_RESOURCES)
-                    && if same_start {
-                        c.startup_resources_verified
-                    } else {
-                        rt.startup_resources_verified(&info)
-                    };
+                    && (same_start && c.startup_resources_verified
+                        || rt.startup_resources_verified(&info));
                 if info.restart_count > c.docker_restarts {
                     c.docker_restarts = info.restart_count;
                     if role != Role::Ephemeral {
@@ -2553,5 +2550,39 @@ mod tests {
             status["allocatedResources"],
             desired["resources"]["requests"]
         );
+    }
+
+    #[tokio::test]
+    async fn startup_resources_are_rechecked_for_the_same_running_container() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let pod = json!({"metadata":{"uid":"u1"}, "spec":{"containers":[{"name":"app"}]}});
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        let info = ContainerInfo {
+            id: "c1".into(),
+            started_at: "2026-12-06T00:00:00Z".into(),
+            pid: 123,
+            state: "running".into(),
+            labels: [(STARTUP_RESOURCES.into(), "{}".into())].into(),
+            ..Default::default()
+        };
+        worker.main[0].id = Some(info.id.clone());
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+        worker.refresh(Role::Main, 0).await;
+        assert!(!worker.main[0].startup_resources_verified);
+
+        rt.st.lock().unwrap().startup_resources_verified = true;
+        worker.refresh(Role::Main, 0).await;
+        assert!(worker.main[0].startup_resources_verified);
     }
 }
