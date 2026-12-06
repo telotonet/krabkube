@@ -1778,7 +1778,9 @@ impl<R: Runtime> Worker<R> {
                         Err(error) => {
                             self.event(
                                 "FailedResize",
-                                &format!("cannot realign CPU weight for container {name}: {error}"),
+                                &format!(
+                                    "cannot realign startup resources for container {name}: {error}"
+                                ),
                                 true,
                             );
                         }
@@ -3005,9 +3007,9 @@ mod tests {
         );
         assert!(crate::util::list(&store, "events/").iter().any(|(_, e)| {
             e["reason"] == "FailedResize"
-                && e["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("cannot realign CPU weight for container app"))
+                && e["message"].as_str().is_some_and(|m| {
+                    m.contains("cannot realign startup resources for container app")
+                })
         }));
     }
 }

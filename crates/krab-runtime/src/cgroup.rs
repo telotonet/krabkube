@@ -110,26 +110,65 @@ pub(crate) fn update_cpu_weight(
     Ok(())
 }
 
-pub(crate) fn realign_cpu_weight(dir: &Path, shares: u64) -> io::Result<()> {
-    let weight = youki_cpu_weight(shares);
-    let path = dir.join("cpu.weight");
-    match fs::read_to_string(&path) {
-        Ok(current) if current.trim().parse::<u64>() == Ok(weight) => return Ok(()),
-        Ok(_) => {}
-        Err(error) => return Err(error),
+fn diverged(path: &Path, matches: impl FnOnce(&str) -> bool) -> io::Result<bool> {
+    match fs::read_to_string(path) {
+        Ok(current) => Ok(!matches(current.trim())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::other(format!(
+            "{} is missing from the container cgroup",
+            path.display()
+        ))),
+        Err(error) => Err(error),
     }
-    fs::write(&path, weight.to_string().as_bytes())?;
-    let committed: u64 = fs::read_to_string(&path)
-        .map_err(io::Error::other)?
-        .trim()
-        .parse()
-        .map_err(io::Error::other)?;
-    if committed != weight {
-        return Err(io::Error::other(
-            "cgroup CPU weight did not match the committed shares",
-        ));
+}
+
+pub(crate) fn realign_startup_resources(
+    dir: &Path,
+    resources: &Value,
+    page_size: u64,
+) -> io::Result<()> {
+    if page_size == 0 {
+        return Err(io::Error::other("could not read the page size"));
     }
-    Ok(())
+    if let Some(shares) = resources["cpu"]["shares"].as_u64() {
+        let weight = youki_cpu_weight(shares);
+        let path = dir.join("cpu.weight");
+        if diverged(&path, |actual| actual.parse::<u64>() == Ok(weight))? {
+            fs::write(&path, weight.to_string().as_bytes())?;
+        }
+    }
+    if let Some(limit) = resources["memory"]["limit"].as_u64() {
+        let down = limit / page_size * page_size;
+        let up = limit.saturating_add(page_size - 1) / page_size * page_size;
+        let path = dir.join("memory.max");
+        if diverged(&path, |actual| {
+            actual
+                .parse::<u64>()
+                .is_ok_and(|actual| actual == down || actual == up)
+        })? {
+            fs::write(&path, down.to_string().as_bytes())?;
+        }
+    }
+    if let Some(quota) = resources["cpu"]["quota"].as_u64() {
+        let period = resources["cpu"]["period"].as_u64();
+        let path = dir.join("cpu.max");
+        if diverged(&path, |actual| {
+            let mut fields = actual.split_whitespace();
+            fields.next().and_then(|value| value.parse::<u64>().ok()) == Some(quota)
+                && fields.next().and_then(|value| value.parse::<u64>().ok()) == period
+        })? {
+            let period = period
+                .map(|period| period.to_string())
+                .unwrap_or_else(|| "max".into());
+            fs::write(&path, format!("{quota} {period}\n").as_bytes())?;
+        }
+    }
+    if matches_startup_resources(dir, resources, page_size) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "cgroup resources still did not match the committed startup contract",
+        ))
+    }
 }
 
 fn read_dir(dir: &str) -> Option<Usage> {
@@ -259,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_weight_realign_writes_the_committed_shares_once() {
+    fn realign_startup_resources_repairs_the_whole_committed_contract() {
         let dir = std::env::temp_dir().join(format!(
             "krab-cgroup-realign-{}-{}",
             std::process::id(),
@@ -270,22 +309,43 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         let weight = dir.join("cpu.weight");
+        let resources = serde_json::json!({
+            "memory": {"limit": 16 * 1024 * 1024 + 128},
+            "cpu": {"shares": 102, "quota": 50000, "period": 100000},
+        });
 
-        assert!(realign_cpu_weight(&dir, 102).is_err());
+        assert!(realign_startup_resources(&dir, &resources, 4096).is_err());
         assert!(!weight.exists());
 
-        fs::write(&weight, "80\n").unwrap();
-        realign_cpu_weight(&dir, 102).unwrap();
+        fs::write(&weight, "17\n").unwrap();
+        fs::write(dir.join("memory.max"), "16777216\n").unwrap();
+        fs::write(dir.join("cpu.max"), "50000 100000\n").unwrap();
+        realign_startup_resources(&dir, &resources, 4096).unwrap();
         assert_eq!(fs::read_to_string(&weight).unwrap().trim(), "17");
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.max")).unwrap().trim(),
+            "16777216"
+        );
 
-        realign_cpu_weight(&dir, 102).unwrap();
+        fs::write(&weight, "80\n").unwrap();
+        fs::write(dir.join("memory.max"), "1\n").unwrap();
+        fs::write(dir.join("cpu.max"), "1 2\n").unwrap();
+        realign_startup_resources(&dir, &resources, 4096).unwrap();
         assert_eq!(fs::read_to_string(&weight).unwrap().trim(), "17");
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.max")).unwrap().trim(),
+            "16777216"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("cpu.max")).unwrap().trim(),
+            "50000 100000"
+        );
 
         fs::write(&weight, "not-a-weight\n").unwrap();
-        realign_cpu_weight(&dir, 102).unwrap();
+        realign_startup_resources(&dir, &resources, 4096).unwrap();
         assert_eq!(fs::read_to_string(&weight).unwrap().trim(), "17");
 
         fs::remove_dir_all(&dir).unwrap();
-        assert!(realign_cpu_weight(&dir, 102).is_err());
+        assert!(realign_startup_resources(&dir, &resources, 4096).is_err());
     }
 }

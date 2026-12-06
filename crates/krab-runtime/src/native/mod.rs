@@ -1521,7 +1521,16 @@ impl Runtime for Native {
                     "container changed before CPU weight realign",
                 )
             })?;
-        crate::cgroup::realign_cpu_weight(&Path::new(CGROUP_ROOT).join(cgroup), shares)
+        let config = self.read_bundle_config(&info.id, Some(shares))?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return Err(io::Error::other("could not read the page size"));
+        }
+        crate::cgroup::realign_startup_resources(
+            &Path::new(CGROUP_ROOT).join(cgroup),
+            &config["linux"]["resources"],
+            page_size as u64,
+        )
     }
 
     async fn logs(
