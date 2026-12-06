@@ -86,26 +86,25 @@ fn affinity(svc: &Value) -> Option<u32> {
     }
 }
 
-/// 64-bit FNV-1a of the NUL-terminated parts, as hex. The parts encode the
-/// identity injectively, so only a hash collision can merge two objects: two
-/// different (service, proto, port, endpoint) tuples would share one chain
-/// and route one's clients to the other's endpoint. Per-node object counts
-/// stay far below the 2^32 birthday bound, so accidental collisions are out
-/// of range. Service names are user-chosen, so that bound is not the whole
-/// story: a crafted second preimage costs about 2^31 fnv1a evaluations, and
-/// the effect of a deliberate collision is cross-service sticky-merge
-/// (misrouting between the two services), not a confidentiality loss.
-/// kube-proxy hashes the same identity with sha256; moving to a truncated
-/// sha256 is tracked as a follow-up.
-fn fnv_hash(parts: &[String]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in parts {
-        for b in part.as_bytes().iter().copied().chain(std::iter::once(0)) {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    format!("{h:016x}")
+/// The identity of one affinity object, hashed like kube-proxy's nft proxier
+/// hashes endpoint identity: SHA-256 over the NUL-terminated parts, truncated
+/// to the first 128 bits. The parts encode the identity injectively, so only
+/// a hash collision can merge two objects: two different (service, proto,
+/// port, endpoint) tuples would share one chain and route one's clients to
+/// the other's endpoint. Per-node object counts stay far below the 2^64
+/// birthday bound, and Service names are user-chosen, so what matters is a
+/// crafted second preimage: at 128 bits that costs about 2^128 evaluations,
+/// and the effect of a deliberate collision would still be cross-service
+/// sticky-merge (misrouting between the two services), not a confidentiality
+/// loss. Truncation keeps the nft object names short; kube-proxy keeps the
+/// full 64 hex digits, the collision margin here is the same in the range
+/// these objects occupy.
+fn object_hash(parts: &[String]) -> String {
+    let joined: Vec<u8> = parts
+        .iter()
+        .flat_map(|part| part.as_bytes().iter().copied().chain(std::iter::once(0)))
+        .collect();
+    krab_runtime::native::registry::sha256_hex(&joined)[..32].to_string()
 }
 
 /// Names of the affinity set and endpoint chain of one endpoint of one
@@ -127,7 +126,7 @@ fn affinity_names(
 ) -> (String, String) {
     let chain = format!(
         "a-{}",
-        fnv_hash(&[
+        object_hash(&[
             svc.to_string(),
             proto.to_string(),
             port.to_string(),
@@ -137,7 +136,7 @@ fn affinity_names(
     );
     let set = format!(
         "aff-{}",
-        fnv_hash(&[chain.clone(), aff.unwrap_or(0).to_string()])
+        object_hash(&[chain.clone(), aff.unwrap_or(0).to_string()])
     );
     (set, chain)
 }
@@ -2162,6 +2161,20 @@ mod tests {
         assert_eq!(aff("10.43.0.24"), Some(2_147_483_647));
         assert_eq!(aff("10.43.0.25"), Some(10_800));
         assert_eq!(aff("10.43.0.5"), None);
+    }
+
+    #[test]
+    fn affinity_names_are_truncated_sha256_of_the_identity() {
+        // Vectors computed outside this crate: sha256 over the NUL-terminated
+        // parts (shasum -a 256), cut to the first 32 hex digits. The set name
+        // hashes the chain name plus the timeout, so a timeout change rotates
+        // the set (covered again by
+        // timeout_change_rotates_the_set_but_keeps_the_chain) while the chain
+        // survives.
+        let ep: (IpAddr, u16) = ("10.42.0.2".parse().unwrap(), 80);
+        let (set, chain) = affinity_names("d/sticky", "tcp", 80, &ep, Some(30));
+        assert_eq!(chain, "a-5df32f5e1b8d3ed55ceb796822f2e759");
+        assert_eq!(set, "aff-2a717bf26b609f8d60618112b8c581cc");
     }
 
     #[test]
