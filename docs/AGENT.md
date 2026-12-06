@@ -199,6 +199,9 @@ that publish a nodePort are covered too.
   with distinct output paths. Mount the whole volume when combining these
   sources. Separate key and chain paths, custom projection user fields,
   other key types and other source combinations are unsupported.
+- Linux native workers support Pod image volumes for layered OCI container
+  images, with the volume's `Always`, `IfNotPresent` and `Never` pull
+  policies. They mount image content read-only with execution disabled.
 - Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
   `spec.podCIDRs` and falls back to `spec.podCIDR`. `--native-pod6-cidr auto`

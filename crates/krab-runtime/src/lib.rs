@@ -109,6 +109,17 @@ pub enum Mount {
     Tmpfs {
         dst: String,
     },
+    ImageVolume {
+        src: String,
+        dst: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImageVolumePull {
+    Always,
+    IfNotPresent,
+    Never,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -236,6 +247,15 @@ pub trait Runtime: Send + Sync + 'static {
         &self,
         _image: &str,
         _credentials: Option<crate::native::registry::Credentials>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async { Err(unsupported()) }
+    }
+    fn mount_image_volume(
+        &self,
+        _image: &str,
+        _policy: ImageVolumePull,
+        _credentials: Option<crate::native::registry::Credentials>,
+        _target: &std::path::Path,
     ) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(unsupported()) }
     }

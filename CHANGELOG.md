@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native Linux agents can issue and refresh ECDSAP256 PodCertificate bundles
   through the Kubernetes v1 PodCertificateRequest API. A private read-only
   tmpfs volume can also project ClusterTrustBundles beside the credential.
+- Linux native workers can mount cached OCI image layers as read-only,
+  non-executable Pod image volumes.
 
 - `--service-proxy` now DNATs NodePorts on the node's own addresses
   (`fib daddr type local`), both address families, TCP and UDP: `Cluster`

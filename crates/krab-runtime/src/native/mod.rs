@@ -106,6 +106,7 @@ struct Inner {
     state: Mutex<HashMap<String, Entry>>,
     execs: Mutex<HashMap<String, ExecState>>,
     pull_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    image_volume_gc: Mutex<()>,
     seq: AtomicU64,
     net: Option<Arc<net::Net>>,
     seccomp: Option<oci::Profile>,
@@ -342,6 +343,7 @@ impl Native {
                 state: Mutex::new(HashMap::new()),
                 execs: Mutex::new(HashMap::new()),
                 pull_locks: Mutex::new(HashMap::new()),
+                image_volume_gc: Mutex::new(()),
                 seq: AtomicU64::new(0),
                 net,
                 seccomp: profile,
@@ -1125,13 +1127,60 @@ fn host_resolv() -> String {
 
 const SUPPORTED_SECCOMP: &[&str] = &["Unconfined"];
 
+#[cfg(any(test, target_os = "linux"))]
+fn mounted_image_layers(mountinfo: &str) -> impl Iterator<Item = String> + '_ {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (_, fs) = line.split_once(" - ")?;
+            let mut fields = fs.split_ascii_whitespace();
+            if fields.next()? != "overlay" {
+                return None;
+            }
+            fields
+                .nth(1)?
+                .split(',')
+                .find_map(|option| option.strip_prefix("lowerdir="))
+        })
+        .flat_map(|dirs| dirs.split(':'))
+        .filter_map(|dir| {
+            let (parent, digest) = dir.rsplit_once('/')?;
+            (parent.ends_with("/layers")
+                && registry::digest_hex(&format!("sha256:{digest}")).is_ok())
+            .then(|| digest.to_string())
+        })
+}
+
 impl Native {
+    fn mount_cached_image_volume(&self, image: &str, target: &Path) -> io::Result<()> {
+        let _gc = self
+            .inner
+            .image_volume_gc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sys::is_mounted(target) {
+            return Ok(());
+        }
+        let record = self.load_image(image)?;
+        let lower: Vec<_> = record
+            .layers
+            .iter()
+            .map(|layer| self.inner.root.join("layers").join(layer))
+            .collect();
+        sys::mount_readonly_overlay(&lower, target)
+    }
+
     fn gc_images_blocking(&self, low: u64, high: u64) -> io::Result<usize> {
         let root = self.inner.root.clone();
         let free = || crate::host::disk_free_percent(&root.to_string_lossy());
         if free().is_none_or(|f| f >= low) {
             return Ok(0);
         }
+        let _volumes = self
+            .inner
+            .image_volume_gc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let (used_imgs, mut used_layers): (BTreeSet<PathBuf>, BTreeSet<String>) = {
             let g = self.lock();
             (
@@ -1141,6 +1190,10 @@ impl Native {
                     .collect(),
             )
         };
+        #[cfg(target_os = "linux")]
+        used_layers.extend(mounted_image_layers(&fs::read_to_string(
+            "/proc/self/mountinfo",
+        )?));
         let mut recs: Vec<(SystemTime, PathBuf, ImageRecord)> = Vec::new();
         for ent in fs::read_dir(root.join("images"))?.flatten() {
             let path = ent.path();
@@ -1380,6 +1433,35 @@ impl Runtime for Native {
                 ),
             )
         })?
+    }
+
+    async fn mount_image_volume(
+        &self,
+        image: &str,
+        policy: crate::ImageVolumePull,
+        credentials: Option<registry::Credentials>,
+        target: &Path,
+    ) -> io::Result<()> {
+        use crate::ImageVolumePull;
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "image volumes require Linux",
+            ));
+        }
+        if sys::is_mounted(target) {
+            return Ok(());
+        }
+        if policy != ImageVolumePull::Always {
+            match self.mount_cached_image_volume(image, target) {
+                Err(error)
+                    if policy == ImageVolumePull::IfNotPresent
+                        && error.kind() == io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+        }
+        self.pull_image(image, credentials).await?;
+        self.mount_cached_image_volume(image, target)
     }
 
     async fn create_container(&self, spec: &ContainerSpec) -> io::Result<String> {
@@ -1892,6 +1974,21 @@ impl Runtime for Native {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_gc_retains_lower_layers_of_mounted_overlays() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let foreign = "c".repeat(64);
+        let info = format!(
+            "1 0 0:1 / /volume rw - overlay overlay ro,lowerdir=/store/layers/{b}:/store/layers/{a}:/other/{foreign}\n\
+             2 0 0:2 / /tmp rw - tmpfs tmpfs rw,lowerdir=/store/layers/{foreign}\n"
+        );
+        assert_eq!(
+            super::mounted_image_layers(&info).collect::<Vec<_>>(),
+            vec![b, a]
+        );
+    }
+
     use super::*;
 
     #[test]

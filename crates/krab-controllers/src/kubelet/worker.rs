@@ -1,13 +1,16 @@
 use super::probe::{self, Kind};
 use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_spec_with_volume_paths, default_pull_policy,
-    forbidden_sysctl, has_pod_certificate, prepare_volume_sources, pull_credentials, spec_hash,
-    unsupported_pod_feature,
+    forbidden_sysctl, has_pod_certificate, prepare_volume_sources, pull_credentials, real_dir,
+    spec_hash, uid_ok, unsupported_pod_feature,
 };
 use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
 use crate::util::{self, name, ns, quantity, s, set_condition, terminating, uid};
+use krab_runtime::policy::dns_label;
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
-use krab_runtime::{ContainerInfo, ContainerSpec, LogOpts, RestartPolicy, Runtime, is_managed};
+use krab_runtime::{
+    ContainerInfo, ContainerSpec, ImageVolumePull, LogOpts, RestartPolicy, Runtime, is_managed,
+};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io;
@@ -772,6 +775,16 @@ impl<R: Runtime> Worker<R> {
     async fn prepare_volumes(&mut self) -> Result<HashMap<String, VolSrc>, String> {
         let mut mounted = self.claim_mounts().await?;
         let sh = &self.sh;
+        for volume in self.pod["spec"]["volumes"].as_array().into_iter().flatten() {
+            if volume["image"].is_object() {
+                let name = s(volume, "/name");
+                let mount = self
+                    .image_volume(volume)
+                    .await
+                    .map_err(|error| format!("volume {name}: {error}"))?;
+                mounted.insert(name.to_string(), mount);
+            }
+        }
         if let Some(factory) = &sh.cfg.pod_certificates {
             for volume in self.pod["spec"]["volumes"].as_array().into_iter().flatten() {
                 if !has_pod_certificate(volume) {
@@ -815,6 +828,44 @@ impl<R: Runtime> Worker<R> {
             self.shared_tmpfs,
             mounted,
         )
+    }
+
+    async fn image_volume(&self, volume: &Value) -> Result<VolSrc, String> {
+        if self.cid_scheme != "native" || !cfg!(target_os = "linux") {
+            return Err("image volumes require the native Linux runtime".into());
+        }
+        let volume_name = s(volume, "/name");
+        if !uid_ok(&self.uid) || !dns_label(volume_name) {
+            return Err("invalid pod UID or image volume name".into());
+        }
+        let image = s(volume, "/image/reference");
+        if image.is_empty() {
+            return Err("image volume reference is empty".into());
+        }
+        let policy = match s(volume, "/image/pullPolicy") {
+            "" => default_pull_policy(image),
+            policy => policy,
+        };
+        let policy = match policy {
+            "Always" => ImageVolumePull::Always,
+            "IfNotPresent" => ImageVolumePull::IfNotPresent,
+            "Never" => ImageVolumePull::Never,
+            _ => return Err(format!("invalid image volume pull policy {policy:?}")),
+        };
+        let pod = self.sh.cfg.volume_root.join(&self.uid);
+        real_dir(&pod)?;
+        let images = pod.join(".image-volumes");
+        real_dir(&images)?;
+        let target = images.join(volume_name);
+        real_dir(&target)?;
+        let target = std::fs::canonicalize(target).map_err(|error| error.to_string())?;
+        let credentials = pull_credentials(&self.sh.store, &self.pod, image);
+        self.sh
+            .rt
+            .mount_image_volume(image, policy, credentials, &target)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(VolSrc::Image(target.to_string_lossy().into_owned()))
     }
 
     async fn refresh_volumes(&mut self) {

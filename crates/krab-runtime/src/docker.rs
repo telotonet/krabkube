@@ -338,6 +338,7 @@ fn create_body(spec: &ContainerSpec) -> Value {
             Mount::Tmpfs { dst } => {
                 tmpfs.insert(dst.clone(), json!(""));
             }
+            Mount::ImageVolume { .. } => {}
         }
     }
     let mut host = json!({
@@ -638,6 +639,16 @@ impl Runtime for Docker {
             ));
         }
         seccomp_supported("docker", spec.seccomp.as_deref(), SUPPORTED_SECCOMP)?;
+        if spec
+            .mounts
+            .iter()
+            .any(|mount| matches!(mount, Mount::ImageVolume { .. }))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "image volumes require the native runtime",
+            ));
+        }
         let path = format!("/containers/create?name={}", enc(&spec.name));
         let body = self
             .call_bytes(Method::POST, &path, Some(create_body(spec)))

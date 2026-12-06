@@ -171,7 +171,7 @@ fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Strin
     fs::rename(&tmp, &cur).map_err(|e| e.to_string())
 }
 
-fn real_dir(dir: &Path) -> Result<(), String> {
+pub(super) fn real_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     match fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() => Ok(()),
@@ -185,6 +185,7 @@ pub enum VolSrc {
     ReadOnly(String),
     Named(String),
     Tmpfs,
+    Image(String),
 }
 
 pub fn uid_ok(u: &str) -> bool {
@@ -494,6 +495,10 @@ fn mounts_with_env(
                 src: pinned(p, sub, pin, i)?,
                 dst,
                 read_only: true,
+            },
+            VolSrc::Image(p) => Mount::ImageVolume {
+                src: pinned(p, sub, pin, i)?,
+                dst,
             },
             VolSrc::Named(name) if !sub.is_empty() => {
                 let path = local_volume(name)

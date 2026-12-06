@@ -408,6 +408,22 @@ pub fn spec_mounts(spec: &ContainerSpec, b: &Bundle) -> io::Result<Vec<Value>> {
                     &["nosuid", "nodev", "noexec", "mode=1777"],
                 ),
             ),
+            Mount::ImageVolume { src, dst } => {
+                if !Path::new(src).is_absolute() || src.contains('\0') {
+                    return Err(invalid(format!(
+                        "image volume source {src:?} must be absolute"
+                    )));
+                }
+                (
+                    dst,
+                    mnt(
+                        dst,
+                        "bind",
+                        src,
+                        &["rbind", "rprivate", "ro", "noexec", "nosuid", "nodev"],
+                    ),
+                )
+            }
         };
         if !dest_ok(dst) {
             return Err(invalid(format!("bad mount destination {dst:?}")));
@@ -947,6 +963,10 @@ mod tests {
                     read_only: false,
                 },
                 Mount::Tmpfs { dst: "/t".into() },
+                Mount::ImageVolume {
+                    src: "/data/image".into(),
+                    dst: "/artifact".into(),
+                },
             ],
             ..Default::default()
         };
@@ -1021,6 +1041,11 @@ mod tests {
         );
         assert_eq!(find("/v")["source"], "/r/volumes/krab_u_v");
         assert_eq!(find("/t")["type"], "tmpfs");
+        assert_eq!(find("/artifact")["source"], "/data/image");
+        assert_eq!(
+            find("/artifact")["options"],
+            serde_json::json!(["rbind", "rprivate", "ro", "noexec", "nosuid", "nodev"])
+        );
         assert_eq!(find("/etc/hosts")["source"], "/r/hosts");
         let ns = PathBuf::from("/run/netns/krab-0123456789");
         let with_net = Bundle {

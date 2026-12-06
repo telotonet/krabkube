@@ -30,11 +30,11 @@ pub fn option_safe(p: &Path) -> bool {
             .any(|c| matches!(c, b',' | b':' | b'\\' | b'\n' | b'\t' | b' ' | 0))
 }
 
-pub fn overlay_options(lower: &[PathBuf], upper: &Path, work: &Path) -> io::Result<String> {
+fn lowerdirs(lower: &[PathBuf]) -> io::Result<String> {
     if lower.is_empty() || lower.len() > 128 {
         return Err(io::Error::other("overlay: bad number of layers"));
     }
-    for p in lower.iter().map(PathBuf::as_path).chain([upper, work]) {
+    for p in lower {
         if !option_safe(p) {
             return Err(io::Error::other(format!(
                 "overlay: unsafe path {}",
@@ -47,9 +47,16 @@ pub fn overlay_options(lower: &[PathBuf], upper: &Path, work: &Path) -> io::Resu
         .rev()
         .map(|p| p.display().to_string())
         .collect();
+    Ok(format!("lowerdir={}", lowers.join(":")))
+}
+
+pub fn overlay_options(lower: &[PathBuf], upper: &Path, work: &Path) -> io::Result<String> {
+    if !option_safe(upper) || !option_safe(work) {
+        return Err(io::Error::other("overlay: unsafe upper or work path"));
+    }
     let opts = format!(
-        "lowerdir={},upperdir={},workdir={}",
-        lowers.join(":"),
+        "{},upperdir={},workdir={}",
+        lowerdirs(lower)?,
         upper.display(),
         work.display()
     );
@@ -57,6 +64,33 @@ pub fn overlay_options(lower: &[PathBuf], upper: &Path, work: &Path) -> io::Resu
         return Err(io::Error::other("overlay: options too long"));
     }
     Ok(opts)
+}
+
+#[cfg(target_os = "linux")]
+pub fn mount_readonly_overlay(lower: &[PathBuf], target: &Path) -> io::Result<()> {
+    if !option_safe(target) {
+        return Err(io::Error::other("overlay: unsafe target"));
+    }
+    let opts = lowerdirs(lower)?;
+    if opts.len() > 4000 {
+        return Err(io::Error::other("overlay: options too long"));
+    }
+    let opts = CString::new(opts).map_err(io::Error::other)?;
+    let target = cstr(target)?;
+    check(unsafe {
+        libc::mount(
+            c"overlay".as_ptr(),
+            target.as_ptr(),
+            c"overlay".as_ptr(),
+            libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC,
+            opts.as_ptr().cast(),
+        )
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mount_readonly_overlay(_: &[PathBuf], _: &Path) -> io::Result<()> {
+    Err(linux_only())
 }
 
 #[cfg(target_os = "linux")]
