@@ -182,6 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Order memory-eviction victims by `spec.priority` before QoS class and age,
+  matching the kubelet's priority-first selection.
+
 - Format WireGuard endpoints for nodes with an IPv6 address in bracket form
   so the peer is configured instead of silently dropped, prefer the node's
   IPv4 address when it has both, and log a peer dropped for an unusable

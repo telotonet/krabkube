@@ -61,10 +61,17 @@ fn candidate(pod: &Value, node: &str) -> Option<Qos> {
 pub fn pick(pods: &[(String, Value)], node: &str) -> Option<String> {
     pods.iter()
         .filter_map(|(k, p)| {
-            candidate(p, node).map(|q| (q, std::cmp::Reverse(util::created(p)), k))
+            candidate(p, node).map(|q| {
+                (
+                    p["spec"]["priority"].as_i64().unwrap_or(0),
+                    q,
+                    std::cmp::Reverse(util::created(p)),
+                    k,
+                )
+            })
         })
         .min()
-        .map(|(_, _, k)| k.clone())
+        .map(|(_, _, _, k)| k.clone())
 }
 
 pub async fn run(store: Arc<MemStore>, node: String) {
@@ -116,6 +123,18 @@ mod tests {
         assert_eq!(pick(&pods[..2], "n1").as_deref(), Some("pods/default/b"));
         assert_eq!(pick(&pods[..1], "n1"), None);
         assert_eq!(pick(&pods, "other"), None);
+    }
+
+    #[test]
+    fn lower_priority_is_evicted_before_qos_and_age() {
+        let best = json!([{}]);
+        let burstable = json!([{"resources": {"requests": {"memory": "64Mi"}}}]);
+        let mut swift = pod("swift", 5, best);
+        swift.1["spec"]["priority"] = json!(1000);
+        let mut slow = pod("slow", 30, burstable);
+        slow.1["spec"]["priority"] = json!(0);
+        let pods = vec![swift, slow];
+        assert_eq!(pick(&pods, "n1").as_deref(), Some("pods/default/slow"));
     }
 
     #[test]
