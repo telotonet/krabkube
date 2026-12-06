@@ -181,6 +181,10 @@ fn dual_stack_service_script_passes_nft_check() {
         "missing v4 nodeport line"
     );
     assert!(
+        script.contains("fib daddr type local tcp dport 30300 masquerade\n\t\tfib daddr type local tcp dport 30300 dnat"),
+        "Cluster NodePort must masquerade before the DNAT"
+    );
+    assert!(
         script.contains("fib daddr type local tcp dport 30300 dnat to [fd00:10:244:9::9]:8090"),
         "missing v6 nodeport line"
     );

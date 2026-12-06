@@ -22,14 +22,16 @@ pub struct Opts {
 }
 
 /// One NodePort service port DNATed on this node's own addresses.
-/// `externalTrafficPolicy: Cluster` maps every ready endpoint, `Local` only
-/// those running on this node; with no such endpoint no rule is rendered and
-/// the connection is refused by the kernel, as an empty kube-proxy chain does.
+/// `externalTrafficPolicy: Cluster` maps every ready endpoint and masquerades
+/// the flow, `Local` only those running on this node and keeps the client
+/// source; with no such endpoint no rule is rendered and the connection is
+/// refused by the kernel, as an empty kube-proxy chain does.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct NodeRule {
     pub proto: &'static str,
     pub port: u16,
     pub v6: bool,
+    pub masq: bool,
     pub eps: Vec<(IpAddr, u16)>,
 }
 
@@ -260,6 +262,7 @@ pub fn build_node_rules(
                     proto,
                     port,
                     v6,
+                    masq: !local_only,
                     eps,
                 });
             }
@@ -303,6 +306,19 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
     let key = if v6 { "ip6 daddr" } else { "ip daddr" };
     let mut body = String::new();
     for n in nodes {
+        if n.masq {
+            // Masquerade before the DNAT: the endpoint's answer must return
+            // to the node that opened the flow, whose conntrack undoes both.
+            // This is the SNAT kube-proxy applies to Cluster NodePort
+            // traffic; without it an answer from a remote endpoint reaches
+            // the client with a Pod source while the socket waits for the
+            // node address. Local keeps the client source and skips it, as
+            // upstream: its answer always crosses this node's conntrack.
+            body.push_str(&format!(
+                "\t\tfib daddr type local {} dport {} masquerade\n",
+                n.proto, n.port
+            ));
+        }
         body.push_str(&format!(
             "\t\tfib daddr type local {} dport {} {}\n",
             n.proto,
@@ -1365,6 +1381,7 @@ mod tests {
                 proto: "tcp",
                 port: 30080,
                 v6: false,
+                masq: true,
                 eps: vec![
                     (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080),
                     (IpAddr::from(Ipv4Addr::new(10, 42, 2, 4)), 8080),
@@ -1377,6 +1394,7 @@ mod tests {
             local[0].eps,
             vec![(IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080)]
         );
+        assert!(!local[0].masq, "Local keeps the client source");
         // Local on a node without a ready endpoint renders no rule: the kernel
         // then refuses, as an unprogrammed kube-proxy chain does.
         assert!(build_node_rules(&sv, &sl, "n3").is_empty());
@@ -1387,12 +1405,25 @@ mod tests {
         let (sv, sl) = np_maps("");
         let nodes = build_node_rules(&sv, &sl, "n1");
         let s = nft_script_with_nodes(&build_rules(&sv, &sl), &nodes);
+        let masq_line = "\t\tfib daddr type local tcp dport 30080 masquerade\n";
         let node_line = "\t\tfib daddr type local tcp dport 30080 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }\n";
+        assert!(s.contains(masq_line), "missing masquerade line in\n{s}");
         assert!(s.contains(node_line), "missing node line in\n{s}");
         let vip_line = s.find("ip daddr 10.43.0.9 tcp dport 80").expect("vip line");
+        let masq_at = s.find(masq_line).unwrap();
+        let node_at = s.find(node_line).unwrap();
+        assert!(masq_at < node_at, "the DNAT must see the matched dport");
         assert!(
-            s.find(node_line).unwrap() < vip_line,
+            node_at < vip_line,
             "a post-DNAT local endpoint could be re-matched otherwise"
+        );
+        assert_eq!(s.matches("fib daddr type local").count(), 4);
+        let (sv_l, sl_l) = np_maps("Local");
+        let local = build_node_rules(&sv_l, &sl_l, "n1");
+        let s_local = nft_script_with_nodes(&[], &local);
+        assert!(
+            !s_local.contains("masquerade"),
+            "Local keeps the client source"
         );
         // NodePort services without ClusterIP endpoints still publish the port.
         let only = nft_script_with_nodes(&[], &nodes);
