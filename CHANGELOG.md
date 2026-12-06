@@ -19,9 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (the default policy) balances across every ready endpoint and
   masquerades the connection so remote endpoints answer through this
   node, while `Local` DNATs only the endpoints running on this node and
-  keeps the client address. A NodePort with no endpoint to serve gets no
-  rule and the kernel refuses it, as an unprogrammed kube-proxy chain
-  does; headless Services publishing a nodePort are covered too. This is
+  keeps the client address. A NodePort with no endpoint to serve is refused
+  or dropped like kube-proxy's does, never left to the host stack; headless
+  Services publishing a nodePort are covered too. This is
   the `[Conformance]` "functioning NodePort service" path on clusters
   where kube-proxy runs on no krab worker.
 - The agent now honours `spec.hostnameOverride`: it takes precedence over
@@ -190,6 +190,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IPv4 address when it has both, and log a peer dropped for an unusable
   endpoint or pod CIDR once until the node annotation is fixed. A node
   InternalIP that cannot cross the forward chain is now reported once too.
+
+- Reject (no ready endpoint at all) or drop (`externalTrafficPolicy: Local`
+  with endpoints only on other nodes) NodePort traffic that has no endpoint to
+  DNAT to, as kube-proxy's `@no-endpoint-nodeports` map does. Before this the
+  packet fell through to the host stack and a process listening on that port
+  answered instead of the service.
 
 - Re-apply the service proxy's nftables rules every 30 seconds, so a table
   flushed by an external actor (a `firewalld` reload, a manual `nft flush`) is

@@ -627,6 +627,17 @@ np_refused() {
     return 1
   fi
 }
+np_timeout() {
+  local output
+  if output=$(docker exec "${NODE}-$1" wget -qO- -T 5 "$2" 2>&1); then
+    echo "node-$1 -> $2 answered despite no local endpoint: $output" >&2
+    return 1
+  fi
+  if [[ "$output" != *"timed out"* ]]; then
+    echo "node-$1 -> $2 did not time out: $output" >&2
+    return 1
+  fi
+}
 np_gate() {
   if ! WAIT=${WAIT:-60} wait_until "$@"; then
     echo "NodePort gate failed: node-$2 -> $3 (want $4)" >&2
@@ -649,12 +660,19 @@ np_gate np_answer b "http://$NPB:31313/hostname" web
 # Local filters endpoints by the served node's locality, not the client's:
 # node-a answers every client with its local web2, like kube-proxy.
 np_gate np_answer b "http://$NPA:31313/hostname" web2
-# Only a node without any ready local endpoint gets no rule at all: the
-# kernel refuses the NodePort there, as an unprogrammed kube-proxy chain does.
-# The endpoint:local label selects only web2, which runs on node-a.
+# The endpoint:local label selects only web2, which runs on node-a. A node
+# without a ready local endpoint drops the NodePort there, as upstream's
+# no-endpoint-nodeports map does, and a process listening on the node must
+# not answer in its place: busybox httpd takes the port on node-b.
 kc patch svc web-np -p '{"spec":{"selector":{"app":"web","endpoint":"local"}}}' >/dev/null
 np_gate np_answer a "http://$NPA:31313/hostname" web2
+docker exec "${NODE}-b" busybox httpd -p 31313 -h /etc
+np_gate np_timeout b "http://$NPB:31313/hostname" _
+# With no ready endpoint left anywhere the verdict flips to reject: the node
+# answers with RST, while the httpd on the same port still gets nothing.
+kc patch svc web-np -p '{"spec":{"selector":{"app":"web","endpoint":"none"}}}' >/dev/null
 np_gate np_refused b "http://$NPB:31313/hostname" _
+docker exec "${NODE}-b" pkill httpd
 kc delete svc web-np --wait=true
 echo "Passed NodePort DNAT on the krab workers"
 

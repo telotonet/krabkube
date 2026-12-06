@@ -21,11 +21,22 @@ pub struct Opts {
     pub node: String,
 }
 
-/// One NodePort service port DNATed on this node's own addresses.
+/// What kube-proxy's nft proxier does with packets to a NodePort that has no
+/// endpoint to DNAT to on this node: `Reject` when the service has no ready
+/// endpoint at all in this address family, `Drop` when `externalTrafficPolicy:
+/// Local` hides the endpoints running on other nodes.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum NodePortGap {
+    Reject,
+    Drop,
+}
+
+/// One NodePort service port on this node's own addresses.
 /// `externalTrafficPolicy: Cluster` maps every ready endpoint and masquerades
 /// the flow, `Local` only those running on this node and keeps the client
-/// source; with no such endpoint no rule is rendered and the connection is
-/// refused by the kernel, as an empty kube-proxy chain does.
+/// source. With no endpoint to serve here `eps` is empty and `gap` carries the
+/// verdict, as the upstream `@no-endpoint-nodeports` map does; without one the
+/// packet would reach a listening host process instead of the service.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct NodeRule {
     pub proto: &'static str,
@@ -33,6 +44,7 @@ pub struct NodeRule {
     pub v6: bool,
     pub masq: bool,
     pub eps: Vec<(IpAddr, u16)>,
+    pub gap: Option<NodePortGap>,
 }
 
 /// One ClusterIP service port. Empty `eps` marks a port with no ready
@@ -225,12 +237,32 @@ pub fn build_node_rules(
     local_node: &str,
 ) -> Vec<NodeRule> {
     let mut rules = Vec::new();
+    // Upstream runs one proxier per family and only that family's table can
+    // hold a no-endpoint verdict. A family no ready endpoint uses is not
+    // served here at all, so skip it rather than open its nft table on a
+    // single-stack node.
+    let fam_ready = [false, true].map(|v6| {
+        slices.values().any(|sl| {
+            sl["endpoints"].as_array().into_iter().flatten().any(|e| {
+                e["conditions"]["ready"] != false
+                    && e["addresses"][0]
+                        .as_str()
+                        .and_then(|a| a.parse::<IpAddr>().ok())
+                        .is_some_and(|ip| is_v6(&ip) == v6)
+            })
+        })
+    });
     for svc in services.values() {
         if s(svc, "/spec/type") == "ExternalName" {
             continue;
         }
         let local_only = s(svc, "/spec/externalTrafficPolicy") == "Local";
         let addrs = node_port_addrs(slices, ns(svc), name(svc), local_node, local_only);
+        let all_addrs = if local_only {
+            node_port_addrs(slices, ns(svc), name(svc), local_node, false)
+        } else {
+            addrs.clone()
+        };
         for sp in svc["spec"]["ports"].as_array().into_iter().flatten() {
             let proto = match sp["protocol"].as_str().unwrap_or("TCP") {
                 "TCP" => "tcp",
@@ -256,6 +288,25 @@ pub fn build_node_rules(
                 eps.sort();
                 eps.dedup();
                 if eps.is_empty() {
+                    if !fam_ready[usize::from(v6)] {
+                        continue;
+                    }
+                    let has_cluster_eps = all_addrs.iter().any(|(ip, ports)| {
+                        is_v6(ip) == v6
+                            && ports.iter().any(|(n, _, p)| n == pname && *p == want_proto)
+                    });
+                    rules.push(NodeRule {
+                        proto,
+                        port,
+                        v6,
+                        masq: false,
+                        eps: Vec::new(),
+                        gap: Some(if has_cluster_eps {
+                            NodePortGap::Drop
+                        } else {
+                            NodePortGap::Reject
+                        }),
+                    });
                     continue;
                 }
                 rules.push(NodeRule {
@@ -264,6 +315,7 @@ pub fn build_node_rules(
                     v6,
                     masq: !local_only,
                     eps,
+                    gap: None,
                 });
             }
         }
@@ -305,8 +357,21 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool)
     let v6 = family == "ip6";
     let key = if v6 { "ip6 daddr" } else { "ip daddr" };
     let mut dnat = Vec::new();
+    let mut gaps = Vec::new();
     let mut masq = false;
     for n in nodes {
+        if let Some(gap) = n.gap {
+            let loopback = if v6 { "::1" } else { "127.0.0.0/8" };
+            let verdict = match gap {
+                NodePortGap::Drop => "drop",
+                NodePortGap::Reject => "reject",
+            };
+            gaps.push(format!(
+                "ct state new {key} != {loopback} {} dport {} {verdict}",
+                n.proto, n.port
+            ));
+            continue;
+        }
         let mark = if n.masq {
             masq = true;
             "meta mark set mark or 0x4000 "
@@ -343,6 +408,8 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool)
             .join(", ");
         vec![format!("ct state new {key} {{ {list} }} reject")]
     };
+    let mut reject_input = reject.clone();
+    reject_input.extend(gaps);
     let postrouting = if masq {
         let mcast = if v6 { "ff00::/8" } else { "224.0.0.0/4" };
         vec![format!(
@@ -371,7 +438,7 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool)
         (
             "reject-input",
             "filter hook input priority filter - 10",
-            &reject,
+            &reject_input,
         ),
         (
             "reject-forward",
@@ -1422,6 +1489,8 @@ mod tests {
         let all = build_node_rules(&sv, &sl, "n1");
         assert_eq!(
             all,
+            // The slices are IPv4-only: no v6 rule, so the ip6 table stays
+            // closed on a single-stack node, as without the v6 proxier.
             vec![NodeRule {
                 proto: "tcp",
                 port: 30080,
@@ -1431,6 +1500,7 @@ mod tests {
                     (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080),
                     (IpAddr::from(Ipv4Addr::new(10, 42, 2, 4)), 8080),
                 ],
+                gap: None,
             }]
         );
         let (sv, sl) = np_maps("Local");
@@ -1440,9 +1510,105 @@ mod tests {
             vec![(IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 8080)]
         );
         assert!(!local[0].masq, "Local keeps the client source");
-        // Local on a node without a ready endpoint renders no rule: the kernel
-        // then refuses, as an unprogrammed kube-proxy chain does.
-        assert!(build_node_rules(&sv, &sl, "n3").is_empty());
+        // Local on a node without a ready endpoint drops instead of letting
+        // the packet reach the host stack, as the upstream no-endpoint-nodeports
+        // map does when endpoints exist elsewhere.
+        assert_eq!(
+            build_node_rules(&sv, &sl, "n3"),
+            vec![NodeRule {
+                proto: "tcp",
+                port: 30080,
+                v6: false,
+                masq: false,
+                eps: vec![],
+                gap: Some(NodePortGap::Drop),
+            }]
+        );
+        // With no ready endpoint for the service anywhere the verdict is
+        // reject; another service keeps the address family served here.
+        for policy in ["", "Local"] {
+            let (sv, mut sl) = np_maps(policy);
+            let np_sl = sl.get_mut("d/np-a").unwrap();
+            for ep in np_sl["endpoints"].as_array_mut().unwrap() {
+                ep["conditions"]["ready"] = json!(false);
+            }
+            sl.insert(
+                "d/other-a".to_string(),
+                slice(
+                    "other-a",
+                    "other",
+                    json!([{"addresses": ["10.42.5.5"], "conditions": {"ready": true}}]),
+                    json!([{"name": "http", "port": 9090, "protocol": "TCP"}]),
+                ),
+            );
+            assert_eq!(
+                build_node_rules(&sv, &sl, "n1"),
+                vec![NodeRule {
+                    proto: "tcp",
+                    port: 30080,
+                    v6: false,
+                    masq: false,
+                    eps: vec![],
+                    gap: Some(NodePortGap::Reject),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn node_port_gaps_apply_on_input_only() {
+        let (sv, mut sl) = np_maps("Local");
+        let np_sl = sl.get_mut("d/np-a").unwrap();
+        for ep in np_sl["endpoints"].as_array_mut().unwrap() {
+            if ep["nodeName"] == "n1" {
+                ep["nodeName"] = json!("n2");
+            }
+        }
+        // No local endpoint on n1 but ready endpoints exist: drop on input.
+        let nodes = build_node_rules(&sv, &sl, "n1");
+        assert_eq!(nodes[0].gap, Some(NodePortGap::Drop));
+        let s = nft_script_with_nodes(&[], &nodes);
+        assert!(
+            s.contains("add rule ip krab_svc reject-input ct state new ip daddr != 127.0.0.0/8 tcp dport 30080 drop\n"),
+            "missing input drop in\n{s}"
+        );
+        // Each verdict line exists exactly once in the whole script: the
+        // forward and output chains must not carry the NodePort verdict.
+        assert_eq!(
+            s.matches("daddr != 127.0.0.0/8 tcp dport 30080 drop")
+                .count(),
+            1
+        );
+        assert!(!s.contains("ip6"), "single-stack slices open no ip6 table");
+        let (mut sv, mut sl) = np_maps("");
+        let np_sl = sl.get_mut("d/np-a").unwrap();
+        for ep in np_sl["endpoints"].as_array_mut().unwrap() {
+            ep["conditions"]["ready"] = json!(false);
+        }
+        sl.insert(
+            "d/other-a".to_string(),
+            slice(
+                "other-a",
+                "other",
+                json!([{"addresses": ["10.42.5.5"], "conditions": {"ready": true}}]),
+                json!([{"name": "http", "port": 9090, "protocol": "TCP"}]),
+            ),
+        );
+        // A headless service renders no VIP set, only the nodeport verdict.
+        sv.get_mut("d/web").unwrap()["spec"]["clusterIP"] = json!("None");
+        let nodes = build_node_rules(&sv, &sl, "n1");
+        assert_eq!(nodes[0].gap, Some(NodePortGap::Reject));
+        let s = nft_script_with_nodes(&[], &nodes);
+        assert!(
+            s.contains("add rule ip krab_svc reject-input ct state new ip daddr != 127.0.0.0/8 tcp dport 30080 reject\n"),
+            "missing input reject in\n{s}"
+        );
+        assert_eq!(
+            s.matches("daddr != 127.0.0.0/8 tcp dport 30080 reject")
+                .count(),
+            1,
+            "the verdict belongs to the input chain only, as upstream"
+        );
     }
 
     #[test]
@@ -1500,8 +1666,10 @@ mod tests {
                 "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}]}),
         );
         let nodes = build_node_rules(&sv, &sl, "n1");
+        // Only the v6 family is served here: no v4 verdict rule is rendered
+        // and the unconditional ip table stays free of NodePort entries.
         assert_eq!(nodes.len(), 1);
-        assert!(nodes[0].v6);
+        assert!(nodes[0].v6 && nodes[0].gap.is_none());
         let s = nft_script_with_nodes(&build_rules(&sv, &sl), &nodes);
         assert!(s.contains("table ip6 krab_svc"));
         assert!(s.contains("fib daddr type local tcp dport 30081 meta mark set mark or 0x4000 dnat to [fd00:42::3]:8080"));

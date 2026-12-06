@@ -70,7 +70,7 @@ fn nft_check(initial: &str, updated: &str, cleaned: &str) {
                 nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
                 for family in ip ip6; do
                     rules=$(nft list table "$family" krab_svc)
-                    if printf '%s' "$rules" | grep -E '30300|masquerade'; then
+                    if printf '%s' "$rules" | grep -E '30300|30301|30302|masquerade'; then
                         exit 1
                     fi
                     [ "$(printf '%s' "$rules" | grep -c 'dnat')" -gt 0 ]
@@ -207,10 +207,63 @@ fn dual_stack_service_script_passes_nft_check() {
     };
     np_slice("IPv4", &["10.42.9.9"]);
     np_slice("IPv6", &["fd00:10:244:9::9"]);
+    // Local with the only ready endpoint on node-b: this node must drop, and
+    // the family without any endpoint must reject.
+    services.insert(
+        "default/npz".to_string(),
+        json!({
+            "metadata": {"namespace": "default", "name": "npz"},
+            "spec": {
+                "clusterIP": "None",
+                "type": "NodePort",
+                "externalTrafficPolicy": "Local",
+                "ports": [{"name": "nphttp", "protocol": "TCP", "port": 80, "nodePort": 30301}]
+            }
+        }),
+    );
+    slices.insert(
+        "npz-IPv4".to_string(),
+        json!({
+            "metadata": {
+                "namespace": "default",
+                "name": "npz-IPv4",
+                "labels": {"kubernetes.io/service-name": "npz"}
+            },
+            "addressType": "IPv4",
+            "ports": [{"name": "nphttp", "protocol": "TCP", "port": 8090}],
+            "endpoints": [{"addresses": ["10.42.9.11"], "conditions": {"ready": true}, "nodeName": "node-b"}]
+        }),
+    );
+    // No ready endpoint at all: the verdict is reject.
+    services.insert(
+        "default/npn".to_string(),
+        json!({
+            "metadata": {"namespace": "default", "name": "npn"},
+            "spec": {
+                "clusterIP": "None",
+                "type": "NodePort",
+                "externalTrafficPolicy": "Cluster",
+                "ports": [{"name": "nphttp", "protocol": "TCP", "port": 80, "nodePort": 30302}]
+            }
+        }),
+    );
+    slices.insert(
+        "npn-IPv4".to_string(),
+        json!({
+            "metadata": {
+                "namespace": "default",
+                "name": "npn-IPv4",
+                "labels": {"kubernetes.io/service-name": "npn"}
+            },
+            "addressType": "IPv4",
+            "ports": [{"name": "nphttp", "protocol": "TCP", "port": 8090}],
+            "endpoints": [{"addresses": ["10.42.9.12"], "conditions": {"ready": false}, "nodeName": "node-a"}]
+        }),
+    );
     let rules = build_rules(&services, &slices);
     assert!(rules.iter().any(|r| r.ip.is_ipv6()), "built {rules:?}");
     let nodes = build_node_rules(&services, &slices, "node-a");
-    assert_eq!(nodes.len(), 2, "built {nodes:?}");
+    assert_eq!(nodes.len(), 6, "built {nodes:?}");
     let script = proxy_script(&rules, &nodes, true);
     assert!(
         script.contains("fib daddr type local tcp dport 30300 meta mark set mark or 0x4000 dnat to 10.42.9.9:8090"),
@@ -229,6 +282,14 @@ fn dual_stack_service_script_passes_nft_check() {
         "missing v6 nodeport line"
     );
     assert!(script.contains("table ip6 krab_svc"));
+    for line in [
+        "add rule ip krab_svc reject-input ct state new ip daddr != 127.0.0.0/8 tcp dport 30301 drop",
+        "add rule ip krab_svc reject-input ct state new ip daddr != 127.0.0.0/8 tcp dport 30302 reject",
+        "add rule ip6 krab_svc reject-input ct state new ip6 daddr != ::1 tcp dport 30301 reject",
+        "add rule ip6 krab_svc reject-input ct state new ip6 daddr != ::1 tcp dport 30302 reject",
+    ] {
+        assert!(script.contains(line), "missing {line} in\n{script}");
+    }
     assert!(script.contains("dnat to [fd00:10:244:2::5]:9000"));
     assert!(script.contains("ct state new ip daddr { 10.96.10.1, 10.96.10.2, 10.96.10.3 } reject"));
     assert!(
