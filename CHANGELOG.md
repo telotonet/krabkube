@@ -167,6 +167,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With `--wireguard`, connections opened from a cluster node now reach Pods on
+  another worker across the mesh too: the agent pins each peer's own node
+  address into its allowed-ips, so node-originated packets pass the
+  WireGuard source check instead of being dropped silently before the
+  forward chain ever sees them.
 - Pods now accept connections opened from other cluster nodes, the way every
   kubelet node allows: the agent watches the cluster's `Node` objects and
   publishes their internal IPv4 addresses into its forward chain, so

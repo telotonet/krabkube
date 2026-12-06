@@ -33,6 +33,7 @@ pub struct Peer {
     pub key: String,
     pub endpoint: String,
     pub cidr: String,
+    pub src: String,
 }
 
 pub(crate) async fn run_cmd(prog: &str, args: &[&str], stdin: Option<&[u8]>) -> io::Result<String> {
@@ -77,18 +78,25 @@ pub fn peers_from_nodes(nodes: &BTreeMap<String, Value>, me: &str, port: u16) ->
         if key.is_empty() || cidr.is_empty() {
             continue;
         }
+        let ips: Vec<&str> = node["status"]["addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["type"] == "InternalIP")
+            .filter_map(|a| a["address"].as_str())
+            .collect();
+        let src = ips
+            .iter()
+            .copied()
+            .find(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
+            .unwrap_or("")
+            .to_string();
         let endpoint = match s(
             node,
             &format!("/metadata/annotations/{}", ENDPOINT.replace('/', "~1")),
         ) {
             "" => {
-                let ip = node["status"]["addresses"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|a| a["type"] == "InternalIP")
-                    .and_then(|a| a["address"].as_str())
-                    .unwrap_or("");
+                let ip = ips.first().copied().unwrap_or("");
                 if ip.is_empty() {
                     continue;
                 }
@@ -106,6 +114,7 @@ pub fn peers_from_nodes(nodes: &BTreeMap<String, Value>, me: &str, port: u16) ->
             key: key.to_string(),
             endpoint,
             cidr: cidr.to_string(),
+            src,
         });
     }
     out
@@ -238,6 +247,33 @@ async fn current(iface: &str) -> io::Result<(BTreeSet<String>, BTreeSet<String>)
     Ok((peers, routes))
 }
 
+fn endpoint_host(endpoint: &str) -> String {
+    endpoint
+        .parse::<std::net::SocketAddr>()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default()
+}
+
+/// WireGuard treats allowed-ips as the inner source whitelist for a peer: a
+/// packet whose source is not listed is dropped once decrypted, before any
+/// netfilter rule can see it. Peer pod CIDRs alone drop node-originated
+/// flows (the [Conformance] "node-pod communication" checks), so each peer
+/// also pins its own node address.
+fn allowed_ips(p: &Peer) -> String {
+    let ep = endpoint_host(&p.endpoint);
+    let mut out = vec![p.cidr.clone()];
+    for host in [p.src.as_str(), ep.as_str()] {
+        if host.is_empty()
+            || host.parse::<std::net::Ipv4Addr>().is_err()
+            || out.iter().any(|e| e.starts_with(&format!("{host}/")))
+        {
+            continue;
+        }
+        out.push(format!("{host}/32"));
+    }
+    out.join(",")
+}
+
 pub async fn reconcile(iface: &str, want: &[Peer]) -> io::Result<()> {
     let (have_peers, have_routes) = current(iface).await?;
     let want: Vec<&Peer> = want
@@ -245,6 +281,7 @@ pub async fn reconcile(iface: &str, want: &[Peer]) -> io::Result<()> {
         .filter(|p| key_ok(&p.key) && endpoint_ok(&p.endpoint) && cidr_ok(&p.cidr))
         .collect();
     for p in &want {
+        let allowed = allowed_ips(p);
         run_cmd(
             "wg",
             &[
@@ -255,7 +292,7 @@ pub async fn reconcile(iface: &str, want: &[Peer]) -> io::Result<()> {
                 "endpoint",
                 &p.endpoint,
                 "allowed-ips",
-                &p.cidr,
+                &allowed,
                 "persistent-keepalive",
                 "25",
             ],
@@ -383,7 +420,53 @@ mod tests {
         let p = peers_from_nodes(&m, "me", 51820);
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].endpoint, "10.0.0.2:51820");
+        assert_eq!(p[0].src, "10.0.0.2");
         assert_eq!(p[1].endpoint, "1.2.3.4:5000");
+        assert_eq!(p[1].src, "10.0.0.3");
+    }
+
+    #[test]
+    fn node_address_without_a_v4_internal_ip_stays_empty() {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "b".into(),
+            json!({"metadata": {"name": "b", "annotations": {PUBKEY: K}},
+            "spec": {"podCIDR": "10.42.1.0/24"},
+            "status": {"addresses": [
+                {"type": "InternalIP", "address": "fd00::2"},
+                {"type": "Hostname", "address": "host"}
+            ]}}),
+        );
+        let p = peers_from_nodes(&m, "me", 51820);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].src, "");
+    }
+
+    #[test]
+    fn allowed_ips_add_the_peer_node_address() {
+        let peer = |cidr: &str, src: &str, endpoint: &str| Peer {
+            key: K.into(),
+            endpoint: endpoint.into(),
+            cidr: cidr.into(),
+            src: src.into(),
+        };
+        assert_eq!(
+            allowed_ips(&peer("10.42.1.0/24", "10.0.0.2", "10.0.0.2:51820")),
+            "10.42.1.0/24,10.0.0.2/32"
+        );
+        assert_eq!(
+            allowed_ips(&peer("10.42.1.0/24", "10.0.0.2", "1.2.3.4:5000")),
+            "10.42.1.0/24,10.0.0.2/32,1.2.3.4/32"
+        );
+        assert_eq!(
+            allowed_ips(&peer("10.42.1.0/24", "", "1.2.3.4:5000")),
+            "10.42.1.0/24,1.2.3.4/32"
+        );
+        assert_eq!(allowed_ips(&peer("10.42.1.0/24", "", "")), "10.42.1.0/24");
+        assert_eq!(
+            allowed_ips(&peer("10.42.1.0/24", "fd00::2", "")),
+            "10.42.1.0/24"
+        );
     }
 
     #[test]
