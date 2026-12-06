@@ -231,6 +231,26 @@ pub async fn teardown(iface: &str) {
     let _ = run_cmd("ip", &["link", "del", iface], None).await;
 }
 
+fn apply_msg(m: Msg, nodes: &mut BTreeMap<String, Value>, pins: &mut BTreeMap<String, String>) {
+    match m {
+        Msg::Reset(items) => {
+            *nodes = items
+                .into_iter()
+                .map(|n| (name(&n).to_string(), n))
+                .collect();
+        }
+        Msg::Upsert(n) => {
+            nodes.insert(name(&n).to_string(), n);
+        }
+        Msg::Delete(n) => {
+            let n = name(&n);
+            nodes.remove(n);
+            pins.remove(n);
+        }
+        Msg::Stale => {}
+    }
+}
+
 async fn current(iface: &str) -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
     let peers: BTreeSet<String> = run_cmd("wg", &["show", iface, "peers"], None)
         .await?
@@ -346,22 +366,12 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
         tokio::select! {
             m = rx.recv() => {
                 match m {
-                    Some(Msg::Reset(items)) => {
-                        nodes = items.into_iter().map(|n| (name(&n).to_string(), n)).collect();
-                    }
-                    Some(Msg::Upsert(n)) => { nodes.insert(name(&n).to_string(), n); }
-                    Some(Msg::Delete(n)) => { nodes.remove(name(&n)); pins.remove(name(&n)); }
-                    Some(Msg::Stale) => {}
+                    Some(m) => apply_msg(m, &mut nodes, &mut pins),
                     None => return Ok(()),
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 while let Ok(m) = rx.try_recv() {
-                    match m {
-                        Msg::Reset(items) => nodes = items.into_iter().map(|n| (name(&n).to_string(), n)).collect(),
-                        Msg::Upsert(n) => { nodes.insert(name(&n).to_string(), n); }
-                        Msg::Delete(n) => { nodes.remove(name(&n)); }
-                        Msg::Stale => {}
-                    }
+                    apply_msg(m, &mut nodes, &mut pins);
                 }
             }
             _ = tick.tick() => {}
@@ -512,6 +522,23 @@ mod tests {
         assert!(!apply_pins(&mut m, &mut pins, "me"));
         assert_eq!(peers_from_nodes(&m, "me", 51820)[0].key, K);
         assert!(!apply_pins(&mut m, &mut pins, "a"));
+    }
+
+    #[test]
+    fn delete_releases_the_pin_for_a_recreated_node() {
+        let k2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let mut m = BTreeMap::new();
+        let mut pins = BTreeMap::new();
+        let a = node("a", K, "10.42.1.0/24", "10.0.0.2", None);
+        m.insert("a".into(), a.clone());
+        apply_pins(&mut m, &mut pins, "me");
+        assert_eq!(pins["a"], K);
+        apply_msg(Msg::Delete(a), &mut m, &mut pins);
+        assert!(!m.contains_key("a"));
+        assert!(!pins.contains_key("a"));
+        m.insert("a".into(), node("a", k2, "10.42.1.0/24", "10.0.0.3", None));
+        assert!(apply_pins(&mut m, &mut pins, "me"));
+        assert_eq!(peers_from_nodes(&m, "me", 51820)[0].key, k2);
     }
 
     #[test]

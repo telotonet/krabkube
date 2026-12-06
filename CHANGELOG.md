@@ -180,6 +180,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `status.observedGeneration`, the way the kubelet reports progress: the
   `[Conformance]` Pod generation checks see the agent converge on each spec
   change instead of reading zero.
+- With `--wireguard`, deleting a `Node` object now releases its pinned peer
+  key on every event path: a node recreated under the same name can announce
+  a fresh key again instead of being ignored forever until someone edits
+  `wg-pins.json` by hand.
 - With `--wireguard`, connections opened from a cluster node now reach Pods on
   another worker across the mesh too: the agent pins each peer's own node
   address into its allowed-ips, so node-originated packets pass the
