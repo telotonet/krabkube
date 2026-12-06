@@ -317,10 +317,10 @@ mod tests {
         assert!(realign_startup_resources(&dir, &resources, 4096).is_err());
         assert!(!weight.exists());
 
-        // A committed file the cgroup does not have is refused before any
-        // write: a missing path must not be repaired by creating it, so each
-        // file has its own leg (a hand-rolled "write then read back" would
-        // create it and silently pass).
+        // A committed file the cgroup does not have is refused, never created:
+        // each file has its own leg (a hand-rolled "write then read back"
+        // would create it and silently pass). Repairing the files checked
+        // before the missing one may already have happened when it is refused.
         fs::write(&weight, "17\n").unwrap();
         assert!(realign_startup_resources(&dir, &resources, 4096).is_err());
         assert!(!dir.join("memory.max").exists());
@@ -329,8 +329,6 @@ mod tests {
         assert!(realign_startup_resources(&dir, &resources, 4096).is_err());
         assert!(!dir.join("cpu.max").exists());
 
-        fs::write(&weight, "17\n").unwrap();
-        fs::write(dir.join("memory.max"), "16777216\n").unwrap();
         fs::write(dir.join("cpu.max"), "50000 100000\n").unwrap();
         realign_startup_resources(&dir, &resources, 4096).unwrap();
         assert_eq!(fs::read_to_string(&weight).unwrap().trim(), "17");

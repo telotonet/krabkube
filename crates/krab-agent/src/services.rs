@@ -86,19 +86,20 @@ fn affinity(svc: &Value) -> Option<u32> {
     }
 }
 
-/// The identity of one affinity object, hashed like kube-proxy's nft proxier
-/// hashes endpoint identity: SHA-256 over the NUL-terminated parts, truncated
-/// to the first 128 bits. The parts encode the identity injectively, so only
-/// a hash collision can merge two objects: two different (service, proto,
-/// port, endpoint) tuples would share one chain and route one's clients to
-/// the other's endpoint. Per-node object counts stay far below the 2^64
-/// birthday bound, and Service names are user-chosen, so what matters is a
-/// crafted second preimage: at 128 bits that costs about 2^128 evaluations,
-/// and the effect of a deliberate collision would still be cross-service
-/// sticky-merge (misrouting between the two services), not a confidentiality
-/// loss. Truncation keeps the nft object names short; kube-proxy keeps the
-/// full 64 hex digits, the collision margin here is the same in the range
-/// these objects occupy.
+/// The identity of one affinity object as a hash. kube-proxy names its nft
+/// objects with the readable name prefixed by base32(SHA-256(name)) truncated
+/// to 8 characters (~40 bits), used only to keep truncated names unique and
+/// visually distinguishable. krab names objects by the hash alone, so it keeps
+/// the first 128 bits of SHA-256 over the NUL-terminated parts. The parts
+/// encode the identity injectively, so only a hash collision can merge two
+/// objects: two different (service, proto, port, endpoint) tuples would share
+/// one chain and route one's clients to the other's endpoint. Per-node object
+/// counts stay far below the 2^64 birthday bound, and Service names are
+/// user-chosen, so what matters is a crafted second preimage: at 128 bits that
+/// costs about 2^128 evaluations, and the effect of a deliberate collision
+/// would still be cross-service sticky-merge (misrouting between the two
+/// services), not a confidentiality loss. Truncation keeps the nft object
+/// names short.
 fn object_hash(parts: &[String]) -> String {
     let joined: Vec<u8> = parts
         .iter()
