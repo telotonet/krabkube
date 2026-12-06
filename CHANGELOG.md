@@ -235,6 +235,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of retrying the container forever, so owning controllers recreate it.
 
 - Apply explicit CPU requests as scheduler shares when creating containers.
+- Report startup CPU and memory allocations for native containers after
+  verifying their configured limits and CPU weight in cgroup v2.
 
 - Publish a terminal Pod phase after tearing down an evicted workload so
   controllers can process the disruption and continue cleanup.

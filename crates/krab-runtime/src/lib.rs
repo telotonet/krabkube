@@ -224,6 +224,9 @@ pub trait Runtime: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn list(&self) -> impl Future<Output = io::Result<Vec<ContainerInfo>>> + Send;
     fn inspect(&self, info: &mut ContainerInfo) -> impl Future<Output = io::Result<()>> + Send;
+    fn startup_resources_verified(&self, _info: &ContainerInfo) -> bool {
+        false
+    }
     fn logs(
         &self,
         info: &ContainerInfo,

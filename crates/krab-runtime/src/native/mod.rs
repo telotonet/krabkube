@@ -1213,6 +1213,37 @@ impl Runtime for Native {
         Ok(())
     }
 
+    fn startup_resources_verified(&self, info: &ContainerInfo) -> bool {
+        if !cfg!(target_os = "linux") || info.state != "running" || info.pid <= 0 {
+            return false;
+        }
+        let Some(cgroup) = crate::cgroup::native_cgroup_path(&info.id) else {
+            return false;
+        };
+        let entries = self.lock();
+        let Some(entry) = entries.get(&info.id).filter(|entry| {
+            !entry.removing
+                && entry.meta.state == "running"
+                && entry.meta.pid == info.pid
+                && entry.meta.started_at == info.started_at
+        }) else {
+            return false;
+        };
+        let Ok(raw) = fs::read(self.dir(&entry.meta.id).join("bundle/config.json")) else {
+            return false;
+        };
+        let Ok(oci) = serde_json::from_slice::<Value>(&raw) else {
+            return false;
+        };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        page_size > 0
+            && crate::cgroup::matches_startup_resources(
+                &Path::new(CGROUP_ROOT).join(cgroup),
+                &oci["linux"]["resources"],
+                page_size as u64,
+            )
+    }
+
     async fn logs(
         &self,
         info: &ContainerInfo,

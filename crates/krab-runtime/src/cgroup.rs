@@ -1,4 +1,7 @@
 use std::fs;
+use std::path::Path;
+
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
@@ -29,6 +32,37 @@ pub fn native_cgroup_path(id: &str) -> Option<String> {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
     };
     (ok(ns) && ok(pod) && ok(c)).then(|| format!("krab/{ns}_{pod}/{c}"))
+}
+
+pub(crate) fn matches_startup_resources(dir: &Path, resources: &Value, page_size: u64) -> bool {
+    if page_size == 0 || !dir.is_dir() || !resources.is_object() {
+        return false;
+    }
+    let read = |file: &str| fs::read_to_string(dir.join(file)).ok();
+    let memory = resources["memory"]["limit"].as_u64().is_none_or(|limit| {
+        read("memory.max").and_then(|actual| actual.trim().parse::<u64>().ok())
+            == Some(limit / page_size * page_size)
+    });
+    let cpu = &resources["cpu"];
+    let quota = cpu["quota"].as_u64().is_none_or(|quota| {
+        read("cpu.max").is_some_and(|actual| {
+            let mut fields = actual.split_whitespace();
+            fields.next().and_then(|value| value.parse::<u64>().ok()) == Some(quota)
+                && fields.next().and_then(|value| value.parse::<u64>().ok())
+                    == cpu["period"].as_u64()
+        })
+    });
+    let weight = cpu["shares"].as_u64().is_none_or(|shares| {
+        read("cpu.weight").and_then(|actual| actual.trim().parse::<u64>().ok())
+            == Some(youki_cpu_weight(shares))
+    });
+    memory && quota && weight
+}
+
+fn youki_cpu_weight(shares: u64) -> u64 {
+    let log_shares = (shares.clamp(2, 262_144) as f64).log2();
+    let exponent = (log_shares * log_shares + 125.0 * log_shares) / 612.0 - 7.0 / 34.0;
+    (10f64.powf(exponent).ceil() as u64).clamp(1, 10_000)
 }
 
 fn read_dir(dir: &str) -> Option<Usage> {
@@ -71,5 +105,36 @@ mod tests {
     fn parses_proc_stat() {
         let s = "cpu  100 0 50 800 10 0 5 0 0 0\ncpu0 1 1 1 1\n";
         assert_eq!(parse_stat_cpu(s), Some(155));
+    }
+
+    #[test]
+    fn startup_verification_requires_the_actual_limits_and_weight() {
+        let dir = std::env::temp_dir().join(format!(
+            "krab-cgroup-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.as_path();
+        let resources = serde_json::json!({
+            "memory": {"limit": 16 * 1024 * 1024 + 128},
+            "cpu": {"shares": 102, "quota": 50000, "period": 100000},
+        });
+        fs::write(path.join("memory.max"), "16777216\n").unwrap();
+        fs::write(path.join("cpu.max"), "50000 100000\n").unwrap();
+        fs::write(path.join("cpu.weight"), "17\n").unwrap();
+        assert!(matches_startup_resources(path, &resources, 4096));
+        fs::write(path.join("cpu.weight"), "80\n").unwrap();
+        assert!(!matches_startup_resources(path, &resources, 4096));
+        fs::write(path.join("cpu.weight"), "17\n").unwrap();
+        fs::write(path.join("cpu.max"), "max 100000\n").unwrap();
+        assert!(!matches_startup_resources(path, &resources, 4096));
+        fs::write(path.join("cpu.max"), "50000 100000\n").unwrap();
+        fs::write(path.join("memory.max"), "max\n").unwrap();
+        assert!(!matches_startup_resources(path, &resources, 4096));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

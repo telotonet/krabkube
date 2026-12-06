@@ -5,10 +5,10 @@ use super::spec::{
     unsupported_pod_feature,
 };
 use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
-use crate::util::{self, name, ns, s, set_condition, terminating, uid};
+use crate::util::{self, name, ns, quantity, s, set_condition, terminating, uid};
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
-use krab_runtime::{ContainerInfo, LogOpts, RestartPolicy, Runtime, is_managed};
-use serde_json::{Value, json};
+use krab_runtime::{ContainerInfo, ContainerSpec, LogOpts, RestartPolicy, Runtime, is_managed};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,45 @@ const HOOK_TIMEOUT: u64 = 30;
 const GATE_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_SYNC: u64 = 15;
 const SERVICE_ENV_WAIT: u64 = 60;
+const STARTUP_RESOURCES: &str = "krab.io/startup-resources";
+
+fn startup_resources(container: &Value, spec: &ContainerSpec) -> Value {
+    let request = &container["resources"]["requests"];
+    let memory_request = request["memory"]
+        .as_str()
+        .and_then(quantity)
+        .or_else(|| request["memory"].as_f64())
+        .is_some_and(|bytes| bytes.is_finite() && bytes >= 0.0);
+    let limit = &container["resources"]["limits"];
+    let requests: Map<_, _> = [
+        ("cpu", &request["cpu"], spec.cpu_shares.is_some()),
+        ("memory", &request["memory"], memory_request),
+    ]
+    .into_iter()
+    .filter(|(_, _, applies)| *applies)
+    .map(|(key, value, _)| (key.to_string(), value.clone()))
+    .collect();
+    let limits: Map<_, _> = [
+        ("cpu", &limit["cpu"], spec.nano_cpus.is_some_and(|v| v >= 0)),
+        (
+            "memory",
+            &limit["memory"],
+            spec.memory_bytes.is_some_and(|v| v >= 0),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, _, applies)| *applies)
+    .map(|(key, value, _)| (key.to_string(), value.clone()))
+    .collect();
+    let mut resources = Map::new();
+    if !requests.is_empty() {
+        resources.insert("requests".into(), Value::Object(requests));
+    }
+    if !limits.is_empty() {
+        resources.insert("limits".into(), Value::Object(limits));
+    }
+    Value::Object(resources)
+}
 
 fn pod_ips(primary: &str, ipv6: &str) -> Vec<Value> {
     let mut ips = vec![json!({"ip": primary})];
@@ -57,6 +96,7 @@ struct CState {
     spec: Value,
     id: Option<String>,
     info: Option<ContainerInfo>,
+    startup_resources_verified: bool,
     docker_restarts: u64,
     restarts: u64,
     started_at: Instant,
@@ -83,6 +123,7 @@ impl CState {
             spec: spec.clone(),
             id: None,
             info: None,
+            startup_resources_verified: false,
             docker_restarts: 0,
             restarts: 0,
             started_at: Instant::now(),
@@ -551,7 +592,11 @@ impl<R: Runtime> Worker<R> {
                 ok = false;
                 continue;
             }
+            let verified = role != Role::Ephemeral
+                && c.labels.contains_key(STARTUP_RESOURCES)
+                && self.sh.rt.startup_resources_verified(&c);
             let slot = self.slot(role, i);
+            slot.startup_resources_verified = verified;
             slot.restarts = prev.saturating_sub(c.restart_count);
             slot.docker_restarts = c.restart_count;
             slot.id = Some(c.id.clone());
@@ -908,6 +953,18 @@ impl<R: Runtime> Worker<R> {
         match rt.inspect(&mut info).await {
             Ok(()) => {
                 info.id = id;
+                let same_start = c.info.as_ref().is_some_and(|previous| {
+                    previous.id == info.id
+                        && previous.started_at == info.started_at
+                        && (info.state != "running" || previous.pid == info.pid)
+                });
+                c.startup_resources_verified = role != Role::Ephemeral
+                    && info.labels.contains_key(STARTUP_RESOURCES)
+                    && if same_start {
+                        c.startup_resources_verified
+                    } else {
+                        rt.startup_resources_verified(&info)
+                    };
                 if info.restart_count > c.docker_restarts {
                     c.docker_restarts = info.restart_count;
                     if role != Role::Ephemeral {
@@ -932,6 +989,7 @@ impl<R: Runtime> Worker<R> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 c.id = None;
                 c.info = None;
+                c.startup_resources_verified = false;
                 if role != Role::Ephemeral {
                     c.restarts += 1;
                 }
@@ -1043,6 +1101,10 @@ impl<R: Runtime> Worker<R> {
             spec.restart = RestartPolicy::Never;
             spec.labels
                 .insert("krab.io/ephemeral".into(), "true".into());
+        } else if self.cid_scheme == "native" {
+            let allocation = startup_resources(&cjson, &spec);
+            spec.labels
+                .insert(STARTUP_RESOURCES.into(), allocation.to_string());
         }
         let tpath = match s(&cjson, "/terminationMessagePath") {
             "" => "/dev/termination-log",
@@ -1087,6 +1149,7 @@ impl<R: Runtime> Worker<R> {
                     }
                     let c = self.slot(role, i);
                     c.id = Some(info.id.clone());
+                    c.startup_resources_verified = false;
                     if role == Role::Ephemeral
                         && matches!(info.state.as_str(), "running" | "exited" | "dead")
                     {
@@ -1148,6 +1211,7 @@ impl<R: Runtime> Worker<R> {
         {
             let c = self.slot(role, i);
             c.id = Some(id.clone());
+            c.startup_resources_verified = false;
             c.waiting = None;
             c.reset_probes();
         }
@@ -1531,6 +1595,7 @@ impl<R: Runtime> Worker<R> {
         let c = self.slot(role, i);
         c.spec = desired;
         c.info = None;
+        c.startup_resources_verified = false;
         c.restarts += c.docker_restarts;
         c.docker_restarts = 0;
         c.backoff = 0;
@@ -1910,6 +1975,15 @@ impl<R: Runtime> Worker<R> {
         });
         if let Some(id) = &c.id {
             st["containerID"] = json!(format!("{scheme}://{id}"));
+        }
+        if c.startup_resources_verified
+            && let Some(encoded) = info.and_then(|c| c.labels.get(STARTUP_RESOURCES))
+            && let Ok(Value::Object(resources)) = serde_json::from_str::<Value>(encoded)
+        {
+            if let Some(requests) = resources.get("requests") {
+                st["allocatedResources"] = requests.clone();
+            }
+            st["resources"] = Value::Object(resources);
         }
         st
     }
@@ -2322,7 +2396,7 @@ async fn memory_tmpfs_missing(pod: &Value, volume_root: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::service_env_wait;
+    use super::*;
     use std::time::Duration;
     use tokio::time::Instant;
 
@@ -2348,5 +2422,41 @@ mod tests {
         let mut hold = Some(t0);
         assert!(!service_env_wait(&mut hold, true, true, t0));
         assert!(hold.is_none());
+    }
+
+    #[test]
+    fn startup_status_uses_verified_container_resources_after_the_spec_changes() {
+        let desired = json!({"name":"app", "resources":{
+            "requests":{"cpu":"100m","memory":"32Mi"},
+            "limits":{"cpu":"500m","memory":"64Mi"}
+        }});
+        let spec = ContainerSpec {
+            cpu_shares: Some(102),
+            nano_cpus: Some(500_000_000),
+            memory_bytes: Some(64 << 20),
+            ..Default::default()
+        };
+        let mut slot = CState::new(&desired);
+        slot.id = Some("old".into());
+        slot.info = Some(ContainerInfo {
+            state: "running".into(),
+            labels: [(
+                STARTUP_RESOURCES.into(),
+                startup_resources(&desired, &spec).to_string(),
+            )]
+            .into(),
+            ..Default::default()
+        });
+        slot.spec["resources"]["requests"]["cpu"] = json!("250m");
+
+        type NativeWorker = Worker<krab_runtime::native::Native>;
+        assert!(NativeWorker::container_status(&slot, "native")["resources"].is_null());
+        slot.startup_resources_verified = true;
+        let status = NativeWorker::container_status(&slot, "native");
+        assert_eq!(status["resources"], desired["resources"]);
+        assert_eq!(
+            status["allocatedResources"],
+            desired["resources"]["requests"]
+        );
     }
 }
