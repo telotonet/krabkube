@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use krab_agent::services::{build_node_rules, build_rules, nft_script_with_nodes};
+use krab_agent::services::{build_node_rules, build_rules, nft_script_with_nodes, proxy_script};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -48,7 +48,12 @@ fn nft_check(initial: &str, updated: &str, cleaned: &str) {
             "-eu",
             "-c",
             r#"
+                nft 'table ip krab_svc { chain filter-forward { type filter hook forward priority filter; policy accept; counter; } }'
                 printf '%s' "$1" | nft -f -
+                if nft list chain ip krab_svc filter-forward 2>/dev/null; then
+                    exit 1
+                fi
+                nft -y list chain ip krab_svc reject-forward | grep -F 'priority -10;'
                 nft 'add set ip krab_svc sticky { type ipv4_addr; flags timeout; }'
                 nft 'add element ip krab_svc sticky { 192.0.2.10 timeout 1h }'
                 printf '%s' "$2" | nft -f -
@@ -196,7 +201,7 @@ fn dual_stack_service_script_passes_nft_check() {
     assert!(rules.iter().any(|r| r.ip.is_ipv6()), "built {rules:?}");
     let nodes = build_node_rules(&services, &slices, "node-a");
     assert_eq!(nodes.len(), 2, "built {nodes:?}");
-    let script = nft_script_with_nodes(&rules, &nodes);
+    let script = proxy_script(&rules, &nodes, true);
     assert!(
         script.contains("fib daddr type local tcp dport 30300 meta mark set mark or 0x4000 dnat to 10.42.9.9:8090"),
         "missing v4 nodeport line"

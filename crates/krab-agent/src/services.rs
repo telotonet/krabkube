@@ -301,7 +301,7 @@ fn target(eps: &[(IpAddr, u16)], v6: bool) -> String {
     }
 }
 
-fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
+fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool) -> String {
     let v6 = family == "ip6";
     let key = if v6 { "ip6 daddr" } else { "ip daddr" };
     let mut dnat = Vec::new();
@@ -352,6 +352,14 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
         Vec::new()
     };
     let mut script = format!("table {family} {TABLE} {{}}\n");
+    if adopt {
+        for hook in ["input", "forward", "output"] {
+            let chain = format!("{family} {TABLE} filter-{hook}");
+            script.push_str(&format!(
+                "add chain {chain} {{ type filter hook {hook} priority filter; policy accept; }}\nflush chain {chain}\ndelete chain {chain}\n"
+            ));
+        }
+    }
     for (chain, hook, rules) in [
         ("prerouting", "nat hook prerouting priority dstnat", &dnat),
         ("output", "nat hook output priority -100", &dnat),
@@ -360,15 +368,19 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
             "nat hook postrouting priority srcnat",
             &postrouting,
         ),
-        ("filter-input", "filter hook input priority filter", &reject),
         (
-            "filter-forward",
-            "filter hook forward priority filter",
+            "reject-input",
+            "filter hook input priority filter - 10",
             &reject,
         ),
         (
-            "filter-output",
-            "filter hook output priority filter",
+            "reject-forward",
+            "filter hook forward priority filter - 10",
+            &reject,
+        ),
+        (
+            "reject-output",
+            "filter hook output priority filter - 10",
             &reject,
         ),
     ] {
@@ -388,13 +400,17 @@ pub fn nft_script(rules: &[Rule]) -> String {
 }
 
 pub fn nft_script_with_nodes(rules: &[Rule], nodes: &[NodeRule]) -> String {
+    proxy_script(rules, nodes, false)
+}
+
+pub fn proxy_script(rules: &[Rule], nodes: &[NodeRule], adopt: bool) -> String {
     let v4: Vec<&Rule> = rules.iter().filter(|r| !is_v6(&r.ip)).collect();
     let n4: Vec<&NodeRule> = nodes.iter().filter(|n| !n.v6).collect();
-    let mut out = table_script("ip", &v4, &n4);
+    let mut out = table_script("ip", &v4, &n4, adopt);
     let v6: Vec<&Rule> = rules.iter().filter(|r| is_v6(&r.ip)).collect();
     let n6: Vec<&NodeRule> = nodes.iter().filter(|n| n.v6).collect();
     if !v6.is_empty() || !n6.is_empty() {
-        out.push_str(&table_script("ip6", &v6, &n6));
+        out.push_str(&table_script("ip6", &v6, &n6, adopt));
     }
     out
 }
@@ -426,7 +442,7 @@ async fn apply_proxy_rules(
         }
         None => has_ip6_table(&crate::wg::run_cmd("nft", &["list", "tables"], None).await?),
     };
-    let script = nft_script_with_nodes(rules, nodes);
+    let script = proxy_script(rules, nodes, previous.is_none());
     let transaction = script_with_cleanup(had_ip6, &script);
     crate::wg::run_cmd("nft", &["-f", "-"], Some(transaction.as_bytes()))
         .await
@@ -1501,7 +1517,7 @@ mod tests {
         for hook in ["input", "forward", "output"] {
             assert!(
                 s.contains(&format!(
-                    "add chain ip krab_svc filter-{hook} {{ type filter hook {hook} priority filter; policy accept; }}\nflush chain ip krab_svc filter-{hook}\nadd rule ip krab_svc filter-{hook} {reject}"
+                    "add chain ip krab_svc reject-{hook} {{ type filter hook {hook} priority filter - 10; policy accept; }}\nflush chain ip krab_svc reject-{hook}\nadd rule ip krab_svc reject-{hook} {reject}"
                 )),
                 "expected a reject chain on the {hook} hook"
             );
