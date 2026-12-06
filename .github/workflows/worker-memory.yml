@@ -6,6 +6,9 @@ on:
         description: Compare the krab release and this commit on the same runner
         type: boolean
         default: false
+      baseline_sha:
+        description: Optional full baseline commit SHA for a candidate comparison
+        default: ''
       port_forward:
         description: Compare RSS during concurrent SPDY port-forwards on the same runner
         type: boolean
@@ -50,6 +53,18 @@ jobs:
           sudo apt-get update && sudo apt-get install -y musl-tools
           cargo build --locked --release -p krabkube --target x86_64-unknown-linux-musl
           echo "KRAB=$PWD/target/x86_64-unknown-linux-musl/release/krab" >> "$GITHUB_ENV"
+      - name: Build the selected baseline commit
+        if: inputs.candidate && inputs.baseline_sha != ''
+        env:
+          BASELINE_SHA: ${{ inputs.baseline_sha }}
+        run: |
+          [[ "$BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags origin "$BASELINE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/krab-baseline-source" "$BASELINE_SHA"
+          cargo build --locked --release -p krabkube --target x86_64-unknown-linux-musl \
+            --manifest-path "$RUNNER_TEMP/krab-baseline-source/Cargo.toml" \
+            --target-dir "$RUNNER_TEMP/krab-baseline-target"
+          echo "KRAB_BASELINE=$RUNNER_TEMP/krab-baseline-target/x86_64-unknown-linux-musl/release/krab" >> "$GITHUB_ENV"
       - name: Prepare QEMU
         timeout-minutes: 8
         run: |
@@ -59,14 +74,14 @@ jobs:
             qemu-system-x86 qemu-utils seabios ipxe-qemu cloud-image-utils genisoimage
           sudo modprobe br_netfilter
           test -e /dev/kvm
-      - name: Measure the released krab binary
+      - name: Measure the krab baseline
         if: inputs.candidate || inputs.port_forward
         env:
           VARIANT: krab
           KRAB: ''
           PF_RSS: ${{ inputs.port_forward && '1' || '0' }}
           OUT: ${{ github.workspace }}/bench/vm-krab-baseline.txt
-        run: bash bench/vm-worker.sh
+        run: KRAB="${KRAB_BASELINE:-}" bash bench/vm-worker.sh
       - name: Measure a 1 GB worker
         if: ${{ !inputs.dual_stack }}
         env:
