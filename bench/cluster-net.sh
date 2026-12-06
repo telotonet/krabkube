@@ -514,6 +514,21 @@ probe APIVersions sh -ec '
 '
 echo "Passed authenticated Kubernetes API Service check"
 
+# Node to pod across workers: a connection opened from one worker's host must
+# reach a pod running on the other, the [Conformance] "node-pod communication"
+# checks. Before the agent published the cluster Node addresses into its
+# forward chain such flows died on the default-deny rule.
+for src in a b; do
+  dst=$([ "$src" = a ] && echo b || echo a)
+  tpod=$(kc get pods -l app=web --field-selector "spec.nodeName=node-$dst" -o jsonpath='{.items[0].metadata.name}')
+  tip=$(kc get pod "$tpod" -o jsonpath='{.status.podIP}')
+  node_to_pod() {
+    [[ "$(docker exec "${NODE}-$src" wget -qO- -T 5 "http://$tip:8080/hostname" 2>/dev/null)" == "$tpod" ]]
+  }
+  WAIT=${WAIT:-60} wait_until node_to_pod
+done
+echo "Passed node-to-pod connectivity between the krab workers"
+
 # A ClusterIP whose Service has no ready endpoints must refuse connections at
 # once (kube-proxy REJECT), not time out: without the reject rule the SYN is
 # routed via the default gateway and leaves the node masqueraded.

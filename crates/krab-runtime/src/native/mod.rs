@@ -1667,6 +1667,16 @@ impl Runtime for Native {
         }
     }
 
+    async fn set_node_sources(&self, ips: Vec<std::net::Ipv4Addr>) -> io::Result<()> {
+        let Some(n) = self.inner.net.clone() else {
+            return Ok(());
+        };
+        let set: std::collections::BTreeSet<std::net::Ipv4Addr> = ips.into_iter().collect();
+        tokio::task::spawn_blocking(move || n.set_node_sources(set))
+            .await
+            .map_err(|e| io::Error::other(format!("node sources task: {e}")))?
+    }
+
     async fn pod_dial(
         &self,
         info: &ContainerInfo,

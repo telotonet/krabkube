@@ -167,6 +167,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pods now accept connections opened from other cluster nodes, the way every
+  kubelet node allows: the agent watches the cluster's `Node` objects and
+  publishes their internal IPv4 addresses into its forward chain, so
+  node-to-Pod traffic (the `[Conformance]` "node-pod communication" checks
+  and kubelet-style probes across nodes) reaches the Pod instead of hitting
+  the default-deny forward rule. Addresses are re-published as nodes join and
+  leave; the opt-in `--native-trust-cidr` sources keep working unchanged.
 - A Service with `publishNotReadyAddresses` now counts its not-ready endpoints
   in DNAT rules and in headless DNS records, as kube-proxy and CoreDNS do, so
   the members of a database or etcd cluster can resolve and reach each other

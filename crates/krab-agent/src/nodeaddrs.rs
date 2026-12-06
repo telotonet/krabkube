@@ -1,0 +1,109 @@
+// Open connections from cluster nodes to pods on this node, the way a
+// kubelet node always can. The forward chain defaults to deny, so the
+// addresses of the cluster's Node objects are published into it here.
+
+use crate::client::Client;
+use crate::watcher::{self, Msg};
+use krab_controllers::util::name;
+use krab_runtime::Runtime;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub fn internal_ips(nodes: &BTreeMap<String, Value>) -> BTreeSet<Ipv4Addr> {
+    nodes
+        .values()
+        .flat_map(|n| n["status"]["addresses"].as_array().into_iter().flatten())
+        .filter(|a| a["type"] == "InternalIP")
+        .filter_map(|a| a["address"].as_str())
+        .filter_map(|a| a.parse().ok())
+        .collect()
+}
+
+fn replace(nodes: &mut BTreeMap<String, Value>, items: Vec<Value>) {
+    *nodes = items
+        .into_iter()
+        .map(|n| (name(&n).to_string(), n))
+        .collect();
+}
+
+pub async fn run<R: Runtime>(c: Arc<Client>, rt: Arc<R>) -> Result<(), String> {
+    let (tx, mut rx) = mpsc::channel(64);
+    tokio::spawn(watcher::run(c.clone(), "/api/v1/nodes".into(), tx));
+    let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            m = rx.recv() => {
+                match m {
+                    Some(Msg::Reset(items)) => replace(&mut nodes, items),
+                    Some(Msg::Upsert(n)) => { nodes.insert(name(&n).to_string(), n); }
+                    Some(Msg::Delete(n)) => { nodes.remove(name(&n)); }
+                    Some(Msg::Stale) => {}
+                    None => return Ok(()),
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                while let Ok(m) = rx.try_recv() {
+                    match m {
+                        Msg::Reset(items) => replace(&mut nodes, items),
+                        Msg::Upsert(n) => { nodes.insert(name(&n).to_string(), n); }
+                        Msg::Delete(n) => { nodes.remove(name(&n)); }
+                        Msg::Stale => {}
+                    }
+                }
+            }
+            _ = tick.tick() => {}
+        }
+        let addrs: Vec<Ipv4Addr> = internal_ips(&nodes).into_iter().collect();
+        if let Err(e) = rt.set_node_sources(addrs).await {
+            eprintln!("krab-agent: node sources: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn internal_v4_addresses_are_collected() {
+        let nodes: BTreeMap<String, Value> = [
+            (
+                "cp".to_string(),
+                json!({"metadata": {"name": "cp"}, "status": {"addresses": [
+                    {"type": "InternalIP", "address": "172.32.89.2"},
+                    {"type": "Hostname", "address": "cp"}
+                ]}}),
+            ),
+            (
+                "worker".to_string(),
+                json!({"metadata": {"name": "worker"}, "status": {"addresses": [
+                    {"type": "InternalIP", "address": "172.32.89.5"},
+                    {"type": "InternalIP", "address": "fd00::5"},
+                    {"type": "ExternalIP", "address": "203.0.113.5"}
+                ]}}),
+            ),
+            (
+                "broken".to_string(),
+                json!({"metadata": {"name": "broken"}, "status": {"addresses": [
+                    {"type": "InternalIP", "address": "not-an-ip"}
+                ]}}),
+            ),
+            ("blank".to_string(), json!({"metadata": {"name": "blank"}})),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            internal_ips(&nodes),
+            ["172.32.89.2", "172.32.89.5"]
+                .into_iter()
+                .map(|a| a.parse().unwrap())
+                .collect()
+        );
+    }
+}

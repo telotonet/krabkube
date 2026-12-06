@@ -490,6 +490,7 @@ pub struct Net {
     op: Mutex<()>,
     holds: Mutex<BTreeMap<String, Vec<Hold>>>,
     local_nets: Mutex<Vec<Subnet>>,
+    node_ips: Mutex<BTreeSet<Ipv4Addr>>,
     _lock: fs::File,
 }
 
@@ -893,6 +894,7 @@ pub fn nft_script(
     uplinks: &[String],
     local_nets: &[Subnet],
     ports: &[HostPort],
+    node_ips: &[Ipv4Addr],
 ) -> String {
     let br = &cfg.bridge;
     let table = cfg.table();
@@ -950,6 +952,13 @@ pub fn nft_script(
     }
     for n in &cfg.trust {
         ingress.push_str(&format!("\t\tip saddr {n} oifname \"{br}\" accept\n"));
+    }
+    if !node_ips.is_empty() {
+        let addrs: Vec<String> = node_ips.iter().map(Ipv4Addr::to_string).collect();
+        ingress.push_str(&format!(
+            "\t\tip saddr {{ {} }} oifname \"{br}\" accept\n",
+            addrs.join(", ")
+        ));
     }
     let mut dns = String::new();
     if let Some(gw) = cfg.dns_ip() {
@@ -1134,6 +1143,7 @@ impl Net {
             op: Mutex::new(()),
             holds: Mutex::new(BTreeMap::new()),
             local_nets: Mutex::new(Vec::new()),
+            node_ips: Mutex::new(BTreeSet::new()),
             _lock: lock,
         })
     }
@@ -1217,7 +1227,38 @@ impl Net {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        self.nft_apply(&nft_script(&self.cfg, &self.uplinks(), &local, &ports))
+        let nodes: Vec<Ipv4Addr> = self
+            .node_ips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect();
+        self.nft_apply(&nft_script(
+            &self.cfg,
+            &self.uplinks(),
+            &local,
+            &ports,
+            &nodes,
+        ))
+    }
+
+    /// Accept connections opened by cluster nodes to pods on this node, the
+    /// way a kubelet node always can. Node addresses come from the cluster's
+    /// Node objects; the rule lands next to `--native-trust-cidr` sources.
+    pub fn set_node_sources(&self, ips: BTreeSet<Ipv4Addr>) -> io::Result<()> {
+        let prev = {
+            let mut cur = self.node_ips.lock().unwrap_or_else(PoisonError::into_inner);
+            if *cur == ips {
+                return Ok(());
+            }
+            std::mem::replace(&mut *cur, ips)
+        };
+        if let Err(e) = self.apply_rules() {
+            *self.node_ips.lock().unwrap_or_else(PoisonError::into_inner) = prev;
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn sysctl(dev: &str, key: &str) -> PathBuf {
@@ -2335,7 +2376,7 @@ table inet x {
         assert!(cfg().may_reach(Ipv4Addr::new(1, 1, 1, 1)));
         assert!(cfg().with_allow(&["10.0.0.1/24".into()]).is_err());
         assert!(cfg().with_allow(&["nope".into()]).is_err());
-        let s = nft_script(&c, &[], &[], &[]);
+        let s = nft_script(&c, &[], &[], &[], &[]);
         let idx = |p: &str| s.find(p).unwrap();
         assert!(idx("ip daddr 10.0.0.0/24 accept") < idx("ip daddr 10.0.0.0/8 drop"));
         assert!(s.contains("ip daddr 192.168.5.7/32 accept"));
@@ -2376,7 +2417,7 @@ table inet x {
             Subnet::parse("10.0.0.0/8").unwrap(),
             Subnet::parse("203.0.113.0/24").unwrap(),
         ];
-        let s = nft_script(&cfg(), &["ens3".into()], &local, &ports);
+        let s = nft_script(&cfg(), &["ens3".into()], &local, &ports, &[]);
         assert!(s.starts_with(
             "table inet krab_krab0 {}\ndelete table inet krab_krab0\ntable inet krab_krab0 {\n"
         ));
@@ -2448,7 +2489,7 @@ table inet x {
         );
         assert!(idx("oifname \"krab0\" ct status dnat accept") < idx("oifname \"krab0\" drop"));
         assert!(!s.contains("nfproto ipv6 iifname"));
-        let bare = nft_script(&cfg(), &[], &[], &[]);
+        let bare = nft_script(&cfg(), &[], &[], &[], &[]);
         assert!(!bare.contains("dnat ip to"));
         assert!(!bare.contains("ens3"));
     }
@@ -2456,7 +2497,7 @@ table inet x {
     #[test]
     fn pod6_guard_replaces_blanket_drop_with_anti_spoof() {
         let c = cfg().with_pod6("fd00:ee::/64").unwrap();
-        let s = nft_script(&c, &[], &[], &[]);
+        let s = nft_script(&c, &[], &[], &[], &[]);
         for chain in ["chain input {", "chain forward {"] {
             let body = &s[s.find(chain).unwrap()..];
             let mut rules = body.lines().skip(2).map(str::trim);
@@ -2509,7 +2550,7 @@ table inet x {
             .with_cluster("10.42.0.0/16", &["wg-krab".into()], true)
             .unwrap();
         assert_eq!(c.dns_ip(), Some(Ipv4Addr::new(10, 42, 1, 1)));
-        let s = nft_script(&c, &["ens3".into()], &[], &[]);
+        let s = nft_script(&c, &["ens3".into()], &[], &[], &[]);
         assert!(s.contains("iifname \"wg-krab\" oifname \"krab1\" ip saddr 10.42.0.0/16 accept\n"));
         let input = &s[s.find("chain input {").unwrap()..s.find("chain forward {").unwrap()];
         assert!(input.contains("iifname \"wg-krab\" ct state established,related accept\n"));
@@ -2544,6 +2585,7 @@ table inet x {
             &[],
             &[],
             &[],
+            &[],
         );
         assert!(!plain.contains("dport 53"));
         assert!(!plain.contains("daddr != {"));
@@ -2557,7 +2599,7 @@ table inet x {
             .unwrap()
             .with_pod6("fd00:10:244::/64")
             .unwrap();
-        let s = nft_script(&c, &[], &[], &[]);
+        let s = nft_script(&c, &[], &[], &[], &[]);
         let input = &s[s.find("chain input {").unwrap()..s.find("chain forward {").unwrap()];
         let idx = |p: &str| input.find(p).unwrap();
         assert!(input.contains(
@@ -2596,6 +2638,7 @@ table inet x {
             &[],
             &[],
             &[],
+            &[],
         );
         assert!(!no6.contains("nfproto ipv6 ip6 daddr"));
         assert!(!no6.contains("ip6 saddr fd00:10:244::/64 ip6 daddr fd00:10:244::/64"));
@@ -2606,6 +2649,7 @@ table inet x {
                 .unwrap()
                 .with_pod6("fd00:10:244::/64")
                 .unwrap(),
+            &[],
             &[],
             &[],
             &[],
@@ -2621,7 +2665,7 @@ table inet x {
             .unwrap()
             .with_pod6("fd00:10:244::/64")
             .unwrap();
-        let s = nft_script(&c, &[], &[], &[]);
+        let s = nft_script(&c, &[], &[], &[], &[]);
         let forward = &s[s.find("chain forward {").unwrap()..];
         for n in DEFAULT_BLOCK6 {
             assert_eq!(
@@ -2652,6 +2696,7 @@ table inet x {
             &[],
             &[],
             &[],
+            &[],
         );
         assert!(!no6.contains("ip6 daddr"));
     }
@@ -2662,7 +2707,7 @@ table inet x {
             .unwrap()
             .with_trust(&["172.28.0.2".into(), "192.168.0.0/24".into()])
             .unwrap();
-        let s = nft_script(&c, &["eth0".into()], &[], &[]);
+        let s = nft_script(&c, &["eth0".into()], &[], &[], &[]);
         assert!(s.contains("ip saddr 172.28.0.2/32 oifname \"krab1\" accept\n"));
         assert!(s.contains("ip saddr 192.168.0.0/24 oifname \"krab1\" accept\n"));
         let idx = |p: &str| s.find(p).unwrap();
@@ -2681,8 +2726,30 @@ table inet x {
             &[],
             &[],
             &[],
+            &[],
         );
         assert!(!plain.contains("ip saddr 172"));
+    }
+
+    #[test]
+    fn cluster_nodes_may_open_connections_to_pods() {
+        let c = cfg();
+        let s = nft_script(
+            &c,
+            &[],
+            &[],
+            &[],
+            &[Ipv4Addr::new(172, 32, 89, 2), Ipv4Addr::new(172, 32, 89, 5)],
+        );
+        assert!(
+            s.contains("ip saddr { 172.32.89.2, 172.32.89.5 } oifname \"krab0\" accept\n"),
+            "{s}"
+        );
+        let idx = |p: &str| s.find(p).unwrap();
+        assert!(idx("oifname \"krab0\" ct state invalid drop") < idx("ip saddr { 172.32.89"));
+        assert!(idx("ip saddr { 172.32.89") < idx("oifname \"krab0\" drop"));
+        let plain = nft_script(&c, &[], &[], &[], &[]);
+        assert!(!plain.contains("ip saddr { 172"));
     }
 
     #[test]
@@ -2690,12 +2757,13 @@ table inet x {
         let c = NetConfig::new("krab1", "10.42.1.0/24")
             .unwrap()
             .with_host_ports(&[10250]);
-        let s = nft_script(&c, &[], &[], &[]);
+        let s = nft_script(&c, &[], &[], &[], &[]);
         assert!(s.contains("iifname \"krab1\" tcp dport 10250 accept\n"));
         let idx = |p: &str| s.find(p).unwrap();
         assert!(idx("tcp dport 10250 accept") < idx("iifname \"krab1\" drop\n"));
         let plain = nft_script(
             &NetConfig::new("krab1", "10.42.1.0/24").unwrap(),
+            &[],
             &[],
             &[],
             &[],

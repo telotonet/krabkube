@@ -9,6 +9,7 @@ pub mod logind;
 pub mod mirror;
 pub mod netpol;
 pub mod node;
+pub mod nodeaddrs;
 pub mod projected;
 pub mod push;
 pub mod services;
@@ -300,6 +301,14 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             let c = client.clone();
             tasks.spawn(async move {
                 if let Err(e) = wg::run(c, o).await {
+                    eprintln!("krab-agent: {e}");
+                }
+            });
+        }
+        {
+            let (c, r) = (client.clone(), rt.clone());
+            tasks.spawn(async move {
+                if let Err(e) = nodeaddrs::run(c, r).await {
                     eprintln!("krab-agent: {e}");
                 }
             });

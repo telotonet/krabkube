@@ -265,6 +265,15 @@ pub trait Runtime: Send + Sync + 'static {
     ) -> impl Future<Output = ()> + Send {
         async {}
     }
+    /// Allow NEW connections from these cluster node addresses to pods here.
+    /// The native runtime renders them into its forward chain; other
+    /// runtimes leave host forwarding to their own backend.
+    fn set_node_sources(
+        &self,
+        _ips: Vec<std::net::Ipv4Addr>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async { Ok(()) }
+    }
     fn pod_dial(
         &self,
         info: &ContainerInfo,
