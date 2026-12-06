@@ -199,6 +199,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packet fell through to the host stack and a process listening on that port
   answered instead of the service.
 
+- Delete UDP flows a NodePort still sticks to although that endpoint no longer
+  serves the service, as upstream's `CleanStaleEntries` does: matched by port
+  alone against the service's ready endpoints, traffic policies ignored so a
+  policy change does not kill live flows. Flows of a service without a ready
+  endpoint keep aging out on their own.
+
 - Re-apply the service proxy's nftables rules every 30 seconds, so a table
   flushed by an external actor (a `firewalld` reload, a manual `nft flush`) is
   rebuilt without waiting for the next Service or EndpointSlice event.

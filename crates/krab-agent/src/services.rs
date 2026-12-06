@@ -555,11 +555,58 @@ fn removed_udp_flows(previous: &[Rule], rules: &[Rule]) -> Vec<UdpFlow> {
     out.into_iter().collect()
 }
 
+/// Serving UDP endpoints per NodePort the way CleanStaleEntries maps
+/// `*:NodePort` to them: every ready endpoint of the service, ready in either
+/// address family, traffic policies and topology ignored, so a service change
+/// does not kill existing flows. A service without a ready endpoint is absent:
+/// its flows age out instead of being cleared.
+fn served_udp_nodeports(
+    services: &BTreeMap<String, Value>,
+    slices: &BTreeMap<String, Value>,
+) -> BTreeMap<u16, BTreeSet<(IpAddr, u16)>> {
+    let mut out: BTreeMap<u16, BTreeSet<(IpAddr, u16)>> = BTreeMap::new();
+    for svc in services.values() {
+        if s(svc, "/spec/type") == "ExternalName" {
+            continue;
+        }
+        let addrs = node_port_addrs(slices, ns(svc), name(svc), "", false);
+        for sp in svc["spec"]["ports"].as_array().into_iter().flatten() {
+            if sp["protocol"].as_str().unwrap_or("TCP") != "UDP" {
+                continue;
+            }
+            let Some(port) = sp["nodePort"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+                continue;
+            };
+            let pname = sp["name"].as_str().unwrap_or("");
+            let eps: BTreeSet<(IpAddr, u16)> = addrs
+                .iter()
+                .filter_map(|(ip, ports)| {
+                    ports
+                        .iter()
+                        .find(|(n, _, p)| n == pname && p == "UDP")
+                        .map(|(_, tp, _)| (*ip, *tp))
+                })
+                .collect();
+            if eps.is_empty() {
+                continue;
+            }
+            out.entry(port).or_default().extend(eps);
+        }
+    }
+    out
+}
+
 /// Kernel UDP flows that hit a ClusterIP:port this proxy serves but are not
-/// DNATed to one of its current endpoints. Flows of services without serving
-/// endpoints and of addresses outside the proxy are left alone, as in
-/// CleanStaleEntries.
-fn stale_udp_flows(rules: &[Rule], flows: &[UdpFlow]) -> Vec<UdpFlow> {
+/// DNATed to one of its current endpoints, plus flows a NodePort still sticks
+/// to although that endpoint no longer serves the service. NodePort flows are
+/// matched by port alone, without the service address, as `filterForPortNAT`
+/// does. Flows of services without serving endpoints and of addresses outside
+/// the proxy are left alone, as in CleanStaleEntries.
+fn stale_udp_flows(
+    rules: &[Rule],
+    nodeports: &BTreeMap<u16, BTreeSet<(IpAddr, u16)>>,
+    flows: &[UdpFlow],
+) -> Vec<UdpFlow> {
     let mut out = BTreeSet::new();
     for r in rules.iter().filter(|r| r.proto == "udp") {
         if r.eps.is_empty() {
@@ -569,6 +616,13 @@ fn stale_udp_flows(rules: &[Rule], flows: &[UdpFlow]) -> Vec<UdpFlow> {
             if f.vip == r.ip && f.port == r.port && !r.eps.contains(&(f.eip, f.tport)) {
                 out.insert(*f);
             }
+        }
+    }
+    for f in flows {
+        if let Some(served) = nodeports.get(&f.port)
+            && !served.contains(&(f.eip, f.tport))
+        {
+            out.insert(*f);
         }
     }
     out.into_iter().collect()
@@ -1168,7 +1222,8 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
                 match list_udp_flows().await {
                     Ok(flows) => {
                         if let Some((rules, _)) = applied.as_ref() {
-                            pending_flows.extend(stale_udp_flows(rules, &flows));
+                            let nodeports = served_udp_nodeports(&services, &slices);
+                            pending_flows.extend(stale_udp_flows(rules, &nodeports, &flows));
                             pending_flows.sort();
                             pending_flows.dedup();
                         }
@@ -2365,10 +2420,128 @@ mod tests {
             flow("10.96.0.5", 5353, "10.244.1.5", 5353),
         ];
         assert_eq!(
-            stale_udp_flows(&rules, &flows),
+            stale_udp_flows(&rules, &BTreeMap::new(), &flows),
             vec![
                 flow("10.96.0.1", 53, "10.244.1.2", 9999),
                 flow("10.96.0.1", 53, "10.244.1.3", 53),
+            ]
+        );
+    }
+
+    #[test]
+    fn served_udp_nodeports_map_ready_endpoints_across_policies() {
+        let mut sv = BTreeMap::new();
+        sv.insert(
+            "d/log".into(),
+            json!({"metadata": {"name": "log", "namespace": "d"}, "spec": {
+                "clusterIP": "10.43.0.9", "type": "NodePort",
+                "externalTrafficPolicy": "Local",
+                "ports": [{"name": "metrics", "port": 9200, "protocol": "UDP", "nodePort": 30081}]}}),
+        );
+        sv.insert(
+            "d/web".into(),
+            json!({"metadata": {"name": "web", "namespace": "d"}, "spec": {
+                "clusterIP": "10.43.0.8", "type": "NodePort",
+                "ports": [{"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30082}]}}),
+        );
+        let mut sl = BTreeMap::new();
+        sl.insert(
+            "d/log-a".into(),
+            slice(
+                "log-a",
+                "log",
+                json!([
+                    {"addresses": ["10.42.1.3"], "conditions": {"ready": true}, "nodeName": "n1"},
+                    {"addresses": ["10.42.2.4"], "conditions": {"ready": true}, "nodeName": "n2"},
+                    {"addresses": ["10.42.2.9"], "conditions": {"ready": false}, "nodeName": "n2"}
+                ]),
+                json!([{"name": "metrics", "port": 9090, "protocol": "UDP"}]),
+            ),
+        );
+        sl.insert(
+            "d/log-b".into(),
+            slice(
+                "log-b",
+                "log",
+                json!([{"addresses": ["fd00:42::3"], "conditions": {"ready": true}, "nodeName": "n2"}]),
+                json!([{"name": "metrics", "port": 9090, "protocol": "UDP"}]),
+            ),
+        );
+        sl.insert(
+            "d/web-a".into(),
+            slice(
+                "web-a",
+                "web",
+                json!([{"addresses": ["10.42.5.5"], "conditions": {"ready": true}, "nodeName": "n1"}]),
+                json!([{"name": "http", "port": 8080, "protocol": "TCP"}]),
+            ),
+        );
+        // Ready endpoints of every node, both families, under a Local policy;
+        // not-ready ones and TCP ports are absent.
+        assert_eq!(
+            served_udp_nodeports(&sv, &sl).get(&30081),
+            Some(&BTreeSet::from([
+                (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 9090u16),
+                (IpAddr::from(Ipv4Addr::new(10, 42, 2, 4)), 9090u16),
+                (
+                    IpAddr::from(Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 3)),
+                    9090u16
+                ),
+            ]))
+        );
+        assert_eq!(served_udp_nodeports(&sv, &sl).get(&30082), None);
+        // A service without a ready endpoint is absent: its flows age out.
+        sv.get_mut("d/log").unwrap()["spec"]["ports"]
+            .as_array_mut()
+            .unwrap()
+            .first_mut()
+            .unwrap()["nodePort"] = json!(30083);
+        for ep in sl.get_mut("d/log-a").unwrap()["endpoints"]
+            .as_array_mut()
+            .unwrap()
+        {
+            ep["conditions"]["ready"] = json!(false);
+        }
+        sl.get_mut("d/log-b").unwrap()["endpoints"]
+            .as_array_mut()
+            .unwrap()
+            .first_mut()
+            .unwrap()["conditions"]["ready"] = json!(false);
+        assert_eq!(served_udp_nodeports(&sv, &sl).get(&30083), None);
+    }
+
+    #[test]
+    fn stale_udp_flows_clear_nodeport_flows_off_serving_endpoints() {
+        // Serving set of the UDP NodePort: one v4 and one v6 endpoint. The
+        // service is Local here, yet a remote endpoint still served by the
+        // service keeps its flows (upstream ignores policies when cleaning).
+        let nodeports = BTreeMap::from([(
+            30081u16,
+            BTreeSet::from([
+                (IpAddr::from(Ipv4Addr::new(10, 42, 1, 3)), 9090u16),
+                (
+                    IpAddr::from(Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 3)),
+                    9090u16,
+                ),
+            ]),
+        )]);
+        let flows = vec![
+            flow("172.18.0.2", 30081, "10.42.1.3", 9090),
+            flow("172.18.0.3", 30081, "10.42.2.4", 9090),
+            flow("fd00:bb::2", 30081, "fd00:42::3", 9090),
+            flow("fd00:bb::2", 30081, "fd00:42::9", 9090),
+            // Same client, wrong backend port on the nodeport.
+            flow("172.18.0.2", 30081, "10.42.1.3", 53),
+            // Foreign dport and a NodePort of a service without endpoints.
+            flow("172.18.0.4", 8080, "10.42.9.9", 8080),
+            flow("172.18.0.5", 30099, "10.42.8.8", 8080),
+        ];
+        assert_eq!(
+            stale_udp_flows(&[], &nodeports, &flows),
+            vec![
+                flow("172.18.0.2", 30081, "10.42.1.3", 53),
+                flow("172.18.0.3", 30081, "10.42.2.4", 9090),
+                flow("fd00:bb::2", 30081, "fd00:42::9", 9090),
             ]
         );
     }
