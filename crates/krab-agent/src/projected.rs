@@ -311,7 +311,7 @@ impl Projector {
                 .unwrap_or_default();
             let pod_key = format!("pods/{namespace}/{}", name(&snapshot));
             let mut fetched: HashMap<usize, Value> = HashMap::new();
-            let mut missing = false;
+            let mut rejected: Option<String> = None;
             for (i, src) in sources.iter().enumerate() {
                 if src["configMap"].is_object() || src["secret"].is_object() {
                     let (kind, body) = if src["secret"].is_object() {
@@ -323,7 +323,10 @@ impl Projector {
                         Some(o) => {
                             fetched.insert(i, o);
                         }
-                        None if body["optional"].as_bool() != Some(true) => missing = true,
+                        None if body["optional"].as_bool() != Some(true) => {
+                            let name = s(body, "/name");
+                            rejected.get_or_insert_with(|| format!("{kind} {name:?} not found"));
+                        }
                         None => {}
                     }
                 }
@@ -336,7 +339,8 @@ impl Projector {
                                 .any(|x| s(x, "/name") == vname && x["projected"].is_object())
                         })
                 });
-            if missing {
+            if let Some(reason) = rejected {
+                v[krab_controllers::kubelet::spec::PROJECTION_REJECT] = json!(reason);
                 continue;
             }
             let mut data: Map<String, Value> = Map::new();
@@ -947,6 +951,34 @@ mod tests {
         assert_eq!(cm["data"]["k"], "v");
         assert_eq!(cm["data"]["token"], "tok-1");
         assert_eq!(token_posts(&api), 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_projection_names_the_missing_source() {
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        let (dir, client, api) = api_fixture().await;
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        crate::mirror::admit(&store, &proj, proj_pod()).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert!(vol["projected"].is_object());
+        assert_eq!(
+            vol[reject],
+            json!("configmaps \"late\" not found"),
+            "the rejection must carry the reason the kubelet would give"
+        );
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        proj.convert(&store, &mut scratch, true).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        assert!(
+            vol.get(reject).is_none(),
+            "a resolved projection must drop the rejection"
+        );
     }
 
     #[tokio::test]

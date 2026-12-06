@@ -246,6 +246,8 @@ fn prune(dir: &Path, keep: &std::collections::HashSet<String>) {
     }
 }
 
+pub const PROJECTION_REJECT: &str = "krabReject";
+
 pub fn prepare_volumes(
     store: &MemStore,
     pod: &Value,
@@ -359,9 +361,12 @@ pub(super) fn prepare_volume_sources(
                 }
             }
         } else if v["projected"].is_object() || v["downwardAPI"].is_object() {
-            return Err(format!(
-                "volume {vname}: projected source is not available yet"
-            ));
+            let reason = s(v, &format!("/{PROJECTION_REJECT}"));
+            return Err(if reason.is_empty() {
+                format!("volume {vname}: projected source is not available yet")
+            } else {
+                format!("volume {vname}: {reason}")
+            });
         } else if v["persistentVolumeClaim"].is_object() {
             let dir = claim_volume(
                 store,
@@ -1369,6 +1374,34 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         let missing = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u3"}, "spec": {"volumes": [{"name": "s", "secret": {"secretName": "nope"}}]}});
         assert!(prepare_volumes(&st, &missing, &root, &[], false).is_err());
+    }
+
+    #[test]
+    fn rejected_projection_reports_the_recorded_reason() {
+        let st = MemStore::new(1 << 20, 16);
+        let root = std::env::temp_dir().join(format!("krab-projrej-{}", util::rand_suffix(8)));
+        let pod = |reject: bool| {
+            let mut v =
+                json!({"name": "cfg", "projected": {"sources": [{"configMap": {"name": "late"}}]}});
+            if reject {
+                v[PROJECTION_REJECT] = json!("configmaps \"late\" not found");
+            }
+            json!({"metadata": {"name": "p", "namespace": "default", "uid": "u1"},
+                   "spec": {"volumes": [v]}})
+        };
+        let plain = match prepare_volumes(&st, &pod(false), &root, &[], false) {
+            Err(e) => e,
+            Ok(_) => panic!("an unprojected volume must not prepare"),
+        };
+        assert!(
+            plain.contains("volume cfg: projected source is not available yet"),
+            "{plain}"
+        );
+        let stamped = match prepare_volumes(&st, &pod(true), &root, &[], false) {
+            Err(e) => e,
+            Ok(_) => panic!("an unprojected volume must not prepare"),
+        };
+        assert_eq!(stamped, "volume cfg: configmaps \"late\" not found");
     }
 
     #[test]

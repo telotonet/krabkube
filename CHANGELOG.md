@@ -167,6 +167,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A projected volume whose `ConfigMap` or `Secret` source cannot be resolved
+  now says which source is missing: the `FailedMount` reads
+  `volume <name>: configmaps "<name>" not found`, the error the kubelet
+  reports for the same spec, instead of the generic "projected source is not
+  available yet". That generic message now only covers a volume the agent has
+  not projected yet.
 - Mounted bound ServiceAccount tokens are refreshed on the lifetime the
   API server actually granted, not the requested one: on clusters capped by
   `--service-account-max-token-expiration` the agent kept serving the expired
