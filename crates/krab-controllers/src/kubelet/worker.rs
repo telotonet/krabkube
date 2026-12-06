@@ -2149,11 +2149,13 @@ impl<R: Runtime> Worker<R> {
         let pod_ip6 = self.pod_ip6();
         let host_ip = self.host_ip();
         let uid = self.uid.clone();
+        let observed_generation = self.pod["metadata"]["generation"]
+            .as_i64()
+            .unwrap_or_default();
         let updated = util::update(&self.sh.store, &self.key, |p| {
             if util::uid(p) != uid {
                 return false;
             }
-            let observed_generation = p["metadata"]["generation"].as_i64().unwrap_or_default();
             let before = p["status"].clone();
             if !p["status"].is_object() {
                 p["status"] = json!({});

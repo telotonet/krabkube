@@ -110,6 +110,7 @@ pub fn apply(store: &MemStore, mut pod: Value) {
                 pod["metadata"]["deletionTimestamp"].clone(),
                 pod["metadata"]["deletionGracePeriodSeconds"].clone(),
             );
+            let generation = &pod["metadata"]["generation"];
             util::update(store, &k, |p| {
                 if uid(p) != uid(&pod) {
                     return false;
@@ -124,6 +125,9 @@ pub fn apply(store: &MemStore, mut pod: Value) {
                 p["metadata"]["annotations"] = annotations.clone();
                 p["metadata"]["deletionTimestamp"] = dts.clone();
                 p["metadata"]["deletionGracePeriodSeconds"] = dgs.clone();
+                if !generation.is_null() {
+                    p["metadata"]["generation"] = generation.clone();
+                }
                 let conditions_changed = sync_external_conditions(p, &pod);
                 conditions_changed || (p["spec"].clone(), p["metadata"].clone()) != before
             });
@@ -459,6 +463,28 @@ mod tests {
         let p = util::get(&st, "pods/d/p").unwrap();
         assert_eq!(uid(&p), "u2");
         assert!(p["status"]["phase"].is_null());
+    }
+
+    #[test]
+    fn apply_updates_generation_with_the_new_spec() {
+        let st = MemStore::new(1 << 20, 16);
+        let mut initial = pod("u1", "a");
+        initial["metadata"]["generation"] = json!(1);
+        apply(&st, initial.clone());
+        util::update(&st, "pods/d/p", |p| {
+            p["status"]["observedGeneration"] = json!(1);
+            true
+        });
+        initial["metadata"]["generation"] = json!(2);
+        initial["spec"]["containers"][0]["resources"]["requests"] = json!({"cpu": "200m"});
+        apply(&st, initial);
+        let p = util::get(&st, "pods/d/p").unwrap();
+        assert_eq!(p["metadata"]["generation"], 2);
+        assert_eq!(
+            p["spec"]["containers"][0]["resources"]["requests"]["cpu"],
+            "200m"
+        );
+        assert_eq!(p["status"]["observedGeneration"], 1);
     }
 
     #[test]
