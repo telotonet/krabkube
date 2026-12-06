@@ -51,7 +51,12 @@ KRAB_ARGS=--node-name worker1 --node-ip 10.0.0.30 --wireguard
 
 Set `--cluster-domain` to the control plane's DNS domain if it differs from `cluster.local`. The agent uses this suffix for its DNS records and for the DNS search list and managed hostnames of newly created containers.
 
-The unit runs with `KillMode=process` and no `net-clean`: restarting the agent does not kill containers, it adopts live ones and removes only network orphans. SIGTERM and Ctrl+C leave containers and the network running, like kubelet; pass `--teardown-on-exit` to stop everything on exit. After `kill -9` or an OOM kill run `krab net-clean --native-root /var/lib/krab-agent/native --native-bridge krab0`.
+The unit uses `KillMode=process`. On an ordinary restart the agent adopts
+running containers and removes orphaned pod network state. The
+`--teardown-on-exit` flag stops containers and tears down the agent network on
+shutdown. After a forced exit, `krab net-clean --native-root /var/lib/krab-agent/native --native-bridge krab0`
+cleans up the native pod bridge, pod network namespaces and their nftables
+tables.
 
 ### Tokens and certificates
 - Never pass the bootstrap token on the command line (visible in `ps`): use `--token-file` (0600) or `KRAB_JOIN_TOKEN`. The agent never prints the token and deletes its copy after the certificate is issued.
@@ -75,6 +80,38 @@ node's kubelet-serving certificate. Give the scraper's service account `get`
 on the `nodes/metrics` subresource and use a service account token for
 authentication. The endpoint reports node, pod and container CPU and memory
 metrics in Prometheus text format. It collects them on each scrape.
+
+## Upgrade and remove a worker
+
+On the worker, set `tag` to the published release tag and rerun
+`sudo KRAB_VERSION="$tag" sh deploy/install.sh` from that release's checkout.
+When using local binaries, rerun `sudo sh deploy/install-agent.sh ./krab ./youki`.
+Run `sudo systemctl restart krab-agent`. The agent reads the existing node
+configuration and adopts running containers from its native state. Check the
+node status and run `kubectl exec` against a pod that was running before the
+upgrade. See [Verify](#verify).
+
+To decommission a dedicated worker, drain the node from the control plane.
+
+```sh
+kubectl drain worker1 --ignore-daemonsets
+```
+
+On the worker, add `--teardown-on-exit` to `KRAB_ARGS` in
+`/etc/krab/agent.env` and restart the unit. Once the agent has started with that
+flag, stop and remove the unit and binary.
+
+```sh
+sudo systemctl disable --now krab-agent
+sudo rm -f /etc/systemd/system/krab-agent.service /usr/local/bin/krab
+sudo systemctl daemon-reload
+```
+
+The shutdown removes the native pod network and, when enabled, the agent's
+WireGuard interface and Service proxy tables. Inspect with `ip link`,
+`sudo ip netns list`, and `sudo nft list tables`. From the control plane, run
+`kubectl delete node worker1`. The configuration in `/etc/krab` and state in
+`/var/lib/krab-agent` contain node credentials and can be reused for a reinstall.
 
 ## Behaviour worth knowing
 - Node conditions MemoryPressure (under 100 MiB available), DiskPressure (under 10% free) and PIDPressure (over 90% of threads) are real; the control plane stops scheduling. Under memory pressure the agent evicts one pod per 30 s: BestEffort first, then Burstable, newest first; Guaranteed, `kube-system` and `system-*` priority are spared.
