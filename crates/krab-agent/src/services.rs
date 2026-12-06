@@ -305,24 +305,29 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
     let v6 = family == "ip6";
     let key = if v6 { "ip6 daddr" } else { "ip daddr" };
     let mut body = String::new();
+    let mut masq = false;
     for n in nodes {
-        if n.masq {
-            // Masquerade before the DNAT: the endpoint's answer must return
-            // to the node that opened the flow, whose conntrack undoes both.
-            // This is the SNAT kube-proxy applies to Cluster NodePort
-            // traffic; without it an answer from a remote endpoint reaches
-            // the client with a Pod source while the socket waits for the
-            // node address. Local keeps the client source and skips it, as
-            // upstream: its answer always crosses this node's conntrack.
-            body.push_str(&format!(
-                "\t\tfib daddr type local {} dport {} masquerade\n",
-                n.proto, n.port
-            ));
-        }
+        // The kernel accepts `masquerade` only in a postrouting chain, so mark
+        // the Cluster-policy packet with kube-proxy's masquerade bit here and
+        // SNAT in the postrouting chain below. The endpoint's answer then
+        // returns to the node that opened the flow, whose conntrack undoes
+        // both NATs; this is the SNAT kube-proxy applies to Cluster NodePort
+        // traffic. Without it an answer from a remote endpoint would reach the
+        // client with a Pod source while the socket waits for the node
+        // address. Local keeps the client source and skips the mark, as
+        // upstream: its answer always crosses this node's conntrack. The mark
+        // also keeps ClusterIP flows to the same endpoints unsnatted.
+        let mark = if n.masq {
+            masq = true;
+            "meta mark set mark or 0x4000 "
+        } else {
+            ""
+        };
         body.push_str(&format!(
-            "\t\tfib daddr type local {} dport {} {}\n",
+            "\t\tfib daddr type local {} dport {} {}{}\n",
             n.proto,
             n.port,
+            mark,
             target(&n.eps, v6)
         ));
     }
@@ -351,8 +356,16 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule]) -> String {
             "\tchain filter-input {{\n\t\ttype filter hook input priority filter; policy accept;\n{reject}\t}}\n\tchain filter-forward {{\n\t\ttype filter hook forward priority filter; policy accept;\n{reject}\t}}\n\tchain filter-output {{\n\t\ttype filter hook output priority filter; policy accept;\n{reject}\t}}\n"
         )
     };
+    let postrouting = if masq {
+        let mcast = if v6 { "ff00::/8" } else { "224.0.0.0/4" };
+        format!(
+            "\tchain postrouting {{\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tmeta mark and 0x4000 == 0x4000 {key} != {mcast} masquerade\n\t}}\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "table {family} {TABLE} {{}}\ndelete table {family} {TABLE}\ntable {family} {TABLE} {{\n\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{body}\t}}\n\tchain output {{\n\t\ttype nat hook output priority -100; policy accept;\n{body}\t}}\n{filters}}}\n"
+        "table {family} {TABLE} {{}}\ndelete table {family} {TABLE}\ntable {family} {TABLE} {{\n\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{body}\t}}\n\tchain output {{\n\t\ttype nat hook output priority -100; policy accept;\n{body}\t}}\n{postrouting}{filters}}}\n"
     )
 }
 
@@ -1405,24 +1418,25 @@ mod tests {
         let (sv, sl) = np_maps("");
         let nodes = build_node_rules(&sv, &sl, "n1");
         let s = nft_script_with_nodes(&build_rules(&sv, &sl), &nodes);
-        let masq_line = "\t\tfib daddr type local tcp dport 30080 masquerade\n";
-        let node_line = "\t\tfib daddr type local tcp dport 30080 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }\n";
-        assert!(s.contains(masq_line), "missing masquerade line in\n{s}");
+        let node_line = "\t\tfib daddr type local tcp dport 30080 meta mark set mark or 0x4000 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }\n";
+        let masq_chain = "\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tmeta mark and 0x4000 == 0x4000 ip daddr != 224.0.0.0/4 masquerade\n\t}\n";
         assert!(s.contains(node_line), "missing node line in\n{s}");
+        assert!(
+            s.contains(masq_chain),
+            "Cluster NodePort must masquerade in a postrouting chain (the kernel rejects it elsewhere) in\n{s}"
+        );
         let vip_line = s.find("ip daddr 10.43.0.9 tcp dport 80").expect("vip line");
-        let masq_at = s.find(masq_line).unwrap();
         let node_at = s.find(node_line).unwrap();
-        assert!(masq_at < node_at, "the DNAT must see the matched dport");
         assert!(
             node_at < vip_line,
             "a post-DNAT local endpoint could be re-matched otherwise"
         );
-        assert_eq!(s.matches("fib daddr type local").count(), 4);
+        assert_eq!(s.matches("fib daddr type local").count(), 2);
         let (sv_l, sl_l) = np_maps("Local");
         let local = build_node_rules(&sv_l, &sl_l, "n1");
         let s_local = nft_script_with_nodes(&[], &local);
         assert!(
-            !s_local.contains("masquerade"),
+            !s_local.contains("masquerade") && !s_local.contains("mark"),
             "Local keeps the client source"
         );
         // NodePort services without ClusterIP endpoints still publish the port.
@@ -1458,7 +1472,11 @@ mod tests {
         assert!(nodes[0].v6);
         let s = nft_script_with_nodes(&build_rules(&sv, &sl), &nodes);
         assert!(s.contains("table ip6 krab_svc"));
-        assert!(s.contains("fib daddr type local tcp dport 30081 dnat to [fd00:42::3]:8080"));
+        assert!(s.contains("fib daddr type local tcp dport 30081 meta mark set mark or 0x4000 dnat to [fd00:42::3]:8080"));
+        assert!(
+            s.contains("meta mark and 0x4000 == 0x4000 ip6 daddr != ff00::/8 masquerade"),
+            "the v6 table needs its own postrouting masquerade in\n{s}"
+        );
     }
 
     #[test]

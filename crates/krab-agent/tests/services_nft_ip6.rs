@@ -42,11 +42,16 @@ fn slice(
 }
 
 fn nft_check(script: &str) {
-    let mut child = Command::new("nft")
-        .args(["-c", "-f", "-"])
+    // `nft -c` only validates userspace parsing; the hook restrictions that
+    // matter here (masquerade is accepted only in a postrouting chain, dnat
+    // only in prerouting/output) are enforced by the kernel. The script must
+    // therefore be committed for real, in a private net namespace so the
+    // host's netfilter is never touched.
+    let mut child = Command::new("unshare")
+        .args(["--net", "nft", "-f", "-"])
         .stdin(Stdio::piped())
         .spawn()
-        .expect("spawn nft");
+        .expect("spawn unshare nft");
     child
         .stdin
         .as_mut()
@@ -56,7 +61,7 @@ fn nft_check(script: &str) {
     let out = child.wait_with_output().expect("wait nft");
     assert!(
         out.status.success(),
-        "nft -c rejected the script:\n{script}\n{}",
+        "the kernel rejected the script:\n{script}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -177,15 +182,19 @@ fn dual_stack_service_script_passes_nft_check() {
     assert_eq!(nodes.len(), 2, "built {nodes:?}");
     let script = nft_script_with_nodes(&rules, &nodes);
     assert!(
-        script.contains("fib daddr type local tcp dport 30300 dnat to 10.42.9.9:8090"),
+        script.contains("fib daddr type local tcp dport 30300 meta mark set mark or 0x4000 dnat to 10.42.9.9:8090"),
         "missing v4 nodeport line"
     );
     assert!(
-        script.contains("fib daddr type local tcp dport 30300 masquerade\n\t\tfib daddr type local tcp dport 30300 dnat"),
-        "Cluster NodePort must masquerade before the DNAT"
+        script.contains("meta mark and 0x4000 == 0x4000 ip daddr != 224.0.0.0/4 masquerade"),
+        "Cluster NodePort must masquerade in a postrouting chain"
     );
     assert!(
-        script.contains("fib daddr type local tcp dport 30300 dnat to [fd00:10:244:9::9]:8090"),
+        script.contains("meta mark and 0x4000 == 0x4000 ip6 daddr != ff00::/8 masquerade"),
+        "the v6 table needs its own postrouting masquerade"
+    );
+    assert!(
+        script.contains("fib daddr type local tcp dport 30300 meta mark set mark or 0x4000 dnat to [fd00:10:244:9::9]:8090"),
         "missing v6 nodeport line"
     );
     assert!(script.contains("table ip6 krab_svc"));
