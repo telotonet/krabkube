@@ -1340,6 +1340,7 @@ mod tests {
         wait(|| rt.running().len() == 1).await;
         drop(t);
         rt.set_state("krab_default_p_c", "exited", 1);
+        rt.set_ip6("krab_default_p_c", "fd00::2");
         let (gate, mut recv) = tokio::sync::mpsc::channel(1);
         let mut c = cfg("np-restart");
         c.volume_root = root;
@@ -1355,6 +1356,10 @@ mod tests {
             panic!("expected start admission");
         };
         assert_eq!(pending["metadata"]["uid"], "u-np");
+        assert_eq!(
+            pending["status"]["podIPs"],
+            json!([{"ip": pending["status"]["podIP"]}, {"ip": "fd00::2"}])
+        );
         assert_eq!(rt.count("start"), 1);
         done.send(()).unwrap();
         wait(|| rt.count("start") == 2).await;

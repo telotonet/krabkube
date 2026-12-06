@@ -23,6 +23,14 @@ const GATE_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_SYNC: u64 = 15;
 const SERVICE_ENV_WAIT: u64 = 60;
 
+fn pod_ips(primary: &str, ipv6: &str) -> Vec<Value> {
+    let mut ips = vec![json!({"ip": primary})];
+    if !ipv6.is_empty() {
+        ips.push(json!({"ip": ipv6}));
+    }
+    ips
+}
+
 fn service_env_wait(
     first: &mut Option<Instant>,
     links_enabled: bool,
@@ -1163,8 +1171,12 @@ impl<R: Runtime> Worker<R> {
         if info.ip.parse::<std::net::Ipv4Addr>().is_err() {
             return Err("network policy requires a valid pod IP before start".into());
         }
+        if !info.ip6.is_empty() && info.ip6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("network policy requires a valid pod IPv6 address before start".into());
+        }
         let mut pod = self.pod.clone();
-        pod["status"] = json!({"phase": "Pending", "podIP": info.ip});
+        pod["status"] =
+            json!({"phase": "Pending", "podIP": info.ip, "podIPs": pod_ips(&info.ip, &info.ip6)});
         let (done, applied) = tokio::sync::oneshot::channel();
         let wait = async {
             gate.send(PodGateRequest::Start { pod, done }).await.ok()?;
@@ -1991,11 +2003,7 @@ impl<R: Runtime> Worker<R> {
                 }
             } else {
                 st["podIP"] = json!(pod_ip);
-                let mut ips = vec![json!({"ip": pod_ip})];
-                if !pod_ip6.is_empty() {
-                    ips.push(json!({"ip": pod_ip6}));
-                }
-                st["podIPs"] = json!(ips);
+                st["podIPs"] = json!(pod_ips(&pod_ip, &pod_ip6));
             }
             if st["startTime"].is_null() {
                 st["startTime"] = json!(util::now_rfc());

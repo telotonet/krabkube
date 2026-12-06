@@ -40,6 +40,12 @@ fn items(o: &Value) -> impl Iterator<Item = &Value> {
     o.as_array().into_iter().flatten()
 }
 
+fn pod_ipv6(o: &Value) -> Option<Ipv6Addr> {
+    items(&o["status"]["podIPs"])
+        .filter_map(|p| p["ip"].as_str())
+        .find_map(|a| a.parse().ok())
+}
+
 pub fn pod_ref(o: &Value) -> Option<PodRef> {
     if o["spec"]["hostNetwork"] == true || matches!(s(o, "/status/phase"), "Succeeded" | "Failed") {
         return None;
@@ -49,10 +55,7 @@ pub fn pod_ref(o: &Value) -> Option<PodRef> {
         namespace: ns(o).to_string(),
         labels: labels(&o["metadata"]["labels"]),
         ip: s(o, "/status/podIP").parse().ok()?,
-        ip6: items(&o["status"]["podIPs"])
-            .filter_map(|p| p["ip"].as_str())
-            .filter_map(|a| a.parse::<Ipv6Addr>().ok())
-            .next(),
+        ip6: pod_ipv6(o),
         node: s(o, "/spec/nodeName").to_string(),
         ports: items(&o["spec"]["containers"])
             .flat_map(|c| items(&c["ports"]))
@@ -432,7 +435,8 @@ fn forget_pending(pending: &mut BTreeMap<String, PodRef>, msg: &Msg) {
     let matches = |p: &PodRef, o: &Value| {
         p.uid.as_ref() == uid(o)
             && (matches!(s(o, "/status/phase"), "Succeeded" | "Failed")
-                || s(o, "/status/podIP").parse::<Ipv4Addr>().ok() == Some(p.ip))
+                || (s(o, "/status/podIP").parse::<Ipv4Addr>().ok() == Some(p.ip)
+                    && p.ip6.is_none_or(|ip6| pod_ipv6(o) == Some(ip6))))
     };
     match msg {
         Msg::Reset(all) => {
@@ -487,16 +491,26 @@ fn allows_probe_override(
             .all(|p| !isolates(p, source, false) && !isolates(p, target, true))
 }
 
-fn live_ips(containers: &[ContainerInfo]) -> BTreeMap<Ipv4Addr, &str> {
+type LiveIps<'a> = BTreeMap<Ipv4Addr, (&'a str, Option<Ipv6Addr>)>;
+
+fn live_ips(containers: &[ContainerInfo]) -> LiveIps<'_> {
     containers
         .iter()
         .filter(|c| is_managed(c))
-        .filter_map(|c| Some((c.ip.parse().ok()?, c.labels.get("krab.io/uid")?.as_str())))
+        .filter_map(|c| {
+            Some((
+                c.ip.parse().ok()?,
+                (c.labels.get("krab.io/uid")?.as_str(), c.ip6.parse().ok()),
+            ))
+        })
         .collect()
 }
 
-fn owns_ip(p: &PodRef, live: &BTreeMap<Ipv4Addr, &str>) -> bool {
-    !p.uid.is_empty() && live.get(&p.ip) == Some(&p.uid.as_ref())
+fn owns_ip(p: &PodRef, live: &LiveIps<'_>) -> bool {
+    !p.uid.is_empty()
+        && live.get(&p.ip).is_some_and(|(uid, ip6)| {
+            *uid == p.uid.as_ref() && p.ip6.is_none_or(|ip| Some(ip) == *ip6)
+        })
 }
 
 pub async fn run<R: Runtime>(
@@ -562,7 +576,7 @@ pub async fn run<R: Runtime>(
                 PodGateRequest::Start { pod, done } => {
                     if let Some(p) = pod_ref(&pod).filter(|p| p.node == node && !p.uid.is_empty()) {
                         let k = format!("{}/{}", ns(&pod), name(&pod));
-                        waiting.push((k.clone(), p.uid.clone(), p.ip, done));
+                        waiting.push((k.clone(), p.uid.clone(), p.ip, p.ip6, done));
                         pending.insert(k, p);
                     }
                 }
@@ -594,7 +608,7 @@ pub async fn run<R: Runtime>(
                 }
             }
         }
-        waiting.retain(|(_, _, _, done)| !done.is_closed());
+        waiting.retain(|(_, _, _, _, done)| !done.is_closed());
         probe_requests.retain(|(_, _, _, done)| !done.is_closed());
         if synced != [true; 3] || retry_at.is_some_and(|at| Instant::now() < at) {
             continue;
@@ -642,10 +656,10 @@ pub async fn run<R: Runtime>(
         };
         retry_at = None;
         retry_delay = RETRY_MIN;
-        for (key, uid, ip, done) in waiting.drain(..) {
+        for (key, uid, ip, ip6, done) in waiting.drain(..) {
             if known
                 .get(&key)
-                .is_some_and(|p| p.node == node && p.uid == uid && p.ip == ip)
+                .is_some_and(|p| p.node == node && p.uid == uid && p.ip == ip && p.ip6 == ip6)
             {
                 let _ = done.send(());
             }
@@ -829,6 +843,7 @@ mod tests {
     fn a_starting_pod_is_kept_until_the_api_reports_it() {
         let (key, mut p) = pod("a", "web", "10.42.0.2", "me");
         p.uid = "current".into();
+        p.ip6 = "fd00::2".parse().ok();
         let mut pending = BTreeMap::from([(key, p)]);
         let bare = json!({"metadata": {"namespace": "a", "name": "web", "uid": "current"}, "status": {"phase": "Pending"}});
         forget_pending(&mut pending, &Msg::Upsert(bare.clone()));
@@ -845,6 +860,12 @@ mod tests {
         forget_pending(&mut pending, &Msg::Upsert(status.clone()));
         assert_eq!(pending.len(), 1);
         status["status"]["podIP"] = json!("10.42.0.2");
+        forget_pending(&mut pending, &Msg::Upsert(status.clone()));
+        assert_eq!(pending.len(), 1);
+        status["status"]["podIPs"] = json!([{"ip": "10.42.0.2"}, {"ip": "fd00::3"}]);
+        forget_pending(&mut pending, &Msg::Reset(vec![status.clone()]));
+        assert_eq!(pending.len(), 1);
+        status["status"]["podIPs"][1]["ip"] = json!("fd00::2");
         forget_pending(&mut pending, &Msg::Upsert(status));
         assert!(pending.is_empty());
     }
@@ -852,10 +873,14 @@ mod tests {
     #[test]
     fn a_reused_ip_only_matches_its_current_pod() {
         let (_, mut p) = pod("a", "web", "10.42.0.2", "me");
-        let owned = BTreeMap::from([(p.ip, "current")]);
+        let owned = BTreeMap::from([(p.ip, ("current", "fd00::2".parse().ok()))]);
         p.uid = "previous".into();
         assert!(!owns_ip(&p, &owned));
         p.uid = "current".into();
+        assert!(owns_ip(&p, &owned));
+        p.ip6 = "fd00::3".parse().ok();
+        assert!(!owns_ip(&p, &owned));
+        p.ip6 = "fd00::2".parse().ok();
         assert!(owns_ip(&p, &owned));
         assert!(!owns_ip(&p, &BTreeMap::new()));
     }

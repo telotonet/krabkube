@@ -65,6 +65,12 @@ impl Fake {
         self.st.lock().unwrap().exec_code.insert(name.into(), code);
     }
 
+    pub fn set_ip6(&self, name: &str, ip6: &str) {
+        let mut st = self.st.lock().unwrap();
+        let container = st.containers.values_mut().find(|c| c.name == name).unwrap();
+        container.ip6 = ip6.into();
+    }
+
     pub fn count(&self, call: &str) -> usize {
         self.st
             .lock()
