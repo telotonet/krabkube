@@ -189,12 +189,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a subscripted `metadata.labels['key']` / `metadata.annotations['key']`
   path carries the label value, empty when the label is absent, as the
   kubelet writes it. `optional` sources keep skipping missing keys silently.
-- A projected volume whose `ConfigMap` or `Secret` source cannot be resolved
-  now says which source is missing: the `FailedMount` reads
+- A projected volume whose `ConfigMap` or `Secret` source does not exist on
+  the API server now says which source is missing: the `FailedMount` reads
   `volume <name>: configmaps "<name>" not found`, the error the kubelet
-  reports for the same spec, instead of the generic "projected source is not
-  available yet". That generic message now only covers a volume the agent has
-  not projected yet.
+  reports for the same spec. A source the agent cannot fetch just now — the
+  API server is unreachable or answers an error — keeps the generic
+  "projected source is not available yet" until it resolves, instead of
+  falsely naming it missing.
 - Mounted bound ServiceAccount tokens are refreshed on the lifetime the
   API server actually granted, not the requested one: on clusters capped by
   `--service-account-max-token-expiration` the agent kept serving the expired

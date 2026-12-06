@@ -27,6 +27,12 @@ struct Token {
     refresh: Duration,
 }
 
+enum Fetched {
+    Found(Value),
+    NotFound,
+    Unavailable,
+}
+
 pub struct Projector {
     client: Arc<Client>,
     root: PathBuf,
@@ -203,11 +209,12 @@ impl Projector {
         })
     }
 
-    async fn fetch(&self, kind: &str, namespace: &str, n: &str) -> Option<Value> {
+    async fn fetch(&self, kind: &str, namespace: &str, n: &str) -> Fetched {
         let path = format!("/api/v1/namespaces/{namespace}/{kind}/{n}");
         match self.client.get(&path).await {
-            Ok((200, o)) => Some(o),
-            _ => None,
+            Ok((200, o)) => Fetched::Found(o),
+            Ok((404, _)) => Fetched::NotFound,
+            _ => Fetched::Unavailable,
         }
     }
 
@@ -266,7 +273,7 @@ impl Projector {
     async fn hydrate(&self, store: &MemStore, pod: &Value, want: BTreeSet<(&'static str, String)>) {
         let namespace = ns(pod).to_string();
         for (kind, n) in want {
-            if let Some(o) = self.fetch(kind, &namespace, &n).await {
+            if let Fetched::Found(o) = self.fetch(kind, &namespace, &n).await {
                 mirror_object(store, kind, o);
             }
             self.mirrored
@@ -328,6 +335,7 @@ impl Projector {
             let pod_key = format!("pods/{namespace}/{}", name(&snapshot));
             let mut fetched: HashMap<usize, Value> = HashMap::new();
             let mut rejected: Option<String> = None;
+            let mut unavailable = false;
             for (i, src) in sources.iter().enumerate() {
                 if src["configMap"].is_object() || src["secret"].is_object() {
                     let (kind, body) = if src["secret"].is_object() {
@@ -336,7 +344,7 @@ impl Projector {
                         ("configmaps", &src["configMap"])
                     };
                     match self.fetch(kind, &namespace, s(body, "/name")).await {
-                        Some(o) => {
+                        Fetched::Found(o) => {
                             if body["optional"].as_bool() != Some(true)
                                 && let Some(items) = body["items"].as_array()
                             {
@@ -359,11 +367,12 @@ impl Projector {
                             }
                             fetched.insert(i, o);
                         }
-                        None if body["optional"].as_bool() != Some(true) => {
+                        Fetched::NotFound if body["optional"].as_bool() != Some(true) => {
                             let name = s(body, "/name");
                             rejected.get_or_insert_with(|| format!("{kind} {name:?} not found"));
                         }
-                        None => {}
+                        Fetched::NotFound => {}
+                        Fetched::Unavailable => unavailable = true,
                     }
                 } else if src["downwardAPI"].is_object() {
                     for item in src["downwardAPI"]["items"].as_array().into_iter().flatten() {
@@ -392,6 +401,9 @@ impl Projector {
                 });
             if let Some(reason) = rejected {
                 v[krab_controllers::kubelet::spec::PROJECTION_REJECT] = json!(reason);
+                continue;
+            }
+            if unavailable {
                 continue;
             }
             let mut data: Map<String, Value> = Map::new();
@@ -771,6 +783,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeApi {
         objects: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+        unavailable: Arc<std::sync::Mutex<Vec<String>>>,
         token_posts: Arc<std::sync::atomic::AtomicUsize>,
         token_expiry: Arc<std::sync::Mutex<Option<String>>>,
     }
@@ -813,6 +826,18 @@ mod tests {
             }
             return Ok(json_response(201, &json!({"status": status})));
         }
+        if api
+            .unavailable
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| *p == path && method == hyper::Method::GET)
+        {
+            return Ok(json_response(
+                503,
+                &json!({"kind": "Status", "code": 503, "message": "etcdserver: request timed out"}),
+            ));
+        }
         match api.objects.lock().unwrap().get(&path) {
             Some(o) => Ok(json_response(200, o)),
             None => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
@@ -853,6 +878,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let api = FakeApi {
             objects: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            unavailable: Arc::new(std::sync::Mutex::new(Vec::new())),
             token_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             token_expiry: Arc::new(std::sync::Mutex::new(None)),
         };
@@ -1047,6 +1073,39 @@ mod tests {
             vol.get(reject).is_none(),
             "a resolved projection must drop the rejection"
         );
+    }
+
+    #[tokio::test]
+    async fn a_source_the_api_server_cannot_serve_yet_defers_without_naming_it_missing() {
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        let (dir, client, api) = api_fixture().await;
+        api.unavailable
+            .lock()
+            .unwrap()
+            .push("/api/v1/namespaces/d/configmaps/late".into());
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        crate::mirror::admit(&store, &proj, proj_pod()).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert!(
+            vol["projected"].is_object(),
+            "a 503 source must keep the volume deferred, not publish it without the source"
+        );
+        assert!(
+            vol.get(reject).is_none(),
+            "a transient failure must not claim the source is missing"
+        );
+        assert!(util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none());
+        assert_eq!(token_posts(&api), 0, "the deferred volume issues no token");
+        api.unavailable.lock().unwrap().clear();
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        proj.convert(&store, &mut scratch, true).await;
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
     }
 
     #[tokio::test]
