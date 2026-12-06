@@ -274,8 +274,20 @@ fn dual_stack_service_script_passes_nft_check() {
         "Cluster NodePort must masquerade in a postrouting chain"
     );
     assert!(
+        script.contains(
+            "meta mark and 0x4000 == 0x4000 ip daddr == 224.0.0.0/4 meta mark set mark xor 0x4000"
+        ),
+        "marked multicast packets must lose the mark without being masqueraded"
+    );
+    assert!(
         script.contains("meta mark and 0x4000 == 0x4000 ip6 daddr != ff00::/8 meta mark set mark xor 0x4000 masquerade"),
         "the v6 table needs its own postrouting masquerade"
+    );
+    assert!(
+        script.contains(
+            "meta mark and 0x4000 == 0x4000 ip6 daddr == ff00::/8 meta mark set mark xor 0x4000"
+        ),
+        "the v6 table must clear the mark on marked multicast too"
     );
     assert!(
         script.contains("fib daddr type local tcp dport 30300 meta mark set mark or 0x4000 dnat to [fd00:10:244:9::9]:8090"),

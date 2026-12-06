@@ -414,9 +414,14 @@ fn table_script(family: &str, rules: &[&Rule], nodes: &[&NodeRule], adopt: bool)
     reject_input.extend(gaps);
     let postrouting = if masq {
         let mcast = if v6 { "ff00::/8" } else { "224.0.0.0/4" };
-        vec![format!(
-            "meta mark and 0x4000 == 0x4000 {key} != {mcast} meta mark set mark xor 0x4000 masquerade"
-        )]
+        vec![
+            format!(
+                "meta mark and 0x4000 == 0x4000 {key} != {mcast} meta mark set mark xor 0x4000 masquerade"
+            ),
+            format!(
+                "meta mark and 0x4000 == 0x4000 {key} == {mcast} meta mark set mark xor 0x4000"
+            ),
+        ]
     } else {
         Vec::new()
     };
@@ -1681,7 +1686,7 @@ mod tests {
         let nodes = build_node_rules(&sv, &sl, "n1");
         let s = nft_script_with_nodes(&build_rules(&sv, &sl), &nodes);
         let node_line = "add rule ip krab_svc prerouting fib daddr type local tcp dport 30080 meta mark set mark or 0x4000 dnat to numgen random mod 2 map { 0 : 10.42.1.3 . 8080, 1 : 10.42.2.4 . 8080 }\n";
-        let masq_chain = "add chain ip krab_svc postrouting { type nat hook postrouting priority srcnat; policy accept; }\nflush chain ip krab_svc postrouting\nadd rule ip krab_svc postrouting meta mark and 0x4000 == 0x4000 ip daddr != 224.0.0.0/4 meta mark set mark xor 0x4000 masquerade\n";
+        let masq_chain = "add chain ip krab_svc postrouting { type nat hook postrouting priority srcnat; policy accept; }\nflush chain ip krab_svc postrouting\nadd rule ip krab_svc postrouting meta mark and 0x4000 == 0x4000 ip daddr != 224.0.0.0/4 meta mark set mark xor 0x4000 masquerade\nadd rule ip krab_svc postrouting meta mark and 0x4000 == 0x4000 ip daddr == 224.0.0.0/4 meta mark set mark xor 0x4000\n";
         assert!(s.contains(node_line), "missing node line in\n{s}");
         assert!(
             s.contains(masq_chain),
@@ -1740,6 +1745,12 @@ mod tests {
         assert!(
             s.contains("meta mark and 0x4000 == 0x4000 ip6 daddr != ff00::/8 meta mark set mark xor 0x4000 masquerade"),
             "the v6 table needs its own postrouting masquerade in\n{s}"
+        );
+        assert!(
+            s.contains(
+                "meta mark and 0x4000 == 0x4000 ip6 daddr == ff00::/8 meta mark set mark xor 0x4000"
+            ),
+            "the v6 table must clear the mark on marked multicast too in\n{s}"
         );
     }
 

@@ -182,9 +182,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Clear the NodePort masquerade mark from a packet as it is masqueraded, the
-  way kube-proxy's masquerade chain does, so the mark never leaves the agent's
-  own rule and cannot collide with fwmark users on the host.
+- Clear the NodePort masquerade mark from every marked packet as it leaves
+  the agent's ruleset, the way kube-proxy's masquerade chain does (clearing
+  multicast-destined packets that are marked but not masqueraded too), so the
+  mark cannot collide with fwmark users on the host.
 
 - Order memory-eviction victims by `spec.priority`, then QoS class, then
   newest first. This static order approximates the kubelet's ranking, which
