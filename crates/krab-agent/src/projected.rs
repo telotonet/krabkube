@@ -594,7 +594,14 @@ impl Projector {
                 if src["serviceAccountToken"].is_object() {
                     let t = &src["serviceAccountToken"];
                     token_paths.push(s(t, "/path").to_string());
-                    if refresh && !deferred {
+                    if refresh
+                        && !deferred
+                        && util::get(
+                            store,
+                            &format!("configmaps/{namespace}/krab-proj-{pod_uid}-{vname}"),
+                        )
+                        .is_some_and(|cur| cur["data"].get(s(t, "/path")).is_some())
+                    {
                         continue;
                     }
                     let mut tok = Token {
@@ -719,15 +726,29 @@ impl Projector {
                 && let Some(cur) = util::get(store, &format!("configmaps/{namespace}/{cm}"))
             {
                 for p in &token_paths {
-                    if let Some(tok) = cur["data"].get(p) {
+                    if !data.contains_key(p.as_str())
+                        && let Some(tok) = cur["data"].get(p)
+                    {
                         data.insert(p.clone(), tok.clone());
                     }
                 }
             }
             let data_keys: Vec<String> = data.keys().cloned().collect();
             let bin_keys: Vec<String> = bin.keys().cloned().collect();
+            if token_paths
+                .iter()
+                .any(|path| !data.contains_key(path.as_str()))
+            {
+                continue;
+            }
             put_cm(store, &namespace, &cm, data, bin);
             if refresh && !deferred {
+                if let Some(t) = token_state {
+                    self.tokens
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(format!("{pod_uid}/{vname}"), t);
+                }
                 continue;
             }
             let mode = v["projected"]["defaultMode"].clone();
@@ -1459,6 +1480,80 @@ pub(super) mod tests {
         assert_eq!(cm["data"]["k"], "v");
         assert_eq!(cm["data"]["token"], "tok-1");
         assert_eq!(token_posts(&api), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_token_request_defers_the_volume_until_the_token_is_issued() {
+        let (dir, client, api) = api_fixture().await;
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let token_path = "/api/v1/namespaces/d/serviceaccounts/default/token";
+        *api.disconnect.lock().unwrap() = Some(token_path.into());
+        let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        crate::mirror::admit(&store, &proj, proj_pod()).await;
+        assert!(
+            util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none(),
+            "a failed token request must not publish a ConfigMap without the credential"
+        );
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert!(
+            vol["projected"].is_object(),
+            "a failed token request must keep the volume projected for a retry"
+        );
+        assert!(
+            vol.get(reject).is_none(),
+            "a transient failure must not claim the projection is rejected"
+        );
+        *api.disconnect.lock().unwrap() = None;
+        let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        proj.convert(&store, &mut scratch, true).await;
+        let cm =
+            util::get(&store, "configmaps/d/krab-proj-u1-cfg").expect("published after recovery");
+        assert_eq!(cm["data"]["token"], "tok-1");
+        assert_eq!(cm["data"]["k"], "v");
+        assert_eq!(
+            token_posts(&api),
+            1,
+            "a deferred volume issues its token on retry"
+        );
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        assert!(
+            proj.tokens.lock().unwrap().contains_key("u1/cfg"),
+            "the issued token must be tracked for rotation"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_configmap_that_lost_its_token_is_republished_with_a_fresh_one() {
+        let (dir, client, api) = api_fixture().await;
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        crate::mirror::admit(&store, &proj, proj_pod()).await;
+        let key = "configmaps/d/krab-proj-u1-cfg";
+        assert_eq!(util::get(&store, key).unwrap()["data"]["token"], "tok-1");
+        util::delete(&store, key);
+        let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        proj.convert(&store, &mut scratch, true).await;
+        let cm = util::get(&store, key).expect("a lost ConfigMap must be rebuilt with its token");
+        assert_eq!(cm["data"]["token"], "tok-1");
+        assert_eq!(cm["data"]["k"], "v");
+        assert_eq!(token_posts(&api), 2, "the lost token must be reissued");
+        assert_eq!(token_posts(&api), 2);
+        proj.convert(&store, &mut scratch, true).await;
+        assert_eq!(
+            token_posts(&api),
+            2,
+            "a cached token is not reissued every round"
+        );
     }
 
     #[tokio::test]
