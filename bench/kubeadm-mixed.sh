@@ -254,7 +254,7 @@ if [[ -n "${E2E_FOCUS:-}" ]]; then
   fi
   grep -E "^Ran |^(SUCCESS|FAIL)!|Passed|Failed" "${E2E_LOG:-$PWD/e2e-node.log}" | tail -5 || true
 fi
-[[ -z "${NODE_FAILED:-}" ]] || { echo "Node checks failed" >&2; exit 1; }
+[[ -z "${NODE_FAILED:-}" ]] || { echo "Node checks failed" >&2; exit 2; }
 echo "Passed kubeadm cluster with a containerd node and a krab node"
 echo "RSS krab1: $(docker exec "$KN" awk '$1 == "VmRSS:" { print $2 }' /proc/1/status) KiB"
 exit "$e2e_status"

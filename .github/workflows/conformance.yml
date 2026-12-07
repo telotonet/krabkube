@@ -55,13 +55,23 @@ jobs:
           E2E_FOCUS: ${{ (github.event_name == 'schedule' || inputs.port_forward) && 'Kubectl Port forwarding' || inputs.focus }}
           E2E_TIMEOUT: ${{ (github.event_name == 'schedule' || inputs.port_forward) && '25m' || '90m' }}
         run: |
-          set -o pipefail
+          set +e
           KRAB="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/krab" \
             YOUKI="$RUNNER_TEMP/youki" bash bench/kubeadm-mixed.sh 2>&1 | tee conformance.log
+          statuses=("${PIPESTATUS[@]}")
+          if (( statuses[1] != 0 )); then
+            echo "conformance.log capture failed" >&2
+            exit "${statuses[1]}"
+          fi
+          echo "cluster script exited with ${statuses[0]}"
+          echo "E2E_EXIT=${statuses[0]}" >> "$GITHUB_ENV"
       - name: List failed specs
         if: always()
         run: |
           python3 - <<'EOPY'
+          import os
+          import re
+          import sys
           import xml.etree.ElementTree as E
           from pathlib import Path
 
@@ -80,7 +90,7 @@ jobs:
           def broken(c):
               return c.find('failure') is not None or c.find('error') is not None
           bad = [c for c in cases if broken(c) and c.get('name') not in deviations]
-          print('ran', len(specs), 'failed', sum(c in bad for c in specs))
+          print('ran', len(specs), 'failed', sum(broken(c) for c in specs))
           for c in bad:
               print('FAIL', c.get('name'))
           for c in cases:
@@ -88,7 +98,36 @@ jobs:
                   print('DEVIATION', c.get('name'))
           if not specs:
               raise SystemExit('NodeConformance ran no specs')
-          raise SystemExit(bool(bad))
+          # This step alone turns the job red or green. The cluster script
+          # exits non-zero for any failed spec, including the documented
+          # deviation, so its exit code is trusted only when the final Ginkgo
+          # summary is present and matches the JUnit report. Signals, partial
+          # reports, node-check failures and stand errors stay red.
+          try:
+              exit_code = int(os.environ['E2E_EXIT'])
+          except (KeyError, ValueError):
+              raise SystemExit('Cluster script exit code was not recorded')
+          log = Path('bench/e2e-node.log')
+          text = log.read_text(errors='replace') if log.is_file() else ''
+          ran = re.search(r'^Ran (\d+) of \d+ Specs', text, re.M)
+          summary = re.search(
+              r'^(SUCCESS|FAIL)! -- (\d+) Passed \| (\d+) Failed \| (\d+) Pending \| (\d+) Skipped',
+              text, re.M)
+          if not ran or not summary:
+              raise SystemExit('Ginkgo summary is missing: the run did not complete')
+          if len(specs) != int(ran.group(1)):
+              raise SystemExit(
+                  f'JUnit ran {len(specs)} specs, Ginkgo summary says {ran.group(1)}')
+          failed = int(summary.group(3))
+          if sum(broken(c) for c in specs) != failed:
+              raise SystemExit(
+                  f'JUnit failed {sum(broken(c) for c in specs)} specs, Ginkgo summary says {failed}')
+          expected = 1 if summary.group(1) == 'FAIL' else 0
+          if exit_code != expected:
+              raise SystemExit(
+                  f'Ginkgo summary says {summary.group(1)}, cluster script exited {exit_code}, expected {expected}')
+          if bad:
+              sys.exit(1)
           EOPY
       - uses: actions/upload-artifact@v4
         if: always()
