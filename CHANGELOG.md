@@ -159,6 +159,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and added capabilities follow the node's `--allow-capability` policy like
   regular containers.
 
+- `kubectl port-forward` to Pods works end-to-end through the API server:
+  the kubelet `portforward` subresource now accepts the WebSocket upgrade
+  with the `portforward.k8s.io` v4 channel protocol that current kubectl
+  negotiates (SPDY/3.1 keeps working), takes the forwarded port from the
+  `port` parameter the API server sends per stream (kubectl's own `ports=`
+  still parses), no longer requires the target to be a declared
+  `containerPort` — the kubelet does not either — and dials the port from
+  inside the Pod's network namespace, loopback first and then the Pod IP,
+  like the kubelet's tunnel. The `[Conformance]` "Kubectl Port forwarding"
+  suite passes 10/10 on native workers, and a nightly CI job keeps running
+  it.
+
 - Native workers pull images from private registries: `imagePullSecrets`
   `.dockerconfigjson` credentials drive Basic authentication and a Bearer
   issuer on the registry's own HTTPS host and port (Docker Hub also supports
