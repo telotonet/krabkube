@@ -78,24 +78,37 @@ jobs:
           report = Path('bench/e2e-node.log.xml')
           if not report.is_file():
               raise SystemExit('Missing NodeConformance JUnit report')
-          # Intentional security deviations, documented in the README. None is a
-          # [Conformance] spec, so certified runs never contain these names.
-          # A renamed or removed entry fails closed: it stops matching and the
-          # real failure turns the job red.
+          log = Path('bench/e2e-node.log')
+          text = log.read_text(errors='replace') if log.is_file() else ''
+          # Documented deviations from a fully green NodeConformance run, each
+          # with the cause stated in the README. None is a [Conformance] spec,
+          # so certified runs never contain these names. An entry only excuses
+          # a failure whose documented cause is present: the external one
+          # requires the retired-credentials 401 in the e2e log. A renamed or
+          # removed entry fails closed: it stops matching and the real failure
+          # turns the job red.
           deviations = {
-              '[It] [sig-node] Security Context when creating containers with AllowPrivilegeEscalation should allow privilege escalation when not explicitly set and uid != 0 [LinuxOnly] [NodeConformance]',
+              '[It] [sig-node] Security Context when creating containers with AllowPrivilegeEscalation should allow privilege escalation when not explicitly set and uid != 0 [LinuxOnly] [NodeConformance]':
+                  'intentional security strictness: no-new-privileges stays enabled when allowPrivilegeEscalation is unset',
+              '[It] [sig-node] Container Runtime blackbox test when running a container with a new image should be able to pull from private registry with secret [NodeConformance]':
+                  'external degradation on v1.30-v1.33: the public gcr.io pull credentials baked into upstream e2e answer HTTP 401 from gcr.io (verified 2026-12-05), the spec was removed upstream in v1.34',
           }
+          causes = {
+              '[It] [sig-node] Container Runtime blackbox test when running a container with a new image should be able to pull from private registry with secret [NodeConformance]':
+                  'Failed to pull image "gcr.io/authenticated-image-pulling/alpine:3.7": token: registry returned 401',
+          }
+          accepted = {n for n in deviations if n not in causes or causes[n] in text}
           cases = [c for c in E.parse(report).iter('testcase') if c.find('skipped') is None]
           specs = [c for c in cases if c.get('name', '').startswith('[It] ')]
           def broken(c):
               return c.find('failure') is not None or c.find('error') is not None
-          bad = [c for c in cases if broken(c) and c.get('name') not in deviations]
+          bad = [c for c in cases if broken(c) and c.get('name') not in accepted]
           print('ran', len(specs), 'failed', sum(broken(c) for c in specs))
           for c in bad:
               print('FAIL', c.get('name'))
           for c in cases:
-              if broken(c) and c.get('name') in deviations:
-                  print('DEVIATION', c.get('name'))
+              if broken(c) and c.get('name') in accepted:
+                  print('DEVIATION', c.get('name'), '--', deviations[c.get('name')])
           if not specs:
               raise SystemExit('NodeConformance ran no specs')
           # This step alone turns the job red or green. The cluster script
@@ -107,8 +120,6 @@ jobs:
               exit_code = int(os.environ['E2E_EXIT'])
           except (KeyError, ValueError):
               raise SystemExit('Cluster script exit code was not recorded')
-          log = Path('bench/e2e-node.log')
-          text = log.read_text(errors='replace') if log.is_file() else ''
           ran = re.search(r'^Ran (\d+) of \d+ Specs', text, re.M)
           summary = re.search(
               r'^(SUCCESS|FAIL)! -- (\d+) Passed \| (\d+) Failed \| (\d+) Pending \| (\d+) Skipped',
