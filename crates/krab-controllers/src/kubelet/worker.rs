@@ -2273,11 +2273,18 @@ impl<R: Runtime> Worker<R> {
         if self.terminal {
             return;
         }
-        let init_done = self
-            .init
-            .iter()
-            .all(|c| if c.sidecar { c.gate_passed } else { c.done });
+        let regular_done = self.init.iter().all(|c| c.sidecar || c.done);
+        let init_done = self.init.iter().all(|c| {
+            if c.sidecar {
+                c.done && c.has_started()
+            } else {
+                c.done
+            }
+        });
         let all_started = self.main.iter().all(|c| c.id.is_some());
+        let main_started = self.main.iter().any(|c| {
+            c.restarts + c.docker_restarts > 0 || matches!(c.state(), "running" | "exited" | "dead")
+        });
         let term: Vec<i64> = self
             .main
             .iter()
@@ -2288,7 +2295,7 @@ impl<R: Runtime> Worker<R> {
         let all_ok = term.iter().all(|c| *c == 0);
         let phase = if self.init_failed {
             "Failed"
-        } else if !init_done || !all_started {
+        } else if !regular_done || !all_started {
             "Pending"
         } else if all_term && self.policy() == "Never" {
             if all_ok { "Succeeded" } else { "Failed" }
@@ -2355,7 +2362,13 @@ impl<R: Runtime> Worker<R> {
         let incomplete = self
             .init
             .iter()
-            .filter(|c| !c.done)
+            .filter(|c| {
+                if c.sidecar {
+                    !(c.done && c.has_started())
+                } else {
+                    !c.done
+                }
+            })
             .map(|c| c.name())
             .collect::<Vec<_>>()
             .join(" ");
@@ -2406,7 +2419,7 @@ impl<R: Runtime> Worker<R> {
                 st["ephemeralContainerStatuses"] = json!([]);
             }
             set_condition(p, "PodScheduled", true, "", "");
-            if init_done {
+            if init_done || main_started {
                 set_condition(p, "Initialized", true, "", "");
             } else {
                 set_condition(
@@ -2892,7 +2905,11 @@ mod tests {
                 "{field}: a restarted container without a startup probe is started while running"
             );
             assert_eq!(status["conditions"][1]["type"], "Initialized");
-            assert_eq!(status["conditions"][1]["status"], "False");
+            assert_eq!(
+                status["conditions"][1]["status"],
+                if started_after_kill { "True" } else { "False" },
+                "{field}: Initialized follows the sidecar started report while the app gate is shut"
+            );
             assert!(!status["initContainerStatuses"][0]["containerID"].is_null());
             assert!(
                 status["containerStatuses"][0].get("containerID").is_none(),
@@ -3033,6 +3050,98 @@ mod tests {
                 .unwrap();
             assert_eq!(condition["status"] == "True", ready, "{probe}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_adopted_pod_with_a_restarting_sidecar_stays_running_and_initialized() {
+        let (rt, sh) = sidecar_shared();
+        let sidecar = json!({
+            "name": "web",
+            "image": "web:1",
+            "restartPolicy": "Always",
+            "startupProbe": {
+                "exec": {"command": ["/bin/false"]},
+                "failureThreshold": 2,
+                "periodSeconds": 1
+            }
+        });
+        let pod = json!({
+            "metadata": {"namespace": "default", "name": "p", "uid": "u1"},
+            "spec": {
+                "enableServiceLinks": false,
+                "restartPolicy": "Always",
+                "initContainers": [sidecar],
+                "containers": [{"name": "app", "image": "app:1"}]
+            }
+        });
+        let key = "pods/default/p";
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh.clone(), key.into(), pod);
+        worker.adopted = true;
+        running_sidecar(&rt, &mut worker);
+        worker.init[0].done = true;
+        let app = ContainerInfo {
+            id: "c2".into(),
+            name: "app".into(),
+            state: "running".into(),
+            ..Default::default()
+        };
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert("c2".into(), app.clone());
+        worker.main[0].id = Some("c2".into());
+        worker.main[0].info = Some(app);
+        rt.set_exec("web", 1);
+
+        worker.sync().await;
+
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(
+            status["phase"], "Running",
+            "the adopted app keeps the phase"
+        );
+        assert_eq!(status["initContainerStatuses"][0]["started"], false);
+        assert_eq!(status["initContainerStatuses"][0]["ready"], false);
+        assert!(status["containerStatuses"][0]["state"]["running"].is_object());
+        assert_eq!(status["containerStatuses"][0]["ready"], true);
+        let condition = |kind: &str| {
+            status["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == kind)
+                .unwrap()["status"]
+                .clone()
+        };
+        assert_eq!(condition("Initialized"), "True", "the app already started");
+        assert_eq!(
+            condition("ContainersReady"),
+            "False",
+            "the sidecar is not started yet"
+        );
+        assert_eq!(condition("Ready"), "False");
+
+        rt.set_exec("web", 0);
+        worker.init[0].next_probe[Kind::Startup as usize] = Some(Instant::now());
+        worker.sync().await;
+
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["initContainerStatuses"][0]["started"], true);
+        assert_eq!(status["initContainerStatuses"][0]["ready"], true);
+        assert_eq!(status["phase"], "Running");
+        let condition = |kind: &str| {
+            status["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == kind)
+                .unwrap()["status"]
+                .clone()
+        };
+        assert_eq!(condition("ContainersReady"), "True");
+        assert_eq!(condition("Ready"), "True");
     }
 
     #[test]
