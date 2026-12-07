@@ -106,6 +106,22 @@ fn bounded<V>(m: &mut HashMap<String, V>) {
     }
 }
 
+/// Cache key for a bearer token: its SHA-256 digest, so the cache never
+/// retains raw tokens and stays fixed-size per entry.
+fn token_key(token: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
+        .as_ref()
+        .iter()
+        .flat_map(|b| {
+            [
+                HEX[(b >> 4) as usize] as char,
+                HEX[(b & 15) as usize] as char,
+            ]
+        })
+        .collect()
+}
+
 impl<R: Runtime + Clone> Ctx<R> {
     async fn review_permit(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         tokio::time::timeout(REVIEW_WAIT, self.reviews.acquire())
@@ -115,11 +131,12 @@ impl<R: Runtime + Clone> Ctx<R> {
     }
 
     async fn token_identity(&self, token: &str) -> Option<Identity> {
+        let key = token_key(token);
         if let Some((t, v)) = self
             .tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(token)
+            .get(&key)
             && t.elapsed() < CACHE_TTL
         {
             return v.clone();
@@ -143,9 +160,11 @@ impl<R: Runtime + Clone> Ctx<R> {
                 .filter_map(|g| g.as_str().map(str::to_string))
                 .collect(),
         });
-        let mut m = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        bounded(&mut m);
-        m.insert(token.to_string(), (Instant::now(), id.clone()));
+        if id.is_some() {
+            let mut m = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            bounded(&mut m);
+            m.insert(key, (Instant::now(), id.clone()));
+        }
         id
     }
 
@@ -426,6 +445,48 @@ async fn client_ca(client: &Client, file: Option<&Path>) -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
+/// Re-reads the client CA source and rebuilds the TLS acceptor when it
+/// rotates, so certificates signed by a revoked CA stop being accepted
+/// without an agent restart.
+async fn refresh_client_ca(
+    client: Arc<Client>,
+    file: Option<PathBuf>,
+    dir: PathBuf,
+    ca: Arc<Mutex<String>>,
+    slot: Arc<Mutex<TlsAcceptor>>,
+) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let Some(next) = client_ca(&client, file.as_deref())
+            .await
+            .filter(|c| !c.is_empty())
+        else {
+            continue;
+        };
+        let changed = {
+            let mut guard = ca.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == next {
+                false
+            } else {
+                *guard = next.clone();
+                true
+            }
+        };
+        if !changed {
+            continue;
+        }
+        let certs = std::fs::read_to_string(dir.join("serving.crt")).unwrap_or_default();
+        let key = std::fs::read_to_string(dir.join("serving.key")).unwrap_or_default();
+        match tls::acceptor_for(&certs, &key, &next) {
+            Ok(a) => {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = a;
+                eprintln!("krab-agent: kubelet api client CA rotated, acceptor rebuilt");
+            }
+            Err(e) => eprintln!("krab-agent: client CA rotation rejected: {e}"),
+        }
+    }
+}
+
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -446,18 +507,21 @@ async fn serving_cert(
     dir: PathBuf,
     node: String,
     sans: Vec<String>,
-    ca: String,
+    ca: Arc<Mutex<String>>,
     slot: Arc<Mutex<TlsAcceptor>>,
 ) {
     let (crt, key) = (dir.join("serving.crt"), dir.join("serving.key"));
-    let install = |cert: &str, key_pem: &str| match tls::acceptor_for(cert, key_pem, &ca) {
-        Ok(a) => {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = a;
-            true
-        }
-        Err(e) => {
-            eprintln!("krab-agent: serving certificate: {e}");
-            false
+    let install = |cert: &str, key_pem: &str| {
+        let ca = ca.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match tls::acceptor_for(cert, key_pem, &ca) {
+            Ok(a) => {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = a;
+                true
+            }
+            Err(e) => {
+                eprintln!("krab-agent: serving certificate: {e}");
+                false
+            }
         }
     };
     'renew: loop {
@@ -565,12 +629,20 @@ pub async fn run<R: Runtime + Clone>(
     let acceptor = Arc::new(Mutex::new(
         tls::acceptor_for(&cert, &key, &ca).map_err(|e| e.to_string())?,
     ));
+    let ca_slot = Arc::new(Mutex::new(ca));
     tokio::spawn(serving_cert(
         client.clone(),
         opts.serving_dir.clone(),
         opts.node_name.clone(),
         sans,
-        ca,
+        ca_slot.clone(),
+        acceptor.clone(),
+    ));
+    tokio::spawn(refresh_client_ca(
+        client.clone(),
+        opts.client_ca.clone(),
+        opts.serving_dir.clone(),
+        ca_slot,
         acceptor.clone(),
     ));
     let listener = TcpListener::bind(opts.bind)
@@ -590,8 +662,20 @@ pub async fn run<R: Runtime + Clone>(
     });
     let permits = Arc::new(tokio::sync::Semaphore::new(64));
     let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut accept_backoff = std::time::Duration::from_millis(50);
     loop {
-        let (stream, addr) = listener.accept().await.map_err(|e| e.to_string())?;
+        let (stream, addr) = match listener.accept().await {
+            Ok(v) => {
+                accept_backoff = std::time::Duration::from_millis(50);
+                v
+            }
+            Err(e) => {
+                eprintln!("krab-agent: kubelet api accept: {e}, retrying in {accept_backoff:?}");
+                tokio::time::sleep(accept_backoff).await;
+                accept_backoff = (accept_backoff * 2).min(std::time::Duration::from_secs(5));
+                continue;
+            }
+        };
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
@@ -708,5 +792,16 @@ mod tests {
         for path in ["/metrics", "/metrics/resource"] {
             assert_eq!(request_attributes(path, &Method::GET), ("get", "metrics"));
         }
+    }
+
+    #[test]
+    fn token_key_is_a_stable_sha256_hex() {
+        assert_eq!(
+            token_key("a"),
+            "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+        );
+        assert_eq!(token_key("a").len(), 64);
+        assert_ne!(token_key("a"), token_key("b"));
+        assert!(token_key("x").bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

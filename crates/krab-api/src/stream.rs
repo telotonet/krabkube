@@ -300,6 +300,32 @@ fn parse_resize(v: &Value) -> Option<(u32, u32)> {
     (w != 0 && h != 0).then_some((w, h))
 }
 
+/// Cap for the SPDY resize channel's leftover buffer. Resize frames are a
+/// few dozen bytes of JSON; anything unparsed past this is garbage, not a
+/// frame split across chunks.
+const RESIZE_BUF_MAX: usize = 1 << 12;
+
+/// Parses whole resize frames out of `buf`, consuming them, and returns the
+/// parsed sizes plus `true` when leftover garbage exceeds `RESIZE_BUF_MAX`.
+fn drain_resize_frames(buf: &mut Vec<u8>) -> (Vec<(u32, u32)>, bool) {
+    let mut consumed = 0usize;
+    let mut sizes = Vec::new();
+    {
+        let mut iter = serde_json::Deserializer::from_slice(buf).into_iter::<Value>();
+        while let Some(Ok(v)) = iter.next() {
+            consumed = iter.byte_offset();
+            if let Some(wh) = parse_resize(&v) {
+                sizes.push(wh);
+            }
+        }
+    }
+    if consumed > 0 {
+        buf.drain(..consumed);
+    }
+    let over = buf.len() > RESIZE_BUF_MAX;
+    (sizes, over)
+}
+
 fn success_status() -> Bytes {
     Bytes::from(
         json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Success"})
@@ -477,18 +503,12 @@ async fn exec<R: Runtime>(
                     continue;
                 }
                 buf.extend_from_slice(&dr.take(usize::MAX));
-                let mut consumed = 0usize;
-                {
-                    let mut iter = serde_json::Deserializer::from_slice(&buf).into_iter::<Value>();
-                    while let Some(Ok(v)) = iter.next() {
-                        consumed = iter.byte_offset();
-                        if let Some((w, h)) = parse_resize(&v) {
-                            let _ = app.rt.exec_resize(&exec_id, w, h).await;
-                        }
-                    }
+                let (sizes, over) = drain_resize_frames(&mut buf);
+                if over {
+                    break;
                 }
-                if consumed > 0 {
-                    buf.drain(..consumed);
+                for (w, h) in sizes {
+                    let _ = app.rt.exec_resize(&exec_id, w, h).await;
                 }
             }
         });
@@ -1661,6 +1681,60 @@ mod tests {
         assert_eq!(parse_resize(&json!({"Width": 0, "Height": 0})), None);
         assert_eq!(parse_resize(&json!({"Width": 5})), None);
         assert_eq!(parse_resize(&json!({})), None);
+    }
+
+    #[test]
+    fn resize_frames_are_consumed_as_they_arrive() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(br#"{"Width":10,"Height":20}"#);
+        let (sizes, over) = drain_resize_frames(&mut buf);
+        assert_eq!(sizes, vec![(10, 20)]);
+        assert!(!over);
+        buf.extend_from_slice(br#"{"width":8,"height":6}{"Width":1"b"#);
+        let (sizes, over) = drain_resize_frames(&mut buf);
+        assert_eq!(sizes, vec![(8, 6)]);
+        assert!(!over);
+        assert_eq!(buf, br#"{"Width":1"b"#);
+    }
+
+    #[test]
+    fn resize_frames_split_across_chunks_complete_later() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(br#"{"Width":1"#);
+        let (sizes, over) = drain_resize_frames(&mut buf);
+        assert!(sizes.is_empty());
+        assert!(!over);
+        buf.extend_from_slice(b",\"Height\":9}");
+        let (sizes, over) = drain_resize_frames(&mut buf);
+        assert_eq!(sizes, vec![(1, 9)]);
+        assert!(buf.is_empty());
+        assert!(!over);
+    }
+
+    #[test]
+    fn resize_garbage_beyond_the_cap_breaks_the_channel() {
+        let mut buf = Vec::new();
+        for _ in 0..4 {
+            buf.extend_from_slice(&[b'G'; 1024]);
+            let (sizes, over) = drain_resize_frames(&mut buf);
+            assert!(sizes.is_empty());
+            assert!(!over);
+        }
+        buf.extend_from_slice(b"more");
+        let (_, over) = drain_resize_frames(&mut buf);
+        assert!(over);
+    }
+
+    #[test]
+    fn resize_valid_frames_never_trip_the_cap() {
+        let mut buf = Vec::new();
+        for _ in 0..2000 {
+            buf.extend_from_slice(br#"{"Width":80,"Height":24}"#);
+        }
+        let (sizes, over) = drain_resize_frames(&mut buf);
+        assert_eq!(sizes.len(), 2000);
+        assert!(!over);
+        assert!(buf.is_empty());
     }
 
     #[test]

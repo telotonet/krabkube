@@ -345,8 +345,20 @@ fn conn_slot<R: Runtime>(app: &Arc<App<R>>, ip: IpAddr) -> Option<ConnSlot<R>> {
 pub async fn serve<R: Runtime>(app: Arc<App<R>>, listener: TcpListener) -> io::Result<()> {
     spawn_background(&app);
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+    let mut accept_backoff = std::time::Duration::from_millis(50);
     loop {
-        let (stream, addr) = listener.accept().await?;
+        let (stream, addr) = match listener.accept().await {
+            Ok(v) => {
+                accept_backoff = std::time::Duration::from_millis(50);
+                v
+            }
+            Err(e) => {
+                eprintln!("krab-api: accept: {e}, retrying in {accept_backoff:?}");
+                tokio::time::sleep(accept_backoff).await;
+                accept_backoff = (accept_backoff * 2).min(std::time::Duration::from_secs(5));
+                continue;
+            }
+        };
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
@@ -370,8 +382,20 @@ pub async fn serve_tls<R: Runtime>(
     let acceptor = krab_tls::tls::acceptor(pki).map_err(|e| io::Error::other(e.to_string()))?;
     spawn_background(&app);
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+    let mut accept_backoff = std::time::Duration::from_millis(50);
     loop {
-        let (stream, addr) = listener.accept().await?;
+        let (stream, addr) = match listener.accept().await {
+            Ok(v) => {
+                accept_backoff = std::time::Duration::from_millis(50);
+                v
+            }
+            Err(e) => {
+                eprintln!("krab-api: accept: {e}, retrying in {accept_backoff:?}");
+                tokio::time::sleep(accept_backoff).await;
+                accept_backoff = (accept_backoff * 2).min(std::time::Duration::from_secs(5));
+                continue;
+            }
+        };
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };

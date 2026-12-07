@@ -396,6 +396,13 @@ fn check_containers(
             .enumerate()
         {
             let cat = format!("{at}.{list}[{i}]");
+            let cname = c.get("name").and_then(Value::as_str).unwrap_or("");
+            if !dns_label(cname) {
+                out.push((
+                    format!("{cat}.name"),
+                    format!("Invalid value: \"{cname}\": must be a lowercase RFC 1123 label"),
+                ));
+            }
             for (j, vm) in c
                 .get("volumeMounts")
                 .and_then(Value::as_array)
@@ -665,6 +672,30 @@ mod tests {
         assert_eq!(c["imagePullPolicy"], "Always");
         assert_eq!(d["spec"]["template"]["spec"]["dnsPolicy"], "ClusterFirst");
         assert!(validate("Deployment", &d).is_empty());
+    }
+
+    #[test]
+    fn container_names_must_be_dns_labels() {
+        for name in ["../evil", "C", "a/b", "", "a b", "."] {
+            let pod = json!({"spec": {"containers": [{"name": name, "image": "x"}]}});
+            let errs = validate("Pod", &pod);
+            assert!(
+                errs.iter()
+                    .any(|(f, m)| f == "spec.containers[0].name" && m.contains("RFC 1123")),
+                "name {name:?} accepted: {errs:?}"
+            );
+        }
+        let pod = json!({"spec": {
+            "containers": [{"name": "c-1", "image": "x"}],
+            "initContainers": [{"name": "../evil", "image": "y"}]
+        }});
+        let errs = validate("Pod", &pod);
+        assert!(
+            errs.iter().any(|(f, _)| f == "spec.initContainers[0].name"),
+            "invalid initContainer name accepted: {errs:?}"
+        );
+        let pod = json!({"spec": {"containers": [{"name": "c-1", "image": "x"}]}});
+        assert!(validate("Pod", &pod).is_empty());
     }
 
     #[test]

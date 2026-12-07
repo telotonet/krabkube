@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Container names are validated as lowercase RFC 1123 labels on every
+  admission path (API validation, static pods, ephemeral containers), matching
+  upstream validation. The kubelet only derives a container's termination-log
+  file from a validated name, so a pod spec can no longer point that file
+  outside the pod's volume directory.
+- The SPDY exec resize channel stops buffering instead of growing with the
+  stream when the input is not resize JSON beyond a 4 KiB window.
+- Transient `accept()` failures no longer stop the API server listeners or the
+  agent's kubelet API endpoint; the listeners retry with a bounded backoff.
+  A single accept error previously took the whole process or node agent down.
+- The agent's bearer-token authentication cache is keyed by the token's
+  SHA-256 digest and holds only successfully authenticated identities, so
+  unauthenticated traffic can no longer evict real clients' entries, and raw
+  tokens are not retained in memory.
+- The kubelet API client CA is re-read about every 60 seconds: after a CA
+  rotation the new CA is trusted without an agent restart, and certificates
+  signed by a revoked CA stop being accepted.
+
+### Fixed
+
 - Queued Pod deletions and mirror-conflict retakes now back off per entry:
   0.3 s, 0.6 s, 1.2 s ... up to 30 s with a per-entry jitter. A Lagged
   retention or resync that enqueues hundreds of orphan mirrors against a

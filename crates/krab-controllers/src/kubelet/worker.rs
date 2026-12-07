@@ -427,8 +427,11 @@ fn prepare_term_file(f: &Path) -> io::Result<()> {
     std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o666))
 }
 
-fn term_path(root: &Path, uid: &str, cname: &str) -> PathBuf {
-    root.join(uid).join("termlog").join(cname)
+fn term_path(root: &Path, uid: &str, cname: &str) -> Option<PathBuf> {
+    if !dns_label(cname) {
+        return None;
+    }
+    Some(root.join(uid).join("termlog").join(cname))
 }
 
 fn seed_ephemeral(pod: &Value, c: &mut CState) {
@@ -493,7 +496,7 @@ impl<R: Runtime> Worker<R> {
             .map(CState::new)
             .collect();
         for c in &mut v {
-            c.term_file = Some(term_path(volume_root, uid, c.name()));
+            c.term_file = term_path(volume_root, uid, c.name());
         }
         v
     }
@@ -2201,7 +2204,7 @@ impl<R: Runtime> Worker<R> {
                 continue;
             }
             let mut c = CState::new(spec);
-            c.term_file = Some(term_path(&self.sh.cfg.volume_root, &self.uid, cname));
+            c.term_file = term_path(&self.sh.cfg.volume_root, &self.uid, cname);
             seed_ephemeral(&self.pod, &mut c);
             self.ephemeral.push(c);
         }
@@ -2210,8 +2213,8 @@ impl<R: Runtime> Worker<R> {
     fn ephemeral_reject(&self, i: usize) -> Option<String> {
         let c = &self.ephemeral[i];
         let cname = c.name();
-        if cname.is_empty() {
-            return Some("container name is required".to_string());
+        if !dns_label(cname) {
+            return Some("container name must be a lowercase RFC 1123 label".to_string());
         }
         if self.ephemeral.iter().filter(|x| x.name() == cname).count() > 1
             || self
@@ -2921,6 +2924,20 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::Instant;
+
+    #[test]
+    fn term_log_path_rejects_names_outside_dns_labels() {
+        assert_eq!(
+            term_path(Path::new("/v"), "u-1", "c-1"),
+            Some(PathBuf::from("/v/u-1/termlog/c-1"))
+        );
+        for bad in ["../evil", "a/b", "", "C", "a b", "."] {
+            assert!(
+                term_path(Path::new("/v"), "u-1", bad).is_none(),
+                "{bad:?} accepted"
+            );
+        }
+    }
 
     #[test]
     fn configured_cpu_quota_applies_the_kubelet_minimum_to_sub_milli() {
