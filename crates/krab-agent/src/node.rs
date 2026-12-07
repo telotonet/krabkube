@@ -13,6 +13,29 @@ pub const VERSION: &str = "v1.34.0-krab";
 const MERGE: &str = "application/strategic-merge-patch+json";
 const HEARTBEAT: Duration = Duration::from_secs(10);
 const STATUS_EVERY: u32 = 30;
+const TRANSITION_SAMPLES: u32 = 30;
+
+#[derive(Default)]
+pub struct SignalLatch {
+    steady: bool,
+    candidate: bool,
+    same: u32,
+}
+
+impl SignalLatch {
+    pub fn sample(&mut self, raw: bool, threshold: u32) -> bool {
+        if raw == self.candidate {
+            self.same = self.same.saturating_add(1);
+        } else {
+            self.candidate = raw;
+            self.same = 1;
+        }
+        if self.steady != self.candidate && self.same >= threshold {
+            self.steady = self.candidate;
+        }
+        self.steady
+    }
+}
 pub(crate) const MEM_AVAILABLE_MIN_KIB: u64 = 100 * 1024;
 const DISK_FREE_MIN_PERCENT: u64 = 10;
 const PID_USED_MAX_PERCENT: u64 = 90;
@@ -249,6 +272,7 @@ pub async fn run<R: Runtime>(
     let mut tick = tokio::time::interval(HEARTBEAT);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let wake = shutdown.as_ref().map(|s| s.wake());
+    let mut latches: [SignalLatch; 3] = Default::default();
     let mut n = 0u32;
     loop {
         let ready = tokio::time::timeout(Duration::from_secs(8), rt.list())
@@ -260,7 +284,12 @@ pub async fn run<R: Runtime>(
             eprintln!("krab-agent: {e}");
         }
         n += 1;
-        let pr = pressure();
+        let raw = pressure();
+        let pr = Pressure {
+            memory: latches[0].sample(raw.memory, TRANSITION_SAMPLES),
+            disk: latches[1].sample(raw.disk, TRANSITION_SAMPLES),
+            pid: latches[2].sample(raw.pid, TRANSITION_SAMPLES),
+        };
         let phase = Phase::of(ready, shutting_down);
         if phase != last_phase || pr != last_pressure || n >= STATUS_EVERY {
             if phase != last_phase {
@@ -308,6 +337,32 @@ pub async fn run<R: Runtime>(
 #[cfg(test)]
 mod pressure_tests {
     use super::*;
+
+    #[test]
+    fn signal_latch_follows_the_transition_duration() {
+        let mut l = SignalLatch::default();
+        for _ in 0..29 {
+            assert!(!l.sample(true, 30));
+        }
+        assert!(l.sample(true, 30));
+        for _ in 0..29 {
+            assert!(l.sample(false, 30));
+        }
+        assert!(!l.sample(false, 30));
+    }
+
+    #[test]
+    fn a_dip_resets_the_latch_accumulation() {
+        let mut l = SignalLatch::default();
+        for _ in 0..20 {
+            assert!(!l.sample(true, 30));
+        }
+        assert!(!l.sample(false, 30));
+        for _ in 0..29 {
+            assert!(!l.sample(true, 30));
+        }
+        assert!(l.sample(true, 30));
+    }
 
     #[test]
     fn thresholds_flip_exactly_at_the_limits() {
