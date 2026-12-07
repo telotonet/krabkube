@@ -200,6 +200,16 @@ fn pod_ips(primary: &str, ipv6: &str) -> Vec<Value> {
     ips
 }
 
+fn canonical_ip(text: &str) -> Option<std::net::IpAddr> {
+    let ip = text.parse::<std::net::IpAddr>().ok()?;
+    Some(match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+        ip => ip,
+    })
+}
+
 fn service_env_wait(
     first: &mut Option<Instant>,
     links_enabled: bool,
@@ -588,11 +598,7 @@ impl<R: Runtime> Worker<R> {
                 if a["type"] != want {
                     continue;
                 }
-                let Ok(ip) = a["address"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .parse::<std::net::IpAddr>()
-                else {
+                let Some(ip) = canonical_ip(a["address"].as_str().unwrap_or_default()) else {
                     continue;
                 };
                 all.push(ip);
@@ -3007,6 +3013,55 @@ mod tests {
         let status = util::get(&sh.store, key).unwrap()["status"].clone();
         assert_eq!(status["hostIP"], "10.0.0.5");
         assert_eq!(status["hostIPs"], json!([{"ip": "10.0.0.5"}]));
+    }
+
+    #[tokio::test]
+    async fn node_host_ips_canonicalise_ipv4_mapped_addresses_like_the_kubelet() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        util::create(
+            &sh.store,
+            "nodes/node",
+            json!({"metadata":{"name":"node"}, "status":{"addresses":
+                [{"type":"InternalIP","address":"::ffff:10.0.0.5"}]}}),
+        );
+        let key = "pods/default/p";
+        let pod = json!({
+            "metadata":{"namespace":"default", "name":"p", "uid":"u1"},
+            "spec":{"enableServiceLinks":false, "containers":[{"name":"app","image":"app:1"}]}
+        });
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh.clone(), key.into(), pod);
+        worker.write_status();
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["hostIP"], "10.0.0.5");
+        assert_eq!(status["hostIPs"], json!([{"ip": "10.0.0.5"}]));
+        util::update(&sh.store, "nodes/node", |n| {
+            n["status"]["addresses"] = json!([{"type":"InternalIP","address":"10.0.0.5"},
+                       {"type":"InternalIP","address":"::ffff:10.0.0.6"}]);
+            true
+        });
+        worker.write_status();
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["hostIPs"], json!([{"ip": "10.0.0.5"}]));
+        util::update(&sh.store, "nodes/node", |n| {
+            n["status"]["addresses"] = json!([{"type":"InternalIP","address":"::ffff:10.0.0.5"},
+                       {"type":"InternalIP","address":"fd00::5"}]);
+            true
+        });
+        worker.write_status();
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["hostIP"], "10.0.0.5");
+        assert_eq!(
+            status["hostIPs"],
+            json!([{"ip": "10.0.0.5"}, {"ip": "fd00::5"}])
+        );
     }
 
     #[tokio::test]
