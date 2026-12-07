@@ -18,20 +18,19 @@ const TRANSITION_SAMPLES: u32 = 30;
 #[derive(Default)]
 pub struct SignalLatch {
     steady: bool,
-    candidate: bool,
-    same: u32,
+    gone: u32,
 }
 
 impl SignalLatch {
     pub fn sample(&mut self, raw: bool, threshold: u32) -> bool {
-        if raw == self.candidate {
-            self.same = self.same.saturating_add(1);
-        } else {
-            self.candidate = raw;
-            self.same = 1;
-        }
-        if self.steady != self.candidate && self.same >= threshold {
-            self.steady = self.candidate;
+        if raw {
+            self.steady = true;
+            self.gone = 0;
+        } else if self.steady {
+            self.gone = self.gone.saturating_add(1);
+            if self.gone >= threshold {
+                self.steady = false;
+            }
         }
         self.steady
     }
@@ -339,11 +338,13 @@ mod pressure_tests {
     use super::*;
 
     #[test]
-    fn signal_latch_follows_the_transition_duration() {
+    fn the_pressure_condition_asserts_at_once_and_releases_after_the_window() {
         let mut l = SignalLatch::default();
+        assert!(l.sample(true, 30));
         for _ in 0..29 {
-            assert!(!l.sample(true, 30));
+            assert!(l.sample(false, 30));
         }
+        assert!(!l.sample(false, 30));
         assert!(l.sample(true, 30));
         for _ in 0..29 {
             assert!(l.sample(false, 30));
@@ -352,16 +353,17 @@ mod pressure_tests {
     }
 
     #[test]
-    fn a_dip_resets_the_latch_accumulation() {
+    fn a_fresh_observation_renews_the_release_window() {
         let mut l = SignalLatch::default();
+        assert!(l.sample(true, 30));
         for _ in 0..20 {
-            assert!(!l.sample(true, 30));
-        }
-        assert!(!l.sample(false, 30));
-        for _ in 0..29 {
-            assert!(!l.sample(true, 30));
+            assert!(l.sample(false, 30));
         }
         assert!(l.sample(true, 30));
+        for _ in 0..29 {
+            assert!(l.sample(false, 30));
+        }
+        assert!(!l.sample(false, 30));
     }
 
     #[test]
