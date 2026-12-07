@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reclaiming a static mirror Pod whose manifest is gone no longer blocks the
+  Pod watch: the grace recheck runs in the background. Before, every orphaned
+  mirror (and every mirror event after a resync) paused the watch for five
+  seconds, delaying the kubelet endpoint and the admission of ordinary Pods.
 - The Node `Ready` condition is now debounced: the agent only publishes
   `KubeletNotReady` after three consecutive container-runtime probe failures
   (about 30 seconds) and returns to `Ready` on the first successful probe.

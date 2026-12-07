@@ -148,31 +148,35 @@ fn remove(store: &MemStore, pod: &Value) {
 /// file is the source of truth, so an API copy without a matching static
 /// Pod on this node is deleted. The recheck after a grace covers the race
 /// with the first manifest scan; a wrong deletion is recreated by the
-/// mirror sync in push.
-async fn reclaim_orphan(c: &Client, store: &MemStore, pod: &Value) {
-    let claimed = static_pods::mirror_uid(pod);
-    let live = |store: &MemStore| {
+/// mirror sync in push. The grace runs detached: waiting in the watch loop
+/// would stall admission for every orphan on the initial list and for
+/// every mirror event in steady state.
+async fn reclaim_orphan(c: Arc<Client>, store: Arc<MemStore>, pod: &Value) {
+    let claimed = static_pods::mirror_uid(pod).to_string();
+    let live = move |store: &MemStore| {
         util::list(store, "pods/")
             .into_iter()
             .any(|(_, p)| static_pods::is_static(&p) && uid(&p) == claimed)
     };
-    if live(store) {
+    if live(&store) {
         return;
     }
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    if live(store) {
-        return;
-    }
-    eprintln!(
-        "krab-agent: static mirror {}/{} uid {} has no manifest, reclaiming",
-        ns(pod),
-        name(pod),
-        uid(pod)
+    let (ns_, name_, uid_) = (
+        ns(pod).to_string(),
+        name(pod).to_string(),
+        uid(pod).to_string(),
     );
-    let path = format!("/api/v1/namespaces/{}/pods/{}", ns(pod), name(pod));
-    if let Err(e) = c.delete(&path, &delete_body(uid(pod))).await {
-        eprintln!("krab-agent: static mirror reclaim: {e}");
-    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if live(&store) {
+            return;
+        }
+        eprintln!("krab-agent: static mirror {ns_}/{name_} uid {uid_} has no manifest, reclaiming");
+        let path = format!("/api/v1/namespaces/{ns_}/pods/{name_}");
+        if let Err(e) = c.delete(&path, &delete_body(&uid_)).await {
+            eprintln!("krab-agent: static mirror reclaim: {e}");
+        }
+    });
 }
 
 /// kubelet owns the mirror object: when the API marks a mirror terminating,
@@ -199,8 +203,8 @@ async fn finalize_mirror_removal(c: &Client, pod: &Value) {
 }
 
 async fn list_and_watch(
-    c: &Client,
-    store: &MemStore,
+    c: &Arc<Client>,
+    store: &Arc<MemStore>,
     proj: &Projector,
     node: &str,
     ready: &mut Option<tokio::sync::oneshot::Sender<()>>,
@@ -220,7 +224,7 @@ async fn list_and_watch(
             if !item["metadata"]["deletionTimestamp"].is_null() {
                 finalize_mirror_removal(c, &item).await;
             } else {
-                reclaim_orphan(c, store, &item).await;
+                reclaim_orphan(c.clone(), store.clone(), &item).await;
             }
             continue;
         }
@@ -259,7 +263,7 @@ async fn list_and_watch(
                         if !obj["metadata"]["deletionTimestamp"].is_null() {
                             finalize_mirror_removal(c, &obj).await;
                         } else {
-                            reclaim_orphan(c, store, &obj).await;
+                            reclaim_orphan(c.clone(), store.clone(), &obj).await;
                         }
                         continue;
                     }
@@ -536,5 +540,181 @@ mod tests {
         assert!(util::condition(&p, gate).is_none());
         assert_eq!(util::condition(&p, "Ready").unwrap()["status"], "True");
         assert_eq!(p["status"]["phase"], "Running");
+    }
+
+    async fn wait_for<F: FnMut() -> bool>(timeout: Duration, mut f: F) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if f() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn orphan_mirrors_do_not_stall_admission() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::TempDir::new().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "127.0.0.1", &[]).unwrap();
+        let acceptor = krab_tls::tls::acceptor_for(
+            &pki.server_cert_pem,
+            &pki.server_key_pem,
+            &pki.ca_cert_pem,
+        )
+        .unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let list_body = json!({
+            "metadata": {"resourceVersion": "10"},
+            "items": [
+                {"metadata": {"name": "o1", "namespace": "d", "uid": "m1",
+                    "annotations": {"kubernetes.io/config.mirror": "s1"}}},
+                {"metadata": {"name": "o2", "namespace": "d", "uid": "m2",
+                    "annotations": {"kubernetes.io/config.mirror": "s2"}}},
+                {"metadata": {"name": "o3", "namespace": "d", "uid": "m3",
+                    "annotations": {"kubernetes.io/config.mirror": "s3"}}},
+                {"metadata": {"name": "reg", "namespace": "d", "uid": "r1"},
+                    "spec": {"nodeName": "n", "containers": [{"name": "c", "image": "a"}]}}
+            ]
+        })
+        .to_string();
+        let deletes: Arc<tokio::sync::Mutex<Vec<String>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = deletes.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = l.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let sink = sink.clone();
+                let list_body = list_body.clone();
+                tokio::spawn(async move {
+                    let Ok(mut s) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buf: Vec<u8> = Vec::new();
+                    loop {
+                        let head_end = loop {
+                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break i;
+                            }
+                            let mut chunk = [0u8; 1024];
+                            let Ok(Ok(n)) =
+                                tokio::time::timeout(Duration::from_secs(60), s.read(&mut chunk))
+                                    .await
+                            else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                        let clen = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        let need = head_end + 4 + clen;
+                        while buf.len() < need {
+                            let mut chunk = [0u8; 1024];
+                            let Ok(Ok(n)) =
+                                tokio::time::timeout(Duration::from_secs(60), s.read(&mut chunk))
+                                    .await
+                            else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let body = String::from_utf8_lossy(&buf[head_end + 4..need]).into_owned();
+                        buf.drain(..need);
+                        let mut line = head.lines().next().unwrap_or_default().split_whitespace();
+                        let (method, path) = (line.next().unwrap_or(""), line.next().unwrap_or(""));
+                        if method == "DELETE" {
+                            sink.lock().await.push(format!("{path} {body}"));
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                                .await;
+                        } else if path.contains("watch=1") {
+                            let _ = s
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n",
+                                )
+                                .await;
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            return;
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                                list_body.len(),
+                                list_body
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: {}\n    server: https://127.0.0.1:{}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            krab_tls::b64::encode_std(pki.ca_cert_pem.as_bytes()),
+            port
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
+        let store = Arc::new(MemStore::new(1 << 20, 16));
+        let proj = Projector::new(client.clone(), dir.path().join("proj"));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut ready = Some(tx);
+        let (c, st, p) = (client.clone(), store.clone(), proj.clone());
+        let task = tokio::spawn(async move {
+            let _ = list_and_watch(&c, &st, &p, "n", &mut ready).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("the kubelet must bind while orphans are still under grace")
+            .expect("ready channel");
+        assert!(
+            wait_for(Duration::from_secs(2), || util::get(&store, "pods/d/reg")
+                .is_some())
+            .await,
+            "an API Pod behind orphan mirrors must be admitted without their grace"
+        );
+        assert!(
+            wait_for(Duration::from_secs(12), || match deletes.try_lock() {
+                Ok(v) => v.len() == 3,
+                Err(_) => false,
+            })
+            .await,
+            "orphan mirrors are reclaimed after the grace: {:?}",
+            deletes.lock().await.len()
+        );
+        let got = deletes.lock().await;
+        for i in 1..=3 {
+            assert!(
+                got.iter().any(
+                    |d| d.starts_with(&format!("/api/v1/namespaces/d/pods/o{i} "))
+                        && d.contains(&format!("\"uid\":\"m{i}\""))
+                ),
+                "orphan o{i} reclaimed with its uid precondition: {got:?}"
+            );
+        }
+        drop(got);
+        task.abort();
     }
 }
