@@ -248,6 +248,46 @@ fn prune(dir: &Path, keep: &std::collections::HashSet<String>) {
     }
 }
 
+fn host_path_check(real: &Path, path: &str, kind: &str) -> Result<(), String> {
+    let m = fs::metadata(real)
+        .map_err(|_| format!("hostPath type check failed: {path} does not exist"))?;
+    let t = m.file_type();
+    let ok = match kind {
+        "Directory" => m.is_dir(),
+        "File" => m.is_file(),
+        other => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                match other {
+                    "Socket" => t.is_socket(),
+                    "CharDevice" => t.is_char_device(),
+                    "BlockDevice" => t.is_block_device(),
+                    _ => false,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = other;
+                false
+            }
+        }
+    };
+    if ok {
+        return Ok(());
+    }
+    let want = match kind {
+        "Directory" => "directory",
+        "Socket" => "socket",
+        "CharDevice" => "char device",
+        "BlockDevice" => "block device",
+        _ => "file",
+    };
+    Err(format!(
+        "hostPath type check failed: {path} is not a {want}"
+    ))
+}
+
 pub const PROJECTION_REJECT: &str = "krabReject";
 
 pub fn has_pod_certificate(volume: &Value) -> bool {
@@ -324,11 +364,53 @@ pub(super) fn prepare_volume_sources(
             }
         } else if v["hostPath"].is_object() {
             let path = s(v, "/hostPath/path");
-            let real = host_path(path, allow)?;
-            if !real.exists() {
-                fs::create_dir_all(&real).map_err(|e| e.to_string())?;
+            let mut real = host_path(path, allow)?;
+            // Upstream host_path.go: an unset type mounts as is and is never
+            // created; only OrCreate types are created and every declared
+            // type must pass the same check the kubelet runs before start.
+            match s(v, "/hostPath/type") {
+                "" => {}
+                "DirectoryOrCreate" => {
+                    if !real.is_dir() {
+                        if real.exists() {
+                            return Err(format!(
+                                "hostPath type check failed: {path} is not a directory"
+                            ));
+                        }
+                        fs::create_dir_all(&real).map_err(|e| format!("hostPath {path:?}: {e}"))?;
+                        real = host_path(path, allow)?;
+                    }
+                }
+                "FileOrCreate" => {
+                    if !real.is_file() {
+                        if real.exists() {
+                            return Err(format!(
+                                "hostPath type check failed: {path} is not a file"
+                            ));
+                        }
+                        if let Some(parent) = real.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("hostPath {path:?}: {e}"))?;
+                        }
+                        fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&real)
+                            .map_err(|e| format!("hostPath {path:?}: {e}"))?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            fs::set_permissions(&real, fs::Permissions::from_mode(0o640))
+                                .map_err(|e| format!("hostPath {path:?}: {e}"))?;
+                        }
+                        real = host_path(path, allow)?;
+                    }
+                }
+                kind @ ("Directory" | "File" | "Socket" | "CharDevice" | "BlockDevice") => {
+                    host_path_check(&real, path, kind)?;
+                }
+                other => return Err(format!("unknown hostPath type {other:?}")),
             }
-            let real = host_path(path, allow)?;
             VolSrc::Bind(real.to_string_lossy().into_owned())
         } else if v["configMap"].is_object() || v["secret"].is_object() {
             let secret = v["secret"].is_object();
@@ -1721,7 +1803,10 @@ mod tests {
         assert!(prepare_volumes(&st, &sock, &root, &[PathBuf::from("/")], false).is_err());
         let allowed = pod(
             "u5",
-            json!([{"name": "h", "hostPath": {"path": outside.join("data").to_string_lossy()}}]),
+            json!([{"name": "h", "hostPath": {
+                "path": outside.join("data").to_string_lossy(),
+                "type": "DirectoryOrCreate",
+            }}]),
         );
         let vols =
             prepare_volumes(&st, &allowed, &root, std::slice::from_ref(&outside), false).unwrap();
@@ -1760,6 +1845,120 @@ mod tests {
                 ..
             }
         ));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn host_path_types_follow_the_kubelet_check_and_create_rules() {
+        let st = MemStore::new(1 << 20, 16);
+        let root = std::env::temp_dir().join(format!("krab-hptype-{}", util::rand_suffix(8)));
+        let base = root.join("base");
+        fs::create_dir_all(base.join("dir")).unwrap();
+        fs::write(base.join("file"), "x").unwrap();
+        let pod = |name: &str, src: Value| {
+            json!({"metadata": {"name": "p", "namespace": "default", "uid": "hp1"},
+                   "spec": {"volumes": [{"name": name, "hostPath": src}]}})
+        };
+        let prep = |name: &str, src: Value| -> Result<(), String> {
+            let p = pod(name, src);
+            prepare_volumes(&st, &p, &root, std::slice::from_ref(&base), false).map(|_| ())
+        };
+        // An unset type mounts as is and is never created: the mount itself
+        // surfaces a missing source, like the kubelet leaving it to the run.
+        assert!(
+            prep(
+                "a1",
+                json!({"path": base.join("missing").to_string_lossy()})
+            )
+            .is_ok()
+        );
+        assert!(!base.join("missing").exists());
+        assert!(
+            prep(
+                "a2",
+                json!({"path": base.join("dir").to_string_lossy(), "type": "Directory"})
+            )
+            .is_ok()
+        );
+        let e = prep(
+            "a3",
+            json!({"path": base.join("file").to_string_lossy(), "type": "Directory"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("is not a directory"), "{e}");
+        let e = prep(
+            "a4",
+            json!({"path": base.join("dir").to_string_lossy(), "type": "File"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("is not a file"), "{e}");
+        let e = prep(
+            "a5",
+            json!({"path": base.join("gone").to_string_lossy(), "type": "File"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("does not exist"), "{e}");
+        // Only OrCreate types create, and only when the source is absent.
+        assert!(
+            prep(
+                "a6",
+                json!({"path": base.join("dc").to_string_lossy(), "type": "DirectoryOrCreate"})
+            )
+            .is_ok()
+        );
+        assert!(base.join("dc").is_dir());
+        let e = prep(
+            "a7",
+            json!({"path": base.join("file").to_string_lossy(), "type": "DirectoryOrCreate"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("is not a directory"), "{e}");
+        assert!(
+            prep(
+                "a8",
+                json!({"path": base.join("fc/sub").to_string_lossy(), "type": "FileOrCreate"})
+            )
+            .is_ok()
+        );
+        assert!(base.join("fc/sub").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(base.join("fc/sub"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
+        let e = prep(
+            "a9",
+            json!({"path": base.join("dir").to_string_lossy(), "type": "FileOrCreate"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("is not a file"), "{e}");
+        let e = prep(
+            "b1",
+            json!({"path": base.join("file").to_string_lossy(), "type": "Wat"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("unknown hostPath type"), "{e}");
+        #[cfg(unix)]
+        {
+            let e = prep(
+                "b2",
+                json!({"path": base.join("file").to_string_lossy(), "type": "Socket"}),
+            )
+            .unwrap_err();
+            assert!(e.contains("is not a socket"), "{e}");
+            std::os::unix::net::UnixListener::bind(base.join("sock")).unwrap();
+            assert!(
+                prep(
+                    "b3",
+                    json!({"path": base.join("sock").to_string_lossy(), "type": "Socket"})
+                )
+                .is_ok()
+            );
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 
