@@ -392,17 +392,24 @@ pub(super) fn prepare_volume_sources(
                             fs::create_dir_all(parent)
                                 .map_err(|e| format!("hostPath {path:?}: {e}"))?;
                         }
-                        fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&real)
-                            .map_err(|e| format!("hostPath {path:?}: {e}"))?;
                         #[cfg(unix)]
                         {
-                            use std::os::unix::fs::PermissionsExt;
-                            fs::set_permissions(&real, fs::Permissions::from_mode(0o640))
+                            use std::os::unix::fs::OpenOptionsExt;
+                            fs::OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(false)
+                                .mode(0o644)
+                                .open(&real)
                                 .map_err(|e| format!("hostPath {path:?}: {e}"))?;
                         }
+                        #[cfg(not(unix))]
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(false)
+                            .open(&real)
+                            .map_err(|e| format!("hostPath {path:?}: {e}"))?;
                         real = host_path(path, allow)?;
                     }
                 }
@@ -1923,12 +1930,23 @@ mod tests {
         assert!(base.join("fc/sub").is_file());
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let want = {
+                let r = base.join("want-mode");
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o644)
+                    .open(&r)
+                    .unwrap();
+                fs::metadata(r).unwrap().permissions().mode() & 0o777
+            };
             let mode = fs::metadata(base.join("fc/sub"))
                 .unwrap()
                 .permissions()
                 .mode();
-            assert_eq!(mode & 0o777, 0o640);
+            assert_eq!(mode & 0o777, want);
         }
         let e = prep(
             "a9",
