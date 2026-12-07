@@ -793,6 +793,13 @@ impl<R: Runtime> Worker<R> {
             })
     }
 
+    fn prestop_hook(&mut self, cname: &str) -> Option<(Role, usize)> {
+        let (role, idx) = self.slot_of(cname)?;
+        let c = self.slot(role, idx);
+        (c.state() == "running" && c.spec["lifecycle"]["preStop"].is_object())
+            .then_some((role, idx))
+    }
+
     fn terminations(&self) -> Vec<(String, Value)> {
         self.main
             .iter()
@@ -1542,11 +1549,8 @@ impl<R: Runtime> Worker<R> {
                 .run_hook(role, i, "postStart", Duration::from_secs(HOOK_TIMEOUT))
                 .await
         {
-            self.event(
-                "FailedPostStartHook",
-                &format!("PostStartHook failed: {e}"),
-                true,
-            );
+            eprintln!("krab: postStart hook failed for container {cname}: {e}");
+            self.event("FailedPostStartHook", "PostStartHook failed", true);
             let _ = rt.stop(&id, 2).await;
             self.refresh(role, i).await;
         }
@@ -2606,18 +2610,14 @@ impl<R: Runtime> Worker<R> {
             }
         }
         for (id, cname) in ids {
-            let hook = self.slot_of(&cname);
+            let hook = self.prestop_hook(&cname);
             if !left.is_zero()
                 && let Some((role, idx)) = hook
-                && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
                 && let Ok(Err(e)) =
                     tokio::time::timeout(left, self.run_hook(role, idx, "preStop", left)).await
             {
-                self.event(
-                    "FailedPreStopHook",
-                    &format!("PreStopHook failed: {e}"),
-                    true,
-                );
+                eprintln!("krab: preStop hook failed for container {cname}: {e}");
+                self.event("FailedPreStopHook", "PreStopHook failed", true);
             }
             self.event("Killing", &format!("Stopping container {cname}"), false);
             let _ = rt.stop(&id, left.as_secs()).await;
@@ -2679,20 +2679,14 @@ impl<R: Runtime> Worker<R> {
             }
         }
         for (id, cname) in ids {
-            if finalize
-                && let Some((role, idx)) = self.slot_of(&cname)
-                && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
-            {
+            if finalize && let Some((role, idx)) = self.prestop_hook(&cname) {
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if !left.is_zero()
                     && let Ok(Err(e)) =
                         tokio::time::timeout(left, self.run_hook(role, idx, "preStop", left)).await
                 {
-                    self.event(
-                        "FailedPreStopHook",
-                        &format!("PreStopHook failed: {e}"),
-                        true,
-                    );
+                    eprintln!("krab: preStop hook failed for container {cname}: {e}");
+                    self.event("FailedPreStopHook", "PreStopHook failed", true);
                 }
             }
             self.event("Killing", &format!("Stopping container {cname}"), false);

@@ -300,6 +300,6 @@ impl Runtime for Fake {
         {
             tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
         }
-        Ok((code, Vec::new()))
+        Ok((code, cmd.join(" ").into_bytes()))
     }
 }

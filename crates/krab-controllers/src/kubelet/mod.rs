@@ -2108,7 +2108,7 @@ mod tests {
                 "image": "debug:1",
                 "stdin": true,
                 "tty": true,
-                "lifecycle": {"preStop": {"exec": {"command": ["report"]}}}
+                "lifecycle": {"preStop": {"exec": {"command": ["sh", "-c", "echo s3cr3t-shutdown"]}}}
             }]);
             true
         });
@@ -2123,6 +2123,156 @@ mod tests {
         assert!(
             reasons(&st).contains(&"FailedPreStopHook".to_string()),
             "shutdown must run the ephemeral preStop hook before the kill",
+        );
+        let hook_events: Vec<String> = util::list(&st, "events/")
+            .into_iter()
+            .filter(|(_, e)| e["reason"] == "FailedPreStopHook")
+            .map(|(_, e)| e["message"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(
+            hook_events.iter().all(|m| m == "PreStopHook failed"),
+            "the shutdown path must not put hook output into events either",
+        );
+        assert!(
+            hook_events.iter().all(|m| !m.contains("s3cr3t")),
+            "no event may carry the hook command output",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exited_container_does_not_get_its_prestop_hook() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["init:1", "app:1"]));
+        let _t = start(&st, &rt, cfg("prestop-exited"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-prestop-exited",
+                json!({
+                    "terminationGracePeriodSeconds": 45,
+                    "initContainers": [{
+                        "name": "i",
+                        "image": "init:1",
+                        "lifecycle": {"preStop": {"exec": {"command": ["sleep", "40"]}}}
+                    }],
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_i")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        rt.set_state("krab_default_p_i", "exited", 0);
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::delete_pod(&st, "pods/default/p");
+        wait(|| {
+            rt.by_name("krab_default_p_c").is_none() && rt.by_name("krab_default_p_i").is_none()
+        })
+        .await;
+        let timeouts = rt.st.lock().unwrap().stop_timeouts.clone();
+        assert_eq!(
+            timeouts.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+            vec![45, 45],
+            "the completed init already exited; kubelet kills only running containers, so its hook must not eat the grace",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_prestop_hook_event_does_not_leak_the_hook_output() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("prestop-leak"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-prestop-leak",
+                json!({
+                    "containers": [{
+                        "name": "c",
+                        "image": "app:1",
+                        "lifecycle": {"preStop": {"exec": {"command": ["sh", "-c", "echo s3cr3t-token"]}}}
+                    }]
+                }),
+            ),
+        );
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+        rt.set_exec("krab_default_p_c", 1);
+        util::delete_pod(&st, "pods/default/p");
+        wait(|| rt.by_name("krab_default_p_c").is_none()).await;
+        let events: Vec<(String, String)> = util::list(&st, "events/")
+            .into_iter()
+            .map(|(_, e)| {
+                (
+                    e["reason"].as_str().unwrap_or("").to_string(),
+                    e["message"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        assert!(
+            events.iter().any(|(r, _)| r == "FailedPreStopHook"),
+            "a failing hook must still report the reason",
+        );
+        assert!(
+            events
+                .iter()
+                .all(|(r, m)| r != "FailedPreStopHook" || m == "PreStopHook failed"),
+            "kubelet hides hook output from events so secrets cannot leak from the server",
+        );
+        assert!(
+            events.iter().all(|(_, m)| !m.contains("s3cr3t")),
+            "no event may carry the hook command output",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_poststart_hook_event_does_not_leak_the_hook_output() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("poststart-leak"));
+        rt.set_exec("krab_default_p_c", 1);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-poststart-leak",
+                json!({
+                    "containers": [{
+                        "name": "c",
+                        "image": "app:1",
+                        "lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "echo s3cr3t-boot"]}}}
+                    }]
+                }),
+            ),
+        );
+        wait(|| {
+            util::list(&st, "events/")
+                .iter()
+                .any(|(_, e)| e["reason"] == "FailedPostStartHook")
+        })
+        .await;
+        let hook_events: Vec<String> = util::list(&st, "events/")
+            .into_iter()
+            .filter(|(_, e)| e["reason"] == "FailedPostStartHook")
+            .map(|(_, e)| e["message"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(
+            hook_events.iter().all(|m| m == "PostStartHook failed"),
+            "kubelet reports PostStartHook failed without the command output",
+        );
+        assert!(
+            hook_events.iter().all(|m| !m.contains("s3cr3t")),
+            "no event may carry the hook command output",
         );
     }
 
