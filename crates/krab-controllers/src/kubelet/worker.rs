@@ -481,6 +481,7 @@ pub struct Worker<R> {
     svc_hold: Option<Instant>,
     running_guard: Option<RunningRegular>,
     cid_scheme: String,
+    resize_error: Option<String>,
 }
 
 impl<R: Runtime> Worker<R> {
@@ -526,6 +527,7 @@ impl<R: Runtime> Worker<R> {
             svc_hold: None,
             running_guard: None,
             cid_scheme,
+            resize_error: None,
         }
     }
 
@@ -1975,6 +1977,7 @@ impl<R: Runtime> Worker<R> {
         );
         self.main = Self::slot_list(&self.pod, "containers", &self.sh.cfg.volume_root, &self.uid);
         self.init_failed = false;
+        self.resize_error = None;
         self.write_status();
     }
 
@@ -2051,6 +2054,9 @@ impl<R: Runtime> Worker<R> {
                             ),
                             true,
                         );
+                        self.resize_error = Some(format!(
+                            "cannot verify the previous {resource} limit for container {name}"
+                        ));
                         return true;
                     }
                 }
@@ -2077,14 +2083,13 @@ impl<R: Runtime> Worker<R> {
                     Ok(()) => {
                         c.startup_resources_verified = true;
                         c.spec = desired;
+                        self.resize_error = None;
                     }
                     Err(error) => {
                         c.startup_resources_verified = rt.startup_resources_verified(info);
-                        self.event(
-                            "FailedResize",
-                            &format!("cannot resize container {name}: {error}"),
-                            true,
-                        );
+                        let message = format!("cannot resize container {name}: {error}");
+                        self.event("FailedResize", &message, true);
+                        self.resize_error = Some(message);
                     }
                 }
                 return true;
@@ -2123,6 +2128,7 @@ impl<R: Runtime> Worker<R> {
                 c.restarts += 1;
             }
         }
+        self.resize_error = None;
         let c = self.slot(role, i);
         c.spec = desired;
         c.info = None;
@@ -2635,6 +2641,7 @@ impl<R: Runtime> Worker<R> {
         };
         let host_ips = self.host_ips();
         let uid = self.uid.clone();
+        let resize_error = self.resize_error.clone();
         let observed_generation = self.pod["metadata"]["generation"]
             .as_i64()
             .unwrap_or_default();
@@ -2710,6 +2717,12 @@ impl<R: Runtime> Worker<R> {
                     unready_gates.join(" ")
                 );
                 set_condition(p, "Ready", false, "ReadinessGatesNotReady", &message);
+            }
+            match &resize_error {
+                Some(message) => {
+                    set_condition(p, "PodResizeInProgress", true, "Error", message);
+                }
+                None => util::clear_condition(p, "PodResizeInProgress"),
             }
             p["status"] != before
         });
@@ -3967,6 +3980,70 @@ mod tests {
         assert_eq!(status["resources"], desired["resources"]);
         assert_eq!(rt.count("update_container_resources 768"), 1);
         assert_eq!(rt.count("stop"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_in_place_resize_publishes_the_resize_error_condition() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let key = "pods/default/p";
+        let current = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"cpu":"100m", "memory":"8Mi"}, "limits":{"memory":"32Mi"}
+        }});
+        let mut desired = current.clone();
+        desired["resources"]["requests"]["memory"] = json!("10Ki");
+        desired["resources"]["limits"]["memory"] = json!("10Ki");
+        let info = ContainerInfo {
+            id: "c1".into(),
+            state: "running".into(),
+            labels: [
+                (SPEC_HASH.into(), spec_hash(&current)),
+                (STARTUP_RESOURCES.into(), current["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let pod = json!({"metadata":{"namespace":"default","name":"p","uid":"u1"},
+            "spec":{"containers":[desired.clone()]}});
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh.clone(), key.into(), pod);
+        worker.cid_scheme = "native".into();
+        worker.main[0].spec = current.clone();
+        worker.main[0].id = Some(info.id.clone());
+        worker.main[0].info = Some(info.clone());
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        worker.write_status();
+        let stored = util::get(&sh.store, key).unwrap();
+        let condition = util::condition(&stored, "PodResizeInProgress").expect("condition");
+        assert_eq!(condition["status"], "True");
+        assert_eq!(condition["reason"], "Error");
+        assert!(
+            condition["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("cannot resize container app")),
+            "{condition}"
+        );
+        assert_eq!(worker.main[0].spec, current);
+        assert_eq!(rt.count("stop"), 0);
+
+        rt.st.lock().unwrap().startup_resources_verified = true;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        worker.write_status();
+        let stored = util::get(&sh.store, key).unwrap();
+        assert!(util::condition(&stored, "PodResizeInProgress").is_none());
+        assert_eq!(worker.main[0].spec, desired);
     }
 
     #[tokio::test]

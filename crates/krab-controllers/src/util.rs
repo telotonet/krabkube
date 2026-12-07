@@ -494,6 +494,12 @@ pub fn set_condition(v: &mut Value, ty: &str, status: bool, reason: &str, msg: &
     true
 }
 
+pub fn clear_condition(v: &mut Value, ty: &str) {
+    if let Some(conds) = v["status"]["conditions"].as_array_mut() {
+        conds.retain(|c| c["type"].as_str() != Some(ty));
+    }
+}
+
 fn set_opt(c: &mut Value, k: &str, v: &str) {
     match c.as_object_mut() {
         Some(o) if v.is_empty() => {

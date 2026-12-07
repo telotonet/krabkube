@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Decreasing a running container's memory limit below its current usage now
+  reports the `PodResizeInProgress` condition with reason `Error` and a
+  `memory limit (N) below current usage (M)` message, the way kubelet does,
+  and the condition is removed once a viable resize lands. Before, the agent
+  already refused to write such a limit to the cgroup but retried silently,
+  so the control plane never saw the resize fail.
 - Changing resources of a running native sidecar (restartable init container)
   now updates its cgroups in place like a regular container. Before, any such
   change killed and recreated the sidecar even when its resize policy said

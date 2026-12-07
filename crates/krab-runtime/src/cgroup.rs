@@ -130,9 +130,9 @@ fn memory_resize_target(
         let current = fs::read_to_string(dir.join("memory.current"))?;
         let usage = current.trim().parse::<u64>().map_err(io::Error::other)?;
         if usage >= limit {
-            return Err(io::Error::other(
-                "memory usage is at or above the new limit",
-            ));
+            return Err(io::Error::other(format!(
+                "attempting to set memory limit ({limit}) below current usage ({usage})"
+            )));
         }
     }
     let swap = read_optional(&dir.join("memory.swap.max"))?
@@ -567,16 +567,19 @@ mod tests {
         assert_eq!(read_max(), "73400320");
 
         let refused = || panic!("a refused shrink reached the checkpoint");
-        assert!(
-            update_resources(
-                &dir,
-                &with_limit(50 * 1024 * 1024),
-                4096,
-                false,
-                true,
-                refused
-            )
-            .is_err()
+        let message = update_resources(
+            &dir,
+            &with_limit(50 * 1024 * 1024),
+            4096,
+            false,
+            true,
+            refused,
+        )
+        .expect_err("a limit below usage must not be written")
+        .to_string();
+        assert_eq!(
+            message,
+            "attempting to set memory limit (52428800) below current usage (73400320)"
         );
         assert_eq!(read_max(), "73400320");
 
