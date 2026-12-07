@@ -2606,16 +2606,7 @@ impl<R: Runtime> Worker<R> {
             }
         }
         for (id, cname) in ids {
-            let hook = match (
-                self.main.iter().position(|c| c.name() == cname),
-                self.init
-                    .iter()
-                    .position(|c| c.sidecar && c.name() == cname),
-            ) {
-                (Some(i), _) => Some((Role::Main, i)),
-                (None, Some(j)) => Some((Role::Init, j)),
-                _ => None,
-            };
+            let hook = self.slot_of(&cname);
             if !left.is_zero()
                 && let Some((role, idx)) = hook
                 && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
@@ -2688,32 +2679,20 @@ impl<R: Runtime> Worker<R> {
             }
         }
         for (id, cname) in ids {
-            if finalize {
-                let pos = self.main.iter().position(|c| c.name() == cname);
-                let sidecar_pos = self
-                    .init
-                    .iter()
-                    .position(|c| c.sidecar && c.name() == cname);
-                let hook = match (pos, sidecar_pos) {
-                    (Some(i), _) => Some((Role::Main, i)),
-                    (None, Some(j)) => Some((Role::Init, j)),
-                    _ => None,
-                };
-                if let Some((role, idx)) = hook
-                    && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
+            if finalize
+                && let Some((role, idx)) = self.slot_of(&cname)
+                && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
+            {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !left.is_zero()
+                    && let Ok(Err(e)) =
+                        tokio::time::timeout(left, self.run_hook(role, idx, "preStop", left)).await
                 {
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if !left.is_zero()
-                        && let Ok(Err(e)) =
-                            tokio::time::timeout(left, self.run_hook(role, idx, "preStop", left))
-                                .await
-                    {
-                        self.event(
-                            "FailedPreStopHook",
-                            &format!("PreStopHook failed: {e}"),
-                            true,
-                        );
-                    }
+                    self.event(
+                        "FailedPreStopHook",
+                        &format!("PreStopHook failed: {e}"),
+                        true,
+                    );
                 }
             }
             self.event("Killing", &format!("Stopping container {cname}"), false);

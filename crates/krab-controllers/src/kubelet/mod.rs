@@ -1994,6 +1994,139 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_plain_init_container_runs_its_prestop_hook_before_the_kill() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["init:1", "app:1"]));
+        let _t = start(&st, &rt, cfg("prestop-init"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-prestop-init",
+                json!({
+                    "terminationGracePeriodSeconds": 45,
+                    "initContainers": [{
+                        "name": "i",
+                        "image": "init:1",
+                        "lifecycle": {"preStop": {"exec": {"command": ["sleep", "40"]}}}
+                    }],
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_i")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::delete_pod(&st, "pods/default/p");
+        wait(|| rt.by_name("krab_default_p_i").is_none()).await;
+        let timeouts = rt.st.lock().unwrap().stop_timeouts.clone();
+        assert_eq!(
+            timeouts.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+            vec![5],
+            "the init hook must run inside the shared grace, leaving 5s for its stop",
+        );
+        assert!(
+            !reasons(&st).contains(&"FailedPreStopHook".to_string()),
+            "the init preStop hook finished inside the grace",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ephemeral_container_runs_its_prestop_hook_before_the_kill() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "debug:1"]));
+        let _t = start(&st, &rt, cfg("prestop-eph"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-prestop-eph",
+                json!({
+                    "terminationGracePeriodSeconds": 50,
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"]["ephemeralContainers"] = json!([{
+                "name": "dbg",
+                "image": "debug:1",
+                "stdin": true,
+                "tty": true,
+                "lifecycle": {"preStop": {"exec": {"command": ["sleep", "20"]}}}
+            }]);
+            true
+        });
+        wait(|| {
+            rt.by_name("krab_default_p_dbg")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::delete_pod(&st, "pods/default/p");
+        wait(|| {
+            rt.by_name("krab_default_p_c").is_none() && rt.by_name("krab_default_p_dbg").is_none()
+        })
+        .await;
+        let timeouts = rt.st.lock().unwrap().stop_timeouts.clone();
+        assert_eq!(
+            timeouts.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+            vec![50, 30],
+            "the hookless main keeps the full grace, the ephemeral hook eats 20s of the next stop",
+        );
+        assert!(
+            !reasons(&st).contains(&"FailedPreStopHook".to_string()),
+            "the ephemeral preStop hook finished inside the grace",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn node_shutdown_runs_the_ephemeral_prestop_hook() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "debug:1"]));
+        let shutdown = Arc::new(ShutdownState::new(Duration::from_secs(20)));
+        let mut c = cfg("shutdown-eph-hook");
+        c.shutdown = Some(shutdown.clone());
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-sh-eph",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"]["ephemeralContainers"] = json!([{
+                "name": "dbg",
+                "image": "debug:1",
+                "stdin": true,
+                "tty": true,
+                "lifecycle": {"preStop": {"exec": {"command": ["report"]}}}
+            }]);
+            true
+        });
+        wait(|| {
+            rt.by_name("krab_default_p_dbg")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        rt.set_exec("krab_default_p_dbg", 1);
+        shutdown.trigger();
+        wait(|| status(&st, "pods/default/p")["phase"] == "Failed").await;
+        assert!(
+            reasons(&st).contains(&"FailedPreStopHook".to_string()),
+            "shutdown must run the ephemeral preStop hook before the kill",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn network_policy_requires_pod_ip_before_start() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
