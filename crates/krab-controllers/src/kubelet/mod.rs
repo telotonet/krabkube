@@ -2314,6 +2314,70 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn sidecar_startup_probe_reaches_the_sidecar_before_the_app_exists() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let code = if req.starts_with("GET /ok ") {
+                    "200 OK"
+                } else {
+                    "500 Internal"
+                };
+                let _ = s
+                    .write_all(format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await;
+            }
+        });
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["side:1", "app:1"]));
+        let _t = start(&st, &rt, cfg("scip"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-scip",
+                json!({
+                    "initContainers": [{
+                        "name": "sc", "image": "side:1", "restartPolicy": "Always",
+                        "startupProbe": {
+                            "httpGet": {"path": "/ok", "port": port},
+                            "periodSeconds": 1, "failureThreshold": 2
+                        }
+                    }],
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_sc")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        rt.set_ip("krab_default_p_sc", "127.0.0.1");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            rt.count("stop"),
+            0,
+            "the startup probe must reach the running sidecar under its own address, \
+             not the app container address that does not exist yet",
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_c")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+        assert_eq!(status(&st, "pods/default/p")["phase"], "Running");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn appended_ephemeral_container_runs_once() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1", "debug:1"]));

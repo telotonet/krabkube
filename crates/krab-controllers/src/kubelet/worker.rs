@@ -1620,8 +1620,11 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
-    async fn probe_target(&self, p: &Value) -> Result<String, String> {
-        let own_ip = self.pod_ip();
+    async fn probe_target(&self, p: &Value, own_ip: &str) -> Result<String, String> {
+        let own_ip = match own_ip {
+            ip if !ip.is_empty() => ip.to_string(),
+            _ => self.pod_ip(),
+        };
         let target = probe::target(p, &own_ip, self.sh.cfg.probe_hosts)?;
         if target == own_ip {
             return Ok(target);
@@ -1670,8 +1673,12 @@ impl<R: Runtime> Worker<R> {
             return Ok(());
         }
         hook["timeoutSeconds"] = json!(timeout.as_secs().max(1));
-        let (id, spec) = (c.id.clone().unwrap_or_default(), c.spec.clone());
-        let ip = self.probe_target(&hook).await?;
+        let (id, spec, own_ip) = (
+            c.id.clone().unwrap_or_default(),
+            c.spec.clone(),
+            c.info.as_ref().map(|i| i.ip.clone()).unwrap_or_default(),
+        );
+        let ip = self.probe_target(&hook, &own_ip).await?;
         probe::run(&*self.sh.rt, &id, &spec, &hook, &ip).await
     }
 
@@ -2122,6 +2129,7 @@ impl<R: Runtime> Worker<R> {
         if !p.is_object() {
             return None;
         }
+        let own_ip = c.info.as_ref().map(|i| i.ip.clone()).unwrap_or_default();
         let prm = probe::params(&p);
         let now = Instant::now();
         let due = match c.next_probe[kind as usize] {
@@ -2133,7 +2141,7 @@ impl<R: Runtime> Worker<R> {
         }
         let id = c.id.clone().unwrap_or_default();
         let spec = c.spec.clone();
-        let res = match self.probe_target(&p).await {
+        let res = match self.probe_target(&p, &own_ip).await {
             Ok(ip) => probe::run(&*self.sh.rt, &id, &spec, &p, &ip).await,
             Err(e) => Err(e),
         };

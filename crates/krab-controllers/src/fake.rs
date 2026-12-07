@@ -80,6 +80,12 @@ impl Fake {
         container.ip6 = ip6.into();
     }
 
+    pub fn set_ip(&self, name: &str, ip: &str) {
+        let mut st = self.st.lock().unwrap();
+        let container = st.containers.values_mut().find(|c| c.name == name).unwrap();
+        container.ip = ip.into();
+    }
+
     pub fn count(&self, call: &str) -> usize {
         self.st
             .lock()
