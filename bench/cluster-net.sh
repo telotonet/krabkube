@@ -591,7 +591,18 @@ for url in "http://$GW/" "http://$NB:51820/"; do
     exit 1
   fi
 done
-probe 'Example Domain' wget -qO- -T 5 http://example.com
+# Any HTTP status line proves the round trip through the masquerade: a blocked
+# egress gives a timeout or a refusal, never a status line. The example.com CDN
+# answers some runner addresses with 403, so the body stays a bonus.
+egress_probe() {
+  local out status='HTTP/[0-9.]+ [0-9]{3}'
+  out=$(kc exec client -- sh -c 'wget -qO- -T 5 http://example.com 2>&1 || true')
+  if [[ "$out" != *"Example Domain"* && ! "$out" =~ $status ]]; then
+    echo "No HTTP response from example.com through NAT: $out" >&2
+    return 1
+  fi
+}
+wait_until egress_probe
 echo "Passed two-node application traffic and DNS checks"
 for n in a b; do echo "RSS node-$n during network checks: $(rss ${NODE}-$n) KiB"; done
 # sessionAffinity: ClientIP pins a client to one backend for the timeout window:
