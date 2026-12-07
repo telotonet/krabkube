@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Node `Ready` condition is now debounced: the agent only publishes
+  `KubeletNotReady` after three consecutive container-runtime probe failures
+  (about 30 seconds) and returns to `Ready` on the first successful probe.
+  Before, a single slow or timed-out runtime call flipped a healthy node to
+  NotReady, and the control plane could evict Pods from it after the
+  not-ready toleration expired.
+
 - Decreasing a running container's memory limit below its current usage now
   reports the `PodResizeInProgress` condition with reason `Error` and a
   `memory limit (N) below current usage (M)` message, the way kubelet does,

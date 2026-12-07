@@ -14,6 +14,7 @@ const MERGE: &str = "application/strategic-merge-patch+json";
 const HEARTBEAT: Duration = Duration::from_secs(10);
 const STATUS_EVERY: u32 = 30;
 const TRANSITION_SAMPLES: u32 = 30;
+const READY_LOST_SAMPLES: u32 = 3;
 
 #[derive(Default)]
 pub struct SignalLatch {
@@ -336,11 +337,13 @@ pub async fn run<R: Runtime>(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let wake = shutdown.as_ref().map(|s| s.wake());
     let mut latches: [SignalLatch; 3] = Default::default();
+    let mut ready_latch = SignalLatch::default();
     let mut n = 0u32;
     loop {
-        let ready = tokio::time::timeout(Duration::from_secs(8), rt.list())
+        let raw_ready = tokio::time::timeout(Duration::from_secs(8), rt.list())
             .await
             .is_ok_and(|r| r.is_ok());
+        let ready = ready_latch.sample(raw_ready, READY_LOST_SAMPLES);
         let shutting_down = shutdown.as_ref().is_some_and(|s| s.is_pending());
         let uid = s(&node_obj, "/metadata/uid").to_string();
         if let Err(e) = renew_lease(c, node, &uid).await {
@@ -648,7 +651,7 @@ mod registration_tests {
     use http_body_util::BodyExt;
     use krab_runtime::{ContainerInfo, LogOpts, Runtime};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
     struct Rt {
@@ -904,6 +907,147 @@ mod registration_tests {
             next_ready["lastTransitionTime"],
             first_ready["lastTransitionTime"]
         );
+        task.abort();
+    }
+
+    struct Flaky {
+        warm: usize,
+        recover_at: usize,
+        tries: AtomicUsize,
+    }
+
+    impl Runtime for Flaky {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        async fn list(&self) -> io::Result<Vec<ContainerInfo>> {
+            let t = self.tries.fetch_add(1, Ordering::SeqCst) + 1;
+            if t > self.warm && t < self.recover_at {
+                return Err(io::Error::other("runtime is not answering"));
+            }
+            Ok(Vec::new())
+        }
+        async fn inspect(&self, _info: &mut ContainerInfo) -> io::Result<()> {
+            Ok(())
+        }
+        async fn logs(
+            &self,
+            _info: &ContainerInfo,
+            _opts: &LogOpts,
+        ) -> io::Result<mpsc::Receiver<bytes::Bytes>> {
+            Err(io::Error::other("unsupported"))
+        }
+    }
+
+    async fn spawn_run(
+        client: Arc<Client>,
+        rt: Arc<Flaky>,
+        api: &Api,
+    ) -> tokio::task::JoinHandle<()> {
+        *api.node.lock().unwrap() =
+            Some(json!({"kind": "Node", "metadata": {"name": "n1", "uid": "u1"}, "status": {}}));
+        let node_obj = json!({"metadata": {"name": "n1", "uid": "u1"}});
+        let cadence = Cadence {
+            heartbeat: Duration::from_millis(50),
+            status_every: 3,
+        };
+        tokio::spawn(async move {
+            run(
+                &client,
+                "n1",
+                "10.0.0.1",
+                0,
+                rt.as_ref(),
+                node_obj,
+                None,
+                cadence,
+            )
+            .await
+        })
+    }
+
+    #[tokio::test]
+    async fn a_lagging_sample_keeps_the_node_ready() {
+        let (_dir, client, api) = fixture().await;
+        let rt = Arc::new(Flaky {
+            warm: 1,
+            recover_at: 3,
+            tries: AtomicUsize::new(0),
+        });
+        let task = spawn_run(client.clone(), rt.clone(), &api).await;
+        poll_until(&api, |calls| {
+            (calls.iter().filter(|c| c.0 == "PATCH").count() >= 2).then_some(())
+        })
+        .await
+        .expect("the periodic status patches keep flowing");
+        assert!(rt.tries.load(Ordering::SeqCst) >= 3);
+        let statuses: Vec<String> = api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == "PATCH")
+            .map(|c| {
+                ready_of(&c.2["status"])["status"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            statuses.iter().all(|s| s == "True"),
+            "a lagging sample must not not-ready the node: {statuses:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_dead_runtime_not_readies_the_node_after_the_debounce_window() {
+        let (_dir, client, api) = fixture().await;
+        let rt = Arc::new(Flaky {
+            warm: 1,
+            recover_at: 6,
+            tries: AtomicUsize::new(0),
+        });
+        let task = spawn_run(client.clone(), rt.clone(), &api).await;
+        let lost = poll_until(&api, |calls| {
+            calls
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.0 == "PATCH" && ready_of(&c.2["status"])["status"] == "False")
+                .map(|(i, c)| (i, c.clone()))
+        })
+        .await
+        .expect("the debounced NotReady patch");
+        let ready_before: Vec<String> = api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .take(lost.0)
+            .filter(|c| c.0 == "PATCH")
+            .map(|c| {
+                ready_of(&c.2["status"])["status"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            ready_before.iter().all(|s| s == "True"),
+            "no NotReady status may be published before the debounce window: {ready_before:?}"
+        );
+        assert!(rt.tries.load(Ordering::SeqCst) > READY_LOST_SAMPLES as usize);
+        assert_eq!(ready_of(&lost.1.2["status"])["reason"], "KubeletNotReady");
+        poll_until(&api, |calls| {
+            calls
+                .iter()
+                .skip(lost.0 + 1)
+                .find(|c| c.0 == "PATCH" && ready_of(&c.2["status"])["status"] == "True")
+                .cloned()
+        })
+        .await
+        .expect("recovery publishes Ready on the first good sample");
         task.abort();
     }
 }
