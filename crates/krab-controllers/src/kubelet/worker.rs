@@ -1989,7 +1989,7 @@ impl<R: Runtime> Worker<R> {
             }
             return true;
         }
-        if role == Role::Main && self.cid_scheme == "native" {
+        if matches!(role, Role::Main | Role::Init) && self.cid_scheme == "native" {
             let rt = self.sh.rt.clone();
             let c = self.slot(role, i);
             if c.state() == "running"
@@ -3860,6 +3860,57 @@ mod tests {
         assert_eq!(status["resources"], desired["resources"]);
         assert_eq!(rt.count("update_container_resources 768"), 1);
         assert_eq!(rt.count("stop"), 0);
+    }
+
+    #[tokio::test]
+    async fn sidecar_resize_updates_the_running_init_container_in_place() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let current = json!({"name":"side", "image":"app:1", "restartPolicy":"Always",
+            "resizePolicy":[{"resourceName":"cpu","restartPolicy":"NotRequired"}],
+            "resources":{"requests":{"cpu":"100m"}}});
+        let mut desired = current.clone();
+        desired["resources"]["requests"] = json!({"cpu":"750m"});
+        let info = ContainerInfo {
+            id: "c0".into(),
+            state: "running".into(),
+            labels: [
+                (SPEC_HASH.into(), spec_hash(&current)),
+                (STARTUP_RESOURCES.into(), current["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let pod = json!({"metadata":{"uid":"u1"}, "spec":{"initContainers":[desired.clone()]}});
+        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        worker.cid_scheme = "native".into();
+        worker.init[0].spec = current.clone();
+        worker.init[0].id = Some(info.id.clone());
+        worker.init[0].info = Some(info.clone());
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+        assert!(worker.reconcile_spec(Role::Init, 0).await);
+        assert_eq!(worker.init[0].spec, current);
+        assert_eq!(worker.init[0].id.as_deref(), Some("c0"));
+
+        rt.st.lock().unwrap().startup_resources_verified = true;
+        assert!(worker.reconcile_spec(Role::Init, 0).await);
+        assert_eq!(worker.init[0].spec, desired);
+        let status =
+            Worker::<crate::fake::Fake>::container_status(&worker.init[0], "native", Role::Init);
+        assert_eq!(status["restartCount"], 0);
+        assert_eq!(rt.count("update_container_resources 768"), 1);
+        assert_eq!(rt.count("stop"), 0);
+        assert_eq!(rt.count("remove"), 0);
     }
 
     #[tokio::test]

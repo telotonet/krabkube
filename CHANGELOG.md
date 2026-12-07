@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Changing resources of a running native sidecar (restartable init container)
+  now updates its cgroups in place like a regular container. Before, any such
+  change killed and recreated the sidecar even when its resize policy said
+  no restart was required.
 - Containers now start with the kubelet's OOM score adjustment: -997 for
   Guaranteed and node-critical Pods, 1000 for BestEffort, and a value
   proportional to the effective memory request for Burstable Pods. Before,
