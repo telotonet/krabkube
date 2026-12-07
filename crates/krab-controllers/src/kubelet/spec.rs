@@ -649,6 +649,9 @@ fn service_env_for_domain(
         services.push(("services/default/kubernetes".into(), master));
     }
     for (_, svc) in services {
+        if s(&svc, "/spec/clusterIP") == "None" {
+            continue;
+        }
         let ports = svc["spec"]["ports"].as_array().cloned().unwrap_or_default();
         let Some(first) = ports.first() else { continue };
         let n = env_name(name(&svc));
@@ -2205,11 +2208,17 @@ mod tests {
             "services/work/db",
             json!({"metadata": {"name": "db", "namespace": "work"}, "spec": {"clusterIP": "None", "ports": [{"port": 5432}]}}),
         );
+        util::create(
+            &st,
+            "services/work/ext",
+            json!({"metadata": {"name": "ext", "namespace": "work"}, "spec": {"type": "ExternalName", "clusterIP": "None", "externalName": "example.com", "ports": [{"port": 443}]}}),
+        );
         let env: BTreeMap<String, String> = service_env(&st, "work").into_iter().collect();
         assert_eq!(env["KUBERNETES_SERVICE_HOST"], "10.43.0.1");
         assert_eq!(env["KUBERNETES_SERVICE_PORT"], "443");
         assert_eq!(env["KUBERNETES_SERVICE_PORT_HTTPS"], "443");
-        assert_eq!(env["DB_SERVICE_HOST"], "db.work.svc.cluster.local");
+        assert!(!env.keys().any(|k| k.starts_with("DB_")));
+        assert!(!env.keys().any(|k| k.starts_with("EXT_")));
         util::create(
             &st,
             "services/work/plain",
