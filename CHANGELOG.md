@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A static Pod recreated under a manifest name whose old mirror Pod was still
+  terminating is retaken on the next 300 ms retry. Before, the conflicting
+  create left the Pod without a mirror and without status in the API until the
+  15 s periodic mirror sync.
 - The Node starts with `Ready=Unknown` and turns `Ready=True` only after the
   first container-runtime check. Before, registration advertised the node as
   Ready while the agent was still waiting for its pod CIDR and opening the

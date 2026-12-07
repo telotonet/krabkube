@@ -303,6 +303,10 @@ async fn ensure_mirror(
 /// create the missing ones, reclaim mirrors orphaned by a removed file,
 /// Pods whose manifest changed identity and API Pods wearing a manifest's
 /// name. Also flushes deletions queued before the mirror uid was known.
+/// Returns true when a mirror is still blocked by a conflicting API object:
+/// the caller retries on the next tick instead of waiting for the periodic
+/// ensure, so a recreate never leaves the Pod without a mirror for a resync
+/// window.
 #[allow(clippy::too_many_arguments)]
 async fn sync_mirrors(
     c: &Client,
@@ -312,7 +316,7 @@ async fn sync_mirrors(
     deleted: &mut Vec<Value>,
     pending_del: &mut Vec<(String, String, String)>,
     logged: &mut HashMap<String, String>,
-) {
+) -> bool {
     let live: BTreeMap<String, Value> = util::list(store, "pods/")
         .into_iter()
         .filter(|(_, p)| static_pods::is_static(p))
@@ -334,10 +338,10 @@ async fn sync_mirrors(
         .unwrap_or_default()
         .to_string();
     if live.is_empty() && mirrors.is_empty() {
-        return;
+        return false;
     }
     if node_uid.is_empty() {
-        return;
+        return false;
     }
     let base = format!(
         "/api/v1/pods?fieldSelector=spec.nodeName%3D{}",
@@ -347,10 +351,11 @@ async fn sync_mirrors(
         Ok(v) => v,
         Err(e) => {
             eprintln!("krab-agent: static mirror sync: {e}");
-            return;
+            return false;
         }
     };
     let (owns, doomed) = classify_mirrors(&live, &items, node);
+    let mut conflict = false;
     for it in doomed {
         eprintln!(
             "krab-agent: static mirror sync: reclaiming API pod {}/{} uid {}",
@@ -372,7 +377,7 @@ async fn sync_mirrors(
                     mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid));
                     logged.remove(key);
                 }
-                Ok(None) => {}
+                Ok(None) => conflict = true,
                 Err(msg) => {
                     if logged
                         .insert(key.clone(), msg.clone())
@@ -386,6 +391,7 @@ async fn sync_mirrors(
         }
     }
     mirrors.retain(|k, (u, _)| live.get(k).is_some_and(|p| uid(p) == u));
+    conflict
 }
 
 pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bool) {
@@ -515,7 +521,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                 }
                 if statics && (sync_now || ticks.is_multiple_of(ENSURE_EVERY)) {
                     sync_now = false;
-                    sync_mirrors(
+                    if sync_mirrors(
                         &c,
                         &store,
                         &node,
@@ -524,7 +530,10 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                         &mut pending_del,
                         &mut logged,
                     )
-                    .await;
+                    .await
+                    {
+                        sync_now = true;
+                    }
                     // status writes consumed before the mirror uid was known
                     // must ride the mirror now: the last cache skips unchanged
                     // bodies, so this re-queue is cheap
@@ -746,5 +755,228 @@ mod tests {
             .map(|p| format!("{}/{}", ns(p), name(p)))
             .collect();
         assert_eq!(dead, ["default/gone", "kube-system/a", "default/edit"]);
+    }
+
+    #[derive(Clone)]
+    struct Recreate {
+        state: Arc<std::sync::Mutex<RecreateState>>,
+    }
+
+    struct RecreateState {
+        t0: std::time::Instant,
+        old: Value,
+        terminating: Option<std::time::Instant>,
+        gone: bool,
+        conflicts: usize,
+        created_after: Option<f64>,
+        status_patched: bool,
+    }
+
+    impl RecreateState {
+        fn settle(&mut self) {
+            let done = self.terminating.is_some_and(|t| {
+                !self.gone && t.elapsed() >= std::time::Duration::from_millis(800)
+            });
+            if done {
+                self.gone = true;
+            }
+        }
+    }
+
+    fn json_response(
+        code: u16,
+        body: &Value,
+    ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+        hyper::Response::builder()
+            .status(code)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                body.to_string(),
+            )))
+            .unwrap()
+    }
+
+    fn stale_mirror() -> Value {
+        json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p1", "namespace": "default", "uid": "api-old",
+                "annotations": {"kubernetes.io/config.mirror": "old-uid",
+                    "kubernetes.io/config.hash": "h0"}},
+            "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "busybox"}]},
+            "status": {"phase": "Running"}})
+    }
+
+    fn manifest_p1() -> Value {
+        json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p1", "namespace": "default", "uid": "new-uid",
+                "annotations": {"krab.io/source": "static", "krab.io/static-hash": "h1",
+                    "krab.io/static-path": "/etc/krab/p1.yaml"}},
+            "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "busybox"}]},
+            "status": {"phase": "Running"}})
+    }
+
+    async fn handle(
+        api: Recreate,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> std::io::Result<hyper::Response<http_body_util::Full<bytes::Bytes>>> {
+        use bytes::Buf;
+        use http_body_util::BodyExt;
+        let method = req.method().to_string();
+        let path = req.uri().path().to_string();
+        let mut body = Value::Null;
+        if let Ok(collected) = req.into_body().collect().await {
+            let mut buf = collected.aggregate();
+            let mut raw = vec![0u8; buf.remaining()];
+            buf.copy_to_slice(&mut raw);
+            if !raw.is_empty() {
+                body = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            }
+        }
+        let mut st = api.state.lock().unwrap();
+        st.settle();
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/api/v1/pods") => {
+                let items: Vec<Value> = if st.gone {
+                    vec![]
+                } else {
+                    vec![st.old.clone()]
+                };
+                Ok(json_response(
+                    200,
+                    &json!({"metadata": {"resourceVersion": "7"}, "items": items}),
+                ))
+            }
+            ("POST", "/api/v1/namespaces/default/pods") => {
+                if !st.gone {
+                    st.conflicts += 1;
+                    return Ok(json_response(409, &json!({"kind": "Status", "code": 409})));
+                }
+                if st.created_after.is_none() {
+                    st.created_after = Some(st.t0.elapsed().as_secs_f64());
+                }
+                let mut obj = body.clone();
+                obj["metadata"]["uid"] = json!("api-new");
+                st.old = obj.clone();
+                Ok(json_response(201, &obj))
+            }
+            ("GET", "/api/v1/namespaces/default/pods/p1") => {
+                if st.gone && st.created_after.is_none() {
+                    return Ok(json_response(404, &json!({"kind": "Status", "code": 404})));
+                }
+                Ok(json_response(200, &st.old.clone()))
+            }
+            ("DELETE", "/api/v1/namespaces/default/pods/p1") => {
+                if st.gone {
+                    return Ok(json_response(404, &json!({"kind": "Status", "code": 404})));
+                }
+                if st.terminating.is_none() {
+                    st.terminating = Some(std::time::Instant::now());
+                }
+                Ok(json_response(200, &st.old.clone()))
+            }
+            ("PATCH", "/api/v1/namespaces/default/pods/p1/status") => {
+                st.status_patched = true;
+                Ok(json_response(200, &st.old.clone()))
+            }
+            _ => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
+        }
+    }
+
+    async fn serve_api(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        api: Recreate,
+    ) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acc, api) = (acceptor.clone(), api.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls);
+                let svc = hyper::service::service_fn(move |req| {
+                    let api = api.clone();
+                    async move { handle(api, req).await }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    }
+
+    async fn recreate_fixture() -> (tempfile::TempDir, Arc<Client>, Recreate) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let acceptor = krab_tls::tls::acceptor(&pki).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api = Recreate {
+            state: Arc::new(std::sync::Mutex::new(RecreateState {
+                t0: std::time::Instant::now(),
+                old: stale_mirror(),
+                terminating: None,
+                gone: false,
+                conflicts: 0,
+                created_after: None,
+                status_patched: false,
+            })),
+        };
+        tokio::spawn(serve_api(listener, acceptor, api.clone()));
+        std::fs::write(dir.path().join("ca-test.pem"), pki.ca_cert_pem.as_bytes()).unwrap();
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority: ca-test.pem\n    server: https://127.0.0.1:{}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            port
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
+        (dir, client, api)
+    }
+
+    // A recreated manifest (new uid) collides with its terminating stale mirror:
+    // the first create conflicts, the reclaim delete takes time to finalize, and
+    // the retake must land on the next 300 ms retry, not on the 15 s periodic
+    // ensure. The Pod status must then ride the mirror.
+    #[tokio::test]
+    async fn a_mirror_conflicting_with_a_stale_object_is_retaken_on_the_next_tick() {
+        let (_dir, client, api) = recreate_fixture().await;
+        let store = MemStore::new(1 << 20, 16);
+        store.put("nodes/n1", |_| {
+            bytes::Bytes::from_static(br#"{"metadata": {"uid": "node-uid"}}"#)
+        });
+        let handle = tokio::spawn(run(client, store.clone(), "n1".to_string(), true));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        store.put("pods/default/p1", |_| {
+            bytes::Bytes::from(manifest_p1().to_string())
+        });
+        api.state.lock().unwrap().t0 = std::time::Instant::now();
+        let mut got = (false, false);
+        for _ in 0..100 {
+            got = {
+                let st = api.state.lock().unwrap();
+                (st.created_after.is_some(), st.status_patched)
+            };
+            if got.0 && got.1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let st = api.state.lock().unwrap();
+        let created = st
+            .created_after
+            .expect("a conflicting stale mirror must be retaken, not waited on");
+        assert!(
+            created < 2.5,
+            "mirror retake took {created}s after the manifest event, want one short retry cycle"
+        );
+        assert!(
+            st.conflicts > 0,
+            "the fixture must exercise the create-409 conflict path"
+        );
+        assert!(st.status_patched, "status must ride the retaken mirror");
+        assert!(got.0 && got.1);
+        handle.abort();
     }
 }
