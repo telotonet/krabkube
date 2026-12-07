@@ -21,7 +21,7 @@ pub struct Ctx<'a> {
     pub cluster_domain: &'a str,
     pub pod_ip: &'a str,
     pub pod_ip6: &'a str,
-    pub host_ip: &'a str,
+    pub host_ips: &'a [&'a str],
     pub subpaths: Option<&'a Path>,
     pub allow_host_network: bool,
     pub allow_caps: &'a [String],
@@ -831,7 +831,13 @@ fn field_ref(ctx: &Ctx, path: &str) -> Result<String, String> {
         }
         "status.podIPs" if !ctx.pod_ip6.is_empty() => format!("{},{}", ctx.pod_ip, ctx.pod_ip6),
         "status.podIP" | "status.podIPs" => ctx.pod_ip.to_string(),
-        "status.hostIP" | "status.hostIPs" => ctx.host_ip.to_string(),
+        "status.hostIP" => ctx
+            .host_ips
+            .first()
+            .copied()
+            .unwrap_or_default()
+            .to_string(),
+        "status.hostIPs" => ctx.host_ips.join(","),
         _ => return Err(format!("unsupported fieldPath: {path}")),
     })
 }
@@ -1371,7 +1377,7 @@ pub(super) fn container_spec_with_volume_paths(
                 .into(),
         );
     }
-    if host_net && ctx.host_ip.is_empty() {
+    if host_net && ctx.host_ips.is_empty() {
         return Err("hostNetwork: the node has no InternalIP yet".into());
     }
     let privileged = c["securityContext"]["privileged"].as_bool() == Some(true);
@@ -1408,7 +1414,13 @@ pub(super) fn container_spec_with_volume_paths(
         dns_mode: dns.mode,
         dns_nameservers: dns.nameservers,
         network: (!host_net).then(|| network.to_string()),
-        host_network: host_net.then(|| ctx.host_ip.to_string()),
+        host_network: host_net.then(|| {
+            ctx.host_ips
+                .first()
+                .copied()
+                .unwrap_or_default()
+                .to_string()
+        }),
         cap_add,
         cap_drop,
         privileged,
@@ -1484,7 +1496,7 @@ mod tests {
             cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
             pod_ip: "10.1.1.1",
             pod_ip6: "fd00:1::5",
-            host_ip: "",
+            host_ips: &[],
             subpaths: None,
             allow_host_network: false,
             allow_caps: &[],
@@ -1561,7 +1573,7 @@ mod tests {
                 cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "",
                 pod_ip6: "",
-                host_ip: "",
+                host_ips: &[],
                 subpaths: None,
                 allow_host_network: false,
                 allow_caps: &[],
@@ -1632,7 +1644,7 @@ mod tests {
                 cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "",
                 pod_ip6: "",
-                host_ip: "",
+                host_ips: &[],
                 subpaths: None,
                 allow_host_network: false,
                 allow_caps: &[],
@@ -2100,7 +2112,7 @@ mod tests {
             cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
             pod_ip: "10.1.1.1",
             pod_ip6: "",
-            host_ip: "10.0.0.1",
+            host_ips: &["10.0.0.1"],
             subpaths: None,
             allow_host_network: false,
             allow_caps: &[],
@@ -2138,6 +2150,37 @@ mod tests {
     }
 
     #[test]
+    fn field_ref_expands_host_ip_and_host_ips() {
+        let st = MemStore::new(1 << 20, 16);
+        let pod = json!({
+            "metadata": {"name": "p", "namespace": "default", "uid": "u1"},
+            "spec": {}
+        });
+        let ctx = Ctx {
+            store: &st,
+            pod: &pod,
+            node: "n1",
+            cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
+            pod_ip: "",
+            pod_ip6: "",
+            host_ips: &["10.0.0.5", "fd00::5"],
+            subpaths: None,
+            allow_host_network: false,
+            allow_caps: &[],
+            allow_privileged: false,
+        };
+        let ok = |path: &str| -> String {
+            let c = json!({"name": "c", "env": [
+                {"name": "Z", "valueFrom": {"fieldRef": {"fieldPath": path}}}
+            ]});
+            let env: BTreeMap<String, String> = build_env(&ctx, &c).unwrap().into_iter().collect();
+            env["Z"].clone()
+        };
+        assert_eq!(ok("status.hostIP"), "10.0.0.5");
+        assert_eq!(ok("status.hostIPs"), "10.0.0.5,fd00::5");
+    }
+
+    #[test]
     fn resource_field_ref_rejects_broken_refs_like_the_kubelet() {
         let st = MemStore::new(1 << 20, 16);
         let pod = json!({
@@ -2156,7 +2199,7 @@ mod tests {
             cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
             pod_ip: "10.1.1.1",
             pod_ip6: "",
-            host_ip: "10.0.0.1",
+            host_ips: &["10.0.0.1"],
             subpaths: None,
             allow_host_network: false,
             allow_caps: &[],
@@ -2340,7 +2383,7 @@ mod tests {
                 cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "10.0.0.5",
                 pod_ip6: "",
-                host_ip: "10.0.0.5",
+                host_ips: &["10.0.0.5"],
                 subpaths: None,
                 allow_host_network: allow,
                 allow_caps: &[],
@@ -2388,7 +2431,7 @@ mod tests {
                 cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "10.0.0.5",
                 pod_ip6: "",
-                host_ip: "10.0.0.5",
+                host_ips: &["10.0.0.5"],
                 subpaths: None,
                 allow_host_network: true,
                 allow_caps: &[],
@@ -2484,7 +2527,7 @@ mod tests {
                 cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "10.0.0.5",
                 pod_ip6: "",
-                host_ip: "10.0.0.5",
+                host_ips: &["10.0.0.5"],
                 subpaths: None,
                 allow_host_network: true,
                 allow_caps: &[],
@@ -2586,7 +2629,7 @@ mod tests {
             cluster_domain: "cluster.example",
             pod_ip: "10.42.0.5",
             pod_ip6: "",
-            host_ip: "10.0.0.5",
+            host_ips: &["10.0.0.5"],
             subpaths: None,
             allow_host_network: false,
             allow_caps: &[],
@@ -2630,7 +2673,7 @@ mod tests {
                 cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "10.0.0.5",
                 pod_ip6: "",
-                host_ip: "10.0.0.5",
+                host_ips: &["10.0.0.5"],
                 subpaths: None,
                 allow_host_network: true,
                 allow_caps: &[],
@@ -2679,7 +2722,7 @@ mod tests {
                 cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "10.0.0.5",
                 pod_ip6: "",
-                host_ip: "10.0.0.5",
+                host_ips: &["10.0.0.5"],
                 subpaths: None,
                 allow_host_network: true,
                 allow_caps: &[],
@@ -2781,7 +2824,7 @@ mod tests {
                 cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
                 pod_ip: "",
                 pod_ip6: "",
-                host_ip: "",
+                host_ips: &[],
                 subpaths: None,
                 allow_host_network: false,
                 allow_caps: &[],

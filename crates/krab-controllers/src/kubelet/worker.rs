@@ -521,15 +521,33 @@ impl<R: Runtime> Worker<R> {
             .unwrap_or_default()
     }
 
+    fn host_ips(&self) -> Vec<String> {
+        let Some(addrs) = util::get(&self.sh.store, &format!("nodes/{}", self.sh.cfg.node_name))
+            .and_then(|n| n["status"]["addresses"].as_array().cloned())
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for want in ["InternalIP", "ExternalIP"] {
+            for a in &addrs {
+                if a["type"] != want {
+                    continue;
+                }
+                let Ok(ip) = a["address"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .parse::<std::net::IpAddr>()
+                else {
+                    continue;
+                };
+                out.push(ip.to_string());
+            }
+        }
+        out
+    }
+
     fn host_ip(&self) -> String {
-        util::get(&self.sh.store, &format!("nodes/{}", self.sh.cfg.node_name))
-            .and_then(|n| {
-                n["status"]["addresses"].as_array()?.iter().find_map(|a| {
-                    (a["type"] == "InternalIP")
-                        .then(|| a["address"].as_str().map(str::to_string))?
-                })
-            })
-            .unwrap_or_default()
+        self.host_ips().into_iter().next().unwrap_or_default()
     }
 
     fn desired_aliases(&self) -> Vec<String> {
@@ -1353,7 +1371,13 @@ impl<R: Runtime> Worker<R> {
         } else {
             self.desired_aliases()
         };
-        let host_ip = self.host_ip();
+        let host_ips = self.host_ips();
+        let host_ip_refs: Vec<&str> = host_ips.iter().map(String::as_str).collect();
+        let host_ip = host_ip_refs
+            .first()
+            .copied()
+            .unwrap_or_default()
+            .to_string();
         let host_network = self.pod["spec"]["hostNetwork"].as_bool() == Some(true);
         let pod_ip = if host_network {
             host_ip.clone()
@@ -1378,7 +1402,7 @@ impl<R: Runtime> Worker<R> {
             cluster_domain: &sh.cfg.cluster_domain,
             pod_ip: &pod_ip,
             pod_ip6: &pod_ip6,
-            host_ip: &host_ip,
+            host_ips: &host_ip_refs,
             subpaths: Some(&pins),
             allow_host_network: sh.cfg.allow_host_network,
             allow_caps: &sh.cfg.allow_caps,
@@ -2472,7 +2496,7 @@ impl<R: Runtime> Worker<R> {
                 .unwrap_or_default(),
             _ => (String::new(), String::new()),
         };
-        let host_ip = self.host_ip();
+        let host_ips = self.host_ips();
         let uid = self.uid.clone();
         let observed_generation = self.pod["metadata"]["generation"]
             .as_i64()
@@ -2488,9 +2512,13 @@ impl<R: Runtime> Worker<R> {
             let st = &mut p["status"];
             st["phase"] = json!(phase);
             st["observedGeneration"] = json!(observed_generation);
-            if !host_ip.is_empty() {
-                st["hostIP"] = json!(host_ip);
-                st["hostIPs"] = json!([{"ip": host_ip}]);
+            if !host_ips.is_empty() {
+                st["hostIP"] = json!(host_ips[0]);
+                if host_ips.len() == 2 {
+                    st["hostIPs"] = json!([{"ip": host_ips[0]}, {"ip": host_ips[1]}]);
+                } else {
+                    st["hostIPs"] = json!([{"ip": host_ips[0]}]);
+                }
             }
             if pod_ip.is_empty() {
                 if let Some(o) = st.as_object_mut() {
@@ -2828,6 +2856,50 @@ mod tests {
                 assert!(status["podIPs"].is_null(), "{scheme}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_pod_status_publishes_the_node_host_ips_like_the_kubelet() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        util::create(
+            &sh.store,
+            "nodes/node",
+            json!({"metadata":{"name":"node"}, "status":{"addresses":
+                [{"type":"ExternalIP","address":"203.0.113.9"},
+                 {"type":"InternalIP","address":"not-an-ip"},
+                 {"type":"InternalIP","address":"10.0.0.5"},
+                 {"type":"InternalIP","address":"fd00::5"}]}}),
+        );
+        let key = "pods/default/p";
+        let pod = json!({
+            "metadata":{"namespace":"default", "name":"p", "uid":"u1"},
+            "spec":{"enableServiceLinks":false, "containers":[{"name":"app","image":"app:1"}]}
+        });
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh.clone(), key.into(), pod);
+        worker.write_status();
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["hostIP"], "10.0.0.5");
+        assert_eq!(status["hostIPs"], json!([{"ip": "10.0.0.5"}]));
+        util::update(&sh.store, "nodes/node", |n| {
+            n["status"]["addresses"] = json!([{"type":"InternalIP","address":"10.0.0.5"},
+                       {"type":"InternalIP","address":"fd00::5"}]);
+            true
+        });
+        worker.write_status();
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["hostIP"], "10.0.0.5");
+        assert_eq!(
+            status["hostIPs"],
+            json!([{"ip": "10.0.0.5"}, {"ip": "fd00::5"}])
+        );
     }
 
     #[tokio::test]
