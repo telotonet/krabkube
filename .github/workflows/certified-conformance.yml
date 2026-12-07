@@ -62,3 +62,4 @@ jobs:
             bench/certified/e2e.log
             bench/certified/junit_01.xml
             bench/certified/results.tar.gz
+            bench/certified/*-agent.log

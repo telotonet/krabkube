@@ -72,6 +72,21 @@ fn startup_resources(container: &Value, spec: &ContainerSpec) -> Value {
     Value::Object(resources)
 }
 
+// Resize status mirrors only compute resources: upstream allocates cpu and
+// memory, and other schedulable resources such as ephemeral-storage stay out
+// of the container's status.resources and status.allocatedResources.
+fn compute_only(requests: &Value) -> Value {
+    let mut kept = Map::new();
+    if let Some(map) = requests.as_object() {
+        for name in RESIZABLE_LIMITS {
+            if let Some(value) = map.get(name) {
+                kept.insert((*name).to_string(), value.clone());
+            }
+        }
+    }
+    Value::Object(kept)
+}
+
 fn with_requests(container: &Value, requests: &Value) -> Value {
     let mut container = container.clone();
     if requests.is_null() {
@@ -2025,7 +2040,7 @@ impl<R: Runtime> Worker<R> {
                     .pointer("/resources/requests")
                     .filter(|r| !r.is_null())
                 {
-                    resources.insert("requests".into(), requests.clone());
+                    resources.insert("requests".into(), compute_only(requests));
                 } else {
                     resources.remove("requests");
                 }
@@ -2457,8 +2472,13 @@ impl<R: Runtime> Worker<R> {
         }
         if c.startup_resources_verified
             && let Some(encoded) = info.and_then(|c| c.labels.get(STARTUP_RESOURCES))
-            && let Ok(Value::Object(resources)) = serde_json::from_str::<Value>(encoded)
+            && let Ok(Value::Object(mut resources)) = serde_json::from_str::<Value>(encoded)
         {
+            for key in ["requests", "limits"] {
+                if let Some(map) = resources.get_mut(key).and_then(Value::as_object_mut) {
+                    map.retain(|name, _| RESIZABLE_LIMITS.contains(&name.as_str()));
+                }
+            }
             if let Some(requests) = resources.get("requests") {
                 st["allocatedResources"] = requests.clone();
             }
@@ -3676,6 +3696,40 @@ mod tests {
         assert_eq!(
             status["allocatedResources"],
             desired["resources"]["requests"]
+        );
+    }
+
+    #[test]
+    fn resize_status_publishes_only_compute_resources() {
+        let desired = json!({"name":"app", "resources":{
+            "requests":{"cpu":"20m","memory":"35Mi","ephemeral-storage":"1"}
+        }});
+        let mut slot = CState::new(&desired);
+        slot.id = Some("c1".into());
+        slot.startup_resources_verified = true;
+        slot.info = Some(ContainerInfo {
+            state: "running".into(),
+            labels: [(
+                STARTUP_RESOURCES.into(),
+                json!({"requests":{"cpu":"20m","memory":"35Mi","ephemeral-storage":"1"}})
+                    .to_string(),
+            )]
+            .into(),
+            ..Default::default()
+        });
+        type NativeWorker = Worker<krab_runtime::native::Native>;
+        let status = NativeWorker::container_status(&slot, "native", Role::Main);
+        assert_eq!(
+            status["allocatedResources"],
+            json!({"cpu":"20m","memory":"35Mi"})
+        );
+        assert_eq!(
+            status["resources"]["requests"],
+            json!({"cpu":"20m","memory":"35Mi"})
+        );
+        assert_eq!(
+            compute_only(&desired["resources"]["requests"]),
+            json!({"cpu":"20m","memory":"35Mi"})
         );
     }
 

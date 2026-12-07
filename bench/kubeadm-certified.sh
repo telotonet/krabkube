@@ -329,6 +329,11 @@ tar -xzf "$archive" -C "$TMP"
 find "$TMP/plugins/e2e/results" -name e2e.log -exec cp {} "$OUT/e2e.log" \;
 find "$TMP/plugins/e2e/results" -name junit_01.xml -exec cp {} "$OUT/junit_01.xml" \;
 [[ -s "$OUT/e2e.log" && -s "$OUT/junit_01.xml" ]] || { echo "e2e.log or junit_01.xml missing from results" >&2; exit 1; }
+if [[ -n "$DEBUG_FOCUS" ]]; then
+  for pair in "$K1:krab1" "$K2:krab2"; do
+    docker logs "${pair%%:*}" >"$OUT/${pair##*:}-agent.log" 2>&1 || true
+  done
+fi
 
 /usr/bin/python3 - "$OUT/junit_01.xml" "$DEBUG_FOCUS" "$minor" "$TMP/conformance.yaml" <<'EOPY'
 import html
