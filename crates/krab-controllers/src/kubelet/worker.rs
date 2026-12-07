@@ -231,6 +231,11 @@ impl CState {
         self.state() == "running" && (self.started || !self.spec[Kind::Startup.field()].is_object())
     }
 
+    fn has_ever_started(&self) -> bool {
+        self.restarts + self.docker_restarts > 0
+            || matches!(self.state(), "running" | "exited" | "dead")
+    }
+
     fn is_ready(&self) -> bool {
         self.has_started() && (self.ready || !self.spec[Kind::Readiness.field()].is_object())
     }
@@ -669,7 +674,14 @@ impl<R: Runtime> Worker<R> {
                     ok = false;
                     continue;
                 }
-                self.slot(role, i).restarts = prev + 1;
+                if matches!(
+                    c.state.as_str(),
+                    "running" | "exited" | "dead" | "restarting"
+                ) {
+                    self.slot(role, i).restarts = prev + 1;
+                } else {
+                    self.slot(role, i).restarts = prev;
+                }
                 continue;
             }
             if let Err(e) = self.sh.rt.disable_auto_restart(&mut c).await {
@@ -2281,10 +2293,8 @@ impl<R: Runtime> Worker<R> {
                 c.done
             }
         });
-        let all_started = self.main.iter().all(|c| c.id.is_some());
-        let main_started = self.main.iter().any(|c| {
-            c.restarts + c.docker_restarts > 0 || matches!(c.state(), "running" | "exited" | "dead")
-        });
+        let all_started = self.main.iter().all(|c| c.has_ever_started());
+        let main_started = self.main.iter().any(|c| c.has_ever_started());
         let term: Vec<i64> = self
             .main
             .iter()
@@ -3142,6 +3152,135 @@ mod tests {
         };
         assert_eq!(condition("ContainersReady"), "True");
         assert_eq!(condition("Ready"), "True");
+    }
+
+    #[tokio::test]
+    async fn an_adopted_created_only_container_waits_behind_the_sidecar_gate() {
+        let (rt, sh) = sidecar_shared();
+        let sidecar = json!({
+            "name": "web",
+            "image": "web:1",
+            "restartPolicy": "Always",
+            "startupProbe": {
+                "exec": {"command": ["/bin/false"]},
+                "failureThreshold": 2,
+                "periodSeconds": 1
+            }
+        });
+        let pod = json!({
+            "metadata": {"namespace": "default", "name": "p", "uid": "u1"},
+            "spec": {
+                "enableServiceLinks": false,
+                "restartPolicy": "Always",
+                "initContainers": [sidecar],
+                "containers": [{"name": "app", "image": "app:1"}]
+            }
+        });
+        let key = "pods/default/p";
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh.clone(), key.into(), pod);
+        worker.adopted = true;
+        running_sidecar(&rt, &mut worker);
+        worker.init[0].done = true;
+        let created = ContainerInfo {
+            id: "c2".into(),
+            name: "app".into(),
+            state: "created".into(),
+            ..Default::default()
+        };
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert("c2".into(), created.clone());
+        worker.main[0].id = Some("c2".into());
+        worker.main[0].info = Some(created);
+        rt.set_exec("web", 1);
+
+        worker.sync().await;
+
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["phase"], "Pending", "the app never started");
+        let app = &status["containerStatuses"][0];
+        assert_eq!(app["state"]["waiting"]["reason"], "ContainerCreating");
+        assert_eq!(app["started"], false);
+        assert_eq!(app["restartCount"], 0);
+        assert_eq!(status["initContainerStatuses"][0]["started"], false);
+        let condition = |kind: &str| {
+            status["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == kind)
+                .unwrap()["status"]
+                .clone()
+        };
+        assert_eq!(condition("Initialized"), "False");
+        assert_eq!(condition("ContainersReady"), "False");
+
+        rt.set_exec("web", 0);
+        worker.init[0].next_probe[Kind::Startup as usize] = Some(Instant::now());
+        worker.sync().await;
+        worker.sync().await;
+
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert!(status["containerStatuses"][0]["state"]["running"].is_object());
+        assert_eq!(status["phase"], "Running");
+        let condition = |kind: &str| {
+            status["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == kind)
+                .unwrap()["status"]
+                .clone()
+        };
+        assert_eq!(condition("Initialized"), "True");
+        assert_eq!(condition("ContainersReady"), "True");
+    }
+
+    #[tokio::test]
+    async fn adopting_a_created_only_container_with_changed_spec_is_not_a_restart() {
+        let (rt, sh) = sidecar_shared();
+        let pod = json!({
+            "metadata": {"namespace": "default", "name": "p", "uid": "u1"},
+            "spec": {
+                "enableServiceLinks": false,
+                "restartPolicy": "Always",
+                "containers": [{"name": "app", "image": "app:2"}]
+            }
+        });
+        util::create(&sh.store, "pods/default/p", pod.clone());
+        let mut worker = Worker::new(sh.clone(), "pods/default/p".into(), pod);
+        rt.st.lock().unwrap().containers.insert(
+            "c1".into(),
+            ContainerInfo {
+                id: "c1".into(),
+                name: "krab_default_p_app".into(),
+                image: "app:1".into(),
+                state: "created".into(),
+                labels: [
+                    ("krab.io/managed".into(), "true".into()),
+                    ("krab.io/uid".into(), "u1".into()),
+                    ("krab.io/container".into(), "app".into()),
+                    (
+                        SPEC_HASH.into(),
+                        spec_hash(&json!({"name": "app", "image": "app:1"})),
+                    ),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        );
+
+        assert!(worker.adopt().await);
+
+        assert_eq!(
+            worker.main[0].restarts, 0,
+            "a container that never started was not restarted"
+        );
+        assert!(worker.main[0].id.is_none());
+        assert!(rt.st.lock().unwrap().containers.is_empty());
     }
 
     #[test]
