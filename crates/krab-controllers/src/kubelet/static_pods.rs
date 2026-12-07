@@ -159,27 +159,35 @@ fn load_one(path: &Path, node_name: &str) -> Result<StaticPod, String> {
     })
 }
 
-pub fn load_static_pods(dir: &Path, node_name: &str) -> (Vec<StaticPod>, Vec<LoadError>) {
+fn list_manifests(dir: &Path) -> Result<BTreeMap<String, PathBuf>, std::io::Error> {
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let ext_ok = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "yaml" | "yml" | "json"))
-                .unwrap_or(false);
-            if ext_ok {
-                files.insert(
-                    path.file_name().unwrap().to_string_lossy().into_owned(),
-                    path,
-                );
-            }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(error) => return Err(error),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "yaml" | "yml" | "json"))
+            .unwrap_or(false);
+        if ext_ok {
+            files.insert(
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                path,
+            );
         }
     }
+    Ok(files)
+}
+
+pub fn load_static_pods(dir: &Path, node_name: &str) -> (Vec<StaticPod>, Vec<LoadError>) {
+    let files = list_manifests(dir).unwrap_or_default();
     let mut pods = Vec::new();
     let mut errors = Vec::new();
     for (_, path) in files {
@@ -242,9 +250,28 @@ fn stamp(sp: &StaticPod) -> Value {
 /// Reconcile the manifest directory into the local store. Static Pods own
 /// their store key: a manifest replaces an API Pod of the same namespace and
 /// name, as kubelet rejects colliding API Pods. A manifest that exists but
-/// does not parse keeps its last valid object; removing the file deletes it.
+/// does not parse keeps its last valid object; removing the file deletes it,
+/// while a directory that merely cannot be scanned changes nothing. An edit
+/// to a manifest of a Pod that already reached a terminal phase recreates the
+/// store object, so the next worker starts fresh like under kubelet.
 pub fn sync_store(store: &MemStore, dir: &Path, node_name: &str) -> Vec<LoadError> {
-    let (loaded, mut errors) = load_static_pods(dir, node_name);
+    let files = match list_manifests(dir) {
+        Ok(files) => files,
+        Err(error) => {
+            return vec![LoadError {
+                path: dir.to_path_buf(),
+                message: format!("manifest directory is not readable: {error}"),
+            }];
+        }
+    };
+    let mut loaded = Vec::new();
+    let mut errors = Vec::new();
+    for (_, path) in files {
+        match load_one(&path, node_name) {
+            Ok(p) => loaded.push(p),
+            Err(message) => errors.push(LoadError { path, message }),
+        }
+    }
     let mut by_key: BTreeMap<String, &StaticPod> = BTreeMap::new();
     for sp in &loaded {
         let key = store_key(&sp.pod);
@@ -269,16 +296,35 @@ pub fn sync_store(store: &MemStore, dir: &Path, node_name: &str) -> Vec<LoadErro
             continue;
         }
         let path = util::s(&pod, PATH_PTR);
-        if !path.is_empty() && Path::new(path).is_file() {
+        if path.is_empty() {
+            util::delete(store, &key);
             continue;
         }
-        util::delete(store, &key);
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => continue,
+            _ => {
+                util::delete(store, &key);
+                continue;
+            }
+        }
+        let moved = loaded
+            .iter()
+            .any(|sp| sp.path == Path::new(&path) && store_key(&sp.pod) != key);
+        if moved {
+            util::delete(store, &key);
+        }
     }
     for (key, sp) in by_key {
         let hash = format!("{:032x}", sp.hash);
         match util::get(store, &key) {
             Some(cur) if is_static(&cur) && util::uid(&cur) == sp.uid => {
                 if util::s(&cur, HASH_PTR) == hash {
+                    continue;
+                }
+                if matches!(util::s(&cur, "/status/phase"), "Failed" | "Succeeded") {
+                    util::delete(store, &key);
+                    util::create(store, &key, stamp(sp));
                     continue;
                 }
                 let manifest = stamp(sp);
@@ -517,6 +563,121 @@ mod tests {
         sync_store(&store, &d, "node-a");
         let stored = util::get(&store, "pods/default/a").expect("static pod");
         assert!(stored["status"]["phase"].is_null());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unreadable_manifest_directory_changes_nothing() {
+        let d = tmp("unreadable");
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&good_pod("a")).unwrap(),
+        );
+        let store = MemStore::new(1 << 22, 1024);
+        sync_store(&store, &d, "node-a");
+        assert!(util::get(&store, "pods/default/a").is_some());
+        let body = fs::read(d.join("a.yaml")).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        fs::write(&d, "not a directory").unwrap();
+        let errors = sync_store(&store, &d, "node-a");
+        assert!(
+            errors.iter().any(|e| e.message.contains("not readable")),
+            "{errors:?}"
+        );
+        assert!(
+            util::get(&store, "pods/default/a").is_some(),
+            "a directory that cannot be scanned is not an empty directory"
+        );
+        fs::remove_file(&d).unwrap();
+        fs::create_dir_all(&d).unwrap();
+        sync_store(&store, &d, "node-a");
+        assert!(
+            util::get(&store, "pods/default/a").is_none(),
+            "an empty directory still deletes the Pods"
+        );
+        fs::write(d.join("a.yaml"), &body).unwrap();
+        sync_store(&store, &d, "node-a");
+        assert!(util::get(&store, "pods/default/a").is_some());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_edited_namespace_replaces_the_old_store_key() {
+        let d = tmp("ns-edit");
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&good_pod("a")).unwrap(),
+        );
+        let store = MemStore::new(1 << 22, 1024);
+        sync_store(&store, &d, "node-a");
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "a", "namespace": "kube-system"},
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.37"}]}
+            }))
+            .unwrap(),
+        );
+        sync_store(&store, &d, "node-a");
+        let keys: Vec<String> = util::list(&store, "pods/")
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+        assert_eq!(keys, vec!["pods/kube-system/a".to_string()]);
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&good_pod("a")).unwrap(),
+        );
+        sync_store(&store, &d, "node-a");
+        let keys: Vec<String> = util::list(&store, "pods/")
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+        assert_eq!(keys, vec!["pods/default/a".to_string()]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_edit_after_a_terminal_phase_restarts_the_pod() {
+        let d = tmp("terminal-edit");
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&good_pod("a")).unwrap(),
+        );
+        let store = MemStore::new(1 << 22, 1024);
+        sync_store(&store, &d, "node-a");
+        let uid = util::uid(&util::get(&store, "pods/default/a").unwrap()).to_string();
+        util::update(&store, "pods/default/a", |p| {
+            p["status"]["phase"] = json!("Failed");
+            p["status"]["reason"] = json!("UnexpectedAdmissionError");
+            true
+        });
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "a"},
+                "spec": {"containers": [{"name": "c", "image": "alpine:3"}]}
+            }))
+            .unwrap(),
+        );
+        sync_store(&store, &d, "node-a");
+        let edited = util::get(&store, "pods/default/a").unwrap();
+        assert_eq!(edited["spec"]["containers"][0]["image"], "alpine:3");
+        assert!(
+            edited["status"].get("phase").is_none(),
+            "an edit over a terminal phase starts the status fresh, like a recreated Pod"
+        );
+        assert_eq!(util::uid(&edited), uid, "the Pod keeps its identity");
         let _ = fs::remove_dir_all(&d);
     }
 
