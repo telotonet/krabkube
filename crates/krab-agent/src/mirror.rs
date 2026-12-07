@@ -33,7 +33,7 @@ pub fn sanitize(pod: &mut Value) {
 pub(crate) fn owns_condition(ty: &str) -> bool {
     matches!(
         ty,
-        "PodScheduled" | "Initialized" | "ContainersReady" | "Ready"
+        "PodScheduled" | "Initialized" | "ContainersReady" | "Ready" | "PodResizeInProgress"
     )
 }
 

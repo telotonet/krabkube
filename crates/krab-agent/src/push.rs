@@ -17,6 +17,13 @@ fn owned_status(pod: &Value) -> Value {
     let mut status = pod["status"].clone();
     if let Some(conditions) = status.get_mut("conditions").and_then(Value::as_array_mut) {
         conditions.retain(|c| c["type"].as_str().is_some_and(owns_condition));
+        if !conditions.is_empty()
+            && !conditions
+                .iter()
+                .any(|c| c["type"].as_str() == Some("PodResizeInProgress"))
+        {
+            conditions.push(json!({"type": "PodResizeInProgress", "$patch": "delete"}));
+        }
         if conditions.is_empty() {
             status.as_object_mut().unwrap().remove("conditions");
         } else {
@@ -553,8 +560,12 @@ mod tests {
         assert!(patch["status"].get("containerStatuses").is_none());
         assert!(patch["status"].get("podIPs").is_none());
         let conditions = patch["status"]["conditions"].as_array().unwrap();
-        assert_eq!(conditions.len(), 2);
-        assert!(conditions.iter().all(|c| c["status"] == "False"));
+        assert_eq!(conditions.len(), 3);
+        assert!(conditions[..2].iter().all(|c| c["status"] == "False"));
+        assert_eq!(
+            conditions[2],
+            json!({"type": "PodResizeInProgress", "$patch": "delete"})
+        );
         assert!(terminal_eviction(&finished).is_none());
         pod["status"]["phase"] = json!("Succeeded");
         assert!(terminal_eviction(&pod).is_none());
@@ -584,7 +595,11 @@ mod tests {
         assert_eq!(out["conditions"][0]["status"], "False");
         assert_eq!(out["conditions"][0].get("reason"), Some(&Value::Null));
         assert_eq!(out["conditions"][0].get("message"), Some(&Value::Null));
-        assert_eq!(out["conditions"].as_array().unwrap().len(), 1);
+        assert_eq!(out["conditions"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            out["conditions"][1],
+            json!({"type": "PodResizeInProgress", "$patch": "delete"})
+        );
         assert_eq!(pod, original);
         let plain = json!({"metadata": {"uid": "u"}, "spec": {},
             "status": {"phase": "Running", "conditions": [
@@ -592,6 +607,36 @@ mod tests {
         let out = owned_status(&plain);
         assert_eq!(out["conditions"][0].get("reason"), Some(&Value::Null));
         assert_eq!(out["conditions"][0].get("message"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn owned_status_publishes_resize_error_and_retracts_it_when_clear() {
+        let resizing = json!({"metadata": {"uid": "u"}, "spec": {},
+            "status": {"phase": "Running", "conditions": [
+                {"type": "Ready", "status": "True"},
+                {"type": "PodResizeInProgress", "status": "True", "reason": "Error",
+                 "message": "cannot resize container c1: attempting to set memory limit (8192) below current usage (413696)"}]}});
+        let out = owned_status(&resizing);
+        let conditions = out["conditions"].as_array().unwrap();
+        assert_eq!(conditions.len(), 2);
+        assert_eq!(conditions[1]["type"], "PodResizeInProgress");
+        assert_eq!(conditions[1]["status"], "True");
+        assert_eq!(conditions[1]["reason"], "Error");
+        assert!(
+            conditions[1]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("memory limit (8192) below current usage (413696)"))
+        );
+        let cleared = json!({"metadata": {"uid": "u"}, "spec": {},
+            "status": {"phase": "Running", "conditions": [
+                {"type": "Ready", "status": "True"}]}});
+        let out = owned_status(&cleared);
+        let conditions = out["conditions"].as_array().unwrap();
+        assert_eq!(conditions.len(), 2);
+        assert_eq!(
+            conditions[1],
+            json!({"$patch": "delete", "type": "PodResizeInProgress"})
+        );
     }
 
     fn static_pod(uid: &str, image: &str) -> Value {
