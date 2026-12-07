@@ -150,8 +150,18 @@ pub async fn wait_pod_cidr(
     let ip = node_ip
         .or_else(|| detect_ip(&client.authority()))
         .ok_or("cannot detect node ip, pass --node-ip")?;
-    for _ in 0..60 {
-        match node::register(&client, node_name, &ip, 0, &node::runtime_version(runtime)).await {
+    wait_pod_cidr_with(&client, node_name, &ip, runtime, 60).await
+}
+
+async fn wait_pod_cidr_with(
+    client: &Client,
+    node_name: &str,
+    ip: &str,
+    runtime: &str,
+    attempts: u32,
+) -> Result<(String, Option<String>), String> {
+    for i in 0..attempts {
+        match node::register(client, node_name, ip, 0, &node::runtime_version(runtime)).await {
             Ok(n) => {
                 if let (Some(cidr), cidr6) = assigned_pod_cidrs(&n)? {
                     return Ok((cidr.to_string(), cidr6.map(str::to_string)));
@@ -159,7 +169,9 @@ pub async fn wait_pod_cidr(
             }
             Err(e) => eprintln!("krab-agent: register: {e}"),
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        if i + 1 < attempts {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     }
     Err(
         "node has no assigned pod CIDRs (kube-controller-manager needs --allocate-node-cidrs)"

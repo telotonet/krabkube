@@ -77,6 +77,7 @@ fn pressure_cond(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    Starting,
     Ready,
     NotReady,
     Shutdown,
@@ -125,6 +126,11 @@ fn t3() -> [String; 3] {
 fn conditions(phase: Phase, since: &str, p: Pressure, pt: &[String; 3]) -> Value {
     let now = now_rfc();
     let (st, reason, msg) = match phase {
+        Phase::Starting => (
+            "Unknown",
+            "KubeletNotReady",
+            "container runtime has not been checked yet",
+        ),
         Phase::Shutdown => (
             "False",
             "NodeShutdownInProgress",
@@ -223,7 +229,7 @@ pub async fn register(
         node,
         (ip, kport),
         runtime,
-        Phase::Ready,
+        Phase::Starting,
         &now,
         pressure(),
         &pt,
@@ -330,7 +336,7 @@ pub async fn run<R: Runtime>(
     let host = host_info();
     let runtime = runtime_version(rt.name());
     let mut since = now_rfc();
-    let mut last_phase = Phase::Ready;
+    let mut last_phase = Phase::Starting;
     let mut last_pressure = Pressure::default();
     let mut pt = [since.clone(), since.clone(), since.clone()];
     let mut tick = tokio::time::interval(cadence.heartbeat);
@@ -822,7 +828,7 @@ mod registration_tests {
     }
 
     #[tokio::test]
-    async fn register_creates_the_node_ready_and_patches_status() {
+    async fn register_creates_the_node_starting_and_patches_status() {
         let (_dir, client, api) = fixture().await;
         let out = register(&client, "n1", "10.0.0.1", 0, "krab-fake://t")
             .await
@@ -831,9 +837,59 @@ mod registration_tests {
         let calls = api.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].0, "POST");
-        assert_eq!(ready_of(&calls[0].2["status"])["status"], "True");
+        assert_eq!(ready_of(&calls[0].2["status"])["status"], "Unknown");
         assert_eq!(calls[1].0, "PATCH");
-        assert_eq!(ready_of(&calls[1].2["status"])["status"], "True");
+        assert_eq!(ready_of(&calls[1].2["status"])["status"], "Unknown");
+    }
+
+    #[test]
+    fn starting_publishes_an_unknown_ready_that_a_scheduler_will_not_bind_to() {
+        let c = conditions(Phase::Starting, "ts", Pressure::default(), &t3());
+        let ready = c
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "Ready")
+            .unwrap();
+        assert_eq!(ready["status"], "Unknown");
+        assert_eq!(ready["reason"], "KubeletNotReady");
+    }
+
+    #[tokio::test]
+    async fn the_cidr_wait_returns_the_assignment_while_the_node_is_starting() {
+        let (_dir, client, api) = fixture().await;
+        *api.node.lock().unwrap() = Some(json!({
+            "kind": "Node",
+            "metadata": {"name": "n1", "uid": "u1"},
+            "spec": {"podCIDR": "10.244.1.0/24", "podCIDRs": ["10.244.1.0/24"]},
+            "status": {}
+        }));
+        let got = crate::wait_pod_cidr_with(&client, "n1", "10.0.0.1", "native", 1)
+            .await
+            .unwrap();
+        assert_eq!(got.0, "10.244.1.0/24");
+        assert_eq!(got.1, None);
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(ready_of(&calls[0].2["status"])["status"], "Unknown");
+    }
+
+    #[tokio::test]
+    async fn the_cidr_wait_gives_up_without_publishing_ready() {
+        let (_dir, client, api) = fixture().await;
+        let err = crate::wait_pod_cidr_with(&client, "n1", "10.0.0.1", "native", 2)
+            .await
+            .unwrap_err();
+        assert!(err.contains("allocate-node-cidrs"), "got {err}");
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        for call in calls.iter() {
+            assert_eq!(
+                ready_of(&call.2["status"])["status"],
+                "Unknown",
+                "an abandoned node must never have advertised Ready: {call:?}"
+            );
+        }
     }
 
     #[tokio::test]

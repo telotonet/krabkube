@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Node starts with `Ready=Unknown` and turns `Ready=True` only after the
+  first container-runtime check. Before, registration advertised the node as
+  Ready while the agent was still waiting for its pod CIDR and opening the
+  network, so the scheduler could bind work to a node whose runtime could not
+  answer yet.
 - Reclaiming a static mirror Pod whose manifest is gone no longer blocks the
   Pod watch: the grace recheck runs in the background. Before, every orphaned
   mirror (and every mirror event after a resync) paused the watch for five
