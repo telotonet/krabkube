@@ -94,6 +94,16 @@ async fn monitor(
                 if let Some(tx) = ready.take() {
                     let _ = tx.send(Ok(()));
                 }
+                match manager.preparing_for_shutdown().await {
+                    Ok(true) => {
+                        eprintln!(
+                            "krab-agent: logind started preparing while subscribing, stopping Pods"
+                        );
+                        state.trigger();
+                    }
+                    Ok(false) => {}
+                    Err(e) => eprintln!("krab-agent: logind preparing state: {e}"),
+                }
                 loop {
                     match signals.next().await {
                         None => {

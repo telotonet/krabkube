@@ -5,7 +5,8 @@ use std::io::{BufRead, BufReader};
 use std::os::fd::OwnedFd;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
@@ -13,7 +14,9 @@ use zbus::{Connection, interface};
 struct Login {
     inhibits: Arc<AtomicUsize>,
     max_usec: u64,
-    preparing: bool,
+    preparing: Arc<AtomicBool>,
+    preparing_reads: Arc<AtomicUsize>,
+    conn: Arc<OnceLock<Connection>>,
 }
 
 #[interface(name = "org.freedesktop.login1.Manager")]
@@ -33,7 +36,15 @@ impl Login {
 
     #[zbus(property)]
     async fn preparing_for_shutdown(&self) -> zbus::fdo::Result<bool> {
-        Ok(self.preparing)
+        let Some(conn) = self.conn.get() else {
+            return Ok(self.preparing.load(Ordering::SeqCst));
+        };
+        if self.preparing_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.preparing.store(true, Ordering::SeqCst);
+            emit(conn, true).await;
+            return Ok(false);
+        }
+        Ok(self.preparing.load(Ordering::SeqCst))
     }
 
     #[zbus(name = "InhibitDelayMaxUSec")]
@@ -99,7 +110,9 @@ async fn inhibitor_follows_prepare_for_shutdown() {
         Login {
             inhibits: inhibits.clone(),
             max_usec: 60_000_000,
-            preparing: false,
+            preparing: Arc::new(AtomicBool::new(false)),
+            preparing_reads: Arc::new(AtomicUsize::new(0)),
+            conn: Arc::new(OnceLock::new()),
         },
     )
     .await;
@@ -128,7 +141,9 @@ async fn starting_during_shutdown_clamps_the_budget() {
         Login {
             inhibits: inhibits.clone(),
             max_usec: 10_000_000,
-            preparing: true,
+            preparing: Arc::new(AtomicBool::new(true)),
+            preparing_reads: Arc::new(AtomicUsize::new(0)),
+            conn: Arc::new(OnceLock::new()),
         },
     )
     .await;
@@ -142,4 +157,31 @@ async fn starting_during_shutdown_clamps_the_budget() {
         remaining < Duration::from_secs(8),
         "budget {remaining:?} must be clamped below the 10s logind delay"
     );
+}
+
+#[tokio::test]
+async fn shutdown_started_between_the_property_read_and_the_subscription_is_caught() {
+    let (_bus, addr) = spawn_bus();
+    let inhibits = Arc::new(AtomicUsize::new(0));
+    let conn_cell = Arc::new(OnceLock::new());
+    let svc = serve_fake(
+        &addr,
+        Login {
+            inhibits: inhibits.clone(),
+            max_usec: 60_000_000,
+            preparing: Arc::new(AtomicBool::new(false)),
+            preparing_reads: Arc::new(AtomicUsize::new(0)),
+            conn: conn_cell.clone(),
+        },
+    )
+    .await;
+    let _ = conn_cell.set(svc);
+    let state = logind::start(Duration::from_secs(30), Some(&addr))
+        .await
+        .expect("start must acquire the inhibitor");
+    assert_eq!(inhibits.load(Ordering::SeqCst), 1);
+    wait_until("the property re-read after subscribing", &mut || {
+        state.is_pending()
+    })
+    .await;
 }
