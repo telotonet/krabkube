@@ -2779,7 +2779,7 @@ mod tests {
         wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn sidecar_startup_probe_reaches_the_sidecar_before_the_app_exists() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
