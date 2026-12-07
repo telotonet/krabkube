@@ -451,6 +451,17 @@ layout) and RssAnon +252/+60 (steady-state feature state, not scaling with
 the Pod count). Both budgets hold (10240 idle, 15360 with Pods).
 [RSS release pair](https://github.com/telotonet/krabkube/actions/runs/47714896326)
 
+## Final candidate f87774b against the v0.2.9 baseline (2026-12-07)
+
+The release pair for the final v0.2.10 SHA, on one runner: baseline v0.2.9
+measured 5832 KiB idle and 8636 KiB with 20 Pods, candidate `f87774b` 6912
+and 9580 KiB, restarts 0/0. The step repeats the localised wave signature:
+RssFile +832/+780 (binary text layout) and RssAnon +248/+164 (steady-state
+feature state, not scaling with the Pod count). Both budgets hold
+(10240 idle, 15360 with Pods). The rerun of the same Rust tree measured at
+b392218 (7036 and 9644 KiB) stayed inside the measurement noise.
+[RSS release pair](https://github.com/telotonet/krabkube/actions/runs/47721840604)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
