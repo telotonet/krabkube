@@ -38,6 +38,14 @@ async fn connect(bus: Option<&str>) -> Result<zbus::Connection, String> {
     }
 }
 
+async fn manager(conn: &zbus::Connection) -> Result<ManagerProxy<'static>, String> {
+    ManagerProxy::builder(conn)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(|e| format!("connect to logind: {e}"))
+}
+
 fn mark_cloexec(fd: &zbus::OwnedFd) -> Result<(), String> {
     let raw = fd.as_raw_fd();
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
@@ -145,7 +153,7 @@ async fn monitor(
         loop {
             let reconnected = async {
                 let conn = connect(bus.as_deref()).await?;
-                ManagerProxy::new(&conn).await.map_err(|e| e.to_string())
+                manager(&conn).await
             }
             .await;
             manager = match reconnected {
@@ -189,9 +197,7 @@ pub async fn start(budget: Duration, bus: Option<&str>) -> Result<Arc<ShutdownSt
         return Err("--shutdown-grace must be a positive number of seconds".into());
     }
     let conn = connect(bus).await?;
-    let manager = ManagerProxy::new(&conn)
-        .await
-        .map_err(|e| format!("connect to logind: {e}"))?;
+    let manager = manager(&conn).await?;
     let max = Duration::from_micros(
         manager
             .inhibit_delay_max_usec()
