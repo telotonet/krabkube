@@ -527,7 +527,7 @@ impl<R: Runtime> Worker<R> {
         else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut all = Vec::new();
         for want in ["InternalIP", "ExternalIP"] {
             for a in &addrs {
                 if a["type"] != want {
@@ -540,8 +540,19 @@ impl<R: Runtime> Worker<R> {
                 else {
                     continue;
                 };
-                out.push(ip.to_string());
+                all.push(ip);
             }
+        }
+        let Some(primary) = all.first().copied() else {
+            return Vec::new();
+        };
+        let mut out = vec![primary.to_string()];
+        if let Some(ip) = all[1..]
+            .iter()
+            .find(|ip| ip.is_ipv6() != primary.is_ipv6())
+            .copied()
+        {
+            out.push(ip.to_string());
         }
         out
     }
@@ -2887,7 +2898,10 @@ mod tests {
         worker.write_status();
         let status = util::get(&sh.store, key).unwrap()["status"].clone();
         assert_eq!(status["hostIP"], "10.0.0.5");
-        assert_eq!(status["hostIPs"], json!([{"ip": "10.0.0.5"}]));
+        assert_eq!(
+            status["hostIPs"],
+            json!([{"ip": "10.0.0.5"}, {"ip": "fd00::5"}])
+        );
         util::update(&sh.store, "nodes/node", |n| {
             n["status"]["addresses"] = json!([{"type":"InternalIP","address":"10.0.0.5"},
                        {"type":"InternalIP","address":"fd00::5"}]);
@@ -2900,6 +2914,15 @@ mod tests {
             status["hostIPs"],
             json!([{"ip": "10.0.0.5"}, {"ip": "fd00::5"}])
         );
+        util::update(&sh.store, "nodes/node", |n| {
+            n["status"]["addresses"] = json!([{"type":"InternalIP","address":"10.0.0.5"},
+                       {"type":"ExternalIP","address":"203.0.113.9"}]);
+            true
+        });
+        worker.write_status();
+        let status = util::get(&sh.store, key).unwrap()["status"].clone();
+        assert_eq!(status["hostIP"], "10.0.0.5");
+        assert_eq!(status["hostIPs"], json!([{"ip": "10.0.0.5"}]));
     }
 
     #[tokio::test]
