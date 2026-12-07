@@ -746,24 +746,8 @@ impl<R: Runtime> Worker<R> {
         if started.is_none_or(|t| util::now_secs() - t <= limit) {
             return false;
         }
-        self.event(
-            "DeadlineExceeded",
-            "Pod was active on the node longer than the specified deadline",
-            true,
-        );
-        self.teardown(false).await;
-        let uid = self.uid.clone();
-        util::update(&self.sh.store, &self.key, |p| {
-            if util::uid(p) != uid {
-                return false;
-            }
-            p["status"]["phase"] = json!("Failed");
-            p["status"]["reason"] = json!("DeadlineExceeded");
-            p["status"]["message"] =
-                json!("Pod was active on the node longer than the specified deadline");
-            true
-        });
-        self.terminal = true;
+        let msg = "Pod was active on the node longer than the specified deadline";
+        self.fail_pod("DeadlineExceeded", msg).await;
         true
     }
 
@@ -772,19 +756,7 @@ impl<R: Runtime> Worker<R> {
             return false;
         };
         let msg = format!("forbidden sysctl: {name:?} is not in the safe list of this node");
-        self.event("SysctlForbidden", &msg, true);
-        self.teardown(false).await;
-        let uid = self.uid.clone();
-        util::update(&self.sh.store, &self.key, |p| {
-            if util::uid(p) != uid {
-                return false;
-            }
-            p["status"]["phase"] = json!("Failed");
-            p["status"]["reason"] = json!("SysctlForbidden");
-            p["status"]["message"] = json!(msg);
-            true
-        });
-        self.terminal = true;
+        self.fail_pod("SysctlForbidden", &msg).await;
         true
     }
 
@@ -793,34 +765,130 @@ impl<R: Runtime> Worker<R> {
             return false;
         };
         let msg = format!("{feature} is not supported on this node");
-        self.event("UnexpectedAdmissionError", &msg, true);
-        self.teardown(false).await;
-        let uid = self.uid.clone();
-        util::update(&self.sh.store, &self.key, |p| {
-            if util::uid(p) != uid {
-                return false;
-            }
-            p["status"]["phase"] = json!("Failed");
-            p["status"]["reason"] = json!("UnexpectedAdmissionError");
-            p["status"]["message"] = json!(msg);
-            true
-        });
-        self.terminal = true;
+        self.fail_pod("UnexpectedAdmissionError", &msg).await;
         true
     }
 
     async fn rejected_host_port(&mut self, err: String) {
         let msg = format!("Pod was rejected: {err}");
-        self.event("UnexpectedAdmissionError", &msg, true);
-        self.teardown(false).await;
+        self.fail_pod("UnexpectedAdmissionError", &msg).await;
+    }
+
+    fn slot_of(&self, cname: &str) -> Option<(Role, usize)> {
+        self.main
+            .iter()
+            .position(|c| c.name() == cname)
+            .map(|i| (Role::Main, i))
+            .or_else(|| {
+                self.init
+                    .iter()
+                    .position(|c| c.name() == cname)
+                    .map(|i| (Role::Init, i))
+            })
+            .or_else(|| {
+                self.ephemeral
+                    .iter()
+                    .position(|c| c.name() == cname)
+                    .map(|i| (Role::Ephemeral, i))
+            })
+    }
+
+    fn terminations(&self) -> Vec<(String, Value)> {
+        self.main
+            .iter()
+            .chain(self.init.iter())
+            .chain(self.ephemeral.iter())
+            .filter_map(|c| Some((c.name().to_string(), c.last_term.clone()?)))
+            .collect()
+    }
+
+    async fn kill_recorded(&mut self, grace: u64) {
+        let rt = self.sh.rt.clone();
+        let scheme = self.cid_scheme.clone();
+        let mut ids: Vec<(String, String)> = self
+            .main
+            .iter()
+            .chain(self.init.iter().rev())
+            .chain(self.ephemeral.iter())
+            .filter_map(|c| Some((c.id.clone()?, c.name().to_string())))
+            .collect();
+        if let Ok(list) = rt.list().await {
+            for c in list.into_iter().filter(is_managed) {
+                if c.labels.get("krab.io/uid") == Some(&self.uid)
+                    && !ids.iter().any(|(id, _)| *id == c.id)
+                {
+                    let n = c
+                        .labels
+                        .get("krab.io/container")
+                        .cloned()
+                        .unwrap_or_default();
+                    ids.push((c.id, n));
+                }
+            }
+        }
+        for (id, cname) in ids {
+            self.event("Killing", &format!("Stopping container {cname}"), false);
+            let _ = rt.stop(&id, grace).await;
+            if let Some((role, i)) = self.slot_of(&cname) {
+                self.refresh(role, i).await;
+                let c = self.slot(role, i);
+                c.last_term = c.terminated(&scheme);
+            }
+            let _ = rt.remove(&id, true).await;
+        }
+    }
+
+    async fn remove_volumes(&mut self) {
+        let rt = self.sh.rt.clone();
+        for v in self.vols.take().unwrap_or_default().into_values() {
+            if let VolSrc::Named(n) = v {
+                let _ = rt.remove_volume(&n).await;
+            }
+        }
+        self.pod_certificates = None;
+        super::remove_volume_dir(self.sh.cfg.volume_root.join(&self.uid)).await;
+    }
+
+    // A pod this node rejects or kills must not keep the status it had while
+    // it was Ready: kubelet regenerates conditions and container states for
+    // every container it stops, so a Ready=True with running containers never
+    // outlives the containers themselves.
+    async fn fail_pod(&mut self, reason: &str, msg: &str) {
+        self.event(reason, msg, true);
+        let grace = self.pod["spec"]["terminationGracePeriodSeconds"]
+            .as_u64()
+            .unwrap_or(30);
+        self.kill_recorded(grace).await;
+        self.remove_volumes().await;
         let uid = self.uid.clone();
+        let terms = self.terminations();
         util::update(&self.sh.store, &self.key, |p| {
             if util::uid(p) != uid {
                 return false;
             }
             p["status"]["phase"] = json!("Failed");
-            p["status"]["reason"] = json!("UnexpectedAdmissionError");
+            p["status"]["reason"] = json!(reason);
             p["status"]["message"] = json!(msg);
+            set_condition(p, "Ready", false, reason, msg);
+            set_condition(p, "ContainersReady", false, reason, msg);
+            for field in [
+                "containerStatuses",
+                "initContainerStatuses",
+                "ephemeralContainerStatuses",
+            ] {
+                let Some(list) = p["status"][field].as_array_mut() else {
+                    continue;
+                };
+                for cs in list.iter_mut() {
+                    let name = cs["name"].as_str().unwrap_or_default();
+                    let Some((_, term)) = terms.iter().find(|(n, _)| n == name) else {
+                        continue;
+                    };
+                    cs["state"] = term.clone();
+                    cs["ready"] = json!(false);
+                    cs["started"] = json!(false);
+                }
+            }
             true
         });
         self.terminal = true;
@@ -831,19 +899,7 @@ impl<R: Runtime> Worker<R> {
         if msg.is_empty() {
             return false;
         }
-        self.event("Evicted", &msg, true);
-        self.teardown(false).await;
-        let uid = self.uid.clone();
-        util::update(&self.sh.store, &self.key, |p| {
-            if util::uid(p) != uid {
-                return false;
-            }
-            p["status"]["phase"] = json!("Failed");
-            p["status"]["reason"] = json!("Evicted");
-            p["status"]["message"] = json!(msg);
-            true
-        });
-        self.terminal = true;
+        self.fail_pod("Evicted", &msg).await;
         true
     }
 
@@ -2647,13 +2703,7 @@ impl<R: Runtime> Worker<R> {
             let _ = rt.stop(&id, grace).await;
             let _ = rt.remove(&id, true).await;
         }
-        for v in self.vols.take().unwrap_or_default().into_values() {
-            if let VolSrc::Named(n) = v {
-                let _ = rt.remove_volume(&n).await;
-            }
-        }
-        self.pod_certificates = None;
-        super::remove_volume_dir(self.sh.cfg.volume_root.join(&self.uid)).await;
+        self.remove_volumes().await;
         if finalize
             && util::get(&self.sh.store, &self.key)
                 .is_some_and(|p| uid(&p) == self.uid && terminating(&p))

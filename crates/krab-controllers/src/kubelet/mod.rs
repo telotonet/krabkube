@@ -1211,6 +1211,103 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn evicted_pod_publishes_a_terminal_status_when_killed() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("evict-status"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-ev",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            status(&st, "pods/default/p")["conditions"]
+                .as_array()
+                .is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                })
+        })
+        .await;
+        util::update(&st, "pods/default/p", |p| {
+            p["metadata"]["annotations"]["krab.io/evict"] =
+                json!("The node was low on resource: memory.");
+            true
+        });
+        wait(|| status(&st, "pods/default/p")["reason"] == "Evicted").await;
+        let p = util::get(&st, "pods/default/p").expect("evicted pod stays until deleted");
+        assert_eq!(p["status"]["phase"], "Failed");
+        for kind in ["Ready", "ContainersReady"] {
+            let cnd = p["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["type"] == kind)
+                .unwrap();
+            assert_eq!(cnd["status"], "False");
+            assert_eq!(cnd["reason"], "Evicted");
+        }
+        let cs = &p["status"]["containerStatuses"][0];
+        assert_eq!(cs["state"]["terminated"]["exitCode"], 137);
+        assert_eq!(cs["ready"], false);
+        assert_eq!(cs["started"], false);
+        assert!(rt.running().is_empty());
+        assert!(reasons(&st).contains(&"Evicted".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_exceeded_publishes_a_terminal_status_when_killed() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("deadline-status"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-dl",
+                json!({"activeDeadlineSeconds": 60,
+                    "containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            status(&st, "pods/default/p")["conditions"]
+                .as_array()
+                .is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                })
+        })
+        .await;
+        util::update(&st, "pods/default/p", |p| {
+            p["status"]["startTime"] = json!(util::rfc3339(util::now_secs() - 120));
+            true
+        });
+        wait(|| status(&st, "pods/default/p")["reason"] == "DeadlineExceeded").await;
+        let p = util::get(&st, "pods/default/p").expect("expired pod stays until deleted");
+        assert_eq!(p["status"]["phase"], "Failed");
+        for kind in ["Ready", "ContainersReady"] {
+            let cnd = p["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["type"] == kind)
+                .unwrap();
+            assert_eq!(cnd["status"], "False");
+            assert_eq!(cnd["reason"], "DeadlineExceeded");
+        }
+        let cs = &p["status"]["containerStatuses"][0];
+        assert_eq!(cs["state"]["terminated"]["exitCode"], 137);
+        assert_eq!(cs["ready"], false);
+        assert!(rt.running().is_empty());
+        assert!(reasons(&st).contains(&"DeadlineExceeded".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shared_process_namespace_terminates_containers_from_before_the_gate() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
