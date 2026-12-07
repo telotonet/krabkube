@@ -129,6 +129,9 @@ fn validate_pod(pod: &Value, path: &Path) -> Result<(), String> {
 fn load_one(path: &Path, node_name: &str) -> Result<StaticPod, String> {
     let (mut pod, raw) = parse_manifest(path)?;
     validate_pod(&pod, path)?;
+    if let Some(obj) = pod.as_object_mut() {
+        obj.remove("status");
+    }
     let ns = {
         let n = pod["metadata"]["namespace"].as_str().unwrap_or_default();
         if n.is_empty() {
@@ -498,6 +501,22 @@ mod tests {
         let (pods, errors) = load_static_pods(&d, "node-a");
         assert!(pods.is_empty());
         assert!(errors[0].message.contains("must match metadata.name"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn strips_a_status_carried_by_the_manifest() {
+        let d = tmp("strip-status");
+        let mut pod = good_pod("a");
+        pod["status"] = json!({"phase": "Succeeded", "startTime": "2026-01-01T00:00:00Z"});
+        write(&d, "a.yaml", &serde_norway::to_string(&pod).unwrap());
+        let (pods, errors) = load_static_pods(&d, "node-a");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(pods[0].pod.get("status").is_none());
+        let store = MemStore::new(1 << 22, 1024);
+        sync_store(&store, &d, "node-a");
+        let stored = util::get(&store, "pods/default/a").expect("static pod");
+        assert!(stored["status"]["phase"].is_null());
         let _ = fs::remove_dir_all(&d);
     }
 
