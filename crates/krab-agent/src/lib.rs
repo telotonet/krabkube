@@ -379,6 +379,16 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             }
         });
     }
+    let (ip_tx, ip_rx) = tokio::sync::watch::channel(ip.clone());
+    if opts.node_ip.is_none() {
+        let (store, name, authority) = (store.clone(), opts.node_name.clone(), client.authority());
+        tasks.spawn(async move {
+            node::track_ip(&store, &name, ip_tx, node::ADDRESS_EVERY, move || {
+                detect_ip(&authority)
+            })
+            .await;
+        });
+    }
     {
         let (c, rt, name) = (client.clone(), rt.clone(), opts.node_name.clone());
         #[cfg(all(feature = "logind", target_os = "linux"))]
@@ -389,7 +399,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             node::run(
                 &c,
                 &name,
-                &ip,
+                ip_rx,
                 kport,
                 &*rt,
                 node_obj,

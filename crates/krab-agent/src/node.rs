@@ -1,12 +1,14 @@
 use crate::client::Client;
 use krab_controllers::kubelet::ShutdownState;
-use krab_controllers::util::{now_micro, now_rfc, s};
+use krab_controllers::util::{self, now_micro, now_rfc, s};
 use krab_runtime::Runtime;
 use krab_runtime::host::{HostInfo, disk_free_percent, host_info, meminfo, threads_used_percent};
+use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 pub const LEASE_NS: &str = "kube-node-lease";
 pub const VERSION: &str = "v1.34.0-krab";
@@ -36,6 +38,83 @@ impl SignalLatch {
         self.steady
     }
 }
+pub const ADDRESS_EVERY: Duration = Duration::from_secs(10);
+
+pub struct NodeAddress {
+    current: String,
+    candidate: Option<String>,
+    hits: u32,
+}
+
+impl NodeAddress {
+    pub fn new(current: String) -> Self {
+        Self {
+            current,
+            candidate: None,
+            hits: 0,
+        }
+    }
+
+    /// Records the latest probe. A different address is published only after
+    /// two consecutive matching samples so a transient route flap never flips
+    /// the node address; a probe failure resets the candidate. Returns true
+    /// when this sample changed the published address.
+    pub fn sample(&mut self, raw: Option<String>) -> bool {
+        let Some(raw) = raw.filter(|r| *r != self.current) else {
+            self.candidate = None;
+            self.hits = 0;
+            return false;
+        };
+        if self.candidate.as_deref() == Some(raw.as_str()) {
+            self.hits += 1;
+        } else {
+            self.candidate = Some(raw);
+            self.hits = 1;
+        }
+        if self.hits < 2 {
+            return false;
+        }
+        self.current = self.candidate.take().unwrap();
+        self.hits = 0;
+        true
+    }
+}
+
+/// Re-probes the node address after boot (DHCP renew, uplink flap) so the
+/// agent stops carrying the boot IP forever: a confirmed change is published
+/// to the status loop and written into the local node mirror, which feeds
+/// status.hostIP. The WireGuard endpoint republishes from the same channel.
+pub async fn track_ip<P: Fn() -> Option<String>>(
+    store: &MemStore,
+    node: &str,
+    tx: watch::Sender<String>,
+    every: Duration,
+    probe: P,
+) {
+    let mut addr = NodeAddress::new(tx.borrow().clone());
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if !addr.sample(probe()) {
+            continue;
+        }
+        eprintln!(
+            "krab-agent: node address changed to {}, republishing",
+            addr.current
+        );
+        let _ = tx.send(addr.current.clone());
+        let key = format!("nodes/{node}");
+        if let Some(mut obj) = util::get(store, &key) {
+            obj["status"]["addresses"] = json!([
+                {"type": "InternalIP", "address": &addr.current},
+                {"type": "Hostname", "address": node}
+            ]);
+            store.put(&key, |_| bytes::Bytes::from(obj.to_string()));
+        }
+    }
+}
+
 pub(crate) const MEM_AVAILABLE_MIN_KIB: u64 = 100 * 1024;
 const DISK_FREE_MIN_PERCENT: u64 = 10;
 const PID_USED_MAX_PERCENT: u64 = 90;
@@ -326,7 +405,7 @@ impl Default for Cadence {
 pub async fn run<R: Runtime>(
     c: &Client,
     node: &str,
-    ip: &str,
+    mut addr: watch::Receiver<String>,
     kport: u16,
     rt: &R,
     mut node_obj: Value,
@@ -338,6 +417,7 @@ pub async fn run<R: Runtime>(
     let mut since = now_rfc();
     let mut last_phase = Phase::Starting;
     let mut last_pressure = Pressure::default();
+    let mut last_addr = addr.borrow_and_update().clone();
     let mut pt = [since.clone(), since.clone(), since.clone()];
     let mut tick = tokio::time::interval(cadence.heartbeat);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -363,7 +443,12 @@ pub async fn run<R: Runtime>(
             pid: latches[2].sample(raw.pid, TRANSITION_SAMPLES),
         };
         let phase = Phase::of(ready, shutting_down);
-        if phase != last_phase || pr != last_pressure || n >= cadence.status_every {
+        let ip = addr.borrow_and_update().clone();
+        if phase != last_phase
+            || pr != last_pressure
+            || ip != last_addr
+            || n >= cadence.status_every
+        {
             bump_transitions(
                 last_phase,
                 last_pressure,
@@ -373,7 +458,7 @@ pub async fn run<R: Runtime>(
                 &mut pt,
                 &now_rfc(),
             );
-            let st = status(&host, node, (ip, kport), &runtime, phase, &since, pr, &pt);
+            let st = status(&host, node, (&ip, kport), &runtime, phase, &since, pr, &pt);
             match c
                 .patch(
                     &format!("{}/status", node_path(node)),
@@ -386,6 +471,7 @@ pub async fn run<R: Runtime>(
                     node_obj = out;
                     last_phase = phase;
                     last_pressure = pr;
+                    last_addr = ip;
                     n = 0;
                 }
                 Ok((404, _)) => {
@@ -393,6 +479,7 @@ pub async fn run<R: Runtime>(
                         node_obj = out;
                         last_phase = phase;
                         last_pressure = pr;
+                        last_addr = ip;
                         n = 0;
                     }
                 }
@@ -901,6 +988,7 @@ mod registration_tests {
             down: AtomicBool::new(true),
         });
         let node_obj = json!({"metadata": {"name": "n1", "uid": "u1"}});
+        let (_tx, rx) = watch::channel("10.0.0.1".to_string());
         let cadence = Cadence {
             heartbeat: Duration::from_millis(50),
             status_every: 3,
@@ -908,19 +996,7 @@ mod registration_tests {
         let task = tokio::spawn({
             let client = client.clone();
             let rt = rt.clone();
-            async move {
-                run(
-                    &client,
-                    "n1",
-                    "10.0.0.1",
-                    0,
-                    rt.as_ref(),
-                    node_obj,
-                    None,
-                    cadence,
-                )
-                .await
-            }
+            async move { run(&client, "n1", rx, 0, rt.as_ref(), node_obj, None, cadence).await }
         });
         let first = poll_until(&api, |calls| calls.iter().find(|c| c.0 == "PATCH").cloned())
             .await
@@ -1003,22 +1079,13 @@ mod registration_tests {
         *api.node.lock().unwrap() =
             Some(json!({"kind": "Node", "metadata": {"name": "n1", "uid": "u1"}, "status": {}}));
         let node_obj = json!({"metadata": {"name": "n1", "uid": "u1"}});
+        let (_tx, rx) = watch::channel("10.0.0.1".to_string());
         let cadence = Cadence {
             heartbeat: Duration::from_millis(50),
             status_every: 3,
         };
         tokio::spawn(async move {
-            run(
-                &client,
-                "n1",
-                "10.0.0.1",
-                0,
-                rt.as_ref(),
-                node_obj,
-                None,
-                cadence,
-            )
-            .await
+            run(&client, "n1", rx, 0, rt.as_ref(), node_obj, None, cadence).await
         })
     }
 
@@ -1104,6 +1171,94 @@ mod registration_tests {
         })
         .await
         .expect("recovery publishes Ready on the first good sample");
+        task.abort();
+    }
+
+    #[test]
+    fn a_flapping_address_probe_never_flips_the_published_address() {
+        let mut a = NodeAddress::new("10.0.0.1".into());
+        assert!(!a.sample(Some("10.0.0.9".into())));
+        assert!(!a.sample(Some("10.0.0.1".into())));
+        assert!(!a.sample(Some("10.0.0.9".into())));
+        assert!(!a.sample(None));
+        assert!(!a.sample(Some("10.0.0.9".into())));
+        assert!(a.sample(Some("10.0.0.9".into())));
+        assert_eq!(a.current, "10.0.0.9");
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_address_change_reaches_the_channel_and_the_local_mirror() {
+        let store = MemStore::new(1 << 20, 16);
+        util::create(
+            &store,
+            "nodes/n1",
+            json!({
+                "kind": "Node",
+                "metadata": {"name": "n1", "uid": "u1"},
+                "status": {"addresses": [
+                    {"type": "InternalIP", "address": "10.0.0.1"},
+                    {"type": "Hostname", "address": "n1"}
+                ]}
+            }),
+        );
+        let (tx, mut rx) = watch::channel("10.0.0.1".to_string());
+        let tracked = store.clone();
+        let task = tokio::spawn(async move {
+            track_ip(&tracked, "n1", tx, Duration::from_millis(20), || {
+                Some("10.0.0.9".to_string())
+            })
+            .await;
+        });
+        for _ in 0..250 {
+            if rx.borrow_and_update().as_str() == "10.0.0.9" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(rx.borrow().as_str(), "10.0.0.9");
+        let obj = util::get(&store, "nodes/n1").unwrap();
+        assert_eq!(obj["status"]["addresses"][0]["address"], "10.0.0.9");
+        assert_eq!(obj["status"]["addresses"][1]["type"], "Hostname");
+        assert_eq!(obj["metadata"]["uid"], "u1");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_address_change_flips_the_addresses_of_the_next_status_patch() {
+        let (_dir, client, api) = fixture().await;
+        *api.node.lock().unwrap() =
+            Some(json!({"kind": "Node", "metadata": {"name": "n1", "uid": "u1"}, "status": {}}));
+        let rt = Arc::new(Rt {
+            down: AtomicBool::new(false),
+        });
+        let node_obj = json!({"metadata": {"name": "n1", "uid": "u1"}});
+        let (tx, rx) = watch::channel("10.0.0.1".to_string());
+        let cadence = Cadence {
+            heartbeat: Duration::from_millis(50),
+            status_every: 10_000,
+        };
+        let task = tokio::spawn(async move {
+            run(&client, "n1", rx, 0, rt.as_ref(), node_obj, None, cadence).await
+        });
+        let boot = poll_until(&api, |calls| {
+            calls
+                .iter()
+                .find(|c| c.0 == "PATCH" && c.2["status"]["addresses"][0]["address"] == "10.0.0.1")
+                .cloned()
+        })
+        .await
+        .expect("the first patch carries the boot address");
+        assert_eq!(ready_of(&boot.2["status"])["status"], "True");
+        tx.send("10.0.0.9".to_string()).unwrap();
+        let moved = poll_until(&api, |calls| {
+            calls
+                .iter()
+                .find(|c| c.0 == "PATCH" && c.2["status"]["addresses"][0]["address"] == "10.0.0.9")
+                .cloned()
+        })
+        .await
+        .expect("a confirmed address change must reach the next status patch");
+        assert_eq!(ready_of(&moved.2["status"])["status"], "True");
         task.abort();
     }
 }

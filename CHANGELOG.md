@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Node republishes its address after the container start when the machine's
+  IP changes (DHCP renew, uplink flap). The status loop re-probes the address
+  every 10 s, adopts a different one only after two matching samples, and
+  updates the published addresses, the local node mirror and therefore
+  `status.hostIP` for Pods. Before, the boot IP was carried forever.
 - A static Pod recreated under a manifest name whose old mirror Pod was still
   terminating is retaken on the next 300 ms retry. Before, the conflicting
   create left the Pod without a mirror and without status in the API until the
