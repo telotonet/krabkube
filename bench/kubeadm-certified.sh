@@ -297,16 +297,20 @@ if [[ -z "$DEBUG_FOCUS" ]]; then
     --output "$TMP/conformance.yaml"
 fi
 
+# sonobuoy --wait caps the client-side wait in minutes and --timeout the
+# aggregator run in seconds; both cover a full run so a focused debug run is
+# never cut short by the harness.
 sono_args=(--wait-output=progress
   --sonobuoy-image "$SONO_IMAGE"
   --kubernetes-version "$SERVER_VERSION"
+  --wait=340 --timeout=19800
   "--plugin-env=e2e.E2E_EXTRA_ARGS=--progress-report-url=http://localhost:8099/progress --non-blocking-taints=node-role.kubernetes.io/control-plane")
 if [[ -n "$DEBUG_FOCUS" ]]; then
   # sonobuoy rejects --mode together with --e2e-focus; debug runs use the focus alone.
-  sono_args+=(--wait=30 --timeout=19800 --e2e-focus "$DEBUG_FOCUS")
+  sono_args+=(--e2e-focus "$DEBUG_FOCUS")
   echo "Debug run with focus: $DEBUG_FOCUS" >&2
 else
-  sono_args+=(--wait=340 --timeout=19800 --mode=certified-conformance)
+  sono_args+=(--mode=certified-conformance)
 fi
 
 set +e
