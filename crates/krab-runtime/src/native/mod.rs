@@ -7,9 +7,9 @@ pub mod shim;
 pub mod sys;
 
 use crate::{
-    CONTAINER_SPEC_HASH_LABEL, ContainerInfo, ContainerSpec, CpuRequestUpdate, DnsMode, ExecHandle,
-    ExecOpts, LogOpts, MANAGED_LABEL, Mount, NAME_PREFIX, Runtime, STARTUP_RESOURCES_LABEL,
-    is_managed, seccomp_supported,
+    CONTAINER_SPEC_HASH_LABEL, ContainerInfo, ContainerResourceUpdate, ContainerSpec, DnsMode,
+    ExecHandle, ExecOpts, LogOpts, MANAGED_LABEL, Mount, NAME_PREFIX, Runtime,
+    STARTUP_RESOURCES_LABEL, is_managed, seccomp_supported,
 };
 use bytes::Bytes;
 use logfile::Render;
@@ -72,6 +72,8 @@ struct Meta {
     cpu_shares_override: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpu_quota_override: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_limit_override: Option<u64>,
 }
 
 impl Meta {
@@ -571,18 +573,18 @@ impl Native {
         id: &str,
         shares: Option<u64>,
         quota: Option<i64>,
+        memory_limit: Option<u64>,
     ) -> io::Result<Value> {
         let mut config: Value =
             serde_json::from_slice(&fs::read(self.bundle_config(id))?).map_err(io::Error::other)?;
-        let cpu = config
+        let resources = config
             .pointer_mut("/linux/resources")
             .and_then(Value::as_object_mut)
-            .and_then(|resources| {
-                resources
-                    .entry("cpu")
-                    .or_insert_with(|| Value::Object(Default::default()))
-                    .as_object_mut()
-            })
+            .ok_or_else(|| io::Error::other("invalid OCI resources"))?;
+        let cpu = resources
+            .entry("cpu")
+            .or_insert_with(|| Value::Object(Default::default()))
+            .as_object_mut()
             .ok_or_else(|| io::Error::other("invalid OCI CPU resources"))?;
         if let Some(shares) = shares {
             cpu.insert("shares".into(), shares.into());
@@ -594,6 +596,17 @@ impl Native {
         if let Some(quota) = quota {
             cpu.insert("quota".into(), quota.into());
             cpu.insert("period".into(), crate::cgroup::CPU_PERIOD_US.into());
+        }
+        let have_shares = cpu.contains_key("shares");
+        if let Some(limit) = memory_limit {
+            resources.insert(
+                "memory".into(),
+                serde_json::json!({"limit": limit, "swap": limit}),
+            );
+        } else if have_shares {
+            resources
+                .entry("memory")
+                .or_insert_with(|| serde_json::json!({"limit": -1, "swap": -1}));
         }
         Ok(config)
     }
@@ -854,7 +867,12 @@ impl Native {
 
     async fn run_launch(&self, id: &str, meta: &Meta, epoch: u64) -> io::Result<()> {
         if let Some(shares) = meta.cpu_shares_override {
-            let config = self.read_bundle_config(id, Some(shares), meta.cpu_quota_override)?;
+            let config = self.read_bundle_config(
+                id,
+                Some(shares),
+                meta.cpu_quota_override,
+                meta.memory_limit_override,
+            )?;
             write_atomic(
                 &self.bundle_config(id),
                 &serde_json::to_vec(&config).map_err(io::Error::other)?,
@@ -1437,6 +1455,7 @@ impl Runtime for Native {
             &entry.meta.id,
             entry.meta.cpu_shares_override,
             entry.meta.cpu_quota_override,
+            entry.meta.memory_limit_override,
         ) else {
             return false;
         };
@@ -1449,10 +1468,10 @@ impl Runtime for Native {
             )
     }
 
-    fn update_cpu_request(
+    fn update_container_resources(
         &self,
         info: &mut ContainerInfo,
-        update: CpuRequestUpdate,
+        update: ContainerResourceUpdate,
     ) -> io::Result<()> {
         if !cfg!(target_os = "linux")
             || !(2..=262_144).contains(&update.shares)
@@ -1498,10 +1517,12 @@ impl Runtime for Native {
         let mut updated = entry.meta.clone();
         updated.cpu_shares_override = Some(update.shares);
         updated.cpu_quota_override = update.cpu_quota.or(updated.cpu_quota_override);
+        updated.memory_limit_override = update.memory_limit.or(updated.memory_limit_override);
         let config = self.read_bundle_config(
             &info.id,
             updated.cpu_shares_override,
             updated.cpu_quota_override,
+            updated.memory_limit_override,
         )?;
         updated
             .labels
@@ -1509,11 +1530,12 @@ impl Runtime for Native {
         updated
             .labels
             .insert(CONTAINER_SPEC_HASH_LABEL.into(), update.spec_hash);
-        crate::cgroup::update_cpu_resources(
+        crate::cgroup::update_resources(
             &Path::new(CGROUP_ROOT).join(cgroup),
             &config["linux"]["resources"],
             page_size as u64,
             update.cpu_quota.is_some(),
+            update.memory_limit.is_some(),
             || self.persist(&updated),
         )?;
         info.labels = updated.labels.clone();
@@ -1557,8 +1579,12 @@ impl Runtime for Native {
                     "container changed before CPU weight realign",
                 )
             })?;
-        let config =
-            self.read_bundle_config(&info.id, Some(shares), entry.meta.cpu_quota_override)?;
+        let config = self.read_bundle_config(
+            &info.id,
+            Some(shares),
+            entry.meta.cpu_quota_override,
+            entry.meta.memory_limit_override,
+        )?;
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 {
             return Err(io::Error::other("could not read the page size"));

@@ -318,9 +318,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   minimum shares when both are absent.
 - Report startup CPU and memory allocations for native containers after
   verifying their configured limits and CPU weight in cgroup v2.
-- Apply CPU and memory request changes in place for regular native
-  containers when their resize policy allows it. The agent verifies the
-  cgroup weight before publishing the allocation.
+- Resize CPU and memory requests, add or change CPU limits, and add an
+  initial memory limit in place for regular native containers when their
+  resize policy allows it. The agent checks the live cgroup values before
+  publishing the allocation.
 - Realign the whole committed startup contract (CPU weight and quota, memory
   limit) to the checkpoint after an agent restart, including a kill between
   writing the cgroup and persisting the checkpoint, and repair files an

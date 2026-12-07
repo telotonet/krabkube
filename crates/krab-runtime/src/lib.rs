@@ -203,9 +203,10 @@ pub const MANAGED_LABEL: &str = "krab.io/managed";
 pub const STARTUP_RESOURCES_LABEL: &str = "krab.io/startup-resources";
 pub const CONTAINER_SPEC_HASH_LABEL: &str = "krab.io/spec-hash";
 
-pub struct CpuRequestUpdate {
+pub struct ContainerResourceUpdate {
     pub shares: u64,
     pub cpu_quota: Option<i64>,
+    pub memory_limit: Option<u64>,
     pub resources: String,
     pub spec_hash: String,
 }
@@ -247,10 +248,10 @@ pub trait Runtime: Send + Sync + 'static {
     fn startup_resources_verified(&self, _info: &ContainerInfo) -> bool {
         false
     }
-    fn update_cpu_request(
+    fn update_container_resources(
         &self,
         _info: &mut ContainerInfo,
-        _update: CpuRequestUpdate,
+        _update: ContainerResourceUpdate,
     ) -> io::Result<()> {
         Err(unsupported())
     }

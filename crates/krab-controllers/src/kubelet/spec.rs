@@ -1253,6 +1253,13 @@ fn truncate_hostname(pod: &str, hostname: &str) -> Result<String, String> {
     }
 }
 
+pub(super) fn memory_limit(c: &Value) -> Option<i64> {
+    c["resources"]["limits"]["memory"]
+        .as_str()
+        .and_then(quantity)
+        .map(|bytes| bytes as i64)
+}
+
 pub(super) fn nano_cpu_limit(c: &Value) -> Option<i64> {
     c["resources"]["limits"]["cpu"]
         .as_str()
@@ -1325,7 +1332,6 @@ pub(super) fn container_spec_with_volume_paths(
     if init {
         labels.insert("krab.io/init".into(), "true".into());
     }
-    let limit = |r: &str| c["resources"]["limits"][r].as_str().and_then(quantity);
     let host_net = pod["spec"]["hostNetwork"].as_bool() == Some(true);
     let override_host = if host_net {
         None
@@ -1410,7 +1416,7 @@ pub(super) fn container_spec_with_volume_paths(
         ports,
         labels,
         restart: RestartPolicy::Never,
-        memory_bytes: limit("memory").map(|m| m as i64),
+        memory_bytes: memory_limit(c),
         nano_cpus: nano_cpu_limit(c),
         cpu_shares: Some(cpu_shares(c)),
         mounts: mounts_with_env(c, vols, ctx.subpaths, &env, local_volume)?,

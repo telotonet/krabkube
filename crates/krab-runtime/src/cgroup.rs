@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde_json::Value;
@@ -47,12 +48,22 @@ pub(crate) fn matches_startup_resources(dir: &Path, resources: &Value, page_size
         return false;
     }
     let read = |file: &str| fs::read_to_string(dir.join(file)).ok();
-    let memory = resources["memory"]["limit"].as_u64().is_none_or(|limit| {
-        let down = limit / page_size * page_size;
-        let up = limit.saturating_add(page_size - 1) / page_size * page_size;
-        read("memory.max")
-            .and_then(|actual| actual.trim().parse::<u64>().ok())
-            .is_some_and(|actual| actual == down || actual == up)
+    let memory = &resources["memory"];
+    let memory_limit = if memory["limit"].as_i64() == Some(-1) {
+        read_optional(&dir.join("memory.max"))
+            .is_ok_and(|value| value.is_none_or(|actual| actual.trim() == "max"))
+    } else {
+        memory["limit"].as_u64().is_none_or(|limit| {
+            let down = limit / page_size * page_size;
+            let up = limit.saturating_add(page_size - 1) / page_size * page_size;
+            read("memory.max")
+                .and_then(|actual| actual.trim().parse::<u64>().ok())
+                .is_some_and(|actual| actual == down || actual == up)
+        })
+    };
+    let swap = swap_max(memory).is_none_or(|expected| {
+        read_optional(&dir.join("memory.swap.max"))
+            .is_ok_and(|value| value.is_none_or(|actual| actual.trim() == expected))
     });
     let cpu = &resources["cpu"];
     let quota = cpu["quota"].is_null()
@@ -62,7 +73,7 @@ pub(crate) fn matches_startup_resources(dir: &Path, resources: &Value, page_size
         read("cpu.weight").and_then(|actual| actual.trim().parse::<u64>().ok())
             == Some(youki_cpu_weight(shares))
     });
-    memory && quota && weight
+    memory_limit && swap && quota && weight
 }
 
 fn youki_cpu_weight(shares: u64) -> u64 {
@@ -82,11 +93,71 @@ fn cpu_max(cpu: &Value) -> Option<String> {
     Some(format!("{limit} {period}"))
 }
 
-pub(crate) fn update_cpu_resources(
+fn swap_max(memory: &Value) -> Option<&'static str> {
+    match (memory["limit"].as_i64()?, memory["swap"].as_i64()?) {
+        (-1, -1) => Some("max"),
+        (limit, swap) if limit > 0 && limit == swap => Some("0"),
+        _ => None,
+    }
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn memory_resize_target(
+    dir: &Path,
+    memory: &Value,
+    page_size: u64,
+) -> io::Result<(String, Option<String>)> {
+    let limit = memory["limit"]
+        .as_u64()
+        .filter(|&value| page_size > 0 && value >= page_size)
+        .ok_or_else(|| io::Error::other("invalid memory limit for resize"))?;
+    let limit = limit / page_size * page_size;
+    let current = fs::read_to_string(dir.join("memory.current"))?;
+    let usage = current.trim().parse::<u64>().map_err(io::Error::other)?;
+    if usage >= limit {
+        return Err(io::Error::other(
+            "memory usage is at or above the new limit",
+        ));
+    }
+    let swap = read_optional(&dir.join("memory.swap.max"))?
+        .map(|_| -> io::Result<String> {
+            let current = fs::read_to_string(dir.join("memory.swap.current"))?;
+            if current.trim() != "0" {
+                return Err(io::Error::other("cannot disable swap while it is in use"));
+            }
+            Ok("0".into())
+        })
+        .transpose()?;
+    Ok((limit.to_string(), swap))
+}
+
+fn write_value(path: &Path, value: &str) -> io::Result<()> {
+    let flags = if path.ends_with("memory.max") {
+        libc::O_NONBLOCK
+    } else {
+        0
+    };
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(flags)
+        .open(path)?
+        .write_all(value.as_bytes())
+}
+
+pub(crate) fn update_resources(
     dir: &Path,
     resources: &Value,
     page_size: u64,
     change_quota: bool,
+    change_memory: bool,
     commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let shares = resources["cpu"]["shares"]
@@ -101,21 +172,25 @@ pub(crate) fn update_cpu_resources(
     } else {
         None
     };
-    let write = |path: &Path, value: &str| {
-        fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)?
-            .write_all(value.as_bytes())
+    let (memory, swap) = if change_memory {
+        let (limit, swap) = memory_resize_target(dir, &resources["memory"], page_size)?;
+        (Some(limit), swap)
+    } else {
+        (None, None)
     };
     let mut previous = Vec::new();
     let result = (|| {
-        for (file, value) in [("cpu.weight", Some(weight.to_string())), ("cpu.max", max)] {
+        for (file, value) in [
+            ("cpu.weight", Some(weight.to_string())),
+            ("cpu.max", max),
+            ("memory.swap.max", swap),
+            ("memory.max", memory),
+        ] {
             if let Some(value) = value {
                 let path = dir.join(file);
                 let before = fs::read_to_string(&path)?;
                 if before.trim() != value {
-                    write(&path, &value)?;
+                    write_value(&path, &value)?;
                     previous.push((path, before));
                 }
             }
@@ -130,13 +205,13 @@ pub(crate) fn update_cpu_resources(
     if let Err(error) = result {
         let mut rollback_error = None;
         for (path, value) in previous.iter().rev() {
-            if let Err(failure) = write(path, value) {
+            if let Err(failure) = write_value(path, value) {
                 rollback_error = Some(failure);
             }
         }
         if let Some(failure) = rollback_error {
             return Err(io::Error::other(format!(
-                "{error}; CPU resource rollback failed: {failure}"
+                "{error}; cgroup resource rollback failed: {failure}"
             )));
         }
         return Err(error);
@@ -170,7 +245,13 @@ pub(crate) fn realign_startup_resources(
             fs::write(&path, weight.to_string().as_bytes())?;
         }
     }
-    if let Some(limit) = resources["memory"]["limit"].as_u64() {
+    let memory = &resources["memory"];
+    if memory["limit"].as_i64() == Some(-1) {
+        let path = dir.join("memory.max");
+        if read_optional(&path)?.is_some_and(|actual| actual.trim() != "max") {
+            write_value(&path, "max")?;
+        }
+    } else if let Some(limit) = memory["limit"].as_u64() {
         let down = limit / page_size * page_size;
         let up = limit.saturating_add(page_size - 1) / page_size * page_size;
         let path = dir.join("memory.max");
@@ -179,7 +260,13 @@ pub(crate) fn realign_startup_resources(
                 .parse::<u64>()
                 .is_ok_and(|actual| actual == down || actual == up)
         })? {
-            fs::write(&path, down.to_string().as_bytes())?;
+            write_value(&path, &down.to_string())?;
+        }
+    }
+    if let Some(expected) = swap_max(memory) {
+        let path = dir.join("memory.swap.max");
+        if read_optional(&path)?.is_some_and(|actual| actual.trim() != expected) {
+            write_value(&path, expected)?;
         }
     }
     if let Some(max) = cpu_max(&resources["cpu"]) {
@@ -300,7 +387,7 @@ mod tests {
         let read = || fs::read_to_string(&weight).unwrap();
 
         assert!(
-            update_cpu_resources(&dir, &resources, 4096, false, || {
+            update_resources(&dir, &resources, 4096, false, false, || {
                 assert_eq!(read().trim(), "80");
                 Err(io::Error::other("metadata disk full"))
             })
@@ -310,7 +397,7 @@ mod tests {
 
         fs::write(dir.join("cpu.max"), "max 100000\n").unwrap();
         assert!(
-            update_cpu_resources(&dir, &resources, 4096, false, || panic!(
+            update_resources(&dir, &resources, 4096, false, false, || panic!(
                 "metadata committed before checking quota"
             ))
             .is_err()
@@ -318,7 +405,7 @@ mod tests {
         assert_eq!(read().trim(), "17");
 
         fs::write(dir.join("cpu.max"), "50000 100000\n").unwrap();
-        update_cpu_resources(&dir, &resources, 4096, false, || Ok(())).unwrap();
+        update_resources(&dir, &resources, 4096, false, false, || Ok(())).unwrap();
         assert_eq!(read().trim(), "80");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -344,7 +431,7 @@ mod tests {
         fs::write(dir.join("cpu.max"), "max 100000\n").unwrap();
 
         assert!(
-            update_cpu_resources(&dir, &new, 4096, true, || {
+            update_resources(&dir, &new, 4096, true, false, || {
                 assert!(matches_startup_resources(&dir, &new, 4096));
                 Err(io::Error::other("metadata disk full"))
             })
@@ -352,13 +439,62 @@ mod tests {
         );
         assert!(matches_startup_resources(&dir, &old, 4096));
 
-        update_cpu_resources(&dir, &new, 4096, true, || Ok(())).unwrap();
+        update_resources(&dir, &new, 4096, true, false, || Ok(())).unwrap();
         assert!(!matches_startup_resources(&dir, &old, 4096));
         realign_startup_resources(&dir, &old, 4096).unwrap();
         assert!(matches_startup_resources(&dir, &old, 4096));
-        update_cpu_resources(&dir, &new, 4096, true, || Ok(())).unwrap();
-        update_cpu_resources(&dir, &old, 4096, true, || Ok(())).unwrap();
+        update_resources(&dir, &new, 4096, true, false, || Ok(())).unwrap();
+        update_resources(&dir, &old, 4096, true, false, || Ok(())).unwrap();
         assert!(matches_startup_resources(&dir, &old, 4096));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_limit_admission_and_rollback_preserve_the_old_unlimited_contract() {
+        let dir = std::env::temp_dir().join(format!(
+            "krab-cgroup-memory-resize-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("cpu.weight"), "17\n").unwrap();
+        fs::write(dir.join("memory.current"), "16777216\n").unwrap();
+        fs::write(dir.join("memory.max"), "max\n").unwrap();
+        fs::write(dir.join("memory.swap.current"), "0\n").unwrap();
+        fs::write(dir.join("memory.swap.max"), "max\n").unwrap();
+        let old = serde_json::json!({"cpu": {"shares": 102}, "memory":{"limit": -1,"swap":-1}});
+        let new = serde_json::json!({"cpu": {"shares": 768}, "memory":{
+            "limit": 16 * 1024 * 1024 + 128, "swap": 16 * 1024 * 1024 + 128
+        }});
+        let must_not_commit = || panic!("an unsafe memory limit reached the checkpoint");
+        assert!(update_resources(&dir, &new, 4096, false, true, must_not_commit).is_err());
+        assert!(matches_startup_resources(&dir, &old, 4096));
+        fs::write(dir.join("memory.current"), "4096\n").unwrap();
+        fs::write(dir.join("memory.swap.current"), "4096\n").unwrap();
+        assert!(update_resources(&dir, &new, 4096, false, true, must_not_commit).is_err());
+        assert!(matches_startup_resources(&dir, &old, 4096));
+
+        fs::write(dir.join("memory.swap.current"), "0\n").unwrap();
+        assert!(
+            update_resources(&dir, &new, 4096, false, true, || {
+                assert!(matches_startup_resources(&dir, &new, 4096));
+                Err(io::Error::other("metadata disk full"))
+            })
+            .is_err()
+        );
+        assert!(matches_startup_resources(&dir, &old, 4096));
+        update_resources(&dir, &new, 4096, false, true, || Ok(())).unwrap();
+        assert!(matches_startup_resources(&dir, &new, 4096));
+        realign_startup_resources(&dir, &old, 4096).unwrap();
+        assert!(matches_startup_resources(&dir, &old, 4096));
+
+        fs::remove_file(dir.join("memory.swap.max")).unwrap();
+        fs::remove_file(dir.join("memory.swap.current")).unwrap();
+        update_resources(&dir, &new, 4096, false, true, || Ok(())).unwrap();
+        assert!(matches_startup_resources(&dir, &new, 4096));
         fs::remove_dir_all(dir).unwrap();
     }
 

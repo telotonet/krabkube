@@ -1,6 +1,6 @@
 use krab_runtime::{
-    CONTAINER_SPEC_HASH_LABEL, ContainerInfo, ContainerSpec, CpuRequestUpdate, LogOpts, Runtime,
-    STARTUP_RESOURCES_LABEL,
+    CONTAINER_SPEC_HASH_LABEL, ContainerInfo, ContainerResourceUpdate, ContainerSpec, LogOpts,
+    Runtime, STARTUP_RESOURCES_LABEL,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -138,10 +138,10 @@ impl Runtime for Fake {
         self.st.lock().unwrap().startup_resources_verified
     }
 
-    fn update_cpu_request(
+    fn update_container_resources(
         &self,
         info: &mut ContainerInfo,
-        update: CpuRequestUpdate,
+        update: ContainerResourceUpdate,
     ) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
         if !st.startup_resources_verified {
@@ -156,8 +156,8 @@ impl Runtime for Fake {
             .insert(CONTAINER_SPEC_HASH_LABEL.into(), update.spec_hash);
         info.labels = container.labels.clone();
         st.calls.push(format!(
-            "update_cpu_request {} quota {:?}",
-            update.shares, update.cpu_quota
+            "update_container_resources {} quota {:?} memory {:?}",
+            update.shares, update.cpu_quota, update.memory_limit
         ));
         Ok(())
     }

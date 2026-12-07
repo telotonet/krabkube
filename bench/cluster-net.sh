@@ -531,6 +531,23 @@ if [[ "$NODEAUTH" == 1 ]]; then
       fi
     done
     echo "Passed CPU limit resize from unlimited to 150m → 250m → 150m without restarts"
+    original_mem_id=$(kc get pod web2 -o 'jsonpath={.status.containerStatuses[0].containerID}')
+    test -n "$original_mem_id"
+    memory_resize_observed() {
+      local current generation observed id reported restarts
+      current=$(kc get pod web2 -o 'jsonpath={.metadata.generation} {.status.observedGeneration} {.status.containerStatuses[0].containerID} {.status.containerStatuses[0].resources.requests.memory}/{.status.containerStatuses[0].allocatedResources.memory}/{.status.containerStatuses[0].resources.limits.memory} {.status.containerStatuses[0].restartCount}') || return
+      read -r generation observed id reported restarts <<<"$current"
+      [[ "$generation" == "$observed" && "$id" == "$original_mem_id" && "$reported" == "30Mi/30Mi/50Mi" && "$restarts" == 0 ]]
+    }
+    kc patch pod web2 --subresource=resize --type=strategic \
+      -p '{"spec":{"containers":[{"name":"c","resources":{"requests":{"memory":"30Mi"},"limits":{"memory":"50Mi"}}}]}}' >/dev/null
+    wait_until memory_resize_observed
+    memmax=$(kc exec web2 -- cat /sys/fs/cgroup/memory.max)
+    if [[ "$memmax" != 52428800 ]]; then
+      echo "Expected resized memory.max of 52428800 bytes, got $memmax" >&2
+      exit 1
+    fi
+    echo "Passed memory limit resize from unlimited to 50Mi without restarts"
   fi
 fi
 kc get pods -o wide
