@@ -2702,7 +2702,11 @@ impl<R: Runtime> Worker<R> {
                 }
             }
             self.event("Killing", &format!("Stopping container {cname}"), false);
-            let _ = rt.stop(&id, grace).await;
+            let left = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_secs()
+                .max(2);
+            let _ = rt.stop(&id, left).await;
             let _ = rt.remove(&id, true).await;
         }
         self.remove_volumes().await;

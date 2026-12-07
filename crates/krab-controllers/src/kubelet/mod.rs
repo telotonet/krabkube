@@ -1934,10 +1934,62 @@ mod tests {
         .await;
         util::delete_pod(&st, "pods/default/p");
         wait(|| rt.by_name("krab_default_p_c").is_none()).await;
-        assert_eq!(rt.st.lock().unwrap().stop_timeouts[0].1, 45);
+        assert_eq!(
+            rt.st.lock().unwrap().stop_timeouts[0].1,
+            5,
+            "rt.stop must receive the grace left after the 40s hook ran inside the shared budget",
+        );
         assert!(
             !reasons(&st).contains(&"FailedPreStopHook".to_string()),
             "a preStop hook finishing inside the remaining grace must complete, not be cut to 30s",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_prestop_hook_leaves_the_remaining_grace_for_the_other_containers() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let _t = start(&st, &rt, cfg("prestop-budget"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-prestop-budget",
+                json!({
+                    "terminationGracePeriodSeconds": 50,
+                    "containers": [
+                        {"name": "a", "image": "app:1",
+                         "lifecycle": {"preStop": {"exec": {"command": ["sleep", "40"]}}}},
+                        {"name": "b", "image": "app:1",
+                         "lifecycle": {"preStop": {"exec": {"command": ["sleep", "20"]}}}}
+                    ]
+                }),
+            ),
+        );
+        wait(|| {
+            rt.by_name("krab_default_p_a")
+                .is_some_and(|c| c.state == "running")
+                && rt
+                    .by_name("krab_default_p_b")
+                    .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        util::delete_pod(&st, "pods/default/p");
+        wait(|| {
+            rt.by_name("krab_default_p_a").is_none() && rt.by_name("krab_default_p_b").is_none()
+        })
+        .await;
+        let timeouts = rt.st.lock().unwrap().stop_timeouts.clone();
+        assert_eq!(
+            timeouts.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+            vec![10, 2],
+            "the stops must share one grace budget: a gets the 10s left after its hook, \
+             b's hook eats the rest and its stop keeps only the minimum grace",
+        );
+        assert!(
+            reasons(&st).contains(&"FailedPreStopHook".to_string()),
+            "b's hook outlives the shared deadline and must report failure",
         );
     }
 
