@@ -164,7 +164,8 @@ fn can_resize_in_place(current: &Value, desired: &Value) -> bool {
             || (old_limits["cpu"].is_null() || configured_cpu_quota(current).is_some())
                 && configured_cpu_quota(desired).is_some())
         && (old_limits["memory"] == new_limits["memory"]
-            || old_limits["memory"].is_null() && configured_memory_limit(desired).is_some())
+            || configured_memory_limit(desired).is_some()
+                && (old_limits["memory"].is_null() || configured_memory_limit(current).is_some()))
         && with_resize_values(current, &Value::Null, new_limits)
             .is_some_and(|definition| definition == with_requests(desired, &Value::Null))
         && !desired["resizePolicy"]
@@ -3811,6 +3812,11 @@ mod tests {
         assert!(applied_before_resize(&info, &replaced).is_none());
         replaced = desired.clone();
         replaced["resources"]["limits"]["memory"] = json!("256Mi");
+        assert!(can_resize_in_place(&current, &replaced));
+        replaced["resources"]["limits"]
+            .as_object_mut()
+            .unwrap()
+            .remove("memory");
         assert!(!can_resize_in_place(&current, &replaced));
         let mut requires_restart = current.clone();
         requires_restart["resizePolicy"] =
@@ -3966,7 +3972,13 @@ mod tests {
         );
         let mut lowered = desired.clone();
         lowered["resources"]["limits"]["memory"] = json!("40Mi");
-        assert!(!can_resize_in_place(&desired, &lowered));
+        assert!(can_resize_in_place(&desired, &lowered));
+        let mut removed = desired.clone();
+        removed["resources"]["limits"]
+            .as_object_mut()
+            .unwrap()
+            .remove("memory");
+        assert!(!can_resize_in_place(&desired, &removed));
         let mut restart = current.clone();
         restart["resizePolicy"] =
             json!([{"resourceName":"memory","restartPolicy":"RestartContainer"}]);
@@ -4001,6 +4013,66 @@ mod tests {
             1
         );
         assert_eq!(rt.count("stop"), 0);
+    }
+
+    #[tokio::test]
+    async fn changing_an_existing_memory_limit_keeps_the_container() {
+        let (rt, sh) = sidecar_shared();
+        let current = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"memory":"32Mi"}, "limits":{"memory":"50Mi"}
+        }});
+        let mut raised = current.clone();
+        raised["resources"]["limits"]["memory"] = json!("70Mi");
+        let info = ContainerInfo {
+            id: "c1".into(),
+            name: "krab_default_p_app".into(),
+            state: "running".into(),
+            labels: [
+                ("krab.io/managed".into(), "true".into()),
+                ("krab.io/uid".into(), "u1".into()),
+                ("krab.io/container".into(), "app".into()),
+                (SPEC_HASH.into(), spec_hash(&current)),
+                (STARTUP_RESOURCES.into(), current["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert!(can_resize_in_place(&current, &raised));
+        assert_eq!(applied_before_resize(&info, &raised), Some(current.clone()));
+
+        rt.st.lock().unwrap().startup_resources_verified = true;
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+        let pod = json!({"metadata":{"uid":"u1"}, "spec":{"containers":[raised.clone()]}});
+        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        worker.cid_scheme = "native".into();
+
+        assert!(worker.adopt().await);
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(worker.main[0].spec, raised);
+        assert_eq!(
+            rt.count("update_container_resources 2 quota None memory Some(73400320)"),
+            1
+        );
+
+        worker.pod["spec"]["containers"][0] = current.clone();
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(worker.main[0].spec, current);
+        assert_eq!(
+            rt.count("update_container_resources 2 quota None memory Some(52428800)"),
+            1
+        );
+        assert_eq!(worker.main[0].id.as_deref(), Some("c1"));
+        assert_eq!(rt.count("stop"), 0);
+        assert_eq!(rt.count("create"), 0);
+        let status =
+            Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native", Role::Main);
+        assert_eq!(status["resources"], current["resources"]);
+        assert_eq!(status["containerID"], "native://c1");
+        assert_eq!(status["restartCount"], 0);
     }
 
     #[tokio::test]

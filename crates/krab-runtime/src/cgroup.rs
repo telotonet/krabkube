@@ -119,12 +119,21 @@ fn memory_resize_target(
         .filter(|&value| page_size > 0 && value >= page_size)
         .ok_or_else(|| io::Error::other("invalid memory limit for resize"))?;
     let limit = limit / page_size * page_size;
-    let current = fs::read_to_string(dir.join("memory.current"))?;
-    let usage = current.trim().parse::<u64>().map_err(io::Error::other)?;
-    if usage >= limit {
-        return Err(io::Error::other(
-            "memory usage is at or above the new limit",
-        ));
+    let applied = match read_optional(&dir.join("memory.max"))?
+        .map(|value| value.trim().to_owned())
+        .as_deref()
+    {
+        None | Some("max") => None,
+        Some(value) => Some(value.parse::<u64>().map_err(io::Error::other)?),
+    };
+    if applied.is_none_or(|applied| limit < applied) {
+        let current = fs::read_to_string(dir.join("memory.current"))?;
+        let usage = current.trim().parse::<u64>().map_err(io::Error::other)?;
+        if usage >= limit {
+            return Err(io::Error::other(
+                "memory usage is at or above the new limit",
+            ));
+        }
     }
     let swap = read_optional(&dir.join("memory.swap.max"))?
         .map(|_| -> io::Result<String> {
@@ -495,6 +504,90 @@ mod tests {
         fs::remove_file(dir.join("memory.swap.current")).unwrap();
         update_resources(&dir, &new, 4096, false, true, || Ok(())).unwrap();
         assert!(matches_startup_resources(&dir, &new, 4096));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changing_an_applied_memory_limit_gates_only_the_way_down() {
+        let dir = std::env::temp_dir().join(format!(
+            "krab-cgroup-memory-round-trip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("cpu.weight"), "17\n").unwrap();
+        fs::write(dir.join("memory.max"), "52428800\n").unwrap();
+        fs::write(dir.join("memory.current"), "31457280\n").unwrap();
+        let with_limit =
+            |limit: u64| serde_json::json!({"cpu": {"shares": 102}, "memory": {"limit": limit}});
+        let read_max = || {
+            fs::read_to_string(dir.join("memory.max"))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+
+        update_resources(
+            &dir,
+            &with_limit(70 * 1024 * 1024),
+            4096,
+            false,
+            true,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(read_max(), "73400320");
+        assert!(matches_startup_resources(
+            &dir,
+            &with_limit(70 * 1024 * 1024),
+            4096
+        ));
+
+        fs::write(dir.join("memory.current"), "73400320\n").unwrap();
+        update_resources(
+            &dir,
+            &with_limit(70 * 1024 * 1024 + 512),
+            4096,
+            false,
+            true,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(read_max(), "73400320");
+
+        let refused = || panic!("a refused shrink reached the checkpoint");
+        assert!(
+            update_resources(
+                &dir,
+                &with_limit(50 * 1024 * 1024),
+                4096,
+                false,
+                true,
+                refused
+            )
+            .is_err()
+        );
+        assert_eq!(read_max(), "73400320");
+
+        fs::write(dir.join("memory.current"), "41943040\n").unwrap();
+        update_resources(
+            &dir,
+            &with_limit(50 * 1024 * 1024),
+            4096,
+            false,
+            true,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(read_max(), "52428800");
+        assert!(matches_startup_resources(
+            &dir,
+            &with_limit(50 * 1024 * 1024),
+            4096
+        ));
         fs::remove_dir_all(dir).unwrap();
     }
 

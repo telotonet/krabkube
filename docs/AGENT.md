@@ -240,11 +240,13 @@ that publish a nodePort are covered too.
   images, with the volume's `Always`, `IfNotPresent` and `Never` pull
   policies. They mount image content read-only with execution disabled.
 - For regular native containers on Linux cgroup v2, a resize with the
-  `NotRequired` policy can change CPU and memory requests, add or change a
-  CPU limit, or add an initial memory limit. Adding a memory limit requires
-  usage below the new limit and no active swap. The agent verifies the
-  cgroup before publishing the allocation in Pod status and restores the
-  committed settings if a restart interrupts the resize.
+  `NotRequired` policy can change CPU and memory requests and add or change
+  CPU and memory limits. Adding or lowering a memory limit requires usage
+  below the new limit and no active swap; while the usage stays too high the
+  agent keeps retrying the resize without restarting the container.
+  Removing a memory limit still restarts it. The agent verifies the cgroup
+  before publishing the allocation in Pod status and restores the committed
+  settings if a restart interrupts the resize.
 - Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
   `spec.podCIDRs` and falls back to `spec.podCIDR`. `--native-pod6-cidr auto`
