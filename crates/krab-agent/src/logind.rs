@@ -38,7 +38,7 @@ async fn connect(bus: Option<&str>) -> Result<zbus::Connection, String> {
     }
 }
 
-async fn manager(conn: &zbus::Connection) -> Result<ManagerProxy<'static>, String> {
+async fn open_manager(conn: &zbus::Connection) -> Result<ManagerProxy<'static>, String> {
     ManagerProxy::builder(conn)
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
@@ -153,7 +153,7 @@ async fn monitor(
         loop {
             let reconnected = async {
                 let conn = connect(bus.as_deref()).await?;
-                manager(&conn).await
+                open_manager(&conn).await
             }
             .await;
             manager = match reconnected {
@@ -197,7 +197,7 @@ pub async fn start(budget: Duration, bus: Option<&str>) -> Result<Arc<ShutdownSt
         return Err("--shutdown-grace must be a positive number of seconds".into());
     }
     let conn = connect(bus).await?;
-    let manager = manager(&conn).await?;
+    let manager = open_manager(&conn).await?;
     let max = Duration::from_micros(
         manager
             .inhibit_delay_max_usec()
