@@ -13,6 +13,7 @@ pod_status() {
   [[ $status == *://?* ]] || return 1
   printf '%s\n' "${status#*://}"
 }
+pod_id() { kc get pod "$pod" -o 'jsonpath={.status.containerStatuses[0].containerID}'; }
 original_status=$(pod_status)
 [[ $original_status == ?*' 0' ]]
 kc exec "$pod" -- sh -ec 'printf "before-upgrade\n" > /tmp/upgrade-marker'
@@ -21,6 +22,7 @@ release_hash=$(vm 'sha256sum < /usr/local/bin/krab')
 candidate_hash=$(sha256sum < "$KRAB")
 [[ $candidate_hash != "$release_hash" ]]
 printf 'Passed release install and join (%s, %s)\n' "$KRAB_VERSION" "$release_hash" | tee -a "$OUT"
+printf 'Container ID under the release agent (%s)\n' "$(pod_id)" | tee -a "$OUT"
 
 old_pid=$(agent_pid)
 vm '
@@ -38,6 +40,7 @@ test "$(vm 'sha256sum < /usr/local/bin/krab')" = "$candidate_hash"
 test "$(vm 'sudo sha256sum /etc/krab/agent.env')" = "$original_config"
 test "$(kc exec "$pod" -- cat /tmp/upgrade-marker)" = before-upgrade
 test "$(pod_status)" = "$original_status"
+printf 'Container ID under the candidate agent (%s)\n' "$(pod_id)" | tee -a "$OUT"
 printf 'Passed candidate upgrade with config and Pod preserved (%s)\n' "$candidate_hash" | tee -a "$OUT"
 
 old_pid=$(agent_pid)
@@ -46,6 +49,7 @@ WAIT=120 wait_until agent_restarted "$old_pid"
 test "$(kc exec "$pod" -- cat /tmp/upgrade-marker)" = before-upgrade
 test "$(pod_status)" = "$original_status"
 WAIT=60 wait_until vm 'test -d /sys/class/net/krab0 && sudo nft list table inet krab_krab0 && sudo nft list table ip krab_svc'
+printf 'nft tables before uninstall (%s)\n' "$(vm 'sudo nft list tables' | tr '\n' ' ')" | tee -a "$OUT"
 netns=$(vm 'sudo ip netns list')
 grep -q '^krab-' <<< "$netns"
 vm 'sudo systemctl disable --now krab-agent'

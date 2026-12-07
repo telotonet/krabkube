@@ -968,6 +968,15 @@ mod tests {
                 .await
                 .is_err_and(|error| error.contains("ClusterTrustBundle"))
         );
+        let state = mounter.volumes.get_mut("tls").unwrap();
+        assert!(
+            state.request.as_ref().unwrap().issued.is_some(),
+            "the issued chain must survive a 404 on the request object"
+        );
+        assert!(
+            state.retry_at.is_none(),
+            "a deleted request must not start the rejection backoff"
+        );
     }
 
     #[test]
