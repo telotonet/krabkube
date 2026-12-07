@@ -1253,6 +1253,13 @@ fn truncate_hostname(pod: &str, hostname: &str) -> Result<String, String> {
     }
 }
 
+pub(super) fn nano_cpu_limit(c: &Value) -> Option<i64> {
+    c["resources"]["limits"]["cpu"]
+        .as_str()
+        .and_then(quantity)
+        .map(|cpu| (cpu * 1e9) as i64)
+}
+
 pub(super) fn cpu_shares(c: &Value) -> u64 {
     let cpu = c
         .pointer("/resources/requests/cpu")
@@ -1404,7 +1411,7 @@ pub(super) fn container_spec_with_volume_paths(
         labels,
         restart: RestartPolicy::Never,
         memory_bytes: limit("memory").map(|m| m as i64),
-        nano_cpus: limit("cpu").map(|c| (c * 1e9) as i64),
+        nano_cpus: nano_cpu_limit(c),
         cpu_shares: Some(cpu_shares(c)),
         mounts: mounts_with_env(c, vols, ctx.subpaths, &env, local_volume)?,
         hostname: Some(truncate_hostname(name(pod), hostname)?),

@@ -205,6 +205,7 @@ pub const CONTAINER_SPEC_HASH_LABEL: &str = "krab.io/spec-hash";
 
 pub struct CpuRequestUpdate {
     pub shares: u64,
+    pub unchanged_cpu_quota: Option<i64>,
     pub resources: String,
     pub spec_hash: String,
 }

@@ -594,8 +594,10 @@ pub fn config_json(
         resources["memory"] = json!({"limit": m, "swap": m});
     }
     if let Some(n) = spec.nano_cpus.filter(|n| *n > 0) {
-        let period: i64 = 100_000;
-        resources["cpu"] = json!({"quota": (n.saturating_mul(period) / 1_000_000_000).max(1000), "period": period});
+        resources["cpu"] = json!({
+            "quota": crate::cgroup::cpu_quota(n),
+            "period": crate::cgroup::CPU_PERIOD_US
+        });
     }
     if let Some(shares) = spec.cpu_shares {
         resources["cpu"]["shares"] = json!(shares);

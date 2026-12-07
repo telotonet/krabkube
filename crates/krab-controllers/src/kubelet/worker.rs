@@ -1,8 +1,8 @@
 use super::probe::{self, Kind};
 use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_spec_with_volume_paths, cpu_shares, default_pull_policy,
-    forbidden_sysctl, has_pod_certificate, prepare_volume_sources, pull_credentials, real_dir,
-    spec_hash, uid_ok, unsupported_pod_feature,
+    forbidden_sysctl, has_pod_certificate, nano_cpu_limit, prepare_volume_sources,
+    pull_credentials, real_dir, spec_hash, uid_ok, unsupported_pod_feature,
 };
 use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
 use crate::util::{self, name, ns, quantity, s, set_condition, terminating, uid};
@@ -91,9 +91,26 @@ fn with_requests(container: &Value, requests: &Value) -> Value {
     container
 }
 
-fn updates_only_requests(current: &Value, desired: &Value) -> bool {
+fn configured_cpu_quota(container: &Value) -> Option<i64> {
+    nano_cpu_limit(container)
+        .filter(|&nanos| nanos > 0)
+        .map(krab_runtime::cgroup::cpu_quota)
+}
+
+fn can_resize_in_place(current: &Value, desired: &Value) -> bool {
     let old = &current["resources"]["requests"];
     let new = &desired["resources"]["requests"];
+    let old_cpu = &current["resources"]["limits"]["cpu"];
+    let new_cpu = &desired["resources"]["limits"]["cpu"];
+    let mut definition = with_requests(current, &Value::Null);
+    if old_cpu != new_cpu {
+        let quota = configured_cpu_quota(current);
+        if quota.is_none() || quota != configured_cpu_quota(desired) {
+            return false;
+        }
+        definition["resources"]["limits"]["cpu"] = new_cpu.clone();
+    }
+
     let supported = |requests: &Value| {
         requests.is_null()
             || requests.as_object().is_some_and(|requests| {
@@ -107,28 +124,34 @@ fn updates_only_requests(current: &Value, desired: &Value) -> bool {
                 })
             })
     };
-    old != new
+    (old != new || old_cpu != new_cpu)
         && [current, desired]
             .iter()
             .all(|c| c["resources"].is_null() || c["resources"].is_object())
         && supported(old)
         && supported(new)
-        && with_requests(current, &Value::Null) == with_requests(desired, &Value::Null)
+        && definition == with_requests(desired, &Value::Null)
         && !desired["resizePolicy"]
             .as_array()
             .into_iter()
             .flatten()
             .any(|policy| {
                 let resource = s(policy, "/resourceName");
-                s(policy, "/restartPolicy") == "RestartContainer" && old[resource] != new[resource]
+                s(policy, "/restartPolicy") == "RestartContainer"
+                    && (old[resource] != new[resource] || resource == "cpu" && old_cpu != new_cpu)
             })
 }
 
-fn applied_before_request_update(info: &ContainerInfo, desired: &Value) -> Option<Value> {
+fn applied_before_resize(info: &ContainerInfo, desired: &Value) -> Option<Value> {
     let hash = info.labels.get(SPEC_HASH)?;
     let snapshot: Value = serde_json::from_str(info.labels.get(STARTUP_RESOURCES)?).ok()?;
     let mut previous = with_requests(desired, &snapshot["requests"]);
-    if !updates_only_requests(&previous, desired) {
+    if let Some(cpu) = previous.pointer_mut("/resources/limits/cpu")
+        && let Some(applied) = snapshot.pointer("/limits/cpu")
+    {
+        *cpu = applied.clone();
+    }
+    if !can_resize_in_place(&previous, desired) {
         return None;
     }
     if spec_hash(&previous) != *hash && previous.get("resources").is_none() {
@@ -676,7 +699,7 @@ impl<R: Runtime> Worker<R> {
             };
             let previous =
                 if role == Role::Main && self.cid_scheme == "native" && c.state == "running" {
-                    applied_before_request_update(&c, &slots[i].spec)
+                    applied_before_resize(&c, &slots[i].spec)
                 } else {
                     None
                 };
@@ -1929,11 +1952,31 @@ impl<R: Runtime> Worker<R> {
             let rt = self.sh.rt.clone();
             let c = self.slot(role, i);
             if c.state() == "running"
-                && updates_only_requests(&c.spec, &desired)
+                && can_resize_in_place(&c.spec, &desired)
                 && let Some(info) = c.info.as_mut()
                 && let Some(snapshot) = info.labels.get(STARTUP_RESOURCES)
                 && let Ok(Value::Object(mut resources)) = serde_json::from_str::<Value>(snapshot)
             {
+                let old_cpu = &c.spec["resources"]["limits"]["cpu"];
+                let new_cpu = &desired["resources"]["limits"]["cpu"];
+                let mut unchanged_cpu_quota = None;
+                if old_cpu != new_cpu {
+                    if let Some(applied) = resources
+                        .get_mut("limits")
+                        .and_then(|limits| limits.get_mut("cpu"))
+                        .filter(|applied| *applied == old_cpu)
+                    {
+                        *applied = new_cpu.clone();
+                        unchanged_cpu_quota = configured_cpu_quota(&desired);
+                    } else {
+                        self.event(
+                            "FailedResize",
+                            &format!("cannot verify the previous CPU limit for container {name}"),
+                            true,
+                        );
+                        return true;
+                    }
+                }
                 if let Some(requests) = desired
                     .pointer("/resources/requests")
                     .filter(|r| !r.is_null())
@@ -1944,6 +1987,7 @@ impl<R: Runtime> Worker<R> {
                 }
                 let update = CpuRequestUpdate {
                     shares: cpu_shares(&desired),
+                    unchanged_cpu_quota,
                     resources: Value::Object(resources).to_string(),
                     spec_hash: spec_hash(&desired),
                 };
@@ -1956,7 +2000,7 @@ impl<R: Runtime> Worker<R> {
                         c.startup_resources_verified = rt.startup_resources_verified(info);
                         self.event(
                             "FailedResize",
-                            &format!("cannot update requests for container {name}: {error}"),
+                            &format!("cannot resize container {name}: {error}"),
                             true,
                         );
                     }
@@ -3664,21 +3708,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            applied_before_request_update(&info, &desired),
+            applied_before_resize(&info, &desired),
             Some(current.clone())
         );
         let mut replaced = desired.clone();
         replaced["image"] = json!("app:2");
-        assert!(applied_before_request_update(&info, &replaced).is_none());
+        assert!(applied_before_resize(&info, &replaced).is_none());
         replaced = desired.clone();
         replaced["resources"]["limits"]["memory"] = json!("256Mi");
-        assert!(!updates_only_requests(&current, &replaced));
+        assert!(!can_resize_in_place(&current, &replaced));
         let mut requires_restart = current.clone();
         requires_restart["resizePolicy"] =
             json!([{"resourceName":"memory","restartPolicy":"RestartContainer"}]);
         let mut new_request = requires_restart.clone();
         new_request["resources"]["requests"]["memory"] = json!("64Mi");
-        assert!(!updates_only_requests(&requires_restart, &new_request));
+        assert!(!can_resize_in_place(&requires_restart, &new_request));
 
         let pod = json!({"metadata":{"uid":"u1"}, "spec":{"containers":[desired.clone()]}});
         let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
@@ -3704,6 +3748,72 @@ mod tests {
         assert_eq!(status["restartCount"], 0);
         assert_eq!(status["resources"], desired["resources"]);
         assert_eq!(rt.count("update_cpu_request 768"), 1);
+        assert_eq!(rt.count("stop"), 0);
+    }
+
+    #[tokio::test]
+    async fn equivalent_cpu_limit_resize_recovers_and_keeps_the_running_container() {
+        let (rt, sh) = sidecar_shared();
+        let current = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"cpu":"2m"}, "limits":{"cpu":"10m","memory":"32Mi"}
+        }});
+        let mut desired = current.clone();
+        desired["resources"]["requests"]["cpu"] = json!("1m");
+        desired["resources"]["limits"]["cpu"] = json!("5m");
+        let info = ContainerInfo {
+            id: "c1".into(),
+            name: "krab_default_p_app".into(),
+            state: "running".into(),
+            labels: [
+                ("krab.io/managed".into(), "true".into()),
+                ("krab.io/uid".into(), "u1".into()),
+                ("krab.io/container".into(), "app".into()),
+                (SPEC_HASH.into(), spec_hash(&current)),
+                (STARTUP_RESOURCES.into(), current["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mut changed_quota = desired.clone();
+        changed_quota["resources"]["limits"]["cpu"] = json!("11m");
+        assert!(applied_before_resize(&info, &changed_quota).is_none());
+        let mut removed_limit = desired.clone();
+        removed_limit["resources"]["limits"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cpu");
+        assert!(!can_resize_in_place(&current, &removed_limit));
+        let mut restart = current.clone();
+        restart["resizePolicy"] =
+            json!([{"resourceName":"cpu","restartPolicy":"RestartContainer"}]);
+        let mut resize = restart.clone();
+        resize["resources"]["limits"]["cpu"] = json!("5m");
+        assert!(!can_resize_in_place(&restart, &resize));
+
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+        let pod = json!({"metadata":{"uid":"u1"}, "spec":{"containers":[desired.clone()]}});
+        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        worker.cid_scheme = "native".into();
+
+        assert!(worker.adopt().await);
+        assert_eq!(worker.main[0].spec, current);
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(worker.main[0].spec, current);
+        assert_eq!(worker.main[0].id.as_deref(), Some("c1"));
+
+        rt.st.lock().unwrap().startup_resources_verified = true;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(worker.main[0].spec, desired);
+        let status =
+            Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native", Role::Main);
+        assert_eq!(status["resources"], desired["resources"]);
+        assert_eq!(status["containerID"], "native://c1");
+        assert_eq!(status["restartCount"], 0);
+        assert_eq!(rt.count("update_cpu_request 2"), 1);
         assert_eq!(rt.count("stop"), 0);
     }
 

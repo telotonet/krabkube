@@ -1475,6 +1475,18 @@ impl Runtime for Native {
                 )
             })?;
         let config = self.read_bundle_config(&info.id, Some(update.shares))?;
+        if let Some(quota) = update.unchanged_cpu_quota
+            && (config
+                .pointer("/linux/resources/cpu/quota")
+                .and_then(Value::as_i64)
+                != Some(quota)
+                || config
+                    .pointer("/linux/resources/cpu/period")
+                    .and_then(Value::as_i64)
+                    != Some(crate::cgroup::CPU_PERIOD_US))
+        {
+            return Err(io::Error::other("CPU quota differs from the resize target"));
+        }
         let mut updated = entry.meta.clone();
         updated.cpu_shares_override = Some(update.shares);
         updated

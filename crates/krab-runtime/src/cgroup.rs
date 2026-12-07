@@ -4,6 +4,12 @@ use std::path::Path;
 
 use serde_json::Value;
 
+pub const CPU_PERIOD_US: i64 = 100_000;
+
+pub fn cpu_quota(nano_cpus: i64) -> i64 {
+    (nano_cpus.saturating_mul(CPU_PERIOD_US) / 1_000_000_000).max(1000)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
     pub cpu_usec: u64,
