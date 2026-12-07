@@ -1623,6 +1623,7 @@ impl<R: Runtime> Worker<R> {
     async fn probe_target(&self, p: &Value, own_ip: &str) -> Result<String, String> {
         let own_ip = match own_ip {
             ip if !ip.is_empty() => ip.to_string(),
+            _ if self.pod["spec"]["hostNetwork"] == true => self.host_ip(),
             _ => self.pod_ip(),
         };
         let target = probe::target(p, &own_ip, self.sh.cfg.probe_hosts)?;
@@ -2783,6 +2784,32 @@ mod tests {
         let mut hold = Some(t0);
         assert!(!service_env_wait(&mut hold, true, true, t0));
         assert!(hold.is_none());
+    }
+
+    #[tokio::test]
+    async fn host_network_probes_reach_the_host_address_when_the_container_has_no_ip() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        util::create(
+            &sh.store,
+            "nodes/node",
+            json!({"metadata":{"name":"node"}, "status":{"addresses":
+                [{"type":"InternalIP","address":"10.0.0.5"}]}}),
+        );
+        let pod = json!({
+            "metadata":{"namespace":"default", "name":"p", "uid":"u1"},
+            "spec":{"hostNetwork":true,
+                "containers":[{"name":"app","image":"app:1"}]}
+        });
+        let worker = Worker::new(sh, "pods/default/p".into(), pod);
+        let probe = json!({"httpGet":{"path":"/x", "port":80}});
+        assert_eq!(worker.probe_target(&probe, "").await.unwrap(), "10.0.0.5");
     }
 
     #[tokio::test]
