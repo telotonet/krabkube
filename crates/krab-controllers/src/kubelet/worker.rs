@@ -802,6 +802,27 @@ impl<R: Runtime> Worker<R> {
             .collect()
     }
 
+    fn patch_terminated(p: &mut Value, terms: &[(String, Value)]) {
+        for field in [
+            "containerStatuses",
+            "initContainerStatuses",
+            "ephemeralContainerStatuses",
+        ] {
+            let Some(list) = p["status"][field].as_array_mut() else {
+                continue;
+            };
+            for cs in list.iter_mut() {
+                let name = cs["name"].as_str().unwrap_or_default();
+                let Some((_, term)) = terms.iter().find(|(n, _)| n == name) else {
+                    continue;
+                };
+                cs["state"] = term.clone();
+                cs["ready"] = json!(false);
+                cs["started"] = json!(false);
+            }
+        }
+    }
+
     async fn kill_recorded(&mut self, grace: u64) {
         let rt = self.sh.rt.clone();
         let scheme = self.cid_scheme.clone();
@@ -871,24 +892,7 @@ impl<R: Runtime> Worker<R> {
             p["status"]["message"] = json!(msg);
             set_condition(p, "Ready", false, reason, msg);
             set_condition(p, "ContainersReady", false, reason, msg);
-            for field in [
-                "containerStatuses",
-                "initContainerStatuses",
-                "ephemeralContainerStatuses",
-            ] {
-                let Some(list) = p["status"][field].as_array_mut() else {
-                    continue;
-                };
-                for cs in list.iter_mut() {
-                    let name = cs["name"].as_str().unwrap_or_default();
-                    let Some((_, term)) = terms.iter().find(|(n, _)| n == name) else {
-                        continue;
-                    };
-                    cs["state"] = term.clone();
-                    cs["ready"] = json!(false);
-                    cs["started"] = json!(false);
-                }
-            }
+            Self::patch_terminated(p, &terms);
             true
         });
         self.terminal = true;
@@ -2523,12 +2527,13 @@ impl<R: Runtime> Worker<R> {
     }
 
     fn track_running(&mut self) {
-        let started = self
-            .main
-            .iter()
-            .chain(self.init.iter())
-            .chain(self.ephemeral.iter())
-            .any(|c| c.id.is_some());
+        let started = !self.terminal
+            && self
+                .main
+                .iter()
+                .chain(self.init.iter())
+                .chain(self.ephemeral.iter())
+                .any(|c| c.id.is_some());
         if started && !critical_pod(&self.pod) && self.running_guard.is_none() {
             self.running_guard = self
                 .sh
@@ -2578,18 +2583,18 @@ impl<R: Runtime> Worker<R> {
             }
         }
         for (id, cname) in ids {
-            let pos = self.main.iter().position(|c| c.name() == cname);
-            let sidecar_pos = self
-                .init
-                .iter()
-                .position(|c| c.sidecar && c.name() == cname);
-            let slot = match (pos, sidecar_pos) {
+            let hook = match (
+                self.main.iter().position(|c| c.name() == cname),
+                self.init
+                    .iter()
+                    .position(|c| c.sidecar && c.name() == cname),
+            ) {
                 (Some(i), _) => Some((Role::Main, i)),
                 (None, Some(j)) => Some((Role::Init, j)),
                 _ => None,
             };
             if !left.is_zero()
-                && let Some((role, idx)) = slot
+                && let Some((role, idx)) = hook
                 && self.slot(role, idx).spec["lifecycle"]["preStop"].is_object()
                 && let Ok(Err(e)) =
                     tokio::time::timeout(left, self.run_hook(role, idx, "preStop", left)).await
@@ -2602,7 +2607,7 @@ impl<R: Runtime> Worker<R> {
             }
             self.event("Killing", &format!("Stopping container {cname}"), false);
             let _ = rt.stop(&id, left.as_secs()).await;
-            if let Some((role, idx)) = slot {
+            if let Some((role, idx)) = self.slot_of(&cname) {
                 self.refresh(role, idx).await;
                 let name = rt.name().to_string();
                 self.slot(role, idx).last_term = self.slot(role, idx).terminated(&name);
@@ -2618,6 +2623,7 @@ impl<R: Runtime> Worker<R> {
                 .min(Duration::from_secs(grace));
         }
         let message = "node is shutting down";
+        let terms = self.terminations();
         util::update(&self.sh.store, &self.key, |p| {
             if uid(p) != self.uid || s(p, "/status/phase") == "Failed" {
                 return false;
@@ -2625,19 +2631,7 @@ impl<R: Runtime> Worker<R> {
             p["status"]["phase"] = json!("Failed");
             set_condition(p, "Ready", false, "NodeShutdown", message);
             set_condition(p, "ContainersReady", false, "NodeShutdown", message);
-            for c in &self.main {
-                let Some(t) = c.last_term.clone() else {
-                    continue;
-                };
-                if let Some(cs) = p["status"]["containerStatuses"]
-                    .as_array_mut()
-                    .and_then(|a| a.iter_mut().find(|cs| cs["name"] == c.name()))
-                {
-                    cs["state"] = t;
-                    cs["ready"] = json!(false);
-                    cs["started"] = json!(false);
-                }
-            }
+            Self::patch_terminated(p, &terms);
             true
         });
     }

@@ -1798,6 +1798,83 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_completed_pod_releases_the_regular_shutdown_guard() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1"]));
+        let shutdown = Arc::new(ShutdownState::new(Duration::from_secs(3600)));
+        let mut c = cfg("shutdown-guard");
+        c.shutdown = Some(shutdown.clone());
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-guard",
+                json!({"restartPolicy": "Never", "containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| shutdown.regular_active.load(Ordering::Acquire) == 1).await;
+        rt.set_state("krab_default_p_c", "exited", 0);
+        wait(|| status(&st, "pods/default/p")["phase"] == "Succeeded").await;
+        wait(|| shutdown.regular_active.load(Ordering::Acquire) == 0).await;
+        shutdown.trigger();
+        assert!(shutdown.regular_phase_over());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_terminates_sidecar_and_ephemeral_containers_in_the_status() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "side:1", "debug:1"]));
+        let shutdown = Arc::new(ShutdownState::new(Duration::from_secs(20)));
+        let mut c = cfg("shutdown-sidecar");
+        c.shutdown = Some(shutdown.clone());
+        let _t = start(&st, &rt, c);
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-sidecar",
+                json!({
+                    "initContainers": [{"name": "s", "image": "side:1", "restartPolicy": "Always"}],
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        wait(|| util::pod_ready(&util::get(&st, "pods/default/p").unwrap())).await;
+        util::update(&st, "pods/default/p", |p| {
+            p["spec"]["ephemeralContainers"] =
+                json!([{"name": "dbg", "image": "debug:1", "stdin": true, "tty": true}]);
+            true
+        });
+        wait(|| {
+            rt.by_name("krab_default_p_dbg")
+                .is_some_and(|c| c.state == "running")
+        })
+        .await;
+        shutdown.trigger();
+        wait(|| status(&st, "pods/default/p")["phase"] == "Failed").await;
+        assert!(rt.running().is_empty());
+        let p = util::get(&st, "pods/default/p").unwrap();
+        for (field, name) in [
+            ("containerStatuses", "c"),
+            ("initContainerStatuses", "s"),
+            ("ephemeralContainerStatuses", "dbg"),
+        ] {
+            let cs = p["status"][field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cs| cs["name"] == name)
+                .unwrap();
+            assert_eq!(cs["state"]["terminated"]["exitCode"], 137, "{field}/{name}");
+            assert_eq!(cs["ready"], false, "{field}/{name}");
+            assert_eq!(cs["started"], false, "{field}/{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn teardown_waits_the_full_grace_period() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));
