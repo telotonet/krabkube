@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When the Node object was deleted while the agent ran, re-registration now
+  publishes the agent's current state (readiness, pressure conditions and
+  their transition times) instead of a fresh Ready report, so the recreated
+  Node never contradicts what the agent keeps patching afterwards.
+
 ## [0.2.10] - 2026-12-07
 
 ### Added

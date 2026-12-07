@@ -227,6 +227,10 @@ pub async fn register(
         pressure(),
         &pt,
     );
+    register_with(c, node, &host, &st).await
+}
+
+async fn register_with(c: &Client, node: &str, host: &HostInfo, st: &Value) -> io::Result<Value> {
     let (code, existing) = c.get(&node_path(node)).await?;
     if code == 404 {
         let body = json!({
@@ -359,7 +363,7 @@ pub async fn run<R: Runtime>(
                     n = 0;
                 }
                 Ok((404, _)) => {
-                    if let Ok(out) = register(c, node, ip, kport, &runtime).await {
+                    if let Ok(out) = register_with(c, node, &host, &st).await {
                         node_obj = out;
                         last_phase = phase;
                         last_pressure = pr;
@@ -618,5 +622,269 @@ mod shutdown_tests {
             .unwrap();
         assert_eq!(ready["status"], "True");
         assert_eq!(ready["reason"], "KubeletReady");
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use krab_runtime::{ContainerInfo, LogOpts, Runtime};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::mpsc;
+
+    struct Rt {
+        down: AtomicBool,
+    }
+
+    impl Runtime for Rt {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        async fn list(&self) -> io::Result<Vec<ContainerInfo>> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(io::Error::other("runtime down"));
+            }
+            Ok(Vec::new())
+        }
+        async fn inspect(&self, _info: &mut ContainerInfo) -> io::Result<()> {
+            Ok(())
+        }
+        async fn logs(
+            &self,
+            _info: &ContainerInfo,
+            _opts: &LogOpts,
+        ) -> io::Result<mpsc::Receiver<bytes::Bytes>> {
+            Err(io::Error::other("unsupported"))
+        }
+    }
+
+    #[derive(Clone)]
+    struct Api {
+        node: Arc<Mutex<Option<Value>>>,
+        calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+    }
+
+    fn json_response(
+        code: u16,
+        body: &Value,
+    ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+        hyper::Response::builder()
+            .status(code)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                body.to_string(),
+            )))
+            .unwrap()
+    }
+
+    async fn handle(
+        api: Api,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> std::io::Result<hyper::Response<http_body_util::Full<bytes::Bytes>>> {
+        let method = req.method().to_string();
+        let path = req.uri().path().to_string();
+        let mut body = Vec::new();
+        if let Ok(collected) = req.into_body().collect().await {
+            use bytes::Buf;
+            let mut buf = collected.aggregate();
+            body.resize(buf.remaining(), 0);
+            buf.copy_to_slice(&mut body);
+        }
+        let body: Value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap_or(Value::Null)
+        };
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/api/v1/nodes/n1") => match &*api.node.lock().unwrap() {
+                Some(n) => Ok(json_response(200, n)),
+                None => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
+            },
+            ("POST", "/api/v1/nodes") => {
+                api.calls.lock().unwrap().push((method, path, body.clone()));
+                let mut created = body.clone();
+                created["metadata"]["uid"] = json!("u2");
+                *api.node.lock().unwrap() = Some(created.clone());
+                Ok(json_response(201, &created))
+            }
+            ("PATCH", "/api/v1/nodes/n1/status") => {
+                api.calls.lock().unwrap().push((method, path, body.clone()));
+                let mut guard = api.node.lock().unwrap();
+                match guard.as_mut() {
+                    Some(n) => {
+                        n["status"] = body["status"].clone();
+                        Ok(json_response(200, n))
+                    }
+                    None => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
+                }
+            }
+            ("PATCH", p) if p.starts_with("/apis/coordination.k8s.io/") => {
+                Ok(json_response(200, &json!({})))
+            }
+            _ => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
+        }
+    }
+
+    async fn serve_api(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        api: Api,
+    ) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acc, api) = (acceptor.clone(), api.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls);
+                let svc = hyper::service::service_fn(move |req| {
+                    let api = api.clone();
+                    async move { handle(api, req).await }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    }
+
+    async fn fixture() -> (tempfile::TempDir, Arc<Client>, Api) {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let acceptor = krab_tls::tls::acceptor(&pki).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api = Api {
+            node: Arc::new(Mutex::new(None)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        tokio::spawn(serve_api(listener, acceptor, api.clone()));
+        std::fs::write(dir.path().join("ca-test.pem"), pki.ca_cert_pem.as_bytes()).unwrap();
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority: ca-test.pem\n    server: https://127.0.0.1:{}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            port
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
+        (dir, client, api)
+    }
+
+    fn ready_of(status: &Value) -> Value {
+        status["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "Ready")
+            .cloned()
+            .unwrap()
+    }
+
+    async fn step_until<T>(
+        api: &Api,
+        pick: impl Fn(&Vec<(String, String, Value)>) -> Option<T>,
+        steps: u32,
+    ) -> Option<T> {
+        for _ in 0..steps {
+            {
+                let calls = api.calls.lock().unwrap();
+                if let Some(v) = pick(&calls) {
+                    return Some(v);
+                }
+            }
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+        }
+        let calls = api.calls.lock().unwrap();
+        pick(&calls)
+    }
+
+    #[tokio::test]
+    async fn register_creates_the_node_ready_and_patches_status() {
+        let (_dir, client, api) = fixture().await;
+        let out = register(&client, "n1", "10.0.0.1", 0, "krab-fake://t")
+            .await
+            .unwrap();
+        assert_eq!(out["metadata"]["uid"], "u2");
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(ready_of(&calls[0].2["status"])["status"], "True");
+        assert_eq!(calls[1].0, "PATCH");
+        assert_eq!(ready_of(&calls[1].2["status"])["status"], "True");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn re_registration_after_node_deletion_publishes_the_current_state() {
+        let (_dir, client, api) = fixture().await;
+        *api.node.lock().unwrap() =
+            Some(json!({"kind": "Node", "metadata": {"name": "n1", "uid": "u1"}, "status": {}}));
+        let rt = Arc::new(Rt {
+            down: AtomicBool::new(true),
+        });
+        let node_obj = json!({"metadata": {"name": "n1", "uid": "u1"}});
+        let task = tokio::spawn({
+            let client = client.clone();
+            let rt = rt.clone();
+            async move { run(&client, "n1", "10.0.0.1", 0, rt.as_ref(), node_obj, None).await }
+        });
+        let first = step_until(
+            &api,
+            |calls| calls.iter().find(|c| c.0 == "PATCH").cloned(),
+            20,
+        )
+        .await
+        .expect("the first status patch");
+        let first_ready = ready_of(&first.2["status"]);
+        assert_eq!(first_ready["status"], "False");
+        assert_eq!(first_ready["reason"], "KubeletNotReady");
+
+        *api.node.lock().unwrap() = None;
+        let re = step_until(
+            &api,
+            |calls| calls.iter().find(|c| c.0 == "POST").cloned(),
+            80,
+        )
+        .await
+        .expect("re-registration created the node");
+        let re_ready = ready_of(&re.2["status"]);
+        assert_eq!(re_ready["status"], "False");
+        assert_eq!(re_ready["reason"], "KubeletNotReady");
+        assert_eq!(
+            re_ready["lastTransitionTime"],
+            first_ready["lastTransitionTime"]
+        );
+
+        let post_at = api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|c| c.0 == "POST")
+            .unwrap();
+        let next = step_until(
+            &api,
+            |calls| {
+                calls
+                    .iter()
+                    .skip(post_at + 1)
+                    .find(|c| c.0 == "PATCH")
+                    .cloned()
+            },
+            80,
+        )
+        .await
+        .expect("the periodic status patch after re-registration");
+        let next_ready = ready_of(&next.2["status"]);
+        assert_eq!(next_ready["status"], "False");
+        assert_eq!(
+            next_ready["lastTransitionTime"],
+            first_ready["lastTransitionTime"]
+        );
+        task.abort();
     }
 }
