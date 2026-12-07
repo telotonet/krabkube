@@ -2451,8 +2451,22 @@ impl<R: Runtime> Worker<R> {
             .collect::<Vec<_>>()
             .join(" ");
         let incomplete_msg = format!("containers with incomplete status: [{incomplete}]");
-        let pod_ip = self.pod_ip();
-        let pod_ip6 = self.pod_ip6();
+        let (pod_ip, pod_ip6) = match self.pod_ip() {
+            ip if !ip.is_empty() => (ip, self.pod_ip6()),
+            _ if self.cid_scheme == "native" => self
+                .init
+                .iter()
+                .chain(self.main.iter())
+                .chain(self.ephemeral.iter())
+                .find_map(|c| {
+                    c.info
+                        .as_ref()
+                        .filter(|i| !i.ip.is_empty())
+                        .map(|i| (i.ip.clone(), i.ip6.clone()))
+                })
+                .unwrap_or_default(),
+            _ => (String::new(), String::new()),
+        };
         let host_ip = self.host_ip();
         let uid = self.uid.clone();
         let observed_generation = self.pod["metadata"]["generation"]
@@ -2769,6 +2783,51 @@ mod tests {
         let mut hold = Some(t0);
         assert!(!service_env_wait(&mut hold, true, true, t0));
         assert!(hold.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_only_pod_publishes_the_shared_ip_under_native_only() {
+        for (scheme, published) in [("native", true), ("fake", false)] {
+            let rt = Arc::new(crate::fake::Fake::default());
+            let sh = Arc::new(Shared {
+                store: krab_store::MemStore::new(1 << 20, 16),
+                rt: rt.clone(),
+                rec: Arc::new(crate::Recorder::default()),
+                cfg: super::super::Config::new("node"),
+                net: tokio::sync::Mutex::new(false),
+            });
+            let key = "pods/default/p";
+            let pod = json!({
+                "metadata":{"namespace":"default", "name":"p", "uid":"u1"},
+                "spec":{"enableServiceLinks":false, "restartPolicy":"Always",
+                    "initContainers":[{"name":"sc","image":"side:1","restartPolicy":"Always"}],
+                    "containers":[{"name":"app","image":"app:1"}]}
+            });
+            util::create(&sh.store, key, pod.clone());
+            let mut worker = Worker::new(sh.clone(), key.into(), pod);
+            worker.cid_scheme = scheme.into();
+            worker.init[0].id = Some("sc1".into());
+            worker.init[0].info = Some(ContainerInfo {
+                id: "sc1".into(),
+                state: "running".into(),
+                ip: "10.42.0.7".into(),
+                ip6: "fd00:10:244::7".into(),
+                ..Default::default()
+            });
+            worker.write_status();
+            let status = util::get(&sh.store, key).unwrap()["status"].clone();
+            if published {
+                assert_eq!(status["podIP"], "10.42.0.7", "{scheme}");
+                assert_eq!(
+                    status["podIPs"],
+                    json!([{"ip": "10.42.0.7"}, {"ip": "fd00:10:244::7"}]),
+                    "{scheme}"
+                );
+            } else {
+                assert!(status["podIP"].is_null(), "{scheme}");
+                assert!(status["podIPs"].is_null(), "{scheme}");
+            }
+        }
     }
 
     #[tokio::test]
