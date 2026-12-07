@@ -315,6 +315,16 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             dir,
         ));
     }
+    let (ip_tx, ip_rx) = tokio::sync::watch::channel(ip.clone());
+    if opts.node_ip.is_none() {
+        let (store, name, authority) = (store.clone(), opts.node_name.clone(), client.authority());
+        tasks.spawn(async move {
+            node::track_ip(&store, &name, ip_tx, node::ADDRESS_EVERY, move || {
+                detect_ip(&authority)
+            })
+            .await;
+        });
+    }
     if let Some(cl) = &opts.cluster {
         if let Some(w) = &cl.wireguard {
             let o = wg::Opts {
@@ -327,9 +337,9 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
                 node: opts.node_name.clone(),
                 node_ip: ip.clone(),
             };
-            let c = client.clone();
+            let (c, addr) = (client.clone(), ip_rx.clone());
             tasks.spawn(async move {
-                if let Err(e) = wg::run(c, o).await {
+                if let Err(e) = wg::run(c, o, addr).await {
                     eprintln!("krab-agent: {e}");
                 }
             });
@@ -377,16 +387,6 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             if let Err(e) = kubelet_api::run(app, rt, store, client, kopts).await {
                 eprintln!("krab-agent: kubelet api: {e}");
             }
-        });
-    }
-    let (ip_tx, ip_rx) = tokio::sync::watch::channel(ip.clone());
-    if opts.node_ip.is_none() {
-        let (store, name, authority) = (store.clone(), opts.node_name.clone(), client.authority());
-        tasks.spawn(async move {
-            node::track_ip(&store, &name, ip_tx, node::ADDRESS_EVERY, move || {
-                detect_ip(&authority)
-            })
-            .await;
         });
     }
     {

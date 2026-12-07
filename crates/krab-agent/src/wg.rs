@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub const PUBKEY: &str = "krab.io/wg-pubkey";
 pub const ENDPOINT: &str = "krab.io/wg-endpoint";
@@ -431,29 +431,44 @@ pub async fn reconcile(
     Ok(())
 }
 
-pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
+async fn annotate_node(c: &Client, o: &Opts, public: &str, endpoint: &str) -> bool {
+    let patch = json!({"metadata": {"annotations": {PUBKEY: public, ENDPOINT: endpoint}}});
+    match c
+        .patch(
+            &format!("/api/v1/nodes/{}", o.node),
+            "application/merge-patch+json",
+            &patch,
+        )
+        .await
+    {
+        Ok((200, _)) => true,
+        other => {
+            eprintln!("krab-agent: annotate node: {other:?}");
+            false
+        }
+    }
+}
+
+pub async fn run(c: Arc<Client>, o: Opts, addr: watch::Receiver<String>) -> Result<(), String> {
     let public = setup(&o).await.map_err(|e| format!("wireguard: {e}"))?;
+    mesh(c, o, public, addr).await
+}
+
+async fn mesh(
+    c: Arc<Client>,
+    o: Opts,
+    public: String,
+    mut addr: watch::Receiver<String>,
+) -> Result<(), String> {
     let endpoint = o
         .endpoint
         .clone()
         .unwrap_or_else(|| socket_addr(&o.node_ip, o.port));
-    let patch = json!({"metadata": {"annotations": {PUBKEY: public, ENDPOINT: endpoint}}});
-    loop {
-        match c
-            .patch(
-                &format!("/api/v1/nodes/{}", o.node),
-                "application/merge-patch+json",
-                &patch,
-            )
-            .await
-        {
-            Ok((200, _)) => break,
-            other => {
-                eprintln!("krab-agent: annotate node: {other:?}");
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            }
-        }
+    while !annotate_node(&c, &o, &public, &endpoint).await {
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
+    let mut annotated = o.node_ip.clone();
+    let mut track_addr = o.endpoint.is_none();
     let (tx, mut rx) = mpsc::channel(64);
     tokio::spawn(watcher::run(c.clone(), "/api/v1/nodes".into(), tx));
     let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
@@ -475,6 +490,21 @@ pub async fn run(c: Arc<Client>, o: Opts) -> Result<(), String> {
                 }
             }
             _ = tick.tick() => {}
+            r = addr.changed(), if track_addr => {
+                if r.is_err() {
+                    track_addr = false;
+                }
+            }
+        }
+        if track_addr {
+            let ip = addr.borrow_and_update().clone();
+
+            if ip != annotated {
+                let endpoint = socket_addr(&ip, o.port);
+                if annotate_node(&c, &o, &public, &endpoint).await {
+                    annotated = ip;
+                }
+            }
         }
         if apply_pins(&mut nodes, &mut pins, &o.node)
             && let Ok(text) = serde_json::to_vec(&pins)
@@ -715,5 +745,221 @@ mod tests {
         assert!(should_restore_rp("0\n"));
         assert!(!should_restore_rp("1"));
         assert!(!should_restore_rp("2"));
+    }
+}
+
+#[cfg(test)]
+mod mesh_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::sync::Mutex;
+
+    const K: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[derive(Clone)]
+    struct Api {
+        patches: Arc<Mutex<Vec<Value>>>,
+    }
+
+    /// Body for faked answers: either one complete JSON frame or a held
+    /// watch that never yields and never ends, like a live apiserver. A
+    /// completing watch would let the node watcher's retry traffic wake the
+    /// mesh loop on its own and blind the test to the real trigger.
+    enum TestBody {
+        Done(Option<bytes::Bytes>),
+        Held,
+    }
+
+    impl hyper::body::Body for TestBody {
+        type Data = bytes::Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, std::io::Error>>>
+        {
+            match &mut *self {
+                TestBody::Done(data) => std::task::Poll::Ready(
+                    data.take().map(|data| Ok(hyper::body::Frame::data(data))),
+                ),
+                TestBody::Held => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    type Res = hyper::Response<TestBody>;
+
+    fn json_response(code: u16, body: &Value) -> Res {
+        hyper::Response::builder()
+            .status(code)
+            .header("content-type", "application/json")
+            .body(TestBody::Done(Some(bytes::Bytes::from(body.to_string()))))
+            .unwrap()
+    }
+
+    async fn handle(api: Api, req: hyper::Request<hyper::body::Incoming>) -> std::io::Result<Res> {
+        let method = req.method().to_string();
+        let path = req.uri().path().to_string();
+        let watching = req.uri().query().is_some_and(|q| q.contains("watch=1"));
+        let mut body = Vec::new();
+        if let Ok(collected) = req.into_body().collect().await {
+            use bytes::Buf;
+            let mut buf = collected.aggregate();
+            body.resize(buf.remaining(), 0);
+            buf.copy_to_slice(&mut body);
+        }
+        let body: Value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap_or(Value::Null)
+        };
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/api/v1/nodes") if watching => Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(TestBody::Held)
+                .unwrap()),
+            ("GET", "/api/v1/nodes") => Ok(json_response(
+                200,
+                &json!({"apiVersion": "v1", "kind": "NodeList",
+                    "metadata": {"resourceVersion": "1"}, "items": []}),
+            )),
+            ("PATCH", "/api/v1/nodes/n1") => {
+                api.patches.lock().unwrap().push(body);
+                Ok(json_response(
+                    200,
+                    &json!({"kind": "Node", "metadata": {"name": "n1"}}),
+                ))
+            }
+            _ => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
+        }
+    }
+
+    async fn serve_api(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        api: Api,
+    ) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acc, api) = (acceptor.clone(), api.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls);
+                let svc = hyper::service::service_fn(move |req| {
+                    let api = api.clone();
+                    async move { handle(api, req).await }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    }
+
+    async fn fixture() -> (tempfile::TempDir, Arc<Client>, Api) {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let acceptor = krab_tls::tls::acceptor(&pki).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api = Api {
+            patches: Arc::new(Mutex::new(Vec::new())),
+        };
+        tokio::spawn(serve_api(listener, acceptor, api.clone()));
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: {}\n    server: https://127.0.0.1:{}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            krab_tls::b64::encode_std(pki.ca_cert_pem.as_bytes()),
+            port
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
+        (dir, client, api)
+    }
+
+    fn opts(dir: &std::path::Path, endpoint: Option<&str>) -> Opts {
+        Opts {
+            cluster_subnet: Subnet::parse_pod("10.42.0.0/16").unwrap(),
+            local_subnet: Subnet::parse_pod("10.1.0.0/16").unwrap(),
+            iface: "krab-wg9".into(),
+            port: 51820,
+            endpoint: endpoint.map(str::to_string),
+            dir: dir.to_path_buf(),
+            node: "n1".into(),
+            node_ip: "10.0.0.1".into(),
+        }
+    }
+
+    fn annotated_endpoints(api: &Api) -> Vec<String> {
+        api.patches
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                p["metadata"]["annotations"][ENDPOINT]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    async fn wait_for(what: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if what() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("condition not reached in 5 s");
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_address_change_republishes_the_endpoint_annotation() {
+        let (dir, client, api) = fixture().await;
+        let (tx, rx) = watch::channel("10.0.0.1".to_string());
+        let task = tokio::spawn(mesh(
+            client.clone(),
+            opts(dir.path(), None),
+            K.to_string(),
+            rx,
+        ));
+        wait_for(|| annotated_endpoints(&api).contains(&"10.0.0.1:51820".to_string())).await;
+        // Let the node watcher's opening Reset message land first: it is the
+        // only traffic allowed to wake the loop before the address changes,
+        // so the republish below is attributed to the watch channel alone.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        tx.send("10.0.0.9".to_string()).unwrap();
+        wait_for(|| annotated_endpoints(&api).contains(&"10.0.0.9:51820".to_string())).await;
+        let patches = api.patches.lock().unwrap().clone();
+        for patch in patches.iter() {
+            assert_eq!(patch["metadata"]["annotations"][PUBKEY], K);
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_explicit_endpoint_ignores_address_changes() {
+        let (dir, client, api) = fixture().await;
+        let (tx, rx) = watch::channel("10.0.0.1".to_string());
+        let task = tokio::spawn(mesh(
+            client.clone(),
+            opts(dir.path(), Some("203.0.113.9:51820")),
+            K.to_string(),
+            rx,
+        ));
+        wait_for(|| annotated_endpoints(&api).contains(&"203.0.113.9:51820".to_string())).await;
+        tx.send("10.0.0.9".to_string()).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            &annotated_endpoints(&api),
+            &["203.0.113.9:51820".to_string()]
+        );
+        task.abort();
     }
 }
