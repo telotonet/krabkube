@@ -1019,10 +1019,15 @@ impl<R: Runtime> Worker<R> {
         self.kill_recorded(grace).await;
         self.remove_volumes().await;
         let uid = self.uid.clone();
+        let hash = super::static_pods::static_hash(&self.pod).to_string();
         let terms = self.terminations();
         util::update(&self.sh.store, &self.key, |p| {
             if util::uid(p) != uid {
                 return false;
+            }
+            if super::static_pods::static_hash(p) != hash {
+                p.as_object_mut().unwrap().remove("status");
+                return true;
             }
             p["status"]["phase"] = json!("Failed");
             p["status"]["reason"] = json!(reason);

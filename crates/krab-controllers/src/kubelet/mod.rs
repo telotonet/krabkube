@@ -1322,6 +1322,75 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_edit_during_the_kill_grace_restarts_the_pod() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "app:2"]));
+        rt.st.lock().unwrap().stop_gate = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+        let _t = start(&st, &rt, cfg("grace-edit"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-ge",
+                json!({
+                    "terminationGracePeriodSeconds": 600,
+                    "containers": [{"name": "c", "image": "app:1"}]
+                }),
+            ),
+        );
+        util::update(&st, "pods/default/p", |p| {
+            p["metadata"]["annotations"] =
+                json!({"krab.io/static-hash": "11111111111111111111111111111111"});
+            true
+        });
+        wait(|| {
+            status(&st, "pods/default/p")["conditions"]
+                .as_array()
+                .is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                })
+        })
+        .await;
+        let before = rt.count("create");
+        util::update(&st, "pods/default/p", |p| {
+            p["metadata"]["annotations"]["krab.io/evict"] =
+                json!("The node was low on resource: memory.");
+            true
+        });
+        wait(|| rt.count("stop") == 1).await;
+        util::update(&st, "pods/default/p", |p| {
+            p["metadata"]["annotations"] =
+                json!({"krab.io/static-hash": "22222222222222222222222222222222"});
+            p["spec"] = json!({
+                "terminationGracePeriodSeconds": 600,
+                "containers": [{"name": "c", "image": "app:2"}],
+                "nodeName": "n1",
+            });
+            true
+        });
+        let permits = rt.st.lock().unwrap().stop_gate.take().unwrap();
+        permits.add_permits(1);
+        drop(permits);
+        wait(|| {
+            rt.count("create") == before + 1
+                && status(&st, "pods/default/p")["conditions"]
+                    .as_array()
+                    .is_some_and(|cs| {
+                        cs.iter()
+                            .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                    })
+        })
+        .await;
+        let started = status(&st, "pods/default/p");
+        assert_eq!(started["phase"], "Running");
+        assert_eq!(rt.by_name("krab_default_p_c").unwrap().image, "app:2");
+        assert_eq!(rt.running().len(), 1);
+        assert_eq!(started["containerStatuses"][0]["restartCount"], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn deadline_exceeded_publishes_a_terminal_status_when_killed() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

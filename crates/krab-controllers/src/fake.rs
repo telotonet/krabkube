@@ -4,7 +4,7 @@ use krab_runtime::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 #[derive(Default)]
@@ -17,6 +17,7 @@ pub struct State {
     pub exec_code: HashMap<String, i64>,
     pub create_fail: Option<(io::ErrorKind, String)>,
     pub stop_timeouts: Vec<(String, u64)>,
+    pub stop_gate: Option<Arc<tokio::sync::Semaphore>>,
     pub networks: Vec<String>,
     pub aliases: HashMap<String, Vec<String>>,
     pub pod6: Option<String>,
@@ -235,9 +236,16 @@ impl Runtime for Fake {
     }
 
     async fn stop(&self, id: &str, t: u64) -> io::Result<()> {
+        {
+            let mut st = self.st.lock().unwrap();
+            st.calls.push(format!("stop {id}"));
+            st.stop_timeouts.push((id.to_string(), t));
+        }
+        let gate = self.st.lock().unwrap().stop_gate.clone();
+        if let Some(permits) = gate {
+            let _ = permits.acquire().await;
+        }
         let mut st = self.st.lock().unwrap();
-        st.calls.push(format!("stop {id}"));
-        st.stop_timeouts.push((id.to_string(), t));
         let c = st.containers.get_mut(id).ok_or_else(nf)?;
         c.state = "exited".into();
         c.exit_code = 137;
