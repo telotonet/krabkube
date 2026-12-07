@@ -144,6 +144,7 @@ pub struct ContainerSpec {
     pub memory_bytes: Option<i64>,
     pub nano_cpus: Option<i64>,
     pub cpu_shares: Option<u64>,
+    pub oom_score_adj: i64,
     pub mounts: Vec<Mount>,
     pub hostname: Option<String>,
     pub hostname_domain: Option<String>,

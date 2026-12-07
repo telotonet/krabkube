@@ -96,6 +96,14 @@ pub fn meminfo() -> (u64, u64) {
     (get("MemTotal"), get("MemAvailable"))
 }
 
+/// Memory capacity in bytes as published in `node.Status.Capacity.memory`: the
+/// same cached `MemTotal` the agent reports, so QoS math matches what a
+/// controller sees on the Node object.
+pub fn mem_capacity_bytes() -> i64 {
+    static KI: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KI.get_or_init(|| meminfo().0) as i64 * 1024
+}
+
 pub fn disk_free_percent(path: &str) -> Option<u64> {
     let c = std::ffi::CString::new(path).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };

@@ -1287,6 +1287,183 @@ pub(super) fn cpu_shares(c: &Value) -> u64 {
     (milli_cpu.saturating_mul(1024) / 1000).clamp(2, 262_144)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QosClass {
+    Guaranteed,
+    Burstable,
+    BestEffort,
+}
+
+fn qty_value(v: &Value) -> i64 {
+    match v.as_str().and_then(quantity).or_else(|| v.as_f64()) {
+        Some(x) if x.is_finite() => x.ceil() as i64,
+        _ => 0,
+    }
+}
+
+fn mem_request(res: &Value) -> i64 {
+    qty_value(&res["requests"]["memory"])
+}
+
+fn requirements_qos(res: &Value) -> QosClass {
+    if !res.is_object() {
+        return QosClass::BestEffort;
+    }
+    let empty = |k: &str| res[k].as_object().map(|m| m.is_empty()).unwrap_or(true);
+    if empty("requests") && empty("limits") {
+        return QosClass::BestEffort;
+    }
+    let mut qos: Option<QosClass> = None;
+    for resource in ["cpu", "memory"] {
+        let req = qty_value(&res["requests"][resource]);
+        let lim = qty_value(&res["limits"][resource]);
+        let cq = if req != lim {
+            QosClass::Burstable
+        } else if req == 0 {
+            QosClass::BestEffort
+        } else {
+            QosClass::Guaranteed
+        };
+        if cq == QosClass::Burstable {
+            return cq;
+        }
+        match qos {
+            None => qos = Some(cq),
+            Some(prev) if prev != cq => return QosClass::Burstable,
+            _ => {}
+        }
+    }
+    qos.unwrap_or(QosClass::BestEffort)
+}
+
+fn pod_level_set(resources: &Value) -> bool {
+    ["requests", "limits"].iter().any(|k| {
+        ["cpu", "memory", "ephemeral-storage"]
+            .iter()
+            .any(|r| resources[*k].get(*r).is_some())
+    })
+}
+
+fn spec_containers<'a>(pod: &'a Value, path: &str) -> &'a [Value] {
+    pod["spec"][path]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+}
+
+fn is_restartable_init(c: &Value) -> bool {
+    c["restartPolicy"].as_str() == Some("Always")
+}
+
+fn pod_qos(pod: &Value) -> QosClass {
+    match pod["status"]["qosClass"].as_str() {
+        Some("Guaranteed") => return QosClass::Guaranteed,
+        Some("Burstable") => return QosClass::Burstable,
+        Some("BestEffort") => return QosClass::BestEffort,
+        _ => {}
+    }
+    let resources = &pod["spec"]["resources"];
+    if resources.is_object() && pod_level_set(resources) {
+        return requirements_qos(resources);
+    }
+    let mut qos: Option<QosClass> = None;
+    for c in spec_containers(pod, "initContainers")
+        .iter()
+        .chain(spec_containers(pod, "containers"))
+    {
+        let cq = requirements_qos(&c["resources"]);
+        if cq == QosClass::Burstable {
+            return cq;
+        }
+        match qos {
+            None => qos = Some(cq),
+            Some(prev) if prev != cq => return QosClass::Burstable,
+            _ => {}
+        }
+    }
+    qos.unwrap_or(QosClass::BestEffort)
+}
+
+fn effective_memory_request(pod: &Value, container: &Value) -> i64 {
+    let name = container["name"].as_str().unwrap_or_default();
+    let mut last = 0i64;
+    for c in spec_containers(pod, "initContainers") {
+        if c["name"].as_str() == Some(name) {
+            return last.max(mem_request(&c["resources"]));
+        }
+        if !is_restartable_init(c) {
+            last = 0;
+            continue;
+        }
+        last = mem_request(&c["resources"]);
+    }
+    last.max(mem_request(&container["resources"]))
+}
+
+fn aggregate_container_memory_requests(pod: &Value) -> i64 {
+    let mut result: i64 = spec_containers(pod, "containers")
+        .iter()
+        .map(|c| mem_request(&c["resources"]))
+        .sum();
+    let mut restartable = 0i64;
+    let mut init_max = 0i64;
+    for c in spec_containers(pod, "initContainers") {
+        let m = mem_request(&c["resources"]);
+        let effective = if is_restartable_init(c) {
+            result += m;
+            restartable += m;
+            restartable
+        } else {
+            m + restartable
+        };
+        init_max = init_max.max(effective);
+    }
+    result.max(init_max)
+}
+
+fn remaining_pod_mem_req_per_container(pod: &Value) -> i64 {
+    let resources = &pod["spec"]["resources"];
+    if !resources.is_object() {
+        return 0;
+    }
+    let requested = qty_value(&resources["requests"]["memory"]);
+    if requested == 0 {
+        return 0;
+    }
+    let n = spec_containers(pod, "containers").len() + spec_containers(pod, "initContainers").len();
+    if n == 0 {
+        return 0;
+    }
+    (requested - aggregate_container_memory_requests(pod)).max(0) / n as i64
+}
+
+/// OOM score adjustment matching kubelet's qos.GetContainerOOMScoreAdjust:
+/// node-critical and Guaranteed pods are last to be killed (-997), BestEffort
+/// is 1000, and a Burstable container shares its effective memory request
+/// against the node's memory capacity, floored at 3 and capped at 999.
+pub fn container_oom_score_adj(pod: &Value, container: &Value, mem_capacity_bytes: i64) -> i64 {
+    if pod["spec"]["priority"].as_f64().unwrap_or(f64::MIN) >= 2_000_000_000.0 {
+        return -997;
+    }
+    match pod_qos(pod) {
+        QosClass::Guaranteed => -997,
+        QosClass::BestEffort => 1000,
+        QosClass::Burstable => {
+            let req =
+                effective_memory_request(pod, container) + remaining_pod_mem_req_per_container(pod);
+            if mem_capacity_bytes <= 0 {
+                return 999;
+            }
+            let used = 1_000_i128 * req.max(0) as i128 / mem_capacity_bytes as i128;
+            match 1_000 - used.min(2_000) as i64 {
+                adj if adj < 3 => 3,
+                1_000 => 999,
+                adj => adj,
+            }
+        }
+    }
+}
+
 pub fn container_spec(
     ctx: &Ctx,
     c: &Value,
@@ -1418,6 +1595,7 @@ pub(super) fn container_spec_with_volume_paths(
         memory_bytes: memory_limit(c),
         nano_cpus: nano_cpu_limit(c),
         cpu_shares: Some(cpu_shares(c)),
+        oom_score_adj: 0,
         mounts: mounts_with_env(c, vols, ctx.subpaths, &env, local_volume)?,
         hostname: Some(truncate_hostname(name(pod), hostname)?),
         hostname_domain,
@@ -1467,6 +1645,103 @@ pub(super) fn container_spec_with_volume_paths(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn guaranteed_and_node_critical_pods_are_last_to_be_killed() {
+        let guaranteed = json!({"spec": {"containers": [{"name": "c1", "resources": {
+            "requests": {"cpu": "20m", "memory": "35Mi"},
+            "limits": {"cpu": "20m", "memory": "35Mi"}}}]}});
+        assert_eq!(
+            container_oom_score_adj(&guaranteed, &guaranteed["spec"]["containers"][0], 8 << 30),
+            -997
+        );
+        let best_effort = json!({"spec": {"containers": [{"name": "c1"}]}});
+        assert_eq!(
+            container_oom_score_adj(&best_effort, &best_effort["spec"]["containers"][0], 8 << 30),
+            1000
+        );
+        let critical = json!({"spec": {"priority": 2_000_000_000i64, "containers":
+            [{"name": "c1", "resources": {"requests": {"memory": "35Mi"}}}]}});
+        assert_eq!(
+            container_oom_score_adj(&critical, &critical["spec"]["containers"][0], 8 << 30),
+            -997
+        );
+    }
+
+    #[test]
+    fn burstable_oom_score_shares_memory_request_against_capacity() {
+        let pod = |mem: &str| {
+            json!({"spec": {"containers": [{"name": "c1", "resources": {
+                "requests": {"cpu": "100m", "memory": mem},
+                "limits": {"cpu": "200m", "memory": "1Gi"}}}]}})
+        };
+        let two = pod("2Gi");
+        assert_eq!(
+            container_oom_score_adj(&two, &two["spec"]["containers"][0], 8 << 30),
+            750
+        );
+        let whole = pod("8Gi");
+        assert_eq!(
+            container_oom_score_adj(&whole, &whole["spec"]["containers"][0], 8 << 30),
+            3
+        );
+        let cpu_only = json!({"spec": {"containers": [{"name": "c1", "resources": {
+            "requests": {"cpu": "100m"}, "limits": {"cpu": "200m"}}}]}});
+        assert_eq!(
+            container_oom_score_adj(&cpu_only, &cpu_only["spec"]["containers"][0], 8 << 30),
+            999
+        );
+    }
+
+    #[test]
+    fn sidecar_memory_requests_inherit_into_later_containers() {
+        let pod = json!({"spec": {
+            "initContainers": [
+                {"name": "side", "restartPolicy": "Always",
+                 "resources": {"requests": {"memory": "1Gi"}}},
+                {"name": "setup", "resources": {"requests": {"memory": "2Gi"}}}
+            ],
+            "containers": [{"name": "c1", "resources": {"requests": {"cpu": "100m"}}}]
+        }});
+        let side = &pod["spec"]["initContainers"][0];
+        let setup = &pod["spec"]["initContainers"][1];
+        let main = &pod["spec"]["containers"][0];
+        assert_eq!(container_oom_score_adj(&pod, side, 8 << 30), 875);
+        assert_eq!(container_oom_score_adj(&pod, setup, 8 << 30), 750);
+        assert_eq!(container_oom_score_adj(&pod, main, 8 << 30), 999);
+    }
+
+    #[test]
+    fn pod_level_memory_request_is_shared_across_containers() {
+        let pod = json!({"spec": {
+            "resources": {"requests": {"memory": "4Gi"}, "limits": {"memory": "4Gi"}},
+            "containers": [{"name": "c1", "resources": {
+                "requests": {"cpu": "100m", "memory": "1Gi"},
+                "limits": {"cpu": "200m", "memory": "1Gi"}}}]
+        }});
+        let c = &pod["spec"]["containers"][0];
+        assert_eq!(container_oom_score_adj(&pod, c, 8 << 30), 500);
+    }
+
+    #[test]
+    fn published_qos_class_wins_and_mixed_shapes_are_burstable() {
+        let published = json!({"spec": {"containers":
+            [{"name": "c1", "resources": {"requests": {"cpu": "100m"}}}]},
+            "status": {"qosClass": "Guaranteed"}});
+        assert_eq!(
+            container_oom_score_adj(&published, &published["spec"]["containers"][0], 1024),
+            -997
+        );
+        let mixed = json!({"spec": {"containers": [
+            {"name": "a", "resources": {"requests": {"cpu": "1", "memory": "1Gi"},
+                                        "limits": {"cpu": "1", "memory": "1Gi"}}},
+            {"name": "b"}
+        ]}});
+        assert_eq!(
+            container_oom_score_adj(&mixed, &mixed["spec"]["containers"][1], 4 << 30),
+            999
+        );
+    }
 
     #[test]
     fn env_resolution() {

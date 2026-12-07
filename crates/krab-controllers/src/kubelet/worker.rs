@@ -1,8 +1,8 @@
 use super::probe::{self, Kind};
 use super::spec::{
-    Ctx, SPEC_HASH, VolSrc, container_spec_with_volume_paths, cpu_shares, default_pull_policy,
-    forbidden_sysctl, has_pod_certificate, memory_limit, nano_cpu_limit, prepare_volume_sources,
-    pull_credentials, real_dir, spec_hash, uid_ok, unsupported_pod_feature,
+    Ctx, SPEC_HASH, VolSrc, container_oom_score_adj, container_spec_with_volume_paths, cpu_shares,
+    default_pull_policy, forbidden_sysctl, has_pod_certificate, memory_limit, nano_cpu_limit,
+    prepare_volume_sources, pull_credentials, real_dir, spec_hash, uid_ok, unsupported_pod_feature,
 };
 use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
 use crate::util::{self, name, ns, quantity, s, set_condition, terminating, uid};
@@ -1496,6 +1496,8 @@ impl<R: Runtime> Worker<R> {
             Ok(s) => s,
             Err(e) => return self.fail_create(role, i, "CreateContainerConfigError", e),
         };
+        spec.oom_score_adj =
+            container_oom_score_adj(&self.pod, &cjson, krab_runtime::host::mem_capacity_bytes());
         if role == Role::Ephemeral {
             spec.restart = RestartPolicy::Never;
             spec.labels

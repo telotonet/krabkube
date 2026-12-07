@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Containers now start with the kubelet's OOM score adjustment: -997 for
+  Guaranteed and node-critical Pods, 1000 for BestEffort, and a value
+  proportional to the effective memory request for Burstable Pods. Before,
+  native containers inherited score 0 and Docker containers the daemon
+  default, so the host OOM killer could pick a workload over the kubelet's
+  intended victim order.
 - When the Node object was deleted while the agent ran, re-registration now
   publishes the agent's current state (readiness, pressure conditions and
   their transition times) instead of a fresh Ready report, so the recreated

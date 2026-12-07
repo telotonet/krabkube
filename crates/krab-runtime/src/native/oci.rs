@@ -642,6 +642,7 @@ pub fn config_json(
             "capabilities": {"bounding": caps, "effective": caps, "permitted": caps},
             "rlimits": [{"type": "RLIMIT_NOFILE", "hard": 1048576u64, "soft": 1048576u64}],
             "noNewPrivileges": !spec.allow_privilege_escalation,
+            "oomScoreAdj": spec.oom_score_adj,
         },
         "root": {"path": "rootfs", "readonly": spec.read_only_root},
         "hostname": spec.hostname.clone().unwrap_or_default(),
@@ -953,6 +954,7 @@ mod tests {
             memory_bytes: Some(64 << 20),
             nano_cpus: Some(250_000_000),
             cpu_shares: Some(102),
+            oom_score_adj: 750,
             mounts: vec![
                 Mount::Bind {
                     src: "/data/x".into(),
@@ -990,6 +992,7 @@ mod tests {
         };
         let c = config_json(&spec, &p, &User::default(), &b).unwrap();
         assert_eq!(c["process"]["noNewPrivileges"], true);
+        assert_eq!(c["process"]["oomScoreAdj"], 750);
         let caps = c["process"]["capabilities"]["bounding"].as_array().unwrap();
         assert!(
             !caps
