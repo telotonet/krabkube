@@ -5,13 +5,52 @@ use krab_controllers::util::{self, name, ns, s, uid};
 use krab_store::{EventKind, MemStore};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 
 const MERGE: &str = "application/strategic-merge-patch+json";
 const FLUSH: Duration = Duration::from_millis(300);
 const ENSURE_EVERY: u32 = 50;
+const BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// A queued pod deletion with its own retry schedule. A resync or a Lagged
+/// retention can enqueue hundreds of orphans at once; without per-entry
+/// escalation they all retried every FLUSH tick into a degraded API.
+struct Queued {
+    pod: Value,
+    due: Instant,
+    attempts: u32,
+}
+
+/// Exponential schedule for one retrying entity: 0.3 s, 0.6 s, 1.2 s ... up
+/// to 30 s. The jitter derived from the seed keeps a bulk enqueue from
+/// aligning all retries onto the same tick without making the schedule
+/// unrepeatable in tests.
+fn backoff_delay(attempts: u32, seed: &str) -> Duration {
+    let base = FLUSH.as_millis() as u64 * (1u64 << attempts.saturating_sub(1).min(7));
+    let capped = base.min(BACKOFF_CAP.as_millis() as u64);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut hasher);
+    let spread = hasher.finish() % 25 * capped / 100;
+    Duration::from_millis(capped + spread)
+}
+
+fn queue_deleted(deleted: &mut Vec<Queued>, pod: Value) {
+    let (namespace, pod_name, pod_uid) = (ns(&pod), name(&pod), uid(&pod));
+    if deleted
+        .iter()
+        .any(|e| ns(&e.pod) == namespace && name(&e.pod) == pod_name && uid(&e.pod) == pod_uid)
+    {
+        return;
+    }
+    deleted.push(Queued {
+        pod,
+        due: Instant::now(),
+        attempts: 0,
+    });
+}
 
 fn owned_status(pod: &Value) -> Value {
     let mut status = pod["status"].clone();
@@ -247,6 +286,7 @@ async fn ensure_mirror(
     pod: &Value,
     node: &str,
     node_uid: &str,
+    logged: &mut HashMap<String, String>,
 ) -> Result<Option<String>, String> {
     let collection = format!("/api/v1/namespaces/{}/pods", ns(pod));
     let item = format!("{collection}/{}", name(pod));
@@ -280,12 +320,20 @@ async fn ensure_mirror(
     {
         return Ok(Some(uid(&cur).to_string()));
     }
-    eprintln!(
-        "krab-agent: static Pod {}/{}: API pod uid {} does not mirror this manifest, reclaiming",
+    let reclaim = format!(
+        "static Pod {}/{}: API pod uid {} does not mirror this manifest, reclaiming",
         ns(pod),
         name(pod),
         uid(&cur)
     );
+    let key = format!("pods/{}/{}", ns(pod), name(pod));
+    if logged
+        .insert(key, reclaim.clone())
+        .map(|m| m != reclaim)
+        .unwrap_or(true)
+    {
+        eprintln!("krab-agent: {reclaim}");
+    }
     match c.delete(&item, &delete_body(uid(&cur))).await {
         Ok((code, _)) if code < 500 && code != 429 => {}
         _ => {
@@ -313,7 +361,7 @@ async fn sync_mirrors(
     store: &MemStore,
     node: &str,
     mirrors: &mut HashMap<String, (String, String)>,
-    deleted: &mut Vec<Value>,
+    deleted: &mut Vec<Queued>,
     pending_del: &mut Vec<(String, String, String)>,
     logged: &mut HashMap<String, String>,
 ) -> bool {
@@ -324,10 +372,10 @@ async fn sync_mirrors(
     for (ns_, name_, claimed) in std::mem::take(pending_del) {
         let item = format!("/api/v1/namespaces/{ns_}/pods/{name_}");
         match c.get(&item).await {
-            Ok((200, cur)) if static_pods::mirror_uid(&cur) == claimed => {
-                deleted
-                    .push(json!({"metadata": {"uid": uid(&cur), "namespace": ns_, "name": name_}}));
-            }
+            Ok((200, cur)) if static_pods::mirror_uid(&cur) == claimed => queue_deleted(
+                deleted,
+                json!({"metadata": {"uid": uid(&cur), "namespace": ns_, "name": name_}}),
+            ),
             Ok((code, _)) if code == 404 || (code < 500 && code != 429) => {}
             _ => pending_del.push((ns_, name_, claimed)),
         }
@@ -363,8 +411,10 @@ async fn sync_mirrors(
             name(&it),
             uid(&it)
         );
-        deleted
-            .push(json!({"metadata": {"uid": uid(&it), "namespace": ns(&it), "name": name(&it)}}));
+        queue_deleted(
+            deleted,
+            json!({"metadata": {"uid": uid(&it), "namespace": ns(&it), "name": name(&it)}}),
+        );
     }
     for (key, pod) in &live {
         match owns.get(key) {
@@ -372,7 +422,7 @@ async fn sync_mirrors(
                 mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid.clone()));
                 logged.remove(key);
             }
-            None => match ensure_mirror(c, pod, node, &node_uid).await {
+            None => match ensure_mirror(c, pod, node, &node_uid, logged).await {
                 Ok(Some(api_uid)) => {
                     mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid));
                     logged.remove(key);
@@ -397,7 +447,7 @@ async fn sync_mirrors(
 pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bool) {
     let mut rx = util::subscribe(&store);
     let mut dirty: HashSet<String> = HashSet::new();
-    let mut deleted: Vec<Value> = Vec::new();
+    let mut deleted: Vec<Queued> = Vec::new();
     let mut last: HashMap<String, (Value, String, String)> = HashMap::new();
     let mut posted: HashSet<String> = HashSet::new();
     let mut retry: HashSet<String> = HashSet::new();
@@ -405,6 +455,8 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
     let mut pending_del: Vec<(String, String, String)> = Vec::new();
     let mut logged: HashMap<String, String> = HashMap::new();
     let mut sync_now = statics;
+    let mut conflict_attempts = 0u32;
+    let mut conflict_due: Option<Instant> = None;
     let mut ticks = 0u32;
     let mut tick = tokio::time::interval(FLUSH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -419,9 +471,12 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                                     last.remove(uid(&p));
                                     if static_pods::is_static(&p) {
                                         match mirrors.remove(&*e.key) {
-                                            Some((_, api_uid)) => deleted.push(json!({
-                                                "metadata": {"uid": api_uid, "namespace": ns(&p), "name": name(&p)}
-                                            })),
+                                            Some((_, api_uid)) => queue_deleted(
+                                                &mut deleted,
+                                                json!({
+                                                    "metadata": {"uid": api_uid, "namespace": ns(&p), "name": name(&p)}
+                                                }),
+                                            ),
                                             None => pending_del.push((
                                                 ns(&p).to_string(),
                                                 name(&p).to_string(),
@@ -430,7 +485,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                                         }
                                         sync_now = true;
                                     } else {
-                                        deleted.push(p);
+                                        queue_deleted(&mut deleted, p);
                                     }
                                 }
                                 dirty.remove(&*e.key);
@@ -455,7 +510,10 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                             return true;
                         }
                         if let Some((n, p)) = key.split_once('/') {
-                            deleted.push(json!({"metadata": {"uid": u, "namespace": n, "name": p}}));
+                            queue_deleted(
+                                &mut deleted,
+                                json!({"metadata": {"uid": u, "namespace": n, "name": p}}),
+                            );
                         }
                         false
                     });
@@ -504,10 +562,24 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                         retry.insert(k);
                     }
                 }
-                for mut p in std::mem::take(&mut deleted) {
+                let mut due = Vec::new();
+                let now = Instant::now();
+                for entry in std::mem::take(&mut deleted) {
+                    if entry.due > now {
+                        deleted.push(entry);
+                    } else {
+                        due.push(entry);
+                    }
+                }
+                for mut entry in due {
+                    let mut p = entry.pod;
                     if let Some(terminal) = terminal_eviction(&p) {
                         if !push_pod(&c, &terminal, uid(&p), false, &mut last).await {
-                            deleted.push(p);
+                            let seed = name(&p).to_string();
+                            entry.pod = p;
+                            entry.attempts += 1;
+                            entry.due = Instant::now() + backoff_delay(entry.attempts, &seed);
+                            deleted.push(entry);
                             continue;
                         }
                         last.remove(uid(&p));
@@ -516,11 +588,22 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                     let path = format!("/api/v1/namespaces/{}/pods/{}", ns(&p), name(&p));
                     match c.delete(&path, &delete_body(uid(&p))).await {
                         Ok((code, _)) if code < 500 && code != 429 => {}
-                        _ => deleted.push(p),
+                        _ => {
+                            let seed = name(&p).to_string();
+                            entry.pod = p;
+                            entry.attempts += 1;
+                            entry.due = Instant::now() + backoff_delay(entry.attempts, &seed);
+                            deleted.push(entry);
+                        }
                     }
                 }
-                if statics && (sync_now || ticks.is_multiple_of(ENSURE_EVERY)) {
+                if statics
+                    && (sync_now
+                        || conflict_due.is_some_and(|due| due <= Instant::now())
+                        || ticks.is_multiple_of(ENSURE_EVERY))
+                {
                     sync_now = false;
+                    conflict_due = None;
                     if sync_mirrors(
                         &c,
                         &store,
@@ -532,7 +615,13 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                     )
                     .await
                     {
-                        sync_now = true;
+                        // a live conflict retries, but escalating: a permanent
+                        // one must not hammer the API every FLUSH tick
+                        conflict_attempts += 1;
+                        conflict_due =
+                            Some(Instant::now() + backoff_delay(conflict_attempts, &node));
+                    } else {
+                        conflict_attempts = 0;
                     }
                     // status writes consumed before the mirror uid was known
                     // must ride the mirror now: the last cache skips unchanged
@@ -978,5 +1067,240 @@ mod tests {
         assert!(st.status_patched, "status must ride the retaken mirror");
         assert!(got.0 && got.1);
         handle.abort();
+    }
+
+    #[test]
+    fn the_backoff_schedule_doubles_up_to_the_cap() {
+        for seed in ["a", "p-12", "n1"] {
+            // base 300 ms doubling, the per-seed jitter adds at most a quarter
+            for (attempts, base) in [(1, 300u64), (2, 600), (3, 1_200), (4, 2_400), (5, 4_800)] {
+                let d = backoff_delay(attempts, seed);
+                assert!(
+                    d >= Duration::from_millis(base) && d <= Duration::from_millis(base + base / 4),
+                    "backoff({attempts}, {seed}) = {d:?}, want {base}..={} ms",
+                    base + base / 4
+                );
+            }
+            let capped = backoff_delay(20, seed);
+            assert!(
+                capped >= Duration::from_millis(30_000) && capped <= Duration::from_millis(37_500),
+                "backoff(20, {seed}) = {capped:?}, want capped at 30 s + jitter"
+            );
+            assert_eq!(
+                backoff_delay(3, seed),
+                backoff_delay(3, seed),
+                "the schedule must stay repeatable for tests"
+            );
+        }
+    }
+
+    #[derive(Clone)]
+    struct Hammer {
+        state: Arc<std::sync::Mutex<HammerState>>,
+    }
+
+    struct HammerState {
+        t0: std::time::Instant,
+        deletes: Vec<f64>,
+        posts: Vec<f64>,
+        fail_deletes: bool,
+        stale: Option<Value>,
+    }
+
+    fn hammer_json(code: u16, body: &Value) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+        hyper::Response::builder()
+            .status(code)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                body.to_string(),
+            )))
+            .unwrap()
+    }
+
+    async fn hammer_handle(
+        api: Hammer,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> std::io::Result<hyper::Response<http_body_util::Full<bytes::Bytes>>> {
+        use http_body_util::BodyExt;
+        let method = req.method().to_string();
+        let path = req.uri().path().to_string();
+        if let Ok(collected) = req.into_body().collect().await {
+            drop(collected);
+        }
+        let mut st = api.state.lock().unwrap();
+        let elapsed = st.t0.elapsed().as_secs_f64();
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/api/v1/pods") => {
+                let items: Vec<Value> = st.stale.iter().cloned().collect();
+                Ok(hammer_json(
+                    200,
+                    &json!({"metadata": {"resourceVersion": "3"}, "items": items}),
+                ))
+            }
+            ("POST", "/api/v1/namespaces/default/pods") => {
+                st.posts.push(elapsed);
+                Ok(hammer_json(409, &json!({"kind": "Status", "code": 409})))
+            }
+            ("GET", "/api/v1/namespaces/default/pods/p1") => match st.stale.clone() {
+                Some(old) => Ok(hammer_json(200, &old)),
+                None => Ok(hammer_json(404, &json!({"kind": "Status", "code": 404}))),
+            },
+            ("DELETE", p) if p.starts_with("/api/v1/namespaces/default/pods/") => {
+                st.deletes.push(elapsed);
+                if st.fail_deletes {
+                    return Ok(hammer_json(500, &json!({"kind": "Status", "code": 500})));
+                }
+                Ok(hammer_json(200, &json!({"kind": "Status"})))
+            }
+            _ => Ok(hammer_json(200, &json!({"kind": "Status"}))),
+        }
+    }
+
+    async fn serve_hammer(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        api: Hammer,
+    ) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acc, api) = (acceptor.clone(), api.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls);
+                let svc = hyper::service::service_fn(move |req| {
+                    let api = api.clone();
+                    async move { hammer_handle(api, req).await }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    }
+
+    async fn hammer_fixture(fail_deletes: bool) -> (tempfile::TempDir, Arc<Client>, Hammer) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let acceptor = krab_tls::tls::acceptor(&pki).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api = Hammer {
+            state: Arc::new(std::sync::Mutex::new(HammerState {
+                t0: std::time::Instant::now(),
+                deletes: Vec::new(),
+                posts: Vec::new(),
+                fail_deletes,
+                stale: None,
+            })),
+        };
+        tokio::spawn(serve_hammer(listener, acceptor, api.clone()));
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: {}\n    server: https://127.0.0.1:{}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            krab_tls::b64::encode_std(pki.ca_cert_pem.as_bytes()),
+            port
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
+        (dir, client, api)
+    }
+
+    fn timeline(hits: &[f64], from: f64) -> Vec<f64> {
+        let mut late: Vec<f64> = hits.iter().copied().filter(|t| *t >= from).collect();
+        late.sort_by(|a, b| a.total_cmp(b));
+        late
+    }
+
+    fn longest_gap(times: &[f64]) -> f64 {
+        times.windows(2).map(|w| w[1] - w[0]).fold(0.0f64, f64::max)
+    }
+
+    // A Lagged retention or resync can enqueue hundreds of orphan deletions
+    // while the API is already degraded (5xx). Retrying every 300 ms without
+    // escalation turns N orphans into a sustained N/0.3 s flood. The queue
+    // must back off per entry: 0.3 s, 0.6 s, 1.2 s ...
+    #[tokio::test]
+    async fn a_bulk_of_failing_deletes_backs_off_instead_of_hammering_the_api() {
+        let (_dir, client, api) = hammer_fixture(true).await;
+        let store = MemStore::new(1 << 20, 1024);
+        let handle = tokio::spawn(run(client, store.clone(), "n1".to_string(), false));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        for i in 0..50 {
+            store.put(&format!("pods/default/pod-{i}"), |_| {
+                bytes::Bytes::from(
+                    json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+                        "name": format!("pod-{i}"), "namespace": "default", "uid": format!("u-{i}")
+                    }, "spec": {"nodeName": "n1"}})
+                    .to_string(),
+                )
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        api.state.lock().unwrap().t0 = std::time::Instant::now();
+        for i in 0..50 {
+            store.delete(&format!("pods/default/pod-{i}"), |_, obj| {
+                bytes::Bytes::copy_from_slice(obj)
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        handle.abort();
+        let deletes: Vec<f64> = {
+            let st = api.state.lock().unwrap();
+            st.deletes.clone()
+        };
+        assert!(
+            deletes.len() < 500,
+            "50 orphans with failing deletes produced {} attempts in 6 s: want escalating \
+             backoff, not a full retry every 300 ms",
+            deletes.len()
+        );
+        let late = timeline(&deletes, 1.5);
+        let gap = longest_gap(&late);
+        assert!(
+            gap > 1.0,
+            "late retries stayed ~300 ms apart (longest gap {gap:.2} s): entries must double \
+             their schedule, not re-fire every tick"
+        );
+    }
+
+    // The mirror retake wake (T318) must not degrade into a hammer when the
+    // conflict is permanent: POST+GET+DELETE every 300 ms on the same record
+    // is ~13 req/s into a degraded API. Retries escalate 0.3, 0.6, 1.2 ...
+    #[tokio::test]
+    async fn a_permanent_mirror_conflict_retries_on_an_escalating_schedule() {
+        let (_dir, client, api) = hammer_fixture(false).await;
+        api.state.lock().unwrap().stale = Some(stale_mirror());
+        let store = MemStore::new(1 << 20, 1024);
+        store.put("nodes/n1", |_| {
+            bytes::Bytes::from_static(br#"{"metadata": {"uid": "node-uid"}}"#)
+        });
+        let handle = tokio::spawn(run(client, store.clone(), "n1".to_string(), true));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        api.state.lock().unwrap().t0 = std::time::Instant::now();
+        store.put("pods/default/p1", |_| {
+            bytes::Bytes::from(manifest_p1().to_string())
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+        handle.abort();
+        let posts: Vec<f64> = {
+            let st = api.state.lock().unwrap();
+            st.posts.clone()
+        };
+        assert!(
+            posts.len() < 24,
+            "a permanent mirror conflict produced {} creates in 7 s: the retake wake must \
+             escalate, not retry every 300 ms",
+            posts.len()
+        );
+        let late = timeline(&posts, 2.0);
+        let gap = longest_gap(&late);
+        assert!(
+            gap > 1.0,
+            "late conflict retries stayed ~300 ms apart (longest gap {gap:.2} s): want the \
+             escalating schedule"
+        );
     }
 }
