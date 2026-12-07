@@ -1260,6 +1260,68 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_edit_after_a_terminal_phase_restarts_the_worker() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rt = Arc::new(Fake::with_images(&["app:1", "app:2"]));
+        let _t = start(&st, &rt, cfg("terminal-edit"));
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-te",
+                json!({"containers": [{"name": "c", "image": "app:1"}]}),
+            ),
+        );
+        wait(|| {
+            status(&st, "pods/default/p")["conditions"]
+                .as_array()
+                .is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                })
+        })
+        .await;
+        util::update(&st, "pods/default/p", |p| {
+            p["metadata"]["annotations"]["krab.io/evict"] =
+                json!("The node was low on resource: memory.");
+            true
+        });
+        wait(|| status(&st, "pods/default/p")["reason"] == "Evicted").await;
+        let before = rt.count("create");
+        util::delete(&st, "pods/default/p");
+        util::create(
+            &st,
+            "pods/default/p",
+            pod(
+                "p",
+                "u-te",
+                json!({"containers": [{"name": "c", "image": "app:2"}]}),
+            ),
+        );
+        wait(|| {
+            rt.count("create") > before
+                && status(&st, "pods/default/p")["conditions"]
+                    .as_array()
+                    .is_some_and(|cs| {
+                        cs.iter()
+                            .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                    })
+        })
+        .await;
+        let started = status(&st, "pods/default/p");
+        assert_eq!(rt.by_name("krab_default_p_c").unwrap().image, "app:2");
+        assert_eq!(started["containerStatuses"][0]["restartCount"], 0);
+        assert!(
+            reasons(&st)
+                .iter()
+                .filter(|r| r.as_str() == "Evicted")
+                .count()
+                >= 1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn deadline_exceeded_publishes_a_terminal_status_when_killed() {
         let st = MemStore::new(1 << 22, 1024);
         let rt = Arc::new(Fake::with_images(&["app:1"]));

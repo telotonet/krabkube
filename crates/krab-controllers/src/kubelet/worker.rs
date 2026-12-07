@@ -546,7 +546,11 @@ impl<R: Runtime> Worker<R> {
                     return;
                 }
                 Some(p) => {
-                    self.pod = p;
+                    if self.terminal && s(&p, "/status/phase").is_empty() {
+                        self = Self::new(self.sh.clone(), self.key.clone(), p);
+                    } else {
+                        self.pod = p;
+                    }
                     self.track_running();
                     if !self.terminal && !self.sh.cfg.accepts_pods() {
                         let started = self
