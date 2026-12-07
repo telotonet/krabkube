@@ -1261,10 +1261,9 @@ pub(super) fn memory_limit(c: &Value) -> Option<i64> {
 }
 
 pub(super) fn nano_cpu_limit(c: &Value) -> Option<i64> {
-    c["resources"]["limits"]["cpu"]
-        .as_str()
-        .and_then(quantity)
-        .map(|cpu| (cpu * 1e9) as i64)
+    c["resources"]["limits"]["cpu"].as_str().and_then(|value| {
+        util::cpu_nano(value).or_else(|| quantity(value).map(|cpu| (cpu * 1e9) as i64))
+    })
 }
 
 pub(super) fn cpu_shares(c: &Value) -> u64 {
@@ -1542,6 +1541,17 @@ mod tests {
         let mut c2 = c.clone();
         c2["image"] = json!("other:1");
         assert_ne!(spec_hash(&c2), spec_hash(&c));
+    }
+
+    #[test]
+    fn cpu_limit_quantities_become_whole_milli_nanos() {
+        let limit = |q: &str| nano_cpu_limit(&json!({"resources": {"limits": {"cpu": q}}}));
+        assert_eq!(limit("1001m"), Some(1_001_000_000));
+        assert_eq!(limit("750m"), Some(750_000_000));
+        assert_eq!(limit("500u"), Some(1_000_000));
+        assert_eq!(limit("0.5"), Some(500_000_000));
+        assert_eq!(limit("1e3"), Some(1_000_000_000_000));
+        assert_eq!(limit("0"), Some(0));
     }
 
     #[test]

@@ -2866,6 +2866,14 @@ mod tests {
     use tokio::time::Instant;
 
     #[test]
+    fn configured_cpu_quota_applies_the_kubelet_minimum_to_sub_milli() {
+        let quota = |q: &str| configured_cpu_quota(&json!({"resources": {"limits": {"cpu": q}}}));
+        assert_eq!(quota("1001m"), Some(100_100));
+        assert_eq!(quota("750m"), Some(75_000));
+        assert_eq!(quota("500u"), Some(1_000));
+    }
+
+    #[test]
     fn service_env_hold_waits_for_the_kubernetes_service() {
         let t0 = Instant::now();
         let mut hold = None;

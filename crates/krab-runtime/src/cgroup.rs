@@ -336,6 +336,14 @@ mod tests {
     }
 
     #[test]
+    fn cpu_quota_keeps_every_whole_milli() {
+        assert_eq!(cpu_quota(1_001_000_000), 100_100);
+        assert_eq!(cpu_quota(750_000_000), 75_000);
+        assert_eq!(cpu_quota(1_000_000), 1_000);
+        assert_eq!(cpu_quota(0), 1_000);
+    }
+
+    #[test]
     fn startup_verification_requires_the_actual_limits_and_weight() {
         let dir = std::env::temp_dir().join(format!(
             "krab-cgroup-status-{}-{}",

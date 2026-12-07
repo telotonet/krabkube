@@ -177,6 +177,47 @@ pub fn quantity(s: &str) -> Option<f64> {
     Some(n * mul)
 }
 
+pub fn cpu_nano(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let (num, suf) = s.split_at(split);
+    let e: u32 = match suf {
+        "" => 9,
+        "n" => 0,
+        "u" => 3,
+        "m" => 6,
+        "k" => 12,
+        "M" => 15,
+        "G" => 18,
+        "T" => 21,
+        "P" => 24,
+        "E" => 27,
+        _ => return None,
+    };
+    let (int, frac) = num.split_once('.').unwrap_or((num, ""));
+    if int.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits: i128 = [int, frac].concat().parse().ok()?;
+    let scale = frac.len() as u32;
+    let milli = if e >= scale {
+        let nano = digits.checked_mul(10i128.checked_pow(e - scale)?)?;
+        (nano + 999_999) / 1_000_000
+    } else {
+        let den = 10i128.checked_pow(scale - e)?.checked_mul(1_000_000)?;
+        (digits + den - 1) / den
+    };
+    let nano = milli.saturating_mul(1_000_000);
+    Some(if nano > i64::MAX as i128 {
+        i64::MAX
+    } else {
+        nano as i64
+    })
+}
+
 pub fn int_or_percent(v: &Value, total: i64, round_up: bool, default: &str) -> i64 {
     let v = if v.is_null() { &json!(default) } else { v };
     if let Some(n) = v.as_i64() {
@@ -660,5 +701,21 @@ mod tests {
             json!(st.rev().to_string())
         );
         assert!(update(&st, "deployments/d/x", |_| false).is_none());
+    }
+
+    #[test]
+    fn cpu_nano_rounds_up_to_whole_milli_like_kubelet() {
+        assert_eq!(cpu_nano("1001m"), Some(1_001_000_000));
+        assert_eq!(cpu_nano("250m"), Some(250_000_000));
+        assert_eq!(cpu_nano("1.5m"), Some(2_000_000));
+        assert_eq!(cpu_nano("500u"), Some(1_000_000));
+        assert_eq!(cpu_nano("100n"), Some(1_000_000));
+        assert_eq!(cpu_nano("0.5"), Some(500_000_000));
+        assert_eq!(cpu_nano("2"), Some(2_000_000_000));
+        assert_eq!(cpu_nano("0"), Some(0));
+        assert_eq!(cpu_nano("1k"), Some(1_000_000_000_000));
+        assert_eq!(cpu_nano("1e3"), None);
+        assert_eq!(cpu_nano("-1"), None);
+        assert_eq!(cpu_nano(""), None);
     }
 }
