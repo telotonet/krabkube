@@ -714,19 +714,18 @@ impl BundleMode {
 }
 
 fn real_dir(path: &Path, mode: u32) -> io::Result<()> {
-    match DirBuilder::new().mode(mode).create(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if fs::symlink_metadata(path)?.is_dir() {
-                Ok(())
-            } else {
-                Err(io::Error::other(
-                    "projection directory is not a real directory",
-                ))
-            }
-        }
-        Err(error) => Err(error),
+    let created = match DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    if !created && !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::other(
+            "projection directory is not a real directory",
+        ));
     }
+    fs::set_permissions(path, Permissions::from_mode(mode))?;
+    Ok(())
 }
 
 fn mount_dir(root: &Path, pod_uid: &str, volume: &str) -> io::Result<PathBuf> {
@@ -777,7 +776,7 @@ fn publish_mixed(
     }
     let generation = format!("..gen-{}", nonce()?);
     let staged = dir.join(&generation);
-    DirBuilder::new().mode(0o755).create(&staged)?;
+    real_dir(&staged, 0o755)?;
     let link = dir.join("..next");
     let result = (|| {
         publish_file(&staged, bundle_path, credentials, mode)?;
@@ -857,6 +856,26 @@ fn publish_file(dir: &Path, rel: &str, chunks: &[&[u8]], mode: BundleMode) -> io
 mod tests {
     use super::*;
     use krab_controllers::util::rfc3339;
+
+    #[test]
+    fn real_directories_keep_the_requested_mode_regardless_of_umask() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh");
+        real_dir(&fresh, 0o750).unwrap();
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o750,
+            "a hardened umask must not hide a projection directory from containers"
+        );
+        let existing = dir.path().join("gen");
+        DirBuilder::new().mode(0o700).create(&existing).unwrap();
+        real_dir(&existing, 0o755).unwrap();
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "a generation directory keeps its readable mode even after the first publish"
+        );
+    }
 
     #[test]
     fn only_issued_matching_credentials_can_be_published() {
