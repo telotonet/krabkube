@@ -26,9 +26,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The kubelet API client CA is re-read about every 60 seconds: after a CA
   rotation the new CA is trusted without an agent restart, and certificates
   signed by a revoked CA stop being accepted.
-
-### Fixed
-
 - Queued Pod deletions and mirror-conflict retakes now back off per entry:
   0.3 s, 0.6 s, 1.2 s ... up to 30 s with a per-entry jitter. A Lagged
   retention or resync that enqueues hundreds of orphan mirrors against a
