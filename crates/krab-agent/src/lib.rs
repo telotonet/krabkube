@@ -374,7 +374,17 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         #[cfg(not(all(feature = "logind", target_os = "linux")))]
         let shutdown = None;
         tasks.spawn(async move {
-            node::run(&c, &name, &ip, kport, &*rt, node_obj, shutdown).await;
+            node::run(
+                &c,
+                &name,
+                &ip,
+                kport,
+                &*rt,
+                node_obj,
+                shutdown,
+                node::Cadence::default(),
+            )
+            .await;
         });
     }
     {

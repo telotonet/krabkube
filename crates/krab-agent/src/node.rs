@@ -300,6 +300,22 @@ async fn renew_lease(c: &Client, node: &str, uid: &str) -> io::Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Cadence {
+    pub heartbeat: Duration,
+    pub status_every: u32,
+}
+
+impl Default for Cadence {
+    fn default() -> Self {
+        Self {
+            heartbeat: HEARTBEAT,
+            status_every: STATUS_EVERY,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run<R: Runtime>(
     c: &Client,
     node: &str,
@@ -308,6 +324,7 @@ pub async fn run<R: Runtime>(
     rt: &R,
     mut node_obj: Value,
     shutdown: Option<Arc<ShutdownState>>,
+    cadence: Cadence,
 ) {
     let host = host_info();
     let runtime = runtime_version(rt.name());
@@ -315,7 +332,7 @@ pub async fn run<R: Runtime>(
     let mut last_phase = Phase::Ready;
     let mut last_pressure = Pressure::default();
     let mut pt = [since.clone(), since.clone(), since.clone()];
-    let mut tick = tokio::time::interval(HEARTBEAT);
+    let mut tick = tokio::time::interval(cadence.heartbeat);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let wake = shutdown.as_ref().map(|s| s.wake());
     let mut latches: [SignalLatch; 3] = Default::default();
@@ -337,7 +354,7 @@ pub async fn run<R: Runtime>(
             pid: latches[2].sample(raw.pid, TRANSITION_SAMPLES),
         };
         let phase = Phase::of(ready, shutting_down);
-        if phase != last_phase || pr != last_pressure || n >= STATUS_EVERY {
+        if phase != last_phase || pr != last_pressure || n >= cadence.status_every {
             bump_transitions(
                 last_phase,
                 last_pressure,
@@ -784,20 +801,18 @@ mod registration_tests {
             .unwrap()
     }
 
-    async fn step_until<T>(
+    async fn poll_until<T>(
         api: &Api,
         pick: impl Fn(&Vec<(String, String, Value)>) -> Option<T>,
-        steps: u32,
     ) -> Option<T> {
-        for _ in 0..steps * 200 {
+        for _ in 0..1500 {
             {
                 let calls = api.calls.lock().unwrap();
                 if let Some(v) = pick(&calls) {
                     return Some(v);
                 }
             }
-            tokio::time::advance(Duration::from_millis(50)).await;
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let calls = api.calls.lock().unwrap();
         pick(&calls)
@@ -818,7 +833,7 @@ mod registration_tests {
         assert_eq!(ready_of(&calls[1].2["status"])["status"], "True");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn re_registration_after_node_deletion_publishes_the_current_state() {
         let (_dir, client, api) = fixture().await;
         *api.node.lock().unwrap() =
@@ -827,30 +842,38 @@ mod registration_tests {
             down: AtomicBool::new(true),
         });
         let node_obj = json!({"metadata": {"name": "n1", "uid": "u1"}});
+        let cadence = Cadence {
+            heartbeat: Duration::from_millis(50),
+            status_every: 3,
+        };
         let task = tokio::spawn({
             let client = client.clone();
             let rt = rt.clone();
-            async move { run(&client, "n1", "10.0.0.1", 0, rt.as_ref(), node_obj, None).await }
+            async move {
+                run(
+                    &client,
+                    "n1",
+                    "10.0.0.1",
+                    0,
+                    rt.as_ref(),
+                    node_obj,
+                    None,
+                    cadence,
+                )
+                .await
+            }
         });
-        let first = step_until(
-            &api,
-            |calls| calls.iter().find(|c| c.0 == "PATCH").cloned(),
-            20,
-        )
-        .await
-        .expect("the first status patch");
+        let first = poll_until(&api, |calls| calls.iter().find(|c| c.0 == "PATCH").cloned())
+            .await
+            .expect("the first status patch");
         let first_ready = ready_of(&first.2["status"]);
         assert_eq!(first_ready["status"], "False");
         assert_eq!(first_ready["reason"], "KubeletNotReady");
 
         *api.node.lock().unwrap() = None;
-        let re = step_until(
-            &api,
-            |calls| calls.iter().find(|c| c.0 == "POST").cloned(),
-            80,
-        )
-        .await
-        .expect("re-registration created the node");
+        let re = poll_until(&api, |calls| calls.iter().find(|c| c.0 == "POST").cloned())
+            .await
+            .expect("re-registration created the node");
         let re_ready = ready_of(&re.2["status"]);
         assert_eq!(re_ready["status"], "False");
         assert_eq!(re_ready["reason"], "KubeletNotReady");
@@ -866,17 +889,13 @@ mod registration_tests {
             .iter()
             .position(|c| c.0 == "POST")
             .unwrap();
-        let next = step_until(
-            &api,
-            |calls| {
-                calls
-                    .iter()
-                    .skip(post_at + 1)
-                    .find(|c| c.0 == "PATCH")
-                    .cloned()
-            },
-            80,
-        )
+        let next = poll_until(&api, |calls| {
+            calls
+                .iter()
+                .skip(post_at + 1)
+                .find(|c| c.0 == "PATCH")
+                .cloned()
+        })
         .await
         .expect("the periodic status patch after re-registration");
         let next_ready = ready_of(&next.2["status"]);
