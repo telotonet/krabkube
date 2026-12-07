@@ -1384,20 +1384,28 @@ fn pod_qos(pod: &Value) -> QosClass {
     qos.unwrap_or(QosClass::BestEffort)
 }
 
-fn effective_memory_request(pod: &Value, container: &Value) -> i64 {
-    let name = container["name"].as_str().unwrap_or_default();
-    let mut last = 0i64;
-    for c in spec_containers(pod, "initContainers") {
-        if c["name"].as_str() == Some(name) {
-            return last.max(mem_request(&c["resources"]));
-        }
-        if !is_restartable_init(c) {
-            last = 0;
-            continue;
-        }
-        last = mem_request(&c["resources"]);
-    }
-    last.max(mem_request(&container["resources"]))
+fn is_sidecar_container(pod: &Value, container: &Value) -> bool {
+    container["restartPolicy"].as_str() == Some("Always")
+        && container["name"].as_str().is_some_and(|name| {
+            spec_containers(pod, "initContainers")
+                .iter()
+                .any(|c| c["name"].as_str() == Some(name))
+        })
+}
+
+fn min_regular_container_memory(pod: &Value) -> i64 {
+    spec_containers(pod, "containers")
+        .iter()
+        .map(|c| mem_request(&c["resources"]))
+        .min()
+        .unwrap_or_default()
+}
+
+fn node_critical_pod(pod: &Value) -> bool {
+    pod["spec"]["priorityClassName"].as_str() == Some("system-node-critical")
+        && (super::static_pods::is_static(pod)
+            || super::static_pods::is_mirror(pod)
+            || pod["spec"]["priority"].as_f64().unwrap_or(f64::MIN) >= 2_000_000_000.0)
 }
 
 fn aggregate_container_memory_requests(pod: &Value) -> i64 {
@@ -1437,26 +1445,41 @@ fn remaining_pod_mem_req_per_container(pod: &Value) -> i64 {
     (requested - aggregate_container_memory_requests(pod)).max(0) / n as i64
 }
 
+fn burstable_oom_score_adj(request_bytes: i64, mem_capacity_bytes: i128) -> i64 {
+    1_000 - (1_000 * request_bytes.max(0) as i128 / mem_capacity_bytes) as i64
+}
+
 /// OOM score adjustment matching kubelet's qos.GetContainerOOMScoreAdjust:
-/// node-critical and Guaranteed pods are last to be killed (-997), BestEffort
-/// is 1000, and a Burstable container shares its effective memory request
-/// against the node's memory capacity, floored at 3 and capped at 999.
+/// system-node-critical pods (kubelet's IsNodeCriticalPod: the class name plus
+/// static, mirror or system-critical priority) and Guaranteed pods are last to
+/// be killed (-997), BestEffort is 1000, and a Burstable container scores its
+/// own memory request plus the pod-level remainder share against the node's
+/// memory capacity; a sidecar never scores above the pod's smallest regular
+/// container. The result is floored at 3 and 1000 becomes 999.
 pub fn container_oom_score_adj(pod: &Value, container: &Value, mem_capacity_bytes: i64) -> i64 {
-    if pod["spec"]["priority"].as_f64().unwrap_or(f64::MIN) >= 2_000_000_000.0 {
+    if node_critical_pod(pod) {
         return -997;
     }
     match pod_qos(pod) {
         QosClass::Guaranteed => -997,
         QosClass::BestEffort => 1000,
         QosClass::Burstable => {
-            let req =
-                effective_memory_request(pod, container) + remaining_pod_mem_req_per_container(pod);
             if mem_capacity_bytes <= 0 {
                 return 999;
             }
-            let used = 1_000_i128 * req.max(0) as i128 / mem_capacity_bytes as i128;
-            match 1_000 - used.min(2_000) as i64 {
-                adj if adj < 3 => 3,
+            let capacity = mem_capacity_bytes as i128;
+            let remaining = remaining_pod_mem_req_per_container(pod);
+            let mut adj =
+                burstable_oom_score_adj(mem_request(&container["resources"]) + remaining, capacity);
+            if is_sidecar_container(pod, container) {
+                let min_adj = burstable_oom_score_adj(
+                    min_regular_container_memory(pod) + remaining,
+                    capacity,
+                );
+                adj = adj.min(min_adj);
+            }
+            match adj {
+                ..3 => 3,
                 1_000 => 999,
                 adj => adj,
             }
@@ -1660,11 +1683,51 @@ mod tests {
             container_oom_score_adj(&best_effort, &best_effort["spec"]["containers"][0], 8 << 30),
             1000
         );
+        let node_critical = json!({"spec": {
+            "priorityClassName": "system-node-critical",
+            "priority": 2_000_001_000i64,
+            "containers": [{"name": "c1", "resources": {"requests": {"memory": "35Mi"}}}]}});
+        assert_eq!(
+            container_oom_score_adj(
+                &node_critical,
+                &node_critical["spec"]["containers"][0],
+                8 << 30
+            ),
+            -997
+        );
+        // The static or mirror source qualifies the class without a priority.
+        let static_critical = json!({
+            "metadata": {"annotations": {"krab.io/source": "static"}},
+            "spec": {"priorityClassName": "system-node-critical",
+                     "containers": [{"name": "c1"}]}});
+        assert_eq!(
+            container_oom_score_adj(
+                &static_critical,
+                &static_critical["spec"]["containers"][0],
+                8 << 30
+            ),
+            -997
+        );
+        // system-cluster-critical is critical but scores like any other pod
+        // (upstream policy_test.go "cluster-critical"), and a bare critical
+        // priority without the node class must not reach -997 either.
+        let cluster_critical = json!({"spec": {
+            "priorityClassName": "system-cluster-critical",
+            "priority": 2_000_000_000i64,
+            "containers": [{"name": "c1", "resources": {"requests": {"memory": "2Gi"}}}]}});
+        assert_eq!(
+            container_oom_score_adj(
+                &cluster_critical,
+                &cluster_critical["spec"]["containers"][0],
+                8 << 30
+            ),
+            750
+        );
         let critical = json!({"spec": {"priority": 2_000_000_000i64, "containers":
             [{"name": "c1", "resources": {"requests": {"memory": "35Mi"}}}]}});
         assert_eq!(
             container_oom_score_adj(&critical, &critical["spec"]["containers"][0], 8 << 30),
-            -997
+            996
         );
     }
 
@@ -1694,21 +1757,35 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_memory_requests_inherit_into_later_containers() {
-        let pod = json!({"spec": {
-            "initContainers": [
-                {"name": "side", "restartPolicy": "Always",
-                 "resources": {"requests": {"memory": "1Gi"}}},
-                {"name": "setup", "resources": {"requests": {"memory": "2Gi"}}}
-            ],
-            "containers": [{"name": "c1", "resources": {"requests": {"cpu": "100m"}}}]
-        }});
-        let side = &pod["spec"]["initContainers"][0];
-        let setup = &pod["spec"]["initContainers"][1];
-        let main = &pod["spec"]["containers"][0];
-        assert_eq!(container_oom_score_adj(&pod, side, 8 << 30), 875);
-        assert_eq!(container_oom_score_adj(&pod, setup, 8 << 30), 750);
-        assert_eq!(container_oom_score_adj(&pod, main, 8 << 30), 999);
+    fn sidecars_score_their_own_request_clamped_to_the_minimal_regular() {
+        // Upstream policy_test.go small/big sidecar fixtures: every container
+        // scores its own memory request (no init inheritance), and a sidecar
+        // is pulled down to the smallest regular container's score.
+        let pod = |sidecar_mem: &str| {
+            json!({"spec": {
+                "initContainers": [
+                    {"name": "setup", "resources": {"requests": {"memory": "1Gi"}}},
+                    {"name": "side", "restartPolicy": "Always",
+                     "resources": {"requests": {"memory": sidecar_mem}}}
+                ],
+                "containers": [{"name": "main-1", "resources": {"requests": {"memory": "1Gi"}}}]
+            }})
+        };
+        let small = pod("500Mi");
+        let (setup, side) = (
+            &small["spec"]["initContainers"][0],
+            &small["spec"]["initContainers"][1],
+        );
+        let main = &small["spec"]["containers"][0];
+        assert_eq!(container_oom_score_adj(&small, side, 8 << 30), 875);
+        assert_eq!(container_oom_score_adj(&small, setup, 8 << 30), 875);
+        assert_eq!(container_oom_score_adj(&small, main, 8 << 30), 875);
+        let big = pod("4Gi");
+        assert_eq!(
+            container_oom_score_adj(&big, &big["spec"]["initContainers"][1], 8 << 30),
+            500
+        );
+        assert_eq!(container_oom_score_adj(&big, main, 8 << 30), 875);
     }
 
     #[test]
@@ -1721,6 +1798,21 @@ mod tests {
         }});
         let c = &pod["spec"]["containers"][0];
         assert_eq!(container_oom_score_adj(&pod, c, 8 << 30), 500);
+    }
+
+    #[test]
+    fn pod_level_sidecar_clamp_includes_the_shared_remainder() {
+        let pod = json!({"spec": {
+            "resources": {"requests": {"memory": "4Gi"}, "limits": {"memory": "4Gi"}},
+            "initContainers": [{"name": "side", "restartPolicy": "Always",
+                "resources": {"requests": {"memory": "512Mi"}, "limits": {"memory": "2Gi"}}}],
+            "containers": [{"name": "c1", "resources": {
+                "requests": {"memory": "1Gi"}, "limits": {"memory": "1Gi"}}}]
+        }});
+        let side = &pod["spec"]["initContainers"][0];
+        let c1 = &pod["spec"]["containers"][0];
+        assert_eq!(container_oom_score_adj(&pod, side, 8 << 30), 719);
+        assert_eq!(container_oom_score_adj(&pod, c1, 8 << 30), 719);
     }
 
     #[test]
