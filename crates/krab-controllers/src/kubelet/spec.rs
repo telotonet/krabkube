@@ -756,34 +756,99 @@ fn expand_sub_path(expression: &str, env: &[(String, String)]) -> Result<String,
     Ok(expanded)
 }
 
-fn field_ref(ctx: &Ctx, path: &str) -> Option<String> {
+fn dns1123_label(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+fn qualified_name(key: &str) -> bool {
+    match key.split_once('/') {
+        Some((p, n)) => p.len() <= 253 && p.split('.').all(dns1123_label) && dns1123_label(n),
+        None => dns1123_label(key),
+    }
+}
+
+fn format_map(p: &Value, field: &str) -> String {
+    let mut lines: Vec<String> = p["metadata"][field]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| format!("{k}={:?}", v.as_str().unwrap_or("")))
+        .collect();
+    lines.sort();
+    lines.join("\n")
+}
+
+fn field_ref(ctx: &Ctx, path: &str) -> Result<String, String> {
     let p = ctx.pod;
-    let label = |prefix: &str, field: &str| -> Option<String> {
-        let k = path.strip_prefix(prefix)?.strip_suffix("']")?;
-        p["metadata"][field][k].as_str().map(str::to_string)
-    };
-    Some(match path {
+    if let Some(rest) = path.strip_suffix("']")
+        && rest
+            .split_once("['")
+            .is_some_and(|(head, _)| !head.is_empty())
+    {
+        let (field, key) = match rest
+            .strip_prefix("metadata.labels['")
+            .map(|k| ("labels", k))
+            .or_else(|| {
+                rest.strip_prefix("metadata.annotations['")
+                    .map(|k| ("annotations", k))
+            }) {
+            Some(fk) => fk,
+            None => return Err(format!("fieldPath \"{path}\" does not support subscript")),
+        };
+        let valid = if field == "annotations" {
+            qualified_name(&key.to_lowercase())
+        } else {
+            qualified_name(key)
+        };
+        if !valid {
+            return Err(format!("invalid key subscript in {path}"));
+        }
+        return Ok(p["metadata"][field][key]
+            .as_str()
+            .unwrap_or_default()
+            .to_string());
+    }
+    Ok(match path {
         "metadata.name" => name(p).to_string(),
         "metadata.namespace" => ns(p).to_string(),
         "metadata.uid" => uid(p).to_string(),
         "spec.nodeName" => ctx.node.to_string(),
         "spec.serviceAccountName" => s(p, "/spec/serviceAccountName").to_string(),
+        "metadata.labels" | "metadata.annotations" => {
+            format_map(p, path.trim_start_matches("metadata."))
+        }
         "status.podIP" | "status.podIPs" if ctx.pod_ip.is_empty() => {
             krab_runtime::POD_IP_TOKEN.to_string()
         }
         "status.podIPs" if !ctx.pod_ip6.is_empty() => format!("{},{}", ctx.pod_ip, ctx.pod_ip6),
         "status.podIP" | "status.podIPs" => ctx.pod_ip.to_string(),
         "status.hostIP" | "status.hostIPs" => ctx.host_ip.to_string(),
-        _ => {
-            return label("metadata.labels['", "labels")
-                .or_else(|| label("metadata.annotations['", "annotations"));
-        }
+        _ => return Err(format!("unsupported fieldPath: {path}")),
     })
 }
 
-pub fn resource_ref(c: &Value, r: &Value) -> String {
+pub fn resource_ref(c: &Value, r: &Value) -> Result<String, String> {
     let res = s(r, "/resource");
     let (kind, what) = res.split_once('.').unwrap_or(("limits", res));
+    let known = matches!(
+        res,
+        "limits.cpu"
+            | "limits.memory"
+            | "limits.ephemeral-storage"
+            | "requests.cpu"
+            | "requests.memory"
+            | "requests.ephemeral-storage"
+    );
+    let hugepages = matches!(kind, "limits" | "requests") && what.starts_with("hugepages-");
+    if !known && !hugepages {
+        return Err(format!("unsupported container resource : {res}"));
+    }
     let mut val = c["resources"][kind][what]
         .as_str()
         .and_then(quantity)
@@ -801,7 +866,7 @@ pub fn resource_ref(c: &Value, r: &Value) -> String {
         .and_then(quantity)
         .filter(|d| *d > 0.0)
         .unwrap_or(1.0);
-    format!("{}", (val.unwrap_or(0.0) / div).ceil() as i64)
+    Ok(format!("{}", (val.unwrap_or(0.0) / div).ceil() as i64))
 }
 
 pub fn build_env(ctx: &Ctx, c: &Value) -> Result<Vec<(String, String)>, String> {
@@ -858,18 +923,21 @@ pub fn build_env(ctx: &Ctx, c: &Value) -> Result<Vec<(String, String)>, String> 
             } else if vf["secretKeyRef"].is_object() {
                 key_ref("secrets", &vf["secretKeyRef"])?
             } else if vf["fieldRef"].is_object() {
-                Some(field_ref(ctx, s(vf, "/fieldRef/fieldPath")).unwrap_or_default())
+                Some(field_ref(ctx, s(vf, "/fieldRef/fieldPath"))?)
             } else if vf["resourceFieldRef"].is_object() {
-                let cname = s(vf, "/resourceFieldRef/containerName");
+                let rf = &vf["resourceFieldRef"];
+                let cname = s(rf, "/containerName");
                 let target = if cname.is_empty() {
                     c
                 } else {
-                    ctx.pod["spec"]["containers"]
-                        .as_array()
-                        .and_then(|a| a.iter().find(|x| x["name"] == cname))
-                        .unwrap_or(c)
+                    ["containers", "initContainers"]
+                        .iter()
+                        .filter_map(|f| ctx.pod["spec"][*f].as_array())
+                        .flatten()
+                        .find(|x| s(x, "/name") == cname)
+                        .ok_or_else(|| format!("container {cname} not found"))?
                 };
-                Some(resource_ref(target, &vf["resourceFieldRef"]))
+                Some(resource_ref(target, rf)?)
             } else {
                 None
             }
@@ -1995,20 +2063,132 @@ mod tests {
     fn resource_ref_treats_zero_divisor_as_one() {
         let c = json!({"resources": {"limits": {"memory": "64Mi", "cpu": "250m"}}});
         assert_eq!(
-            resource_ref(&c, &json!({"resource": "limits.memory", "divisor": "0"})),
+            resource_ref(&c, &json!({"resource": "limits.memory", "divisor": "0"})).unwrap(),
             "67108864"
         );
         assert_eq!(
-            resource_ref(&c, &json!({"resource": "limits.memory"})),
+            resource_ref(&c, &json!({"resource": "limits.memory"})).unwrap(),
             "67108864"
         );
         assert_eq!(
-            resource_ref(&c, &json!({"resource": "limits.cpu", "divisor": "1m"})),
+            resource_ref(&c, &json!({"resource": "limits.cpu", "divisor": "1m"})).unwrap(),
             "250"
         );
         assert_eq!(
-            resource_ref(&c, &json!({"resource": "limits.cpu", "divisor": "0"})),
+            resource_ref(&c, &json!({"resource": "limits.cpu", "divisor": "0"})).unwrap(),
             "1"
+        );
+    }
+
+    #[test]
+    fn field_ref_rejects_broken_paths_like_the_kubelet() {
+        let st = MemStore::new(1 << 20, 16);
+        let pod = json!({
+            "metadata": {
+                "name": "p", "namespace": "default", "uid": "u1",
+                "labels": {"app": "a"}, "annotations": {"Foo": "v"}
+            },
+            "spec": {}
+        });
+        let ctx = Ctx {
+            store: &st,
+            pod: &pod,
+            node: "n1",
+            cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
+            pod_ip: "10.1.1.1",
+            pod_ip6: "",
+            host_ip: "10.0.0.1",
+            subpaths: None,
+            allow_host_network: false,
+            allow_caps: &[],
+            allow_privileged: false,
+        };
+        let err = |path: &str| {
+            let c = json!({"name": "c", "env": [
+                {"name": "Z", "valueFrom": {"fieldRef": {"fieldPath": path}}}
+            ]});
+            build_env(&ctx, &c).unwrap_err()
+        };
+        assert_eq!(err("status.nosuch"), "unsupported fieldPath: status.nosuch");
+        assert_eq!(
+            err("metadata.labels[app]"),
+            "unsupported fieldPath: metadata.labels[app]"
+        );
+        assert_eq!(
+            err("metadata.name['a']"),
+            "fieldPath \"metadata.name['a']\" does not support subscript"
+        );
+        assert_eq!(
+            err("metadata.labels['Bad Key']"),
+            "invalid key subscript in metadata.labels['Bad Key']"
+        );
+        let ok = |path: &str| -> String {
+            let c = json!({"name": "c", "env": [
+                {"name": "Z", "valueFrom": {"fieldRef": {"fieldPath": path}}}
+            ]});
+            let env: BTreeMap<String, String> = build_env(&ctx, &c).unwrap().into_iter().collect();
+            env["Z"].clone()
+        };
+        assert_eq!(ok("metadata.labels['nope']"), "");
+        assert_eq!(ok("metadata.annotations['Foo']"), "v");
+        assert_eq!(ok("metadata.labels"), "app=\"a\"");
+    }
+
+    #[test]
+    fn resource_field_ref_rejects_broken_refs_like_the_kubelet() {
+        let st = MemStore::new(1 << 20, 16);
+        let pod = json!({
+            "metadata": {"name": "p", "namespace": "default", "uid": "u1"},
+            "spec": {
+                "containers": [{"name": "app", "resources": {"limits": {
+                    "memory": "64Mi", "cpu": "500m", "hugepages-2M": "32Mi"
+                }}}],
+                "initContainers": [{"name": "init", "resources": {"limits": {"memory": "16Mi"}}}]
+            }
+        });
+        let ctx = Ctx {
+            store: &st,
+            pod: &pod,
+            node: "n1",
+            cluster_domain: super::super::DEFAULT_CLUSTER_DOMAIN,
+            pod_ip: "10.1.1.1",
+            pod_ip6: "",
+            host_ip: "10.0.0.1",
+            subpaths: None,
+            allow_host_network: false,
+            allow_caps: &[],
+            allow_privileged: false,
+        };
+        let val = |rf: Value| -> Result<String, String> {
+            let c = json!({"name": "app", "resources": {"limits": {
+                "memory": "64Mi", "cpu": "500m", "hugepages-2M": "32Mi"
+            }}, "env": [{"name": "Z", "valueFrom": {"resourceFieldRef": rf}}]});
+            build_env(&ctx, &c).map(|e| {
+                e.into_iter()
+                    .find(|(k, _)| k == "Z")
+                    .map(|(_, v)| v)
+                    .unwrap()
+            })
+        };
+        assert_eq!(
+            val(json!({"resource": "limits.memory", "containerName": "init"})).unwrap(),
+            "16777216"
+        );
+        assert_eq!(
+            val(json!({"resource": "limits.hugepages-2M", "divisor": "1Mi"})).unwrap(),
+            "32"
+        );
+        assert_eq!(
+            val(json!({"resource": "limits.memory", "containerName": "nosuch"})).unwrap_err(),
+            "container nosuch not found"
+        );
+        assert_eq!(
+            val(json!({"resource": "limits.gpu"})).unwrap_err(),
+            "unsupported container resource : limits.gpu"
+        );
+        assert_eq!(
+            val(json!({"resource": "cpu"})).unwrap_err(),
+            "unsupported container resource : cpu"
         );
     }
 

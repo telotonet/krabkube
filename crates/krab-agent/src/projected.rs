@@ -700,7 +700,8 @@ impl Projector {
                                 let val = krab_controllers::kubelet::spec::resource_ref(
                                     c,
                                     &i["resourceFieldRef"],
-                                );
+                                )
+                                .unwrap_or_default();
                                 put(s(i, "/path"), val.into_bytes());
                             }
                         } else {
