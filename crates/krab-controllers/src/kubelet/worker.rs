@@ -42,26 +42,45 @@ fn startup_resources(container: &Value, spec: &ContainerSpec) -> Value {
         .or_else(|| request["memory"].as_f64())
         .is_some_and(|bytes| bytes.is_finite() && bytes >= 0.0);
     let limit = &container["resources"]["limits"];
-    let requests: Map<_, _> = [
+    // Upstream publishes the spec's resources verbatim and actuates only cpu
+    // and memory, so the snapshot carries every requested resource and gates
+    // just the cgroup-actuated cpu and memory entries on their parsed values.
+    let mut requests: Map<_, _> = request
+        .as_object()
+        .map(|requests| {
+            requests
+                .iter()
+                .filter(|(name, _)| !RESIZABLE_LIMITS.contains(&name.as_str()))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (key, value, applies) in [
         ("cpu", &request["cpu"], cpu_request),
         ("memory", &request["memory"], memory_request),
-    ]
-    .into_iter()
-    .filter(|(_, _, applies)| *applies)
-    .map(|(key, value, _)| (key.to_string(), value.clone()))
-    .collect();
-    let limits: Map<_, _> = [
-        ("cpu", &limit["cpu"], spec.nano_cpus.is_some_and(|v| v >= 0)),
-        (
-            "memory",
-            &limit["memory"],
-            spec.memory_bytes.is_some_and(|v| v >= 0),
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, _, applies)| *applies)
-    .map(|(key, value, _)| (key.to_string(), value.clone()))
-    .collect();
+    ] {
+        if applies {
+            requests.insert(key.to_string(), value.clone());
+        }
+    }
+    let mut limits: Map<_, _> = limit
+        .as_object()
+        .map(|limits| {
+            limits
+                .iter()
+                .filter(|(name, _)| !RESIZABLE_LIMITS.contains(&name.as_str()))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (key, applies) in [
+        ("cpu", spec.nano_cpus.is_some_and(|v| v >= 0)),
+        ("memory", spec.memory_bytes.is_some_and(|v| v >= 0)),
+    ] {
+        if applies {
+            limits.insert(key.to_string(), limit[key].clone());
+        }
+    }
     let mut resources = Map::new();
     if !requests.is_empty() {
         resources.insert("requests".into(), Value::Object(requests));
@@ -70,21 +89,6 @@ fn startup_resources(container: &Value, spec: &ContainerSpec) -> Value {
         resources.insert("limits".into(), Value::Object(limits));
     }
     Value::Object(resources)
-}
-
-// Resize status mirrors only compute resources: upstream allocates cpu and
-// memory, and other schedulable resources such as ephemeral-storage stay out
-// of the container's status.resources and status.allocatedResources.
-fn compute_only(requests: &Value) -> Value {
-    let mut kept = Map::new();
-    if let Some(map) = requests.as_object() {
-        for name in RESIZABLE_LIMITS {
-            if let Some(value) = map.get(name) {
-                kept.insert((*name).to_string(), value.clone());
-            }
-        }
-    }
-    Value::Object(kept)
 }
 
 fn with_requests(container: &Value, requests: &Value) -> Value {
@@ -151,6 +155,19 @@ fn with_resize_values(container: &Value, requests: &Value, limits: &Value) -> Op
     Some(container)
 }
 
+fn non_compute_requests(requests: &Value) -> Map<String, Value> {
+    requests
+        .as_object()
+        .map(|requests| {
+            requests
+                .iter()
+                .filter(|(name, _)| !RESIZABLE_LIMITS.contains(&name.as_str()))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn can_resize_in_place(current: &Value, desired: &Value) -> bool {
     let old = &current["resources"]["requests"];
     let new = &desired["resources"]["requests"];
@@ -160,8 +177,8 @@ fn can_resize_in_place(current: &Value, desired: &Value) -> bool {
         requests.is_null()
             || requests.as_object().is_some_and(|requests| {
                 requests.iter().all(|(name, value)| {
-                    matches!(name.as_str(), "cpu" | "memory")
-                        && value
+                    !matches!(name.as_str(), "cpu" | "memory")
+                        || value
                             .as_str()
                             .and_then(quantity)
                             .or_else(|| value.as_f64())
@@ -175,6 +192,7 @@ fn can_resize_in_place(current: &Value, desired: &Value) -> bool {
             .all(|c| c["resources"].is_null() || c["resources"].is_object())
         && supported(old)
         && supported(new)
+        && non_compute_requests(old) == non_compute_requests(new)
         && (old_limits["cpu"] == new_limits["cpu"]
             || (old_limits["cpu"].is_null() || configured_cpu_quota(current).is_some())
                 && configured_cpu_quota(desired).is_some())
@@ -2040,7 +2058,7 @@ impl<R: Runtime> Worker<R> {
                     .pointer("/resources/requests")
                     .filter(|r| !r.is_null())
                 {
-                    resources.insert("requests".into(), compute_only(requests));
+                    resources.insert("requests".into(), requests.clone());
                 } else {
                     resources.remove("requests");
                 }
@@ -2472,13 +2490,8 @@ impl<R: Runtime> Worker<R> {
         }
         if c.startup_resources_verified
             && let Some(encoded) = info.and_then(|c| c.labels.get(STARTUP_RESOURCES))
-            && let Ok(Value::Object(mut resources)) = serde_json::from_str::<Value>(encoded)
+            && let Ok(Value::Object(resources)) = serde_json::from_str::<Value>(encoded)
         {
-            for key in ["requests", "limits"] {
-                if let Some(map) = resources.get_mut(key).and_then(Value::as_object_mut) {
-                    map.retain(|name, _| RESIZABLE_LIMITS.contains(&name.as_str()));
-                }
-            }
             if let Some(requests) = resources.get("requests") {
                 st["allocatedResources"] = requests.clone();
             }
@@ -3700,10 +3713,14 @@ mod tests {
     }
 
     #[test]
-    fn resize_status_publishes_only_compute_resources() {
+    fn resize_status_publishes_the_allocated_resources_verbatim() {
         let desired = json!({"name":"app", "resources":{
             "requests":{"cpu":"20m","memory":"35Mi","ephemeral-storage":"1"}
         }});
+        let spec = ContainerSpec {
+            cpu_shares: Some(20),
+            ..Default::default()
+        };
         let mut slot = CState::new(&desired);
         slot.id = Some("c1".into());
         slot.startup_resources_verified = true;
@@ -3711,8 +3728,7 @@ mod tests {
             state: "running".into(),
             labels: [(
                 STARTUP_RESOURCES.into(),
-                json!({"requests":{"cpu":"20m","memory":"35Mi","ephemeral-storage":"1"}})
-                    .to_string(),
+                startup_resources(&desired, &spec).to_string(),
             )]
             .into(),
             ..Default::default()
@@ -3721,16 +3737,53 @@ mod tests {
         let status = NativeWorker::container_status(&slot, "native", Role::Main);
         assert_eq!(
             status["allocatedResources"],
-            json!({"cpu":"20m","memory":"35Mi"})
+            json!({"cpu":"20m","memory":"35Mi","ephemeral-storage":"1"})
         );
         assert_eq!(
             status["resources"]["requests"],
-            json!({"cpu":"20m","memory":"35Mi"})
+            json!({"cpu":"20m","memory":"35Mi","ephemeral-storage":"1"})
         );
+    }
+
+    #[test]
+    fn startup_resources_gate_only_the_actuated_compute_entries() {
+        let desired = json!({"name":"app", "resources":{
+            "requests":{"cpu":"100m","ephemeral-storage":"5Mi"},
+            "limits":{"memory":"64Mi","ephemeral-storage":"10Mi"}
+        }});
+        let spec = ContainerSpec {
+            memory_bytes: Some(64 << 20),
+            ..Default::default()
+        };
         assert_eq!(
-            compute_only(&desired["resources"]["requests"]),
-            json!({"cpu":"20m","memory":"35Mi"})
+            startup_resources(&desired, &spec),
+            json!({
+                "requests": {"cpu":"100m","ephemeral-storage":"5Mi"},
+                "limits": {"memory":"64Mi","ephemeral-storage":"10Mi"}
+            })
         );
+        let garbage = json!({"name":"app", "resources":{
+            "requests":{"cpu":"nonsense","ephemeral-storage":"5Mi"}
+        }});
+        assert_eq!(
+            startup_resources(&garbage, &ContainerSpec::default()),
+            json!({"requests": {"ephemeral-storage":"5Mi"}})
+        );
+    }
+
+    #[test]
+    fn resize_in_place_stays_open_for_pods_with_other_requests() {
+        let current = json!({"name":"app", "resources":{
+            "requests":{"cpu":"20m","memory":"35Mi","ephemeral-storage":"1"}
+        }});
+        let raised = json!({"name":"app", "resources":{
+            "requests":{"cpu":"40m","memory":"35Mi","ephemeral-storage":"1"}
+        }});
+        assert!(can_resize_in_place(&current, &raised));
+        let grown_storage = json!({"name":"app", "resources":{
+            "requests":{"cpu":"20m","memory":"35Mi","ephemeral-storage":"3"}
+        }});
+        assert!(!can_resize_in_place(&current, &grown_storage));
     }
 
     #[tokio::test]
