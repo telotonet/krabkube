@@ -97,20 +97,41 @@ fn configured_cpu_quota(container: &Value) -> Option<i64> {
         .map(krab_runtime::cgroup::cpu_quota)
 }
 
+fn set_cpu_limit(resources: &mut Map<String, Value>, limit: &Value) -> Option<()> {
+    if !limit.is_null() {
+        let limits = resources.entry("limits").or_insert_with(|| json!({}));
+        if limits.is_null() {
+            *limits = json!({});
+        }
+        limits.as_object_mut()?.insert("cpu".into(), limit.clone());
+    } else if let Some(limits) = resources.get_mut("limits").and_then(Value::as_object_mut) {
+        limits.remove("cpu");
+        if limits.is_empty() {
+            resources.remove("limits");
+        }
+    }
+    Some(())
+}
+
+fn with_resize_values(container: &Value, requests: &Value, cpu: &Value) -> Option<Value> {
+    let mut container = with_requests(container, requests);
+    if container["resources"]["limits"]["cpu"] != *cpu {
+        let definition = container.as_object_mut()?;
+        let resources = definition.entry("resources").or_insert_with(|| json!({}));
+        let resources = resources.as_object_mut()?;
+        set_cpu_limit(resources, cpu)?;
+        if resources.is_empty() {
+            definition.remove("resources");
+        }
+    }
+    Some(container)
+}
+
 fn can_resize_in_place(current: &Value, desired: &Value) -> bool {
     let old = &current["resources"]["requests"];
     let new = &desired["resources"]["requests"];
     let old_cpu = &current["resources"]["limits"]["cpu"];
     let new_cpu = &desired["resources"]["limits"]["cpu"];
-    let mut definition = with_requests(current, &Value::Null);
-    if old_cpu != new_cpu {
-        let quota = configured_cpu_quota(current);
-        if quota.is_none() || quota != configured_cpu_quota(desired) {
-            return false;
-        }
-        definition["resources"]["limits"]["cpu"] = new_cpu.clone();
-    }
-
     let supported = |requests: &Value| {
         requests.is_null()
             || requests.as_object().is_some_and(|requests| {
@@ -130,7 +151,11 @@ fn can_resize_in_place(current: &Value, desired: &Value) -> bool {
             .all(|c| c["resources"].is_null() || c["resources"].is_object())
         && supported(old)
         && supported(new)
-        && definition == with_requests(desired, &Value::Null)
+        && (old_cpu == new_cpu
+            || (old_cpu.is_null() || configured_cpu_quota(current).is_some())
+                && configured_cpu_quota(desired).is_some())
+        && with_resize_values(current, &Value::Null, new_cpu)
+            .is_some_and(|definition| definition == with_requests(desired, &Value::Null))
         && !desired["resizePolicy"]
             .as_array()
             .into_iter()
@@ -145,12 +170,8 @@ fn can_resize_in_place(current: &Value, desired: &Value) -> bool {
 fn applied_before_resize(info: &ContainerInfo, desired: &Value) -> Option<Value> {
     let hash = info.labels.get(SPEC_HASH)?;
     let snapshot: Value = serde_json::from_str(info.labels.get(STARTUP_RESOURCES)?).ok()?;
-    let mut previous = with_requests(desired, &snapshot["requests"]);
-    if let Some(cpu) = previous.pointer_mut("/resources/limits/cpu")
-        && let Some(applied) = snapshot.pointer("/limits/cpu")
-    {
-        *cpu = applied.clone();
-    }
+    let mut previous =
+        with_resize_values(desired, &snapshot["requests"], &snapshot["limits"]["cpu"])?;
     if !can_resize_in_place(&previous, desired) {
         return None;
     }
@@ -1959,15 +1980,14 @@ impl<R: Runtime> Worker<R> {
             {
                 let old_cpu = &c.spec["resources"]["limits"]["cpu"];
                 let new_cpu = &desired["resources"]["limits"]["cpu"];
-                let mut unchanged_cpu_quota = None;
+                let mut cpu_quota = None;
                 if old_cpu != new_cpu {
-                    if let Some(applied) = resources
-                        .get_mut("limits")
-                        .and_then(|limits| limits.get_mut("cpu"))
-                        .filter(|applied| *applied == old_cpu)
-                    {
-                        *applied = new_cpu.clone();
-                        unchanged_cpu_quota = configured_cpu_quota(&desired);
+                    let applied = resources
+                        .get("limits")
+                        .and_then(|limits| limits.get("cpu"))
+                        .unwrap_or(&Value::Null);
+                    if applied == old_cpu && set_cpu_limit(&mut resources, new_cpu).is_some() {
+                        cpu_quota = configured_cpu_quota(&desired);
                     } else {
                         self.event(
                             "FailedResize",
@@ -1987,7 +2007,7 @@ impl<R: Runtime> Worker<R> {
                 }
                 let update = CpuRequestUpdate {
                     shares: cpu_shares(&desired),
-                    unchanged_cpu_quota,
+                    cpu_quota,
                     resources: Value::Object(resources).to_string(),
                     spec_hash: spec_hash(&desired),
                 };
@@ -3776,13 +3796,32 @@ mod tests {
         };
         let mut changed_quota = desired.clone();
         changed_quota["resources"]["limits"]["cpu"] = json!("11m");
-        assert!(applied_before_resize(&info, &changed_quota).is_none());
+        assert_eq!(
+            applied_before_resize(&info, &changed_quota),
+            Some(current.clone())
+        );
         let mut removed_limit = desired.clone();
         removed_limit["resources"]["limits"]
             .as_object_mut()
             .unwrap()
             .remove("cpu");
         assert!(!can_resize_in_place(&current, &removed_limit));
+        assert!(can_resize_in_place(&removed_limit, &desired));
+        let unlimited = ContainerInfo {
+            labels: [
+                (SPEC_HASH.into(), spec_hash(&removed_limit)),
+                (
+                    STARTUP_RESOURCES.into(),
+                    removed_limit["resources"].to_string(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            applied_before_resize(&unlimited, &desired),
+            Some(removed_limit)
+        );
         let mut restart = current.clone();
         restart["resizePolicy"] =
             json!([{"resourceName":"cpu","restartPolicy":"RestartContainer"}]);
@@ -3813,7 +3852,13 @@ mod tests {
         assert_eq!(status["resources"], desired["resources"]);
         assert_eq!(status["containerID"], "native://c1");
         assert_eq!(status["restartCount"], 0);
-        assert_eq!(rt.count("update_cpu_request 2"), 1);
+        assert_eq!(rt.count("update_cpu_request 2 quota Some(1000)"), 1);
+
+        worker.pod["spec"]["containers"][0] = changed_quota.clone();
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(worker.main[0].spec, changed_quota);
+        assert_eq!(rt.count("update_cpu_request 2 quota Some(1100)"), 1);
+        assert_eq!(worker.main[0].id.as_deref(), Some("c1"));
         assert_eq!(rt.count("stop"), 0);
     }
 

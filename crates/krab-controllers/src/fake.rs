@@ -155,8 +155,10 @@ impl Runtime for Fake {
             .labels
             .insert(CONTAINER_SPEC_HASH_LABEL.into(), update.spec_hash);
         info.labels = container.labels.clone();
-        st.calls
-            .push(format!("update_cpu_request {}", update.shares));
+        st.calls.push(format!(
+            "update_cpu_request {} quota {:?}",
+            update.shares, update.cpu_quota
+        ));
         Ok(())
     }
 

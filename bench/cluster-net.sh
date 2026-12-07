@@ -500,10 +500,10 @@ if [[ "$NODEAUTH" == 1 ]]; then
     original_id=$(kc get pod web -o 'jsonpath={.status.containerStatuses[0].containerID}')
     test -n "$original_id"
     resize_observed() {
-      local request=$1 current generation observed id reported restarts
-      current=$(kc get pod web -o 'jsonpath={.metadata.generation} {.status.observedGeneration} {.status.containerStatuses[0].containerID} {.status.containerStatuses[0].resources.requests.cpu}/{.status.containerStatuses[0].allocatedResources.cpu} {.status.containerStatuses[0].restartCount}') || return
+      local request=$1 limit=${2:-} current generation observed id reported restarts
+      current=$(kc get pod web -o 'jsonpath={.metadata.generation} {.status.observedGeneration} {.status.containerStatuses[0].containerID} {.status.containerStatuses[0].resources.requests.cpu}/{.status.containerStatuses[0].allocatedResources.cpu}/{.status.containerStatuses[0].resources.limits.cpu} {.status.containerStatuses[0].restartCount}') || return
       read -r generation observed id reported restarts <<<"$current"
-      [[ "$generation" == "$observed" && "$id" == "$original_id" && "$reported" == "$request/$request" && "$restarts" == 0 ]]
+      [[ "$generation" == "$observed" && "$id" == "$original_id" && "$reported" == "$request/$request/$limit" && "$restarts" == 0 ]]
     }
     for pair in "750m:$higher" "100m:$lower"; do
       request=${pair%:*}
@@ -518,6 +518,19 @@ if [[ "$NODEAUTH" == 1 ]]; then
       fi
     done
     echo "Passed CPU resize 100m → 750m → 100m on the original container without restarts"
+    for pair in 150m:15000 250m:25000 150m:15000; do
+      limit=${pair%:*}
+      quota=${pair#*:}
+      kc patch pod web --subresource=resize --type=strategic \
+        -p "{\"spec\":{\"containers\":[{\"name\":\"c\",\"resources\":{\"limits\":{\"cpu\":\"$limit\"}}}]}}" >/dev/null
+      wait_until resize_observed 100m "$limit"
+      actual=$(kc exec web -- cat /sys/fs/cgroup/cpu.max)
+      if [[ "$actual" != "$quota 100000" ]]; then
+        echo "Expected resized CPU quota $quota 100000 for $limit, got $actual" >&2
+        exit 1
+      fi
+    done
+    echo "Passed CPU limit resize from unlimited to 150m → 250m → 150m without restarts"
   fi
 fi
 kc get pods -o wide

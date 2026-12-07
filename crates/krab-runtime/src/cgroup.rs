@@ -5,6 +5,7 @@ use std::path::Path;
 use serde_json::Value;
 
 pub const CPU_PERIOD_US: i64 = 100_000;
+pub const CPU_UNLIMITED: i64 = -1;
 
 pub fn cpu_quota(nano_cpus: i64) -> i64 {
     (nano_cpus.saturating_mul(CPU_PERIOD_US) / 1_000_000_000).max(1000)
@@ -54,14 +55,9 @@ pub(crate) fn matches_startup_resources(dir: &Path, resources: &Value, page_size
             .is_some_and(|actual| actual == down || actual == up)
     });
     let cpu = &resources["cpu"];
-    let quota = cpu["quota"].as_u64().is_none_or(|quota| {
-        read("cpu.max").is_some_and(|actual| {
-            let mut fields = actual.split_whitespace();
-            fields.next().and_then(|value| value.parse::<u64>().ok()) == Some(quota)
-                && fields.next().and_then(|value| value.parse::<u64>().ok())
-                    == cpu["period"].as_u64()
-        })
-    });
+    let quota = cpu["quota"].is_null()
+        || cpu_max(cpu)
+            .is_some_and(|max| read("cpu.max").is_some_and(|actual| actual.trim() == max));
     let weight = cpu["shares"].as_u64().is_none_or(|shares| {
         read("cpu.weight").and_then(|actual| actual.trim().parse::<u64>().ok())
             == Some(youki_cpu_weight(shares))
@@ -75,41 +71,73 @@ fn youki_cpu_weight(shares: u64) -> u64 {
     (10f64.powf(exponent).ceil() as u64).clamp(1, 10_000)
 }
 
-pub(crate) fn update_cpu_weight(
+fn cpu_max(cpu: &Value) -> Option<String> {
+    let quota = cpu["quota"].as_i64()?;
+    let period = cpu["period"].as_u64()?;
+    let limit = if quota == CPU_UNLIMITED {
+        "max".into()
+    } else {
+        quota.to_string()
+    };
+    Some(format!("{limit} {period}"))
+}
+
+pub(crate) fn update_cpu_resources(
     dir: &Path,
     resources: &Value,
     page_size: u64,
+    change_quota: bool,
     commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let shares = resources["cpu"]["shares"]
         .as_u64()
         .ok_or_else(|| io::Error::other("missing CPU shares for update"))?;
     let weight = youki_cpu_weight(shares);
-    let path = dir.join("cpu.weight");
-    let previous = fs::read_to_string(&path)?;
-    let changed = previous.trim().parse::<u64>().map_err(io::Error::other)? != weight;
-    let write = |bytes: &[u8]| {
+    let max = if change_quota {
+        Some(
+            cpu_max(&resources["cpu"])
+                .ok_or_else(|| io::Error::other("missing CPU quota for update"))?,
+        )
+    } else {
+        None
+    };
+    let write = |path: &Path, value: &str| {
         fs::OpenOptions::new()
             .write(true)
             .truncate(true)
-            .open(&path)?
-            .write_all(bytes)
+            .open(path)?
+            .write_all(value.as_bytes())
     };
-    if changed {
-        write(weight.to_string().as_bytes())?;
-    }
-    let result = if matches_startup_resources(dir, resources, page_size) {
+    let mut previous = Vec::new();
+    let result = (|| {
+        for (file, value) in [("cpu.weight", Some(weight.to_string())), ("cpu.max", max)] {
+            if let Some(value) = value {
+                let path = dir.join(file);
+                let before = fs::read_to_string(&path)?;
+                if before.trim() != value {
+                    write(&path, &value)?;
+                    previous.push((path, before));
+                }
+            }
+        }
+        if !matches_startup_resources(dir, resources, page_size) {
+            return Err(io::Error::other(
+                "cgroup resources did not match the requested update",
+            ));
+        }
         commit()
-    } else {
-        Err(io::Error::other(
-            "cgroup resources did not match the requested update",
-        ))
-    };
+    })();
     if let Err(error) = result {
-        if changed {
-            write(previous.as_bytes()).map_err(|rollback| {
-                io::Error::other(format!("{error}; CPU weight rollback failed: {rollback}"))
-            })?;
+        let mut rollback_error = None;
+        for (path, value) in previous.iter().rev() {
+            if let Err(failure) = write(path, value) {
+                rollback_error = Some(failure);
+            }
+        }
+        if let Some(failure) = rollback_error {
+            return Err(io::Error::other(format!(
+                "{error}; CPU resource rollback failed: {failure}"
+            )));
         }
         return Err(error);
     }
@@ -154,18 +182,10 @@ pub(crate) fn realign_startup_resources(
             fs::write(&path, down.to_string().as_bytes())?;
         }
     }
-    if let Some(quota) = resources["cpu"]["quota"].as_u64() {
-        let period = resources["cpu"]["period"].as_u64();
+    if let Some(max) = cpu_max(&resources["cpu"]) {
         let path = dir.join("cpu.max");
-        if diverged(&path, |actual| {
-            let mut fields = actual.split_whitespace();
-            fields.next().and_then(|value| value.parse::<u64>().ok()) == Some(quota)
-                && fields.next().and_then(|value| value.parse::<u64>().ok()) == period
-        })? {
-            let period = period
-                .map(|period| period.to_string())
-                .unwrap_or_else(|| "max".into());
-            fs::write(&path, format!("{quota} {period}\n").as_bytes())?;
+        if diverged(&path, |actual| actual == max)? {
+            fs::write(&path, max.as_bytes())?;
         }
     }
     if matches_startup_resources(dir, resources, page_size) {
@@ -280,7 +300,7 @@ mod tests {
         let read = || fs::read_to_string(&weight).unwrap();
 
         assert!(
-            update_cpu_weight(&dir, &resources, 4096, || {
+            update_cpu_resources(&dir, &resources, 4096, false, || {
                 assert_eq!(read().trim(), "80");
                 Err(io::Error::other("metadata disk full"))
             })
@@ -290,7 +310,7 @@ mod tests {
 
         fs::write(dir.join("cpu.max"), "max 100000\n").unwrap();
         assert!(
-            update_cpu_weight(&dir, &resources, 4096, || panic!(
+            update_cpu_resources(&dir, &resources, 4096, false, || panic!(
                 "metadata committed before checking quota"
             ))
             .is_err()
@@ -298,8 +318,47 @@ mod tests {
         assert_eq!(read().trim(), "17");
 
         fs::write(dir.join("cpu.max"), "50000 100000\n").unwrap();
-        update_cpu_weight(&dir, &resources, 4096, || Ok(())).unwrap();
+        update_cpu_resources(&dir, &resources, 4096, false, || Ok(())).unwrap();
         assert_eq!(read().trim(), "80");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cpu_quota_and_weight_commit_together_and_recover_an_unlimited_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "krab-cgroup-quota-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let old = serde_json::json!({"cpu": {
+            "shares": 102, "quota": CPU_UNLIMITED, "period": CPU_PERIOD_US
+        }});
+        let new = serde_json::json!({"cpu": {
+            "shares": 768, "quota": 75000, "period": CPU_PERIOD_US
+        }});
+        fs::write(dir.join("cpu.weight"), "17\n").unwrap();
+        fs::write(dir.join("cpu.max"), "max 100000\n").unwrap();
+
+        assert!(
+            update_cpu_resources(&dir, &new, 4096, true, || {
+                assert!(matches_startup_resources(&dir, &new, 4096));
+                Err(io::Error::other("metadata disk full"))
+            })
+            .is_err()
+        );
+        assert!(matches_startup_resources(&dir, &old, 4096));
+
+        update_cpu_resources(&dir, &new, 4096, true, || Ok(())).unwrap();
+        assert!(!matches_startup_resources(&dir, &old, 4096));
+        realign_startup_resources(&dir, &old, 4096).unwrap();
+        assert!(matches_startup_resources(&dir, &old, 4096));
+        update_cpu_resources(&dir, &new, 4096, true, || Ok(())).unwrap();
+        update_cpu_resources(&dir, &old, 4096, true, || Ok(())).unwrap();
+        assert!(matches_startup_resources(&dir, &old, 4096));
         fs::remove_dir_all(dir).unwrap();
     }
 
