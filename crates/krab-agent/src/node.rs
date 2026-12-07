@@ -789,14 +789,14 @@ mod registration_tests {
         pick: impl Fn(&Vec<(String, String, Value)>) -> Option<T>,
         steps: u32,
     ) -> Option<T> {
-        for _ in 0..steps {
+        for _ in 0..steps * 200 {
             {
                 let calls = api.calls.lock().unwrap();
                 if let Some(v) = pick(&calls) {
                     return Some(v);
                 }
             }
-            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::time::advance(Duration::from_millis(50)).await;
             tokio::task::yield_now().await;
         }
         let calls = api.calls.lock().unwrap();
