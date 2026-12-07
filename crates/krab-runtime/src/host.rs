@@ -8,6 +8,7 @@ pub struct HostInfo {
     pub arch: &'static str,
     pub cpus: u64,
     pub mem_total_kib: u64,
+    pub nodefs_total_kib: u64,
     pub machine_id: String,
     pub boot_id: String,
 }
@@ -45,6 +46,11 @@ pub fn host_info() -> HostInfo {
         arch,
         cpus,
         mem_total_kib: meminfo().0,
+        nodefs_total_kib: ["/var/lib", "/"]
+            .iter()
+            .find_map(|p| disk_total_bytes(p))
+            .map(|b| b / 1024)
+            .unwrap_or(0),
         machine_id: fs::read_to_string("/etc/machine-id")
             .map(|s| s.trim().to_string())
             .unwrap_or_default(),
@@ -97,6 +103,15 @@ pub fn disk_free_percent(path: &str) -> Option<u64> {
         return None;
     }
     Some(st.f_bavail as u64 * 100 / st.f_blocks as u64)
+}
+
+pub fn disk_total_bytes(path: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(path).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 || st.f_blocks == 0 || st.f_frsize == 0 {
+        return None;
+    }
+    Some(st.f_blocks as u64 * st.f_frsize as u64)
 }
 
 pub fn threads_used_percent() -> Option<u64> {

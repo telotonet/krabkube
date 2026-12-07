@@ -153,6 +153,11 @@ pub fn node(
 ) -> Bytes {
     let mem = format!("{}Ki", host.mem_total_kib);
     let now = rfc3339(crate::util::now_secs());
+    let mut node_capacity =
+        json!({"cpu": host.cpus.to_string(), "memory": mem.clone(), "pods": "110"});
+    if host.nodefs_total_kib > 0 {
+        node_capacity["ephemeral-storage"] = json!(format!("{}Ki", host.nodefs_total_kib));
+    }
     let o = json!({
         "apiVersion": "v1",
         "kind": "Node",
@@ -171,8 +176,8 @@ pub fn node(
         },
         "spec": {},
         "status": {
-            "capacity": {"cpu": host.cpus.to_string(), "memory": mem, "pods": "110"},
-            "allocatable": {"cpu": host.cpus.to_string(), "memory": mem, "pods": "110"},
+            "capacity": node_capacity.clone(),
+            "allocatable": node_capacity,
             "conditions": [
                 {"type": "Ready", "status": if ready {"True"} else {"False"}, "lastHeartbeatTime": now, "lastTransitionTime": now, "reason": if ready {"KubeletReady"} else {"RuntimeUnreachable"}, "message": if ready {"krab is posting ready status"} else {"container runtime is unreachable"}},
                 {"type": "MemoryPressure", "status": "False", "lastHeartbeatTime": now, "lastTransitionTime": now, "reason": "KubeletHasSufficientMemory"},

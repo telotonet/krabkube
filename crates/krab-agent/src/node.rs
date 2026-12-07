@@ -130,9 +130,19 @@ fn status(
         "{}Ki",
         host.mem_total_kib.saturating_sub(MEM_AVAILABLE_MIN_KIB)
     );
+    let mut capacity = json!({"cpu": host.cpus.to_string(), "memory": mem, "pods": "110"});
+    let mut allocatable = json!({"cpu": host.cpus.to_string(), "memory": alloc, "pods": "110"});
+    if host.nodefs_total_kib > 0 {
+        let reserve = host.nodefs_total_kib * DISK_FREE_MIN_PERCENT / 100;
+        capacity["ephemeral-storage"] = json!(format!("{}Ki", host.nodefs_total_kib));
+        allocatable["ephemeral-storage"] = json!(format!(
+            "{}Ki",
+            host.nodefs_total_kib.saturating_sub(reserve)
+        ));
+    }
     json!({
-        "capacity": {"cpu": host.cpus.to_string(), "memory": mem, "pods": "110"},
-        "allocatable": {"cpu": host.cpus.to_string(), "memory": alloc, "pods": "110"},
+        "capacity": capacity,
+        "allocatable": allocatable,
         "conditions": conditions(phase, since, p),
         "addresses": [{"type": "InternalIP", "address": ip}, {"type": "Hostname", "address": node}],
         "daemonEndpoints": {"kubeletEndpoint": {"Port": if kport == 0 { 10250 } else { kport }}},
@@ -416,6 +426,37 @@ mod pressure_tests {
             .find(|x| x["type"] == "DiskPressure")
             .unwrap();
         assert_eq!(disk["status"], "False");
+    }
+
+    #[test]
+    fn status_publishes_ephemeral_storage_like_the_kubelet() {
+        let host = HostInfo {
+            mem_total_kib: 2_000_000,
+            nodefs_total_kib: 100_000_000,
+            ..Default::default()
+        };
+        let st = status(
+            &host,
+            "n1",
+            ("10.0.0.1", 10250),
+            "krab-test://0",
+            Phase::Ready,
+            "t",
+            Pressure::default(),
+        );
+        assert_eq!(st["capacity"]["ephemeral-storage"], "100000000Ki");
+        assert_eq!(st["allocatable"]["ephemeral-storage"], "90000000Ki");
+        let unknown = status(
+            &HostInfo::default(),
+            "n1",
+            ("10.0.0.1", 10250),
+            "krab-test://0",
+            Phase::Ready,
+            "t",
+            Pressure::default(),
+        );
+        assert!(unknown["capacity"].get("ephemeral-storage").is_none());
+        assert!(unknown["allocatable"].get("ephemeral-storage").is_none());
     }
 }
 
