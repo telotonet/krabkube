@@ -159,6 +159,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and added capabilities follow the node's `--allow-capability` policy like
   regular containers.
 
+- Native workers pull images from private registries: `imagePullSecrets`
+  `.dockerconfigjson` credentials drive Basic authentication and a Bearer
+  issuer on the registry's own HTTPS host and port (Docker Hub also supports
+  its separate `auth.docker.io` issuer). Credentials stay bound to their
+  origin: the `Authorization` header goes to the registry's host and port
+  only, and a 401 challenge or redirect reaching another origin never
+  carries them.
+
+- The worker serves node, Pod and container CPU and memory metrics for
+  Prometheus on the kubelet endpoint's `/metrics`, in text format without
+  sample timestamps and collected on each scrape, and the same values with
+  timestamps on `/metrics/resource` for `metrics-server`. Both require a
+  service account token with `get` on the `nodes/metrics` subresource, like
+  the kubelet.
+
+- Experimental filesystem volumes through a CSI driver: build on Linux with
+  `--features csi` and pass `--csi-driver` and `--csi-socket` to a native
+  worker. The agent implements the CSI Node service for one explicitly
+  configured driver whose `CSIDriver` sets `attachRequired: false`: bound
+  filesystem claims with `ReadWriteOnce` (read-only publication supported),
+  verified mount identity before any reuse, and recovery state persisted
+  under the volume root so driver and agent restarts keep live Pods
+  mounted. Attachment, credentials, volume attributes and mount options are
+  outside this scope.
+
+- Experimental graceful node shutdown: build on Linux with
+  `--features logind` and run the worker with `--shutdown-grace SECONDS`.
+  The agent holds a logind shutdown delay inhibitor while it runs; on
+  `PrepareForShutdown` it closes Pod admission, reports `Ready=False` with
+  reason `NodeShutdownInProgress`, and stops running Pods within the shared
+  budget — preStop hooks inside their termination grace, regular Pods first
+  with two thirds of the budget, critical Pods after them with the rest.
+  A Pod assigned during the shutdown never starts; a cancelled shutdown
+  reacquires the inhibitor and reopens admission.
+
 ### Changed
 
 - A Pod with `shareProcessNamespace: true` is now rejected at admission with
