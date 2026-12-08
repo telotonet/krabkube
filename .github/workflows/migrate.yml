@@ -1,0 +1,17 @@
+name: worker migration
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'deploy/**'
+      - 'bench/migrate-kubeadm.sh'
+      - '.github/workflows/migrate.yml'
+permissions:
+  contents: read
+jobs:
+  kubeadm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash bench/migrate-kubeadm.sh

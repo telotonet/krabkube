@@ -1,0 +1,185 @@
+#!/bin/sh
+set -eu
+
+KC=/etc/kubernetes/kubelet.conf
+CA=/etc/kubernetes/pki/ca.crt
+CERT=/var/lib/kubelet/pki/kubelet-client-current.pem
+STATE=/etc/krab/migrate
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+mode=migrate
+force=
+node=
+cluster_cidr=
+extra=
+krab_bin=
+youki_bin=
+version=${KRAB_VERSION:-v0.2.10}
+
+usage() {
+    cat >&2 <<EOF
+usage: kubeadm token create | sh $0 [options]
+  --check               only run the preflight checks
+  --rollback            return the node to kubelet and containerd
+  --force               migrate even with an overlay CNI
+  --node-name NAME      default: taken from the kubelet certificate
+  --cluster-cidr CIDR   default: podSubnet from kubeadm-config
+  --agent-args "ARGS"   extra krab agent flags
+  --binaries KRAB YOUKI use local binaries instead of release $version
+EOF
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --check) mode=check ;;
+        --rollback) mode=rollback ;;
+        --force) force=1 ;;
+        --node-name) node=${2:?}; shift ;;
+        --cluster-cidr) cluster_cidr=${2:?}; shift ;;
+        --agent-args) extra=${2:?}; shift ;;
+        --binaries) krab_bin=${2:?}; youki_bin=${3:?}; shift 2 ;;
+        *) usage ;;
+    esac
+    shift
+done
+
+die() { echo "migrate: $*" >&2; exit 1; }
+say() { echo "migrate: $*"; }
+k() { kubectl --kubeconfig="$KC" --request-timeout=20s "$@"; }
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+[ -f "$KC" ] || die "$KC not found: this script moves kubeadm workers only"
+for c in kubectl crictl openssl ip nft systemctl iptables-save iptables-restore curl; do
+    command -v "$c" >/dev/null 2>&1 || die "$c is required"
+done
+[ -n "$node" ] || node=$(openssl x509 -in "$CERT" -noout -subject | sed -n 's/.*system:node:\([a-z0-9.-]*\).*/\1/p')
+[ -n "$node" ] || die "cannot read the node name, pass --node-name"
+
+runtime_version() { k get node "$node" -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}' 2>/dev/null; }
+node_ready() { [ "$(k get node "$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
+
+wait_runtime() {
+    i=0
+    while [ "$i" -lt 60 ]; do
+        case $(runtime_version) in
+            "$1"*) node_ready && return 0 ;;
+        esac
+        i=$((i + 1))
+        sleep 3
+    done
+    return 1
+}
+
+restore_kubelet() {
+    if systemctl cat krab-agent >/dev/null 2>&1 && systemctl is-active --quiet krab-agent; then
+        sed -i '/^KRAB_ARGS=/ s/$/ --teardown-on-exit/' /etc/krab/agent.env
+        systemctl restart krab-agent
+        sleep 10
+    fi
+    systemctl disable --now krab-agent >/dev/null 2>&1 || true
+    if [ -x /usr/local/bin/krab ]; then
+        /usr/local/bin/krab net-clean --native-root /var/lib/krab-agent/native >/dev/null 2>&1 || true
+    fi
+    k label node "$node" krab.io/agent- >/dev/null 2>&1 || true
+    systemctl enable --now containerd >/dev/null 2>&1 || true
+    systemctl enable --now kubelet >/dev/null 2>&1
+}
+
+if [ "$mode" = rollback ]; then
+    say "returning $node to kubelet"
+    restore_kubelet
+    wait_runtime containerd:// || die "kubelet did not become Ready, see journalctl -u kubelet"
+    say "$node runs kubelet again. Run: kubectl uncordon $node"
+    exit 0
+fi
+
+[ -f /sys/fs/cgroup/cgroup.controllers ] || die "cgroup v2 is required"
+[ ! -e /etc/kubernetes/manifests/kube-apiserver.yaml ] || die "this is a control-plane node, move workers only"
+case $(runtime_version) in
+    krab-native://*) die "$node already runs krab" ;;
+esac
+[ "$(k get node "$node" -o jsonpath='{.spec.unschedulable}')" = true ] ||
+    die "drain it first: kubectl drain $node --ignore-daemonsets --delete-emptydir-data"
+left=$(k get pods -A --field-selector "spec.nodeName=$node" \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.phase} {.metadata.ownerReferences[0].kind}{"\n"}{end}' |
+    awk '$2 != "Succeeded" && $2 != "Failed" && $3 != "DaemonSet" && $3 != "Node" { print $1 }')
+[ -z "$left" ] || die "pods are still on the node, drain it first: $(echo $left)"
+k auth can-i list endpointslices.discovery.k8s.io >/dev/null 2>&1 ||
+    die "run once on the cluster: kubectl apply -f deploy/cluster/krab-agent-rbac.yaml && sh deploy/cluster/exclude-kube-proxy.sh"
+overlay=$(ls /etc/cni/net.d 2>/dev/null | grep -Ei 'flannel|calico|cilium|weave|antrea|canal' || true)
+if [ -n "$overlay" ] && [ -z "$force" ]; then
+    die "overlay CNI found ($(echo $overlay)). krab does not join it: pods on this node would lose pods on other nodes. Nothing changed. See docs/AGENT.md"
+fi
+
+[ -n "$cluster_cidr" ] || cluster_cidr=$(k -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' |
+    sed -n 's/^ *podSubnet: *//p' | cut -d, -f1)
+[ -n "$cluster_cidr" ] || die "cannot read the pod CIDR, pass --cluster-cidr"
+server=$(sed -n 's/^ *server: *//p' "$KC" | head -1)
+hash=sha256:$(openssl x509 -in "$CA" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 | awk '{print $NF}')
+host=${server#https://}
+host=${host%:*}
+api_ip=$(getent ahostsv4 "$host" | awk 'NR == 1 { print $1 }')
+node_ip=$(k get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' | awk '{ print $1 }')
+args="--node-name $node --node-ip $node_ip"
+[ -z "$api_ip" ] || args="$args --native-allow-cidr $api_ip/32"
+if [ -n "$(k get nodes -l krab.io/agent=true -o name)" ]; then
+    command -v wg >/dev/null 2>&1 || die "wireguard-tools is required: the cluster already has krab nodes"
+    args="$args --wireguard"
+fi
+[ -z "$extra" ] || args="$args $extra"
+
+say "checks passed: node $node, server $server, pod CIDR $cluster_cidr"
+[ "$mode" = migrate ] || exit 0
+
+token=${KRAB_JOIN_TOKEN:-}
+if [ -z "$token" ]; then
+    [ ! -t 0 ] || echo "paste the join token (kubeadm token create):" >&2
+    read -r token || true
+fi
+echo "$token" | grep -Eq '^[a-z0-9]{6}\.[a-z0-9]{16}$' || die "no valid join token, nothing changed"
+
+if [ -n "$krab_bin" ]; then
+    sh "$script_dir/install-agent.sh" "$krab_bin" "$youki_bin" >/dev/null
+else
+    KRAB_VERSION="$version" sh "$script_dir/install.sh" >/dev/null
+fi
+
+umask 077
+mkdir -p "$STATE"
+iptables-save > "$STATE/iptables.v4"
+cat > /etc/krab/agent.env <<EOF
+KRAB_SERVER=$server
+KRAB_CA_HASH=$hash
+KRAB_CLUSTER_CIDR=$cluster_cidr
+KRAB_ARGS=$args
+EOF
+printf '%s' "$token" > /etc/krab/join-token
+
+trap 'echo "migrate: failed, restoring kubelet" >&2; restore_kubelet; echo "migrate: kubelet restored" >&2' EXIT
+trap 'exit 130' INT TERM HUP
+
+say "stopping kubelet and containerd"
+systemctl disable --now kubelet >/dev/null 2>&1
+pods=$(crictl pods -q 2>/dev/null || true)
+if [ -n "$pods" ]; then
+    crictl stopp $pods >/dev/null 2>&1 || true
+    crictl rmp -f $pods >/dev/null 2>&1 || true
+fi
+systemctl is-active --quiet docker || systemctl disable --now containerd >/dev/null 2>&1
+for link in cni0 flannel.1 kube-ipvs0; do
+    ip link delete "$link" >/dev/null 2>&1 || true
+done
+iptables-save | grep -Ev 'KUBE-|CNI-|FLANNEL' | iptables-restore
+if command -v ip6tables-save >/dev/null 2>&1; then
+    ip6tables-save | grep -Ev 'KUBE-|CNI-|FLANNEL' | ip6tables-restore || true
+fi
+
+say "starting krab"
+systemctl enable --now krab-agent >/dev/null 2>&1
+wait_runtime krab-native:// || die "krab did not become Ready, see journalctl -u krab-agent"
+
+trap - EXIT
+rm -f /etc/krab/join-token
+say "$node now runs krab"
+say "on the cluster: sh deploy/cluster/approve-serving-csr.sh $node && kubectl uncordon $node"
