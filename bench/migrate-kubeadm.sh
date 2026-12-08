@@ -125,10 +125,13 @@ if docker exec "$W" sh /opt/deploy/migrate.sh --check; then
 fi
 
 drain
-if echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh; then
+if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh 2>&1); then
   echo "migration with a bad token succeeded" >&2
   exit 1
 fi
+echo "$out"
+grep -q "stopping kubelet" <<<"$out"
+grep -q "kubelet restored" <<<"$out"
 [[ $(runtime) == containerd://* ]]
 wait_until docker exec "$W" systemctl is-active --quiet kubelet
 echo "Passed automatic rollback"

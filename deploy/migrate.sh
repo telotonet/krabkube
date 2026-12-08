@@ -142,7 +142,7 @@ echo "$token" | grep -Eq '^[a-z0-9]{6}\.[a-z0-9]{16}$' || die "no valid join tok
 if [ -n "$krab_bin" ]; then
     sh "$script_dir/install-agent.sh" "$krab_bin" "$youki_bin" >/dev/null
 else
-    KRAB_VERSION="$version" sh "$script_dir/install.sh" >/dev/null
+    KRAB_VERSION="$version" TMPDIR=/var/tmp sh "$script_dir/install.sh" >/dev/null
 fi
 
 umask 077
