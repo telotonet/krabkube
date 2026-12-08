@@ -7,81 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- Container names are validated as lowercase RFC 1123 labels on every
-  admission path (API validation, static pods, ephemeral containers), matching
-  upstream validation. The kubelet only derives a container's termination-log
-  file from a validated name, so a pod spec can no longer point that file
-  outside the pod's volume directory.
-- The SPDY exec resize channel stops buffering instead of growing with the
-  stream when the input is not resize JSON beyond a 4 KiB window.
-- Transient `accept()` failures no longer stop the API server listeners or the
-  agent's kubelet API endpoint; the listeners retry with a bounded backoff.
-  A single accept error previously took the whole process or node agent down.
-- The agent's bearer-token authentication cache is keyed by the token's
-  SHA-256 digest and holds only successfully authenticated identities, so
-  unauthenticated traffic can no longer evict real clients' entries, and raw
-  tokens are not retained in memory.
-- The kubelet API client CA is re-read about every 60 seconds: after a CA
-  rotation the new CA is trusted without an agent restart, and certificates
-  signed by a revoked CA stop being accepted.
-- Queued Pod deletions and mirror-conflict retakes now back off per entry:
-  0.3 s, 0.6 s, 1.2 s ... up to 30 s with a per-entry jitter. A Lagged
-  retention or resync that enqueues hundreds of orphan mirrors against a
-  degraded API no longer retries every 300 ms (~hundreds of requests/s); the
-  "does not mirror this manifest, reclaiming" log line is deduplicated per
-  Pod like the other mirror-sync messages.
-
-- The Node republishes its address after the container start when the machine's
-  IP changes (DHCP renew, uplink flap). The status loop re-probes the address
-  every 10 s, adopts a different one only after two matching samples, and
-  updates the published addresses, the WireGuard endpoint annotation (an
-  explicit `--endpoint` stays put), the local node mirror and therefore
-  `status.hostIP` for Pods. Before, the boot IP was carried forever and mesh
-  peers kept sending to the stale endpoint.
-- A static Pod recreated under a manifest name whose old mirror Pod was still
-  terminating is retaken on the next 300 ms retry. Before, the conflicting
-  create left the Pod without a mirror and without status in the API until the
-  15 s periodic mirror sync.
-- The Node starts with `Ready=Unknown` and turns `Ready=True` only after the
-  first container-runtime check. Before, registration advertised the node as
-  Ready while the agent was still waiting for its pod CIDR and opening the
-  network, so the scheduler could bind work to a node whose runtime could not
-  answer yet.
-- Reclaiming a static mirror Pod whose manifest is gone no longer blocks the
-  Pod watch: the grace recheck runs in the background. Before, every orphaned
-  mirror (and every mirror event after a resync) paused the watch for five
-  seconds, delaying the kubelet endpoint and the admission of ordinary Pods.
-- The Node `Ready` condition is now debounced: the agent only publishes
-  `KubeletNotReady` after three consecutive container-runtime probe failures
-  (about 30 seconds) and returns to `Ready` on the first successful probe.
-  Before, a single slow or timed-out runtime call flipped a healthy node to
-  NotReady, and the control plane could evict Pods from it after the
-  not-ready toleration expired.
-
-- Decreasing a running container's memory limit below its current usage now
-  reports the `PodResizeInProgress` condition with reason `Error` and a
-  `memory limit (N) below current usage (M)` message, the way kubelet does,
-  and the condition is removed once a viable resize lands. Before, the agent
-  already refused to write such a limit to the cgroup but retried silently,
-  so the control plane never saw the resize fail.
-- Changing resources of a running native sidecar (restartable init container)
-  now updates its cgroups in place like a regular container. Before, any such
-  change killed and recreated the sidecar even when its resize policy said
-  no restart was required.
-- Containers now start with the kubelet's OOM score adjustment: -997 for
-  Guaranteed and node-critical Pods, 1000 for BestEffort, and a value
-  proportional to the effective memory request for Burstable Pods. Before,
-  native containers inherited score 0 and Docker containers the daemon
-  default, so the host OOM killer could pick a workload over the kubelet's
-  intended victim order.
-- When the Node object was deleted while the agent ran, re-registration now
-  publishes the agent's current state (readiness, pressure conditions and
-  their transition times) instead of a fresh Ready report, so the recreated
-  Node never contradicts what the agent keeps patching afterwards.
-
-## [0.2.10] - 2026-12-07
+## [0.2.10] - 2026-12-08
 
 ### Added
 
@@ -310,6 +236,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Container names are validated as lowercase RFC 1123 labels on every
+  admission path (API validation, static pods, ephemeral containers), matching
+  upstream validation. The kubelet only derives a container's termination-log
+  file from a validated name, so a pod spec can no longer point that file
+  outside the pod's volume directory.
+- The SPDY exec resize channel stops buffering instead of growing with the
+  stream when the input is not resize JSON beyond a 4 KiB window.
+- Transient `accept()` failures no longer stop the API server listeners or the
+  agent's kubelet API endpoint; the listeners retry with a bounded backoff.
+  A single accept error previously took the whole process or node agent down.
+- The agent's bearer-token authentication cache is keyed by the token's
+  SHA-256 digest and holds only successfully authenticated identities, so
+  unauthenticated traffic can no longer evict real clients' entries, and raw
+  tokens are not retained in memory.
+- The kubelet API client CA is re-read about every 60 seconds: after a CA
+  rotation the new CA is trusted without an agent restart, and certificates
+  signed by a revoked CA stop being accepted.
+- Queued Pod deletions and mirror-conflict retakes now back off per entry:
+  0.3 s, 0.6 s, 1.2 s ... up to 30 s with a per-entry jitter. A Lagged
+  retention or resync that enqueues hundreds of orphan mirrors against a
+  degraded API no longer retries every 300 ms (~hundreds of requests/s); the
+  "does not mirror this manifest, reclaiming" log line is deduplicated per
+  Pod like the other mirror-sync messages.
+
+- The Node republishes its address after the container start when the machine's
+  IP changes (DHCP renew, uplink flap). The status loop re-probes the address
+  every 10 s, adopts a different one only after two matching samples, and
+  updates the published addresses, the WireGuard endpoint annotation (an
+  explicit `--endpoint` stays put), the local node mirror and therefore
+  `status.hostIP` for Pods. Before, the boot IP was carried forever and mesh
+  peers kept sending to the stale endpoint.
+- A static Pod recreated under a manifest name whose old mirror Pod was still
+  terminating is retaken on the next 300 ms retry. Before, the conflicting
+  create left the Pod without a mirror and without status in the API until the
+  15 s periodic mirror sync.
+- The Node starts with `Ready=Unknown` and turns `Ready=True` only after the
+  first container-runtime check. Before, registration advertised the node as
+  Ready while the agent was still waiting for its pod CIDR and opening the
+  network, so the scheduler could bind work to a node whose runtime could not
+  answer yet.
+- Reclaiming a static mirror Pod whose manifest is gone no longer blocks the
+  Pod watch: the grace recheck runs in the background. Before, every orphaned
+  mirror (and every mirror event after a resync) paused the watch for five
+  seconds, delaying the kubelet endpoint and the admission of ordinary Pods.
+- The Node `Ready` condition is now debounced: the agent only publishes
+  `KubeletNotReady` after three consecutive container-runtime probe failures
+  (about 30 seconds) and returns to `Ready` on the first successful probe.
+  Before, a single slow or timed-out runtime call flipped a healthy node to
+  NotReady, and the control plane could evict Pods from it after the
+  not-ready toleration expired.
+
+- Decreasing a running container's memory limit below its current usage now
+  reports the `PodResizeInProgress` condition with reason `Error` and a
+  `memory limit (N) below current usage (M)` message, the way kubelet does,
+  and the condition is removed once a viable resize lands. Before, the agent
+  already refused to write such a limit to the cgroup but retried silently,
+  so the control plane never saw the resize fail.
+- Changing resources of a running native sidecar (restartable init container)
+  now updates its cgroups in place like a regular container. Before, any such
+  change killed and recreated the sidecar even when its resize policy said
+  no restart was required.
+- Containers now start with the kubelet's OOM score adjustment: -997 for
+  Guaranteed and node-critical Pods, 1000 for BestEffort, and a value
+  proportional to the effective memory request for Burstable Pods. Before,
+  native containers inherited score 0 and Docker containers the daemon
+  default, so the host OOM killer could pick a workload over the kubelet's
+  intended victim order.
+- When the Node object was deleted while the agent ran, re-registration now
+  publishes the agent's current state (readiness, pressure conditions and
+  their transition times) instead of a fresh Ready report, so the recreated
+  Node never contradicts what the agent keeps patching afterwards.
 - A container killed by a failing liveness or startup probe is now stopped
   with the probe's own `terminationGracePeriodSeconds` override when it is
   set, and with the Pod's period otherwise, exactly like the kubelet. Before,
