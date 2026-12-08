@@ -63,6 +63,10 @@ failSwapOn: false
 localStorageCapacityIsolation: false
 imageGCHighThresholdPercent: 100
 evictionHard: {"nodefs.available": "0%", "nodefs.inodesFree": "0%", "imagefs.available": "0%"}
+---
+apiVersion: kubeproxy.config.k8s.io/v1alpha1
+kind: KubeProxyConfiguration
+conntrack: {maxPerCore: 0}
 EOY
 docker exec "$CP" kubeadm init --config /root/kubeadm.yaml --skip-phases=preflight >/dev/null 2>&1
 wait_until kc get --raw /readyz
@@ -83,6 +87,9 @@ EOC
 cni cp "$CP"
 cni w1 "$W"
 kc wait --for=condition=Ready node/cp node/w1 --timeout=180s
+route() { docker exec "$1" ip route replace "$(kc get node "$2" -o jsonpath='{.spec.podCIDR}')" via "$3"; }
+routes() { route "$CP" w1 $SUBNET.3; route "$W" cp $SUBNET.2; }
+routes
 
 kci apply -f - < deploy/cluster/krab-agent-rbac.yaml
 kc -n kube-system patch daemonset kube-proxy --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"krab.io/agent","operator":"DoesNotExist"}]}]}}}}}}}'
@@ -119,6 +126,9 @@ check_app() {
 drain() { kc drain w1 --ignore-daemonsets --delete-emptydir-data --force --timeout=180s >/dev/null; }
 runtime() { kc get node w1 -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}'; }
 
+check_app
+echo "Passed baseline on kubelet"
+
 if docker exec "$W" sh /opt/deploy/migrate.sh --check; then
   echo "an undrained node passed the checks" >&2
   exit 1
@@ -145,6 +155,7 @@ approve() {
   [[ -n $csr ]] && kc certificate approve $csr
 }
 wait_until approve
+routes
 kc uncordon w1
 check_app
 echo "Passed migration to krab"
@@ -152,6 +163,7 @@ echo "Passed migration to krab"
 drain
 docker exec "$W" sh /opt/deploy/migrate.sh --rollback
 [[ $(runtime) == containerd://* ]]
+routes
 kc uncordon w1
 check_app
 echo "Passed rollback to kubelet"
