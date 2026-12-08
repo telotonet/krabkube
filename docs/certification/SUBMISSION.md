@@ -11,10 +11,12 @@ instructions.md/FAQ/Terms 05–06.12 (детали со ссылками — ../
 - `PRODUCT.yaml` — черновик: заполнены name/version/website/repo/documentation/type/
   description; поля `vendor` и `contact_email_address` помечены TBD — их берёт из
   подписанной Participation Form только владелец.
-- `e2e.log` / `junit_01.xml` — не хранятся в репозитории; берутся из артефактов
-  **третьего подряд зелёного полного прогона** certified-conformance на финальном
-  релизном SHA: `gh run download <run-id> -n certified-conformance` →
-  `bench/certified/{e2e.log,junit_01.xml,results.tar.gz}`.
+- `e2e.log` / `junit_01.xml` — в этом каталоге: полные sonobuoy-файлы (без правок)
+  из **третьего подряд зелёного полного прогона** certified-conformance на релизном
+  SHA `8aff8e8`: [run 47968027101](https://github.com/telotonet/krabkube/actions/runs/47968027101),
+  завершившимся последним (04:15:57Z). Все три прогона на `8aff8e8` зелёные:
+  47968020992 (04:07:24Z), 47968034093 (04:14:14Z), 47968027101 (04:15:57Z) —
+  в каждом `passed 469 failed 0 skipped 2744`, `required 462 passed 462 missing 0`.
 
 ## Условия, при которых пакет боевой (критерии 1/4/8 из TASKS.md)
 
