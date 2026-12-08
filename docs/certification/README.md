@@ -117,6 +117,8 @@ krab agent join \
   --runtime native --youki /usr/local/bin/youki \
   --native-root /var/lib/krab/native --volume-root /var/lib/krab/volumes \
   --serving-dir /var/lib/krab/serving \
+  --native-allow-cidr <API-SERVER-ADDRESS>/32 --native-trust-cidr <API-SERVER-ADDRESS>/32 \
+  --native-seccomp-profile /var/lib/krab/seccomp.json \
   --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard \
   --service-proxy --cluster-dns \
   --network-policy --allow-host-network --allow-privileged --allow-probe-host \
@@ -128,6 +130,14 @@ conformance suite; see `docs/AGENT.md` in the source repository for semantics):
 
 - `--native-subnet auto` takes the worker's `spec.podCIDR` assigned by the control
   plane; `--wireguard` builds the encrypted pod network between krab workers.
+- `--native-allow-cidr <api>/32` lets pods reach the API server address (so they can
+  use `kubernetes.default`); `--native-trust-cidr <api>/32` makes the agent trust
+  connections from that same address, which the aggregated APIs need to reach webhook
+  pods. Both take the address used with `--server`; conformance webhook specs need
+  them.
+- `--native-seccomp-profile <file>` applies an operator-provided seccomp profile to
+  native pods; without the flag no profile is injected. The recorded run generated a
+  profile allowing every syscall defined for x86_64 (see `bench/kubeadm-certified.sh`).
 - `--network-policy` enables NetworkPolicy enforcement (conformance NetworkPolicy specs).
 - `--allow-host-network` / `--allow-privileged` / `--allow-probe-host` enable, per
   node, hostNetwork pods, privileged containers and host-targeted probes, all used by
