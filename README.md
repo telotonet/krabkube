@@ -23,7 +23,7 @@ brew install telotonet/tap/krab        # Linux; or: cargo install krabkube, or t
 ```
 ```sh
 # on the worker, token from `kubeadm token create --print-join-command`
-sudo KRAB_VERSION=v0.2.9 sh deploy/install.sh
+sudo KRAB_VERSION=v0.2.10 sh deploy/install.sh
 sudoedit /etc/krab/agent.env                         # server, ca hash, node name
 sudo sh -c 'umask 077; cat > /etc/krab/join-token'
 sudo systemctl enable --now krab-agent
@@ -41,6 +41,12 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 - **Node health:** real Memory/Disk/PID pressure, eviction (BestEffort first), unused image GC.
 - **Isolation:** youki with a default seccomp profile, privileged and host-network pods refused unless the node opts in, node authorizer, SubjectAccessReview on the kubelet API.
 
+## Conformance
+
+v0.2.10 passes the Kubernetes v1.37 conformance suite (Sonobuoy `certified-conformance`): 462 of 462 tests, 0 failed, in three consecutive runs on the release commit, with an upstream kubeadm control plane and two krab workers. The run turns on node opt-ins that are off by default: privileged and host-network pods, host paths including `/`, and a seccomp profile that allows every syscall. See the [reproduction guide](docs/certification/README.md).
+
+krab is not CNCF certified yet. The results are [submitted to CNCF](https://github.com/cncf/k8s-conformance/pull/4557) and waiting for review.
+
 ## Compatibility
 
 | Control plane | Tested |
@@ -53,7 +59,7 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 
 ## Limitations
 
-Beta. On kubeadm 1.34, 165 of 166 `[NodeConformance]` specs passed at commit `d83bb25`. The run enabled `--allow-host-path /etc/hosts` (an exact-path opt-in), which passed the `[Conformance]`-tagged `KubeletManagedEtcHosts` spec. The single remaining failure expects privilege escalation when `allowPrivilegeEscalation` is unset — krab keeps `no-new-privileges` in that case (the `[Conformance]` variant, `allowPrivilegeEscalation: false`, passes; the unset variant is not a conformance test). On the Kubernetes v1.30–v1.33 suites one further failure is environmental: the non-conformance `should be able to pull from private registry with secret` spec pulls from `gcr.io/authenticated-image-pulling`, whose public test credentials upstream e2e ships with are retired (the baked-in key itself answers HTTP 401 from gcr.io, verified 2026-12-05); the spec was removed upstream in v1.34. See [benchmark results](bench/RESULTS.md) for run details. The project has no CNCF certification or third-party security audit. The agent supports Linux workers; IPv6 is opt-in dual-stack on IPv4-primary nodes (pod addresses, ClusterIP and DNS on the same worker; IPv6 across workers is not routed yet). NetworkPolicy, `hostNetwork` and privileged pods are opt-in per node. Pods that request `shareProcessNamespace: true` fail admission with `UnexpectedAdmissionError` (each container keeps its own PID namespace). The `kubelet-serving` CSR requires admin approval, as with kubelet `serverTLSBootstrap`. CSI filesystem volumes are experimental and need a source build with `--features csi` (see docs).
+Beta. On kubeadm 1.34, 165 of 166 `[NodeConformance]` specs passed at commit `d83bb25`. The run enabled `--allow-host-path /etc/hosts` (an exact-path opt-in), which passed the `[Conformance]`-tagged `KubeletManagedEtcHosts` spec. The single remaining failure expects privilege escalation when `allowPrivilegeEscalation` is unset — krab keeps `no-new-privileges` in that case (the `[Conformance]` variant, `allowPrivilegeEscalation: false`, passes; the unset variant is not a conformance test). On the Kubernetes v1.30–v1.33 suites one further failure is environmental: the non-conformance `should be able to pull from private registry with secret` spec pulls from `gcr.io/authenticated-image-pulling`, whose public test credentials upstream e2e ships with are retired (the baked-in key itself answers HTTP 401 from gcr.io, verified 2026-12-05); the spec was removed upstream in v1.34. See [benchmark results](bench/RESULTS.md) for run details. The project has no third-party security audit. The agent supports Linux workers; IPv6 is opt-in dual-stack on IPv4-primary nodes (pod addresses, ClusterIP and DNS on the same worker; IPv6 across workers is not routed yet). NetworkPolicy, `hostNetwork` and privileged pods are opt-in per node. Pods that request `shareProcessNamespace: true` fail admission with `UnexpectedAdmissionError` (each container keeps its own PID namespace). The `kubelet-serving` CSR requires admin approval, as with kubelet `serverTLSBootstrap`. CSI filesystem volumes are experimental and need a source build with `--features csi` (see docs).
 
 ## Standalone mode
 
