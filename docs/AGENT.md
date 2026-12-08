@@ -64,6 +64,54 @@ tables.
 - The `system:node:<name>` certificate and key live in `/var/lib/krab-agent/pki` (0600) next to `kubeconfig`. The agent renews it at 80% of its lifetime with a CSR signed by the current certificate; no restart needed.
 - Do not copy an admin kubeconfig to the node: `system:node` rights plus item 3 are enough.
 
+## Move a kubeadm worker
+
+`deploy/migrate.sh` replaces kubelet and containerd on an existing kubeadm
+worker. It reads the node name, API address, CA hash and pod CIDR from the
+node, so it only needs a join token on standard input.
+
+Once per cluster, from a checkout on the control plane:
+
+```sh
+kubectl apply -f deploy/cluster/krab-agent-rbac.yaml
+sh deploy/cluster/exclude-kube-proxy.sh
+```
+
+Once per worker: `git clone https://github.com/telotonet/krabkube` in the home
+directory of root, and install `nftables` (and `wireguard-tools` if the cluster
+already has krab nodes). `kubectl`, `crictl`, `openssl` and `curl` must be
+present. Then, from the control plane:
+
+```sh
+kubectl drain worker1 --ignore-daemonsets --delete-emptydir-data
+kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh'
+sh deploy/cluster/approve-serving-csr.sh worker1 && kubectl uncordon worker1
+```
+
+`sh deploy/migrate.sh --check` on the worker runs the checks and changes
+nothing. The script stops if the node is not drained, is a control-plane node,
+or has an overlay CNI. If krab does not become Ready within three minutes it
+starts kubelet and containerd again.
+
+To go back, drain the node, then:
+
+```sh
+ssh root@worker1 'sh krabkube/deploy/migrate.sh --rollback'
+kubectl uncordon worker1
+```
+
+Limits:
+
+- krab does not join Flannel, Calico, Cilium or another overlay. Pods on a krab
+  node reach pods on other nodes only over routes you provide. `--force` skips
+  the check if you have arranged that yourself.
+- DaemonSet pods that need the host network or privileges, such as CNI agents,
+  do not run on the node without the matching `--allow-*` flags.
+- Extra agent flags go in `--agent-args`.
+- [CI](../.github/workflows/migrate.yml) runs the migration, the automatic
+  restore and the rollback on kubeadm 1.34 with a plain routed CNI. Other
+  versions and k3s are not covered.
+
 ## Verify
 ```
 kubectl get nodes -o wide                      # Ready, runtime krab-native://
