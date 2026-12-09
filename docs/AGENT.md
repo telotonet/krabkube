@@ -119,7 +119,7 @@ Calico IP pool is not the pod CIDR, pass it as an extra `--native-trust-cidr`.
 
 ```sh
 kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
-  --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/run/nodeagent --allow-host-path /sys/fs/bpf"'
+  --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/lib/calico --allow-host-path /var/lib/cni/networks --allow-host-path /var/log/calico/cni --allow-host-path /lib/modules --allow-host-path /proc --allow-host-path /sys/fs --allow-host-path /sys/fs/bpf"'
 ```
 
 To go back, drain the node, then:

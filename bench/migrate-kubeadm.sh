@@ -27,7 +27,7 @@ cleanup() {
         done
       done
       kc -n kube-flannel get pods -o wide >&2 || true
-      fp=$(kc -n kube-flannel get pods -o wide --no-headers | awk '$7=="w1" { print $1; exit }')
+      fp=$(kc -n kube-flannel get pods -o wide --no-headers | awk '$7=="w1" { print $1; exit }') || fp=
       [[ -z $fp ]] || kc -n kube-flannel describe pod "$fp" | tail -25 >&2 || true
     fi
     if [[ $CNI == calico ]]; then
@@ -37,7 +37,7 @@ cleanup() {
           docker exec "$n" crictl logs "$c" 2>&1 | tail -20 >&2 || true
         done
       done
-      fp=$(kc -n kube-system get pods -o wide --no-headers | awk '$7=="w1" && $1 ~ /^calico-node/ { print $1; exit }')
+      fp=$(kc -n kube-system get pods -o wide --no-headers | awk '$7=="w1" && $1 ~ /^calico-node/ { print $1; exit }') || fp=
       [[ -z $fp ]] || kc -n kube-system describe pod "$fp" | tail -25 >&2 || true
     fi
     kc get nodes,pods -A -o wide >&2 || true
@@ -268,10 +268,11 @@ if [[ $CNI == calico ]]; then
   docker exec "$W" mkdir -p /opt/krab-bin
   docker cp "$BIN/krab" "$W:/opt/krab-bin/krab"
   docker cp "$BIN/youki" "$W:/opt/krab-bin/youki"
-  # Exact paths only: felix/bird live under DENY subtrees (/run, /etc) and krab needs the
-  # exact names; the stand already dropped mount-bpffs, so /sys/fs itself stays closed.
+  # krab checks every hostPath volume of the Pod, including the ones only the
+  # dropped mount-bpffs init container mounts (/sys/fs, /proc): name all eleven
+  # exact calico.yaml paths, or the pod sits in Init:ContainerCreating.
   AA=(--binaries /opt/krab-bin/krab /opt/krab-bin/youki
-      --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/run/nodeagent --allow-host-path /sys/fs/bpf")
+      --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/lib/calico --allow-host-path /var/lib/cni/networks --allow-host-path /var/log/calico/cni --allow-host-path /lib/modules --allow-host-path /proc --allow-host-path /sys/fs --allow-host-path /sys/fs/bpf")
 fi
 
 drain
