@@ -17,6 +17,14 @@ cleanup() {
   local status=$?
   if (( status != 0 )); then
     docker exec "$W" journalctl -u krab-agent -u kubelet --no-pager -n 60 >&2 || true
+    if [[ $CNI == flannel ]]; then
+      for n in "$CP" "$W"; do
+        for c in $(docker exec "$n" crictl ps -a --name kube-flannel -q 2>/dev/null | head -2); do
+          docker exec "$n" crictl inspect "$c" 2>/dev/null | grep -oE '"(exitCode|reason)": "?[A-Za-z0-9]+"?' | head -2 >&2 || true
+          docker exec "$n" crictl logs "$c" 2>&1 | tail -20 >&2 || true
+        done
+      done
+    fi
     kc get nodes,pods -A -o wide >&2 || true
   fi
   docker rm -fv "$W" "$CP" >/dev/null 2>&1 || true
