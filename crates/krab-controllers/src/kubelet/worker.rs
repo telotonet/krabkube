@@ -2,7 +2,7 @@ use super::probe::{self, Kind};
 use super::spec::{
     Ctx, SPEC_HASH, VolSrc, container_oom_score_adj, container_spec_with_volume_paths, cpu_shares,
     default_pull_policy, forbidden_sysctl, has_pod_certificate, memory_limit, nano_cpu_limit,
-    prepare_volume_sources, pull_credentials, real_dir, spec_hash, uid_ok, unsupported_pod_feature,
+    prepare_volume_sources, pull_credentials, real_dir, spec_hash, uid_ok,
 };
 use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
 use crate::util::{self, name, ns, quantity, s, set_condition, terminating, uid};
@@ -893,15 +893,6 @@ impl<R: Runtime> Worker<R> {
         true
     }
 
-    async fn rejected_feature(&mut self) -> bool {
-        let Some(feature) = unsupported_pod_feature(&self.pod) else {
-            return false;
-        };
-        let msg = format!("{feature} is not supported on this node");
-        self.fail_pod("UnexpectedAdmissionError", &msg).await;
-        true
-    }
-
     async fn rejected_host_port(&mut self, err: String) {
         let msg = format!("Pod was rejected: {err}");
         self.fail_pod("UnexpectedAdmissionError", &msg).await;
@@ -1288,9 +1279,6 @@ impl<R: Runtime> Worker<R> {
             return;
         }
         if self.forbidden().await {
-            return;
-        }
-        if self.rejected_feature().await {
             return;
         }
         self.refresh_volumes().await;
@@ -2229,9 +2217,6 @@ impl<R: Runtime> Worker<R> {
         }
         if !s(&c.spec, "/targetContainerName").is_empty() {
             return Some("targetContainerName is not supported".to_string());
-        }
-        if self.pod["spec"]["shareProcessNamespace"].as_bool() == Some(true) {
-            return Some("shareProcessNamespace is not supported".to_string());
         }
         let security = &c.spec["securityContext"];
         if security["privileged"].as_bool() == Some(true)
