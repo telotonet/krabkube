@@ -301,6 +301,30 @@ check "privileged pod has all capabilities and the node devices" bash -c "$KC -n
 kc -n $NS apply -f - >/dev/null <<EOY
 apiVersion: v1
 kind: Pod
+metadata: {name: p-pidns}
+spec:
+  nodeName: $NODE
+  shareProcessNamespace: true
+  containers:
+  - {name: c1, image: $BB, command: ["sleep","4567"]}
+  - {name: c2, image: $BB, command: ["sleep","3600"]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: p-pidpriv}
+spec:
+  nodeName: $NODE
+  containers:
+  - {name: c, image: $BB, command: ["sleep","3600"]}
+EOY
+for p in p-pidns p-pidpriv; do until_true 60 phase_is $p Running; done
+check "shareProcessNamespace gives the pod holder PID 1" bash -c "$KC -n $NS exec p-pidns -c c2 -- grep -q krab /proc/1/comm"
+check "shareProcessNamespace shows the sibling container's process" bash -c "$KC -n $NS exec p-pidns -c c2 -- sh -c 'grep -q 4567 /proc/[0-9]*/cmdline'"
+check "without shareProcessNamespace the container keeps its own PID 1" bash -c "$KC -n $NS exec p-pidpriv -- grep -q sleep /proc/1/comm"
+
+kc -n $NS apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
 metadata: {name: np-server, labels: {np: server}}
 spec:
   nodeName: $NODE

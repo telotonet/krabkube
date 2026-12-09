@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   krab0 bridge's pod-gateway address as its BGP identity and lose every peering.
   Cilium and other overlays still refuse without `--force`.
 
+### Changed
+
+- A Pod with `shareProcessNamespace: true` now runs: its containers (init and
+  ephemeral included) share one PID namespace, held open by a small `krab
+  pause` holder process that is PID 1 of the namespace, the role the pause
+  container plays upstream. 0.2.10 rejected such a Pod with
+  `UnexpectedAdmissionError`; before 0.2.10 the field was silently ignored.
+
 ### Fixed
 
 - A node started with `--kubelet-listen off` no longer advertises its kubelet
