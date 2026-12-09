@@ -158,6 +158,8 @@ spec:
     metadata: {labels: {app: web-c}}
     spec:
       nodeSelector: {kubernetes.io/hostname: cp}
+      tolerations:
+      - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
       containers:
       - name: c
         image: $BB
