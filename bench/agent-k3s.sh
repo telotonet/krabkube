@@ -102,7 +102,9 @@ for run in $(seq 1 "$RUNS"); do
     echo "E2E exec stdin: $(echo stdin-ok | kci exec -i "$pod" -- cat)"
     echo "E2E port-forward: $(docker exec krab-k3s-server sh -c 'kubectl port-forward deployment/web 18080:8080 >/dev/null 2>&1 & sleep 4; wget -qO- http://127.0.0.1:18080/hostname; kill %1' | head -c 80)"
     echo "E2E metrics: $(kc get --raw /api/v1/nodes/krab-agent-bench/proxy/metrics/resource | grep -c container_memory_working_set_bytes) container series"
-    kc get --raw /api/v1/nodes/krab-agent-bench/proxy/stats/summary | head -c 300; echo
+    summary=$(kc get --raw /api/v1/nodes/krab-agent-bench/proxy/stats/summary)
+    echo "E2E summary node fs: $(echo "$summary" | grep -o '"fs":{[^}]*}' | head -1)"
+    echo "$summary" | grep -q '"capacityBytes"' || { echo "stats/summary has no node filesystem section"; exit 1; }
     kc create configmap cfg --from-literal=greeting=hello-cm >/dev/null
     kc create secret generic sec --from-literal=pw=s3cret >/dev/null
     kci apply -f - >/dev/null <<EOY

@@ -6,7 +6,7 @@ use krab_api::kubelet_bridge::{self, Op};
 use krab_api::{App, Body};
 use krab_controllers::util::{self, s};
 use krab_runtime::cgroup::container_usage;
-use krab_runtime::host::{cpu_busy_ticks, meminfo};
+use krab_runtime::host::{FsStats, cpu_busy_ticks, fs_stats, meminfo};
 use krab_runtime::{Runtime, is_managed};
 use krab_store::MemStore;
 use krab_tls::{Identity, b64, csr, der, identity_from_peer, tls};
@@ -391,6 +391,25 @@ async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>, with_timestamps: bool
     out
 }
 
+fn fs_value(time: &str, st: &FsStats) -> Value {
+    json!({
+        "time": time,
+        "availableBytes": st.available_bytes,
+        "capacityBytes": st.capacity_bytes,
+        "usedBytes": st.used_bytes,
+        "inodesFree": st.inodes_free,
+        "inodes": st.inodes,
+        "inodesUsed": st.inodes.saturating_sub(st.inodes_free)
+    })
+}
+
+fn node_fs(time: &str) -> Option<Value> {
+    ["/var/lib", "/"]
+        .iter()
+        .find_map(|p| fs_stats(p))
+        .map(|st| fs_value(time, &st))
+}
+
 async fn stats_summary<R: Runtime + Clone>(cx: &Ctx<R>) -> Value {
     let time = util::now_rfc();
     let (cpu, mem) = node_usage();
@@ -422,12 +441,16 @@ async fn stats_summary<R: Runtime + Clone>(cx: &Ctx<R>) -> Value {
             })
         })
         .collect();
+    let mut node = json!({
+        "nodeName": cx.node,
+        "cpu": {"time": time, "usageCoreNanoSeconds": (cpu * 1e9) as u64},
+        "memory": {"time": time, "workingSetBytes": mem, "usageBytes": mem}
+    });
+    if let Some(fs) = node_fs(&time) {
+        node["fs"] = fs;
+    }
     json!({
-        "node": {
-            "nodeName": cx.node,
-            "cpu": {"time": time, "usageCoreNanoSeconds": (cpu * 1e9) as u64},
-            "memory": {"time": time, "workingSetBytes": mem, "usageBytes": mem}
-        },
+        "node": node,
         "pods": pods
     })
 }
@@ -803,5 +826,36 @@ mod tests {
         assert_eq!(token_key("a").len(), 64);
         assert_ne!(token_key("a"), token_key("b"));
         assert!(token_key("x").bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn fs_value_carries_the_summary_api_fields() {
+        let st = FsStats {
+            capacity_bytes: 1000,
+            available_bytes: 300,
+            used_bytes: 500,
+            inodes: 40,
+            inodes_free: 15,
+        };
+        let v = fs_value("t", &st);
+        assert_eq!(v["capacityBytes"], 1000);
+        assert_eq!(v["availableBytes"], 300);
+        assert_eq!(v["usedBytes"], 500);
+        assert_eq!(v["inodes"], 40);
+        assert_eq!(v["inodesFree"], 15);
+        assert_eq!(v["inodesUsed"], 25);
+        assert_eq!(v["time"], "t");
+    }
+
+    #[test]
+    fn node_fs_reports_the_real_node_filesystem() {
+        let v = node_fs("t").expect("/ is statvfs-readable");
+        assert!(v["capacityBytes"].as_u64().unwrap() > 0);
+        assert!(v["availableBytes"].as_u64().unwrap() <= v["capacityBytes"].as_u64().unwrap());
+        assert!(v["usedBytes"].as_u64().unwrap() <= v["capacityBytes"].as_u64().unwrap());
+        assert_eq!(
+            v["inodes"].as_u64().unwrap(),
+            v["inodesFree"].as_u64().unwrap() + v["inodesUsed"].as_u64().unwrap()
+        );
     }
 }

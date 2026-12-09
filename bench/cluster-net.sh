@@ -1038,6 +1038,9 @@ EOY
   top_pods_ready() { local out; out=$(kc top pods -A --no-headers 2>/dev/null) && [[ "$out" == *client* && "$out" == *metrics-server* ]]; }
   wait_until top_pods_ready
   kc top pods -A
+  summary=$(kc get --raw /api/v1/nodes/node-a/proxy/stats/summary)
+  echo "Node fs on node-a: $(echo "$summary" | grep -o '"fs":{[^}]*}' | head -1)"
+  echo "$summary" | grep -q '"capacityBytes"' || { echo "stats/summary has no node filesystem section"; exit 1; }
   echo "Passed kubectl top nodes and pods with metrics-server"
   for n in a b; do echo "RSS node-$n after top: $(rss ${NODE}-$n) KiB"; done
 fi

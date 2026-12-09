@@ -185,6 +185,15 @@ on the `nodes/metrics` subresource and use a service account token for
 authentication. The endpoint reports node, pod and container CPU and memory
 metrics in Prometheus text format. It collects them on each scrape.
 
+### Node summary
+
+`GET https://NODE_INTERNAL_IP:10250/stats/summary`, same authorization,
+answers with node CPU, memory and root filesystem usage plus per-pod and
+per-container CPU and memory, using the kubelet Summary API field names.
+Filesystem counters live only here, as on kubelet, where `/metrics/resource`
+has none. The image filesystem, network and volume sections are not reported
+yet.
+
 ## Upgrade and remove a worker
 
 On the worker, set `tag` to the published release tag and rerun

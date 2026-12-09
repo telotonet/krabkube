@@ -122,6 +122,32 @@ pub fn disk_total_bytes(path: &str) -> Option<u64> {
     Some(st.f_blocks as u64 * st.f_frsize as u64)
 }
 
+pub struct FsStats {
+    pub capacity_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub inodes: u64,
+    pub inodes_free: u64,
+}
+
+pub fn fs_stats(path: &str) -> Option<FsStats> {
+    let c = std::ffi::CString::new(path).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 || st.f_blocks == 0 || st.f_frsize == 0 {
+        return None;
+    }
+    let bs = st.f_frsize as u64;
+    let blocks = st.f_blocks as u64;
+    let free = st.f_bfree as u64;
+    Some(FsStats {
+        capacity_bytes: blocks * bs,
+        available_bytes: st.f_bavail as u64 * bs,
+        used_bytes: blocks.saturating_sub(free) * bs,
+        inodes: st.f_files as u64,
+        inodes_free: st.f_ffree as u64,
+    })
+}
+
 pub fn threads_used_percent() -> Option<u64> {
     let total: u64 = fs::read_to_string("/proc/loadavg")
         .ok()?
@@ -152,4 +178,22 @@ pub fn rss_kib() -> u64 {
                 .and_then(|v| v.split_whitespace().next().and_then(|x| x.parse().ok()))
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_stats_reads_a_real_filesystem() {
+        let st = fs_stats(std::env::temp_dir().to_str().unwrap()).unwrap();
+        assert!(st.capacity_bytes > 0);
+        assert!(st.available_bytes <= st.capacity_bytes);
+        assert!(st.used_bytes <= st.capacity_bytes);
+    }
+
+    #[test]
+    fn fs_stats_rejects_a_missing_path() {
+        assert!(fs_stats("/nonexistent-krab-fs-stats").is_none());
+    }
 }

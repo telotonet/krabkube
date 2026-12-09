@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `/stats/summary` on the agent carries the node root filesystem in the
+  kubelet Summary API `fs` section: capacity, available and used bytes and
+  inode counters. Filesystem counters exist only there, as on kubelet.
 - `krab agent --native-ingress-iface NAME` (repeatable) accepts pod traffic
   into the pod subnet from another interface, such as `flannel.1`, beside the
   WireGuard tunnel.
