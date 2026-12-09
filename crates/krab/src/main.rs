@@ -28,7 +28,7 @@ fn usage() -> ! {
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR] [--static-pods DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy] [--service-aliases]\n\
-         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR; --native-pod6-cidr auto adopts the IPv6 pod CIDR assigned to the Node)\n\
+         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-ingress-iface NAME]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR; --native-pod6-cidr auto adopts the IPv6 pod CIDR assigned to the Node)\n\
          \x20  krab agent join --server https://HOST:PORT --token-file FILE --ca-hash sha256:HEX [--data-dir DIR]\n\
          \x20            [--node-name NAME] ...agent flags above\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
@@ -279,6 +279,7 @@ fn agent(args: &[String]) {
     let mut native_pod6: Option<String> = None;
     let mut native_allow: Vec<String> = Vec::new();
     let mut native_trust: Vec<String> = Vec::new();
+    let mut native_ingress: Vec<String> = Vec::new();
     let mut native_host_ports: Vec<u16> = Vec::new();
     while !rest.is_empty() {
         let name = rest.remove(0);
@@ -351,6 +352,7 @@ fn agent(args: &[String]) {
             "--native-subnet" => native_subnet = next_val(&mut rest, &name),
             "--native-pod6-cidr" => native_pod6 = Some(next_val(&mut rest, &name)),
             "--native-allow-cidr" => native_allow.push(next_val(&mut rest, &name)),
+            "--native-ingress-iface" => native_ingress.push(next_val(&mut rest, &name)),
             "--native-pod-host-port" => native_host_ports.push(
                 next_val(&mut rest, &name)
                     .parse()
@@ -441,6 +443,7 @@ fn agent(args: &[String]) {
         || cluster_dns
         || network_policy
         || allow_probe_host
+        || !native_ingress.is_empty()
         || cluster_cidr.is_some();
     if wants_cluster && runtime != "native" {
         eprintln!("krab agent: cluster networking flags require --runtime native");
@@ -503,11 +506,16 @@ fn agent(args: &[String]) {
                     );
                     std::process::exit(2);
                 };
-                let ingress: Vec<String> = if wireguard {
+                let mut ingress: Vec<String> = if wireguard {
                     vec![wg_iface.clone()]
                 } else {
                     Vec::new()
                 };
+                for iface in &native_ingress {
+                    if !ingress.contains(iface) {
+                        ingress.push(iface.clone());
+                    }
+                }
                 net = net
                     .with_cluster(cidr, &ingress, cluster_dns)
                     .unwrap_or_else(|e| fail("--cluster-cidr", e));

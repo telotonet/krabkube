@@ -2603,6 +2603,31 @@ table inet x {
     }
 
     #[test]
+    fn flannel_ingress_interface_gets_cluster_ingress_rules() {
+        let c = NetConfig::new("krab0", "10.42.1.0/24")
+            .unwrap()
+            .with_cluster(
+                "10.42.0.0/16",
+                &["flannel.1".into(), "wg-krab".into()],
+                false,
+            )
+            .unwrap();
+        let s = nft_script(&c, &["eth0".into()], &[], &[], &[]);
+        let forward = &s[s.find("chain forward {").unwrap()..];
+        assert!(
+            forward
+                .contains("iifname \"flannel.1\" oifname \"krab0\" ip saddr 10.42.0.0/16 accept\n")
+        );
+        assert!(
+            forward
+                .contains("iifname \"wg-krab\" oifname \"krab0\" ip saddr 10.42.0.0/16 accept\n")
+        );
+        let input = &s[s.find("chain input {").unwrap()..s.find("chain forward {").unwrap()];
+        assert!(input.contains("iifname \"flannel.1\" ct state established,related accept\n"));
+        assert!(input.contains("iifname \"flannel.1\" drop\n"));
+    }
+
+    #[test]
     fn cluster_dns_is_reachable_over_gw6_with_pod6() {
         let c = NetConfig::new("krab1", "10.42.1.0/24")
             .unwrap()
