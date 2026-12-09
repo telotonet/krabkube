@@ -639,6 +639,10 @@ pub fn own_entry(what: &str, bridge: &str) -> bool {
         .any(|w| (w[0] == "on" || w[0] == "dev") && w[1] == bridge)
 }
 
+pub fn host_entry(what: &str, bridge: &str, ingress: &[String]) -> bool {
+    own_entry(what, bridge) || ingress.iter().any(|i| own_entry(what, i))
+}
+
 fn kept_pods(pods: &BTreeMap<String, PodNet>, running: &BTreeSet<String>) -> BTreeSet<String> {
     pods.iter()
         .filter(|(_, p)| p.members.iter().any(|m| running.contains(m)))
@@ -1528,15 +1532,16 @@ impl Net {
             }
         }
         let br = self.cfg.bridge.clone();
+        let ingress = self.cfg.ingress.clone();
         let addrs: Vec<(Subnet, String)> = parse_addrs(&self.ip(&["-4", "-o", "addr", "show"])?)
             .into_iter()
-            .filter(|(_, w)| !own_entry(w, &br))
+            .filter(|(_, w)| !host_entry(w, &br, &ingress))
             .collect();
         let mut existing = addrs.clone();
         existing.extend(
             parse_routes(&self.ip(&["-4", "route", "show", "table", "all"])?)
                 .into_iter()
-                .filter(|(_, w)| !own_entry(w, &br)),
+                .filter(|(_, w)| !host_entry(w, &br, &ingress)),
         );
         check_overlap(&self.cfg.subnet, &existing)?;
         *self
@@ -2941,6 +2946,36 @@ table inet x {
             BTreeSet::from(["ns/a".to_string()])
         );
         assert!(kept_pods(&pods, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn ingress_iface_entries_stay_out_of_the_overlap_guard() {
+        let a = "address 10.42.1.0/32 on flannel.1";
+        assert!(host_entry(a, "krab0", &["flannel.1".to_string()]));
+        assert!(host_entry(
+            a,
+            "krab0",
+            &["wg-krab".to_string(), "flannel.1".to_string()]
+        ));
+        assert!(!host_entry(a, "krab0", &[]));
+        assert!(!host_entry(
+            "address 10.42.1.9/32 on eth0",
+            "krab0",
+            &["flannel.1".to_string()]
+        ));
+        let existing: Vec<(Subnet, String)> = parse_addrs(
+            "5: flannel.1  inet 10.42.1.0/32 scope global flannel.1\n2: eth0    inet 10.42.1.9/24 scope global eth0\n",
+        )
+        .into_iter()
+        .filter(|(_, w)| !host_entry(w, "krab0", &["flannel.1".to_string()]))
+        .collect();
+        check_overlap(&Subnet::parse("10.42.1.0/24").unwrap(), &existing).unwrap_err();
+        let flannel_only: Vec<(Subnet, String)> =
+            parse_addrs("5: flannel.1  inet 10.42.1.0/32 scope global flannel.1\n")
+                .into_iter()
+                .filter(|(_, w)| !host_entry(w, "krab0", &["flannel.1".to_string()]))
+                .collect();
+        check_overlap(&Subnet::parse("10.42.1.0/24").unwrap(), &flannel_only).unwrap();
     }
 
     #[cfg(target_os = "linux")]
