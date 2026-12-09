@@ -330,8 +330,21 @@ if [[ $CNI == calico ]]; then
   # alone would pass either way.
   pod_cidr=$(kc get node w1 -o jsonpath='{.spec.podCIDR}')
   bgp_route() { docker exec "$CP" ip route show "$pod_cidr" | grep -qE "via $SUBNET\.3"; }
-  wait_until bgp_route
-  echo "Passed BGP route for the krab pod subnet"
+  # Self-proof for the log: the exact cp route line plus w1's bird master
+  # table, printed on success and on failure alike, so the run shows which
+  # block bird really advertises. birdcl is the v3.29 client, birdc4 the old name.
+  bgp_evidence() {
+    echo "BGP evidence: cp ip route show $pod_cidr: $(docker exec "$CP" ip route show "$pod_cidr" 2>&1)" >&2
+    local p
+    p=$(kc -n kube-system get pods -o name --field-selector spec.nodeName=w1 2>/dev/null | grep calico-node | head -1) || p=
+    if [[ -n $p ]]; then
+      kc -n kube-system exec "${p#pod/}" -c calico-node -- sh -c \
+        'birdcl show route || birdc4 show route' 2>&1 | head -80 >&2 || true
+    fi
+    return 0
+  }
+  if wait_until bgp_route; then bgp_evidence; echo "Passed BGP route for the krab pod subnet"
+  else bgp_evidence; exit 1; fi
 fi
 check_app
 crosses
