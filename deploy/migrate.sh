@@ -107,9 +107,16 @@ left=$(k get pods -A --field-selector "spec.nodeName=$node" \
 [ -z "$left" ] || die "pods are still on the node, drain it first: $(echo $left)"
 k auth can-i list endpointslices.discovery.k8s.io >/dev/null 2>&1 ||
     die "run once on the cluster: kubectl apply -f deploy/cluster/krab-agent-rbac.yaml && sh deploy/cluster/exclude-kube-proxy.sh"
-overlay=$(ls /etc/cni/net.d 2>/dev/null | grep -Ei 'flannel|calico|cilium|weave|antrea|canal' || true)
+overlay=$(ls /etc/cni/net.d 2>/dev/null | grep -Ei 'calico|cilium|weave|antrea|canal' || true)
+flannel=
+if ls /etc/cni/net.d 2>/dev/null | grep -qi flannel && ip link show flannel.1 >/dev/null 2>&1 &&
+    [ -e /run/flannel/subnet.env ]; then
+    flannel=1
+elif ls /etc/cni/net.d 2>/dev/null | grep -qi flannel; then
+    overlay="$overlay flannel-config-without-flannel.1"
+fi
 if [ -n "$overlay" ] && [ -z "$force" ]; then
-    die "overlay CNI found ($(echo $overlay)). krab does not join it: pods on this node would lose pods on other nodes. Nothing changed. See docs/AGENT.md"
+    die "overlay CNI found ($(echo $overlay)). krab joins a live Flannel (flannel.1 + /run/flannel/subnet.env) only; pods on this node would lose pods on other nodes. Nothing changed. See docs/AGENT.md"
 fi
 
 [ -n "$cluster_cidr" ] || cluster_cidr=$(k -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' |
@@ -123,6 +130,7 @@ api_ip=$(getent ahostsv4 "$host" | awk 'NR == 1 { print $1 }')
 node_ip=$(k get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' | awk '{ print $1 }')
 args="--node-name $node --node-ip $node_ip"
 [ -z "$api_ip" ] || args="$args --native-allow-cidr $api_ip/32"
+[ -z "$flannel" ] || args="$args --native-ingress-iface flannel.1"
 if [ -n "$(k get nodes -l krab.io/agent=true -o name)" ]; then
     command -v wg >/dev/null 2>&1 || die "wireguard-tools is required: the cluster already has krab nodes"
     args="$args --wireguard"
@@ -130,6 +138,13 @@ fi
 [ -z "$extra" ] || args="$args $extra"
 
 say "checks passed: node $node, server $server, pod CIDR $cluster_cidr"
+if [ -n "$flannel" ]; then
+    say "flannel.1 found: krab keeps it and takes the pod subnet; remote pods arrive over flannel.1"
+    case " $extra " in
+        *--allow-privileged*) ;;
+        *) say "note: the kube-flannel pod must keep running here: pass --allow-privileged --allow-host-network --allow-host-path /run --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin in --agent-args" ;;
+    esac
+fi
 [ "$mode" = migrate ] || exit 0
 
 token=${KRAB_JOIN_TOKEN:-}
@@ -167,12 +182,19 @@ if [ -n "$pods" ]; then
     crictl rmp -f $pods >/dev/null 2>&1 || true
 fi
 systemctl is-active --quiet docker || systemctl disable --now containerd >/dev/null 2>&1
-for link in cni0 flannel.1 kube-ipvs0; do
+if [ -n "$flannel" ]; then
+    echo 0 > /proc/sys/net/ipv4/conf/flannel.1/rp_filter
+    echo 1 > /proc/sys/net/ipv4/conf/flannel.1/forwarding
+fi
+for link in cni0 kube-ipvs0; do
     ip link delete "$link" >/dev/null 2>&1 || true
 done
-iptables-save | grep -Ev 'KUBE-|CNI-|FLANNEL' | iptables-restore
+[ -n "$flannel" ] || ip link delete flannel.1 >/dev/null 2>&1 || true
+strip='KUBE-|CNI-'
+[ -n "$flannel" ] || strip="$strip|FLANNEL"
+iptables-save | grep -Ev "$strip" | iptables-restore
 if command -v ip6tables-save >/dev/null 2>&1; then
-    ip6tables-save | grep -Ev 'KUBE-|CNI-|FLANNEL' | ip6tables-restore || true
+    ip6tables-save | grep -Ev "$strip" | ip6tables-restore || true
 fi
 
 say "starting krab"

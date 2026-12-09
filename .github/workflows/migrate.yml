@@ -10,8 +10,29 @@ permissions:
   contents: read
 jobs:
   kubeadm:
+    strategy:
+      fail-fast: false
+      matrix:
+        cni: [ptp, flannel]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.cni == 'flannel'
+      - name: build the agent for the flannel job
+        if: matrix.cni == 'flannel'
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p krabkube
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/youki-dev/youki/releases/download/v0.8.0/youki-0.8.0-x86_64-musl.tar.gz \
+            --output youki.tar.gz
+          echo 'e3ec521c90b4885b8e9a32494d98cf95e742957a6f010bccac78090ed69186ca  youki.tar.gz' | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/krab-bin"
+          cp target/x86_64-unknown-linux-musl/release/krab "$RUNNER_TEMP/krab-bin/krab"
+          tar -xzf youki.tar.gz -C "$RUNNER_TEMP/krab-bin" youki
       - run: bash bench/migrate-kubeadm.sh
+        env:
+          CNI: ${{ matrix.cni }}
+          KRAB_BENCH_BIN: ${{ matrix.cni == 'flannel' && format('{0}/krab-bin', runner.temp) || '' }}

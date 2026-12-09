@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `krab agent --native-ingress-iface NAME` (repeatable) accepts pod traffic
+  into the pod subnet from another interface, such as `flannel.1`, beside the
+  WireGuard tunnel.
+- `deploy/migrate.sh` moves a Flannel (vxlan) worker instead of refusing: it
+  keeps `flannel.1`, its routes and peers, and lets pods talk to the cluster
+  over it. The kube-flannel pod keeps running on the node with `--agent-args
+  "--allow-privileged --allow-host-network --allow-host-path ..."`. Calico,
+  Cilium and other overlays still refuse without `--force`.
+
 ## [0.2.10] - 2026-12-08
 
 ### Added

@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
 BB=${BENCH_IMAGE:-busybox:1.37}
+CNI=${CNI:-ptp}
+FLANNEL_MANIFEST=${FLANNEL_MANIFEST:-https://raw.githubusercontent.com/flannel-io/flannel/v0.28.11/Documentation/kube-flannel.yml}
 PFX=krab-migrate-$$
 NET=$PFX-net
 CP=$PFX-cp
@@ -84,12 +86,17 @@ cni() {
 ]}
 EOC
 }
-cni cp "$CP"
-cni w1 "$W"
+if [[ $CNI == flannel ]]; then
+  curl -fsSL "$FLANNEL_MANIFEST" | kci apply -f -
+  wait_until kc -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=30s
+else
+  cni cp "$CP"
+  cni w1 "$W"
+fi
 kc wait --for=condition=Ready node/cp node/w1 --timeout=180s
 route() { docker exec "$1" ip route replace "$(kc get node "$2" -o jsonpath='{.spec.podCIDR}')" via "$3"; }
 routes() { route "$CP" w1 $SUBNET.3; route "$W" cp $SUBNET.2; }
-routes
+[[ $CNI == flannel ]] || routes
 
 kci apply -f - < deploy/cluster/krab-agent-rbac.yaml
 kc -n kube-system patch daemonset kube-proxy --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"krab.io/agent","operator":"DoesNotExist"}]}]}}}}}}}'
@@ -118,6 +125,61 @@ spec:
 EOY
 kc rollout status deployment/web --timeout=180s
 
+if [[ $CNI == flannel ]]; then
+  kci apply -f - <<EOY
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-c}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web-c}}
+  template:
+    metadata: {labels: {app: web-c}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: cp}
+      containers:
+      - name: c
+        image: $BB
+        command: ["sh", "-c", "echo up; httpd -f -p 8080 -h /etc"]
+        readinessProbe: {httpGet: {path: /hostname, port: 8080}, periodSeconds: 3}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-w}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web-w}}
+  template:
+    metadata: {labels: {app: web-w}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: w1}
+      containers:
+      - name: c
+        image: $BB
+        command: ["sh", "-c", "echo up; httpd -f -p 8080 -h /etc"]
+        readinessProbe: {httpGet: {path: /hostname, port: 8080}, periodSeconds: 3}
+EOY
+  kc rollout status deployment/web-c --timeout=180s
+  kc rollout status deployment/web-w --timeout=180s
+fi
+
+cross() {
+  local from=$1 to=$2 ip
+  local deadline=$((SECONDS + 180))
+  until {
+    ip=$(kc get pods -l app="$to" -o jsonpath='{.items[0].status.podIP}')
+    [[ -n $ip ]] && kc exec "deploy/$from" -- wget -qO- -T 5 "http://$ip:8080/hostname"
+  }; do
+    (( SECONDS < deadline )) || { echo "Timed out waiting for pod-to-pod $from -> $to" >&2; return 1; }
+    sleep 3
+  done
+}
+crosses() {
+  [[ $CNI == flannel ]] || return 0
+  cross web-c web-w
+  cross web-w web-c
+}
+
 check_app() {
   kc rollout status deployment/web --timeout=240s
   kc logs deployment/web | grep -q up
@@ -127,6 +189,7 @@ drain() { kc drain w1 --ignore-daemonsets --delete-emptydir-data --force --timeo
 runtime() { kc get node w1 -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}'; }
 
 check_app
+crosses
 echo "Passed baseline on kubelet"
 
 if docker exec "$W" sh /opt/deploy/migrate.sh --check; then
@@ -134,8 +197,19 @@ if docker exec "$W" sh /opt/deploy/migrate.sh --check; then
   exit 1
 fi
 
+AA=()
+if [[ $CNI == flannel ]]; then
+  BIN=${KRAB_BENCH_BIN:-}
+  [[ -n $BIN && -x $BIN/krab && -x $BIN/youki ]] || { echo "CNI=flannel needs KRAB_BENCH_BIN=/dir/with/krab-and-youki" >&2; exit 2; }
+  docker exec "$W" mkdir -p /opt/krab-bin
+  docker cp "$BIN/krab" "$W:/opt/krab-bin/krab"
+  docker cp "$BIN/youki" "$W:/opt/krab-bin/youki"
+  AA=(--binaries /opt/krab-bin/krab /opt/krab-bin/youki
+      --agent-args "--allow-privileged --allow-host-network --allow-host-path /run --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin")
+fi
+
 drain
-if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh 2>&1); then
+if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1); then
   echo "migration with a bad token succeeded" >&2
   exit 1
 fi
@@ -146,7 +220,7 @@ grep -q "kubelet restored" <<<"$out"
 wait_until docker exec "$W" systemctl is-active --quiet kubelet
 echo "Passed automatic rollback"
 
-docker exec "$CP" kubeadm token create | docker exec -i "$W" sh /opt/deploy/migrate.sh
+docker exec "$CP" kubeadm token create | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}"
 [[ $(runtime) == krab-native://* ]]
 approve() {
   local csr
@@ -155,15 +229,25 @@ approve() {
   [[ -n $csr ]] && kc certificate approve $csr
 }
 wait_until approve
-routes
+[[ $CNI == flannel ]] || routes
 kc uncordon w1
+if [[ $CNI == flannel ]]; then
+  flannel_pod() { kc -n kube-flannel get pods -o wide --no-headers | awk '$7=="w1"' | grep -q Running; }
+  wait_until flannel_pod
+  echo "Passed kube-flannel under krab"
+fi
 check_app
+crosses
 echo "Passed migration to krab"
 
 drain
 docker exec "$W" sh /opt/deploy/migrate.sh --rollback
 [[ $(runtime) == containerd://* ]]
-routes
+[[ $CNI == flannel ]] || routes
 kc uncordon w1
+if [[ $CNI == flannel ]]; then
+  wait_until kc -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=30s
+fi
 check_app
+crosses
 echo "Passed rollback to kubelet"

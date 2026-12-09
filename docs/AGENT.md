@@ -90,8 +90,19 @@ sh deploy/cluster/approve-serving-csr.sh worker1 && kubectl uncordon worker1
 
 `sh deploy/migrate.sh --check` on the worker runs the checks and changes
 nothing. The script stops if the node is not drained, is a control-plane node,
-or has an overlay CNI. If krab does not become Ready within three minutes it
-starts kubelet and containerd again.
+or has a CNI krab cannot join. If krab does not become Ready within three
+minutes it starts kubelet and containerd again.
+
+A running Flannel (vxlan) is supported: the script detects `flannel.1` with
+`/run/flannel/subnet.env`, keeps the device and its routes and peers, hands the
+pod subnet to krab, and lets pod traffic in over `flannel.1`
+(`--native-ingress-iface`). The kube-flannel pod must keep running on the node
+so peers stay current: pass its permissions through `--agent-args`, for example
+
+```sh
+kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
+  --agent-args "--allow-privileged --allow-host-network --allow-host-path /run --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin"'
+```
 
 To go back, drain the node, then:
 
@@ -102,15 +113,21 @@ kubectl uncordon worker1
 
 Limits:
 
-- krab does not join Flannel, Calico, Cilium or another overlay. Pods on a krab
-  node reach pods on other nodes only over routes you provide. `--force` skips
-  the check if you have arranged that yourself.
+- krab joins Flannel (vxlan) only: it keeps `flannel.1`, its routes and FDB
+  entries, and accepts pod traffic arriving there. Pod interfaces keep the
+  default MTU 1500 while the VXLAN path is 1450: TCP adapts through PMTU,
+  large UDP datagrams must be shrunk by the sender. Calico, Cilium and other
+  overlays are not joined and pods on a krab node reach pods on other nodes
+  over them only via routes you provide. `--force` skips the check if you have
+  arranged that yourself. After a node reboot `flannel.1` and its peers are
+  gone until the kube-flannel pod runs again on the node.
 - DaemonSet pods that need the host network or privileges, such as CNI agents,
   do not run on the node without the matching `--allow-*` flags.
 - Extra agent flags go in `--agent-args`.
 - [CI](../.github/workflows/migrate.yml) runs the migration, the automatic
-  restore and the rollback on kubeadm 1.34 with a plain routed CNI. Other
-  versions and k3s are not covered.
+  restore and the rollback on kubeadm 1.34 with a plain routed CNI and with
+  Flannel (pods crossing nodes over vxlan, kube-flannel running under krab).
+  Other versions and k3s are not covered.
 
 ## Verify
 ```
