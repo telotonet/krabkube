@@ -192,7 +192,7 @@ KRAB_ARGS=$args
 EOF
 printf '%s' "$token" > /etc/krab/join-token
 
-trap 'echo "migrate: failed, restoring kubelet" >&2; restore_kubelet; echo "migrate: kubelet restored" >&2' EXIT
+trap 'echo "migrate: failed, restoring kubelet" >&2; rm -f /etc/krab/join-token; restore_kubelet; echo "migrate: kubelet restored" >&2' EXIT
 trap 'exit 130' INT TERM HUP
 
 say "stopping kubelet and containerd"

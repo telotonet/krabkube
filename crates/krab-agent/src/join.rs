@@ -386,13 +386,16 @@ pub async fn join(o: &JoinOpts) -> Result<PathBuf, String> {
     let user = format!("    tokenFile: {}\n", token_file.display());
     let boot = o.dir.join("bootstrap-kubeconfig");
     write_private(&boot, kubeconfig_text(&o.server, &ca, &user).as_bytes())?;
-    let client = Client::from_kubeconfig(&boot)?;
-    let (key, cert) = request_client_cert(&client, &o.node_name).await?;
-    install(&o.dir, &key, &cert)?;
-    let path = write_final(&o.dir, &o.server, &ca)?;
+    let path = async {
+        let client = Client::from_kubeconfig(&boot)?;
+        let (key, cert) = request_client_cert(&client, &o.node_name).await?;
+        install(&o.dir, &key, &cert)?;
+        write_final(&o.dir, &o.server, &ca)
+    }
+    .await;
     let _ = std::fs::remove_file(&token_file);
     let _ = std::fs::remove_file(&boot);
-    Ok(path)
+    path
 }
 
 pub fn rotation_wait(nb: i64, na: i64, now: i64) -> Option<Duration> {
