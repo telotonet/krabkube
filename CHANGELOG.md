@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "--allow-privileged --allow-host-network --allow-host-path ...
   --allow-capability NET_ADMIN --allow-capability NET_RAW"`.
 - `deploy/migrate.sh` moves a Calico worker too: it keeps felix and bird
-  running (bird keeps advertising the block Calico IPAM assigned to the node)
+  running (bird re-advertises the node pod CIDR from the interface route of
+  krab's bridge; check no Calico IPAM block covers that range)
   and accepts pod traffic from the cluster
   CIDR from any interface with `--native-trust-cidr`. A live `tunl0` becomes
   the declared ingress interface. calico-node must pin its node address

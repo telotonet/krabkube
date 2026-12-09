@@ -129,8 +129,9 @@ if [[ $CNI == flannel ]]; then
 elif [[ $CNI == calico ]]; then
   # Calico for kubeadm: the IPAM pool must contain the podSubnet; IPIP stays off on
   # one L2 subnet (direct BGP routing). mount-bpffs wants all of /sys/fs: dropped,
-  # felix runs in its default iptables mode. bird advertises the block Calico IPAM
-  # assigned to the node, which happens while the baseline pods run on kubelet.
+  # felix runs in its default iptables mode. Cross-node routes to the moved node
+  # come from bird re-advertising the node podCIDR through krab's bridge route,
+  # not from the node's IPAM block (bgp_evidence below prints both sides).
   # The commented pool keeps "# - name" and "#   value" shapes: strip the hash and
   # exactly one space, or the value line loses its two-space indent and the DaemonSet
   # stops parsing ("yaml: did not find expected '-' indicator").

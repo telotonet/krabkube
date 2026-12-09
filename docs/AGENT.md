@@ -115,14 +115,19 @@ keep running on the node. Pin its node address to the node's InternalIP
 first-found picks the last interface with an address, and after the move that is
 `krab0` carrying the pod subnet gateway — calico-node would re-register that
 address as its BGP identity and every peer session would break.
-Bird advertises the block Calico IPAM assigned to the
-node, while krab gives pods addresses from the node's pod CIDR: cross-node
-traffic reaches them while those two subnets are the same, which the standard
-kubeadm setup (Calico pool equal to `--cluster-cidr`) reaches node by node. felix
+Bird re-advertises the node's own
+pod CIDR: krab keeps the subnet's gateway address on its bridge, bird imports
+that interface route (its direct protocol) and announces the subnet to every
+BGP peer, which then routes the whole CIDR back to this node — the migration
+gate prints both sides of that evidence. krab allocates those addresses itself
+and Calico IPAM does not know them: check that no block Calico assigned to
+another node covers the node's pod CIDR (`calicoctl ipam show --show-blocks`),
+or pods there can collide. felix
 runs in its default iptables mode; the
 `mount-bpffs` init container of the kubeadm manifest asks for all of `/sys/fs`
-and must be dropped (or covered by exact `--allow-host-path` grants). If the
-Calico IP pool is not the pod CIDR, pass it as an extra `--native-trust-cidr`.
+and must be dropped (or covered by exact `--allow-host-path` grants). If pod
+traffic can arrive from addresses outside the cluster pod CIDR, pass that range
+as an extra `--native-trust-cidr`.
 
 ```sh
 kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
@@ -150,8 +155,9 @@ Limits:
 - With Calico, felix never sees pods on the node: it has no `cali*` interfaces
   for them, so Calico NetworkPolicies do not apply to them (krab's own
   `--network-policy` applies instead). Cross-node pod routes must keep coming from BGP:
-  calico-node has to keep running on the node, and the block bird advertises
-  for it has to cover the pod addresses, the node's pod CIDR. An IPIP pool makes
+  calico-node has to keep running on the node — its bird re-advertises the
+  node's pod CIDR from the interface route on krab's bridge — and Calico IPAM
+  must not have assigned that range to another node. An IPIP pool makes
   krab declare `tunl0` as its ingress interface.
 - DaemonSet pods that need the host network or privileges, such as CNI agents,
   do not run on the node without the matching `--allow-*` flags.

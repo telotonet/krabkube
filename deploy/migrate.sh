@@ -163,7 +163,7 @@ if [ -n "$calico" ]; then
         *--allow-privileged*) ;;
         *) say "note: the calico-node pod must keep running here: pass --allow-privileged --allow-host-network plus an exact --allow-host-path for every hostPath volume of the calico-node Pod (calico.yaml v3.29: /etc/cni/net.d /opt/cni/bin /run/xtables.lock /var/run/calico /var/lib/calico /var/lib/cni/networks /var/log/calico/cni /var/run/nodeagent /lib/modules /proc /sys/fs /sys/fs/bpf) in --agent-args, and drop the mount-bpffs init container (it asks for all of /sys/fs)" ;;
     esac
-    say "note: bird advertises the block Calico IPAM assigned to this node while krab allocates pods from the node pod CIDR: keep calico-node running here and the Calico IP pool equal to the pod CIDR; pass the pool with --agent-args \"--native-trust-cidr <pool>\" if it differs from $cluster_cidr"
+    say "note: krab keeps the pod gateway address on its bridge and bird re-advertises that interface route, so the node pod CIDR itself reaches the cluster: keep calico-node running here, and check no Calico IPAM block covers the node pod CIDR (calicoctl ipam show --show-blocks), which would let pods on other nodes collide with krab's"
     say "note: pin calico-node's node address (IP_AUTODETECTION_METHOD=kubernetes-internal-ip on the DaemonSet): its default first-found picks the last interface, and after the move that is krab0 with the pod subnet gateway, which would replace the node's BGP address and break every peering"
 fi
 [ "$mode" = migrate ] || exit 0
