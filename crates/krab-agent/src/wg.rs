@@ -41,8 +41,18 @@ pub struct Peer {
     pub src: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_BIN_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) async fn run_cmd(prog: &str, args: &[&str], stdin: Option<&[u8]>) -> io::Result<String> {
     let mut cmd = Command::new(prog);
+    #[cfg(test)]
+    if let Some(dir) = TEST_BIN_PATH.with(|p| p.borrow().clone()) {
+        cmd.env("PATH", dir);
+    }
     cmd.args(args)
         .kill_on_drop(true)
         .stdin(if stdin.is_some() {
@@ -406,8 +416,13 @@ async fn current(
         .filter(|c| cidr_ok(c))
         .map(str::to_string)
         .collect();
+    // A kernel booted with ipv6.disable=1 fails every AF_INET6 query. An
+    // unreadable v6 route table is honestly the empty set: the v4 mesh must
+    // keep reconciling there, there are no v6 routes to delete, and a
+    // configured v6 route still fails in the replace loop of reconcile.
     let routes6: BTreeSet<String> = run_cmd("ip", &["-6", "route", "show", "dev", iface], None)
-        .await?
+        .await
+        .unwrap_or_default()
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         // The kernel keeps an fe80::/64 route on every up interface; it
@@ -492,14 +507,6 @@ pub async fn reconcile(
         )
         .await?;
         run_cmd("ip", &["route", "replace", &p.cidr, "dev", iface], None).await?;
-        if !p.cidr6.is_empty() {
-            run_cmd(
-                "ip",
-                &["-6", "route", "replace", &p.cidr6, "dev", iface],
-                None,
-            )
-            .await?;
-        }
     }
     let keys: BTreeSet<&str> = want.iter().map(|p| p.key.as_str()).collect();
     for k in have_peers.iter().filter(|k| !keys.contains(k.as_str())) {
@@ -508,6 +515,17 @@ pub async fn reconcile(
     let cidrs: BTreeSet<&str> = want.iter().map(|p| p.cidr.as_str()).collect();
     for c in have_routes.iter().filter(|c| !cidrs.contains(c.as_str())) {
         run_cmd("ip", &["route", "del", c, "dev", iface], None).await?;
+    }
+    // v6 routes ride last so that a kernel without IPv6 cannot stop the v4
+    // mesh from converging; a broken v6 route still fails the tick, after
+    // every v4 peer and route has been applied.
+    for p in want.iter().filter(|p| !p.cidr6.is_empty()) {
+        run_cmd(
+            "ip",
+            &["-6", "route", "replace", &p.cidr6, "dev", iface],
+            None,
+        )
+        .await?;
     }
     let cidrs6: BTreeSet<&str> = want
         .iter()
@@ -1209,5 +1227,243 @@ mod mesh_tests {
             &["203.0.113.9:51820".to_string()]
         );
         task.abort();
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::{Peer, TEST_BIN_PATH, reconcile};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    const K: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const K2: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    const IFACE: &str = "krab-wg9";
+
+    /// A stateful stand-in for `ip`: it keeps the interface's route tables in
+    /// files next to the script. The `no_v6` marker makes every AF_INET6 call
+    /// fail like a kernel booted with `ipv6.disable=1`, and every invocation
+    /// is recorded so the test can tell attempted from skipped. Only POSIX
+    /// builtins run: PATH points at the fake directory, so no real tool is
+    /// installed for the script.
+    const IP_SH: &str = r#"#!/bin/sh
+d=${0%/*}
+printf 'ip %s\n' "$*" >>"$d/log"
+family=4
+if [ "$1" = "-6" ]; then
+  family=6
+  shift
+elif [ "$1" = "-4" ]; then
+  shift
+fi
+f="$d/routes4"
+if [ "$family" = 6 ]; then
+  if [ -f "$d/no_v6" ]; then
+    echo 'RTNETLINK answers: Address family not supported by protocol' >&2
+    exit 1
+  fi
+  f="$d/routes6"
+fi
+if [ "$1" = route ]; then
+  case "$2" in
+  show)
+    if [ -f "$f" ]; then
+      while read -r line; do
+        printf '%s\n' "$line"
+      done <"$f"
+    fi
+    exit 0
+    ;;
+  replace)
+    new=""
+    if [ -f "$f" ]; then
+      while read -r line; do
+        case "$line" in
+        "$3 "*) ;;
+        *) new="$new$line
+" ;;
+        esac
+      done <"$f"
+    fi
+    printf '%s' "$new" >"$f"
+    printf '%s dev %s\n' "$3" "$5" >>"$f"
+    exit 0
+    ;;
+  del)
+    new=""
+    if [ -f "$f" ]; then
+      while read -r line; do
+        case "$line" in
+        "$3 "*) ;;
+        *) new="$new$line
+" ;;
+        esac
+      done <"$f"
+    fi
+    printf '%s' "$new" >"$f"
+    exit 0
+    ;;
+  esac
+fi
+exit 0
+"#;
+
+    /// A stand-in for `wg`: `show ... peers` reads the peer keys from a file
+    /// and `set` adds or removes one key, so reconciliation converges over
+    /// repeated passes like the real tunnel.
+    const WG_SH: &str = r#"#!/bin/sh
+d=${0%/*}
+printf 'wg %s\n' "$*" >>"$d/log"
+if [ "$1" = show ]; then
+  if [ -f "$d/peers" ]; then
+    while read -r line; do
+      printf '%s\n' "$line"
+    done <"$d/peers"
+  fi
+  exit 0
+fi
+if [ "$1" = set ]; then
+  key="$4"
+  new=""
+  if [ -f "$d/peers" ]; then
+    while read -r line; do
+      case "$line" in
+      "$key") ;;
+      *) new="$new$line
+" ;;
+      esac
+    done <"$d/peers"
+  fi
+  if [ "$5" != remove ]; then
+    new="$new$key
+"
+  fi
+  printf '%s' "$new" >"$d/peers"
+  exit 0
+fi
+exit 0
+"#;
+
+    fn fake_bin(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, body) in [("ip", IP_SH), ("wg", WG_SH)] {
+            let p = dir.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    struct FakePath;
+
+    impl FakePath {
+        fn new(dir: &Path) -> Self {
+            TEST_BIN_PATH.with(|p| *p.borrow_mut() = Some(dir.to_path_buf()));
+            FakePath
+        }
+    }
+
+    impl Drop for FakePath {
+        fn drop(&mut self) {
+            TEST_BIN_PATH.with(|p| *p.borrow_mut() = None);
+        }
+    }
+
+    fn read(dir: &Path, name: &str) -> String {
+        fs::read_to_string(dir.join(name)).unwrap_or_default()
+    }
+
+    fn peer(key: &str, cidr: &str, cidr6: &str) -> Peer {
+        Peer {
+            key: key.into(),
+            endpoint: "10.0.0.2:51820".into(),
+            cidr: cidr.into(),
+            cidr6: cidr6.into(),
+            src: "10.0.0.2".into(),
+        }
+    }
+
+    /// The stale state a live tunnel carries into every pass below: one
+    /// foreign peer and one foreign v4 route that reconciliation must evict.
+    fn stale_tunnel(dir: &Path) {
+        fs::write(dir.join("routes4"), format!("10.42.9.0/24 dev {IFACE}\n")).unwrap();
+        fs::write(dir.join("peers"), format!("{K2}\n")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_v4_mesh_converges_on_a_kernel_without_ipv6() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_bin(dir.path());
+        stale_tunnel(dir.path());
+        fs::write(dir.path().join("no_v6"), "").unwrap();
+        let _path = FakePath::new(dir.path());
+        let mut warned: BTreeSet<String> = BTreeSet::new();
+        reconcile(IFACE, &[peer(K, "10.42.1.0/24", "")], &mut warned)
+            .await
+            .expect("a v4-only mesh must converge without an IPv6 stack");
+        let log = read(dir.path(), "log");
+        assert!(
+            log.contains(format!("ip -6 route show dev {IFACE}").as_str()),
+            "{log}"
+        );
+        assert!(!log.contains("-6 route replace"), "{log}");
+        assert!(!log.contains("-6 route del"), "{log}");
+        let routes4 = read(dir.path(), "routes4");
+        assert!(routes4.contains("10.42.1.0/24"), "{routes4}");
+        assert!(!routes4.contains("10.42.9.0/24"), "{routes4}");
+        assert!(!read(dir.path(), "peers").contains(K2));
+    }
+
+    #[tokio::test]
+    async fn a_broken_ipv6_route_fails_after_the_v4_mesh_converged() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_bin(dir.path());
+        stale_tunnel(dir.path());
+        fs::write(dir.path().join("no_v6"), "").unwrap();
+        let _path = FakePath::new(dir.path());
+        let mut warned: BTreeSet<String> = BTreeSet::new();
+        let err = reconcile(
+            IFACE,
+            &[peer(K, "10.42.1.0/24", "fd00:10:244:2::/64")],
+            &mut warned,
+        )
+        .await
+        .expect_err("a configured v6 route on a kernel without IPv6 must fail loudly");
+        assert!(err.to_string().contains("-6 route replace"), "{err}");
+        let routes4 = read(dir.path(), "routes4");
+        assert!(routes4.contains("10.42.1.0/24"), "{routes4}");
+        assert!(!routes4.contains("10.42.9.0/24"), "{routes4}");
+        assert!(!read(dir.path(), "peers").contains(K2));
+    }
+
+    #[tokio::test]
+    async fn v6_routes_are_applied_and_only_stale_v6_routes_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_bin(dir.path());
+        stale_tunnel(dir.path());
+        fs::write(
+            dir.path().join("routes6"),
+            format!("fe80::/64 dev {IFACE} proto kernel metric 256 pref medium\nfd00:10:244:9::/64 dev {IFACE} metric 1024 pref medium\n"),
+        )
+        .unwrap();
+        let _path = FakePath::new(dir.path());
+        let mut warned: BTreeSet<String> = BTreeSet::new();
+        reconcile(
+            IFACE,
+            &[peer(K, "10.42.1.0/24", "fd00:10:244:2::/64")],
+            &mut warned,
+        )
+        .await
+        .expect("a kernel with IPv6 must apply the pod v6 routes");
+        let routes6 = read(dir.path(), "routes6");
+        assert!(routes6.contains("fd00:10:244:2::/64"), "{routes6}");
+        assert!(!routes6.contains("fd00:10:244:9::/64"), "{routes6}");
+        assert!(routes6.contains("fe80::/64"), "{routes6}");
+        let log = read(dir.path(), "log");
+        assert!(
+            log.contains(format!("ip -6 route del fd00:10:244:9::/64 dev {IFACE}").as_str()),
+            "{log}"
+        );
+        assert!(!log.contains("route del fe80"), "{log}");
     }
 }

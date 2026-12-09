@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A node whose kernel is booted with `ipv6.disable=1` keeps reconciling its
+  WireGuard mesh for IPv4: an unreadable IPv6 route table reads as empty, and
+  IPv6 routes are applied after every IPv4 peer and route, so a configured
+  `--cluster-cidr6` fails the pass visibly without freezing the IPv4 mesh.
 - A node started with `--kubelet-listen off` no longer advertises its kubelet
   endpoint on port 10250: it reports the port it really listens on, `0`, as
   kubelet does with a zero port. `--kubelet-listen ADDR:0` is now rejected
