@@ -50,6 +50,10 @@ start() {
 }
 start "$CP" cp $SUBNET.2
 start "$W" w1 $SUBNET.3
+if [[ $CNI == flannel ]]; then
+  # flannel exits when /proc/sys/net/bridge is missing; the module is host-global.
+  for n in "$CP" "$W"; do docker exec "$n" modprobe br_netfilter; done
+fi
 docker exec "$W" sh -c 'apt-get update -qq && apt-get install -y -qq nftables openssl curl >/dev/null'
 docker cp deploy "$W:/opt/deploy"
 
