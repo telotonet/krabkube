@@ -332,8 +332,9 @@ if [[ $CNI == calico ]]; then
   pod_cidr=$(kc get node w1 -o jsonpath='{.spec.podCIDR}')
   bgp_route() { docker exec "$CP" ip route show "$pod_cidr" | grep -qE "via $SUBNET\.3"; }
   # Self-proof for the log: the exact cp route line plus w1's bird master
-  # table, printed on success and on failure alike, so the run shows which
-  # block bird really advertises. birdcl is the v3.29 client, birdc4 the old name.
+  # table, printed on success and on failure alike, so the run shows the
+  # direct interface route bird really re-advertises. birdcl is the v3.29
+  # client, birdc4 the old name.
   bgp_evidence() {
     echo "BGP evidence: cp ip route show $pod_cidr: $(docker exec "$CP" ip route show "$pod_cidr" 2>&1)" >&2
     local p
