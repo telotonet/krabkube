@@ -1012,13 +1012,13 @@ spec:
     command: ["sleep", "3600"]
 EOY
   kc wait --for=condition=Ready pod/web6 pod/client6 --timeout=240s
-  WEB6=$(kc get pod web6 -o jsonpath='{.status.podIPs[1]}')
-  CLIENT6=$(kc get pod client6 -o jsonpath='{.status.podIPs[1]}')
+  WEB6=$(kc get pod web6 -o jsonpath='{.status.podIPs[1].ip}')
+  CLIENT6=$(kc get pod client6 -o jsonpath='{.status.podIPs[1].ip}')
   if [[ "$WEB6" != *:* || "$CLIENT6" != *:* ]]; then
     echo "web6 and client6 must publish a secondary IPv6 podIP, got '$WEB6' and '$CLIENT6'" >&2
     exit 1
   fi
-  if [[ "$(kc get pod web6 -o jsonpath='{.status.podIP}')" != "$(kc get pod web6 -o jsonpath='{.status.podIPs[0]}')" ]]; then
+  if [[ "$(kc get pod web6 -o jsonpath='{.status.podIP}')" != "$(kc get pod web6 -o jsonpath='{.status.podIPs[0].ip}')" ]]; then
     echo "IPv4 must stay the primary podIP of a dual-stack Pod" >&2
     exit 1
   fi
