@@ -999,7 +999,7 @@ spec:
   containers:
   - name: c
     image: $BB
-    command: ["sh", "-c", "(while :; do timeout 30 nc -6 -l -p 8080 -e 'echo web6'; done) & while :; do timeout 30 nc -6 -u -w 2 -l -p 9091 | tr a-z A-Z; done"]
+    command: ["sh", "-c", "(while :; do timeout 30 nc -6 -l -p 8080 -e 'echo web6'; done) & while :; do timeout 30 nc -6 -u -w 2 -l -p 9091 -e 'tr a-z A-Z'; done"]
 ---
 apiVersion: v1
 kind: Pod
@@ -1024,14 +1024,18 @@ EOY
   fi
   RB6=$(kc get node node-b -o jsonpath='{.spec.podCIDRs[1]}')
   RA6=$(kc get node node-a -o jsonpath='{.spec.podCIDRs[1]}')
-  if ! docker exec "${NODE}-a" ip -6 route show | grep -qF "${RB6%%/*}"; then
+  # grep -q must not early-exit a docker-exec pipe: pipefail would turn the
+  # SIGPIPE death of iproute into a false missing-route verdict.
+  routes=$(docker exec "${NODE}-a" ip -6 route show)
+  if ! grep -qF "${RB6%%/*}" <<<"$routes"; then
     echo "node-a has no pod IPv6 route for $RB6:" >&2
-    docker exec "${NODE}-a" ip -6 route show >&2
+    echo "$routes" >&2
     exit 1
   fi
-  if ! docker exec "${NODE}-b" ip -6 route show | grep -qF "${RA6%%/*}"; then
+  routes=$(docker exec "${NODE}-b" ip -6 route show)
+  if ! grep -qF "${RA6%%/*}" <<<"$routes"; then
     echo "node-b has no pod IPv6 route for $RA6:" >&2
-    docker exec "${NODE}-b" ip -6 route show >&2
+    echo "$routes" >&2
     exit 1
   fi
   for n in a b; do
