@@ -108,9 +108,11 @@ A running Calico is supported too: the script detects its config with a live
 `calico-node` or `tunl0`, keeps felix and bird (and their `CALI*` chains), and
 accepts pod traffic from the cluster CIDR from any interface
 (`--native-trust-cidr`). Cross-node routes depend on BGP, so calico-node must
-keep running on the node and bird must advertise the node's pod subnet:
-enable pod CIDR sync on calico-kube-controllers (`ENABLE_POD_CIDR_SYNC=true`,
-`POD_CIDR_UPDATE_LOCATION=node`). felix runs in its default iptables mode; the
+keep running on the node. Bird advertises the block Calico IPAM assigned to the
+node, while krab gives pods addresses from the node's pod CIDR: cross-node
+traffic reaches them while those two subnets are the same, which the standard
+kubeadm setup (Calico pool equal to `--cluster-cidr`) reaches node by node. felix
+runs in its default iptables mode; the
 `mount-bpffs` init container of the kubeadm manifest asks for all of `/sys/fs`
 and must be dropped (or covered by exact `--allow-host-path` grants). If the
 Calico IP pool is not the pod CIDR, pass it as an extra `--native-trust-cidr`.
@@ -141,10 +143,9 @@ Limits:
 - With Calico, felix never sees pods on the node: it has no `cali*` interfaces
   for them, so Calico NetworkPolicies do not apply to them (krab's own
   `--network-policy` applies instead). Cross-node pod routes must keep coming from BGP:
-  calico-node has to keep running on the node and pod CIDR sync has to be
-  enabled on calico-kube-controllers, or bird stops advertising the subnet
-  once kubelet is gone. An IPIP pool makes krab declare `tunl0` as its ingress
-  interface.
+  calico-node has to keep running on the node, and the block bird advertises
+  for it has to cover the pod addresses, the node's pod CIDR. An IPIP pool makes
+  krab declare `tunl0` as its ingress interface.
 - DaemonSet pods that need the host network or privileges, such as CNI agents,
   do not run on the node without the matching `--allow-*` flags.
 - Extra agent flags go in `--agent-args`.

@@ -163,7 +163,7 @@ if [ -n "$calico" ]; then
         *--allow-privileged*) ;;
         *) say "note: the calico-node pod must keep running here: pass --allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/run/nodeagent --allow-host-path /sys/fs/bpf in --agent-args, and drop the mount-bpffs init container (it asks for all of /sys/fs)" ;;
     esac
-    say "note: enable pod CIDR sync on calico-kube-controllers (ENABLE_POD_CIDR_SYNC=true, POD_CIDR_UPDATE_LOCATION=node) so bird keeps advertising this node's pod subnet; pass the Calico IP pool with --agent-args \"--native-trust-cidr <pool>\" if it differs from $cluster_cidr"
+    say "note: bird advertises the block Calico IPAM assigned to this node while krab allocates pods from the node pod CIDR: keep calico-node running here and the Calico IP pool equal to the pod CIDR; pass the pool with --agent-args \"--native-trust-cidr <pool>\" if it differs from $cluster_cidr"
 fi
 [ "$mode" = migrate ] || exit 0
 
