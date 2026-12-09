@@ -97,19 +97,25 @@ A running Flannel (vxlan) is supported: the script detects `flannel.1` with
 `/run/flannel/subnet.env`, keeps the device and its routes and peers, hands the
 pod subnet to krab, and lets pod traffic in over `flannel.1`
 (`--native-ingress-iface`). The kube-flannel pod must keep running on the node
-so peers stay current (it adds `NET_ADMIN`, which needs an explicit grant): pass
+so peers stay current (it adds `NET_ADMIN` and `NET_RAW`, which need explicit
+grants): pass
 its permissions through `--agent-args`, for example
 
 ```sh
 kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
-  --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-capability NET_ADMIN"'
+  --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-capability NET_ADMIN --allow-capability NET_RAW"'
 ```
 
 A running Calico is supported too: the script detects its config with a live
 `calico-node` or `tunl0`, keeps felix and bird (and their `CALI*` chains), and
 accepts pod traffic from the cluster CIDR from any interface
 (`--native-trust-cidr`). Cross-node routes depend on BGP, so calico-node must
-keep running on the node. Bird advertises the block Calico IPAM assigned to the
+keep running on the node. Pin its node address to the node's InternalIP
+(`IP_AUTODETECTION_METHOD=kubernetes-internal-ip` on the DaemonSet): the default
+first-found picks the last interface with an address, and after the move that is
+`krab0` carrying the pod subnet gateway — calico-node would re-register that
+address as its BGP identity and every peer session would break.
+Bird advertises the block Calico IPAM assigned to the
 node, while krab gives pods addresses from the node's pod CIDR: cross-node
 traffic reaches them while those two subnets are the same, which the standard
 kubeadm setup (Calico pool equal to `--cluster-cidr`) reaches node by node. felix

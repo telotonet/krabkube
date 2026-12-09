@@ -137,8 +137,12 @@ elif [[ $CNI == calico ]]; then
   curl -fsSL "$CALICO_MANIFEST" |
     sed -e '/CALICO_IPV4POOL_CIDR/,+1 s/# //' -e "s|\"192.168.0.0/16\"|\"$POD_SUBNET\"|" \
         -e '/CALICO_IPV4POOL_IPIP/,+1 s/"Always"/"Never"/' | kci apply -f -
+  # Pin the BGP node address to the node InternalIP: calico's first-found
+  # iterates interfaces in reverse and picks the last one with a usable address,
+  # so the krab0 bridge (created after the move, holding the pod subnet gateway)
+  # would take over the node's BGP identity and every peer session breaks.
   kc -n kube-system get daemonset calico-node -o json |
-    python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["spec"]["template"]["spec"]; s["initContainers"]=[c for c in s["initContainers"] if c["name"]!="mount-bpffs"]; json.dump(d,sys.stdout)' |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["spec"]["template"]["spec"]; s["initContainers"]=[c for c in s["initContainers"] if c["name"]!="mount-bpffs"]; [c["env"].append({"name":"IP_AUTODETECTION_METHOD","value":"kubernetes-internal-ip"}) for c in s["containers"] if c["name"]=="calico-node"]; json.dump(d,sys.stdout)' |
     kci apply -f -
   wait_until kc -n kube-system rollout status daemonset/calico-node --timeout=30s
   wait_until kc -n kube-system rollout status deployment/calico-kube-controllers --timeout=30s
@@ -259,9 +263,9 @@ if [[ $CNI == flannel ]]; then
   docker exec "$W" mkdir -p /opt/krab-bin
   docker cp "$BIN/krab" "$W:/opt/krab-bin/krab"
   docker cp "$BIN/youki" "$W:/opt/krab-bin/youki"
-  # kube-flannel adds NET_ADMIN, outside krab's default capability set.
+  # kube-flannel adds NET_ADMIN and NET_RAW, both outside krab's default set.
   AA=(--binaries /opt/krab-bin/krab /opt/krab-bin/youki
-      --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-capability NET_ADMIN")
+      --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-capability NET_ADMIN --allow-capability NET_RAW")
 fi
 if [[ $CNI == calico ]]; then
   BIN=${KRAB_BENCH_BIN:-}

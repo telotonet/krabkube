@@ -16,13 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps `flannel.1`, its routes and peers, and lets pods talk to the cluster
   over it. The kube-flannel pod keeps running on the node with `--agent-args
   "--allow-privileged --allow-host-network --allow-host-path ...
-  --allow-capability NET_ADMIN"`.
+  --allow-capability NET_ADMIN --allow-capability NET_RAW"`.
 - `deploy/migrate.sh` moves a Calico worker too: it keeps felix and bird
   running (bird keeps advertising the block Calico IPAM assigned to the node)
   and accepts pod traffic from the cluster
   CIDR from any interface with `--native-trust-cidr`. A live `tunl0` becomes
-  the declared ingress interface. Cilium and other overlays still refuse
-  without `--force`.
+  the declared ingress interface. calico-node must pin its node address
+  (`IP_AUTODETECTION_METHOD=kubernetes-internal-ip`), or it would take over the
+  krab0 bridge's pod-gateway address as its BGP identity and lose every peering.
+  Cilium and other overlays still refuse without `--force`.
 
 ## [0.2.10] - 2026-12-08
 
