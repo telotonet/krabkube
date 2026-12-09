@@ -107,16 +107,24 @@ left=$(k get pods -A --field-selector "spec.nodeName=$node" \
 [ -z "$left" ] || die "pods are still on the node, drain it first: $(echo $left)"
 k auth can-i list endpointslices.discovery.k8s.io >/dev/null 2>&1 ||
     die "run once on the cluster: kubectl apply -f deploy/cluster/krab-agent-rbac.yaml && sh deploy/cluster/exclude-kube-proxy.sh"
-overlay=$(ls /etc/cni/net.d 2>/dev/null | grep -Ei 'calico|cilium|weave|antrea|canal' || true)
+overlay=$(ls /etc/cni/net.d 2>/dev/null | grep -Ei 'cilium|weave|antrea|canal' || true)
 flannel=
+calico=
 if ls /etc/cni/net.d 2>/dev/null | grep -qi flannel && ip link show flannel.1 >/dev/null 2>&1 &&
     [ -e /run/flannel/subnet.env ]; then
     flannel=1
 elif ls /etc/cni/net.d 2>/dev/null | grep -qi flannel; then
     overlay="$overlay flannel-config-without-flannel.1"
 fi
+if ls /etc/cni/net.d 2>/dev/null | grep -qi 'calico'; then
+    if ip link show tunl0 >/dev/null 2>&1 || crictl ps --name calico-node -q 2>/dev/null | grep -q .; then
+        calico=1
+    else
+        overlay="$overlay calico-config-without-calico-node"
+    fi
+fi
 if [ -n "$overlay" ] && [ -z "$force" ]; then
-    die "overlay CNI found ($(echo $overlay)). krab joins a live Flannel (flannel.1 + /run/flannel/subnet.env) only; pods on this node would lose pods on other nodes. Nothing changed. See docs/AGENT.md"
+    die "overlay CNI found ($(echo $overlay)). krab joins a live Flannel (flannel.1 + /run/flannel/subnet.env) or a live Calico (bird or tunl0) only; pods on this node would lose pods on other nodes. Nothing changed. See docs/AGENT.md"
 fi
 
 [ -n "$cluster_cidr" ] || cluster_cidr=$(k -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' |
@@ -131,6 +139,10 @@ node_ip=$(k get node "$node" -o jsonpath='{.status.addresses[?(@.type=="Internal
 args="--node-name $node --node-ip $node_ip"
 [ -z "$api_ip" ] || args="$args --native-allow-cidr $api_ip/32"
 [ -z "$flannel" ] || args="$args --native-ingress-iface flannel.1"
+[ -z "$calico" ] || args="$args --native-trust-cidr $cluster_cidr"
+if [ -n "$calico" ] && ip link show tunl0 >/dev/null 2>&1; then
+    args="$args --native-ingress-iface tunl0"
+fi
 if [ -n "$(k get nodes -l krab.io/agent=true -o name)" ]; then
     command -v wg >/dev/null 2>&1 || die "wireguard-tools is required: the cluster already has krab nodes"
     args="$args --wireguard"
@@ -144,6 +156,14 @@ if [ -n "$flannel" ]; then
         *--allow-privileged*) ;;
         *) say "note: the kube-flannel pod must keep running here: pass --allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin in --agent-args" ;;
     esac
+fi
+if [ -n "$calico" ]; then
+    say "calico found: krab accepts pod traffic from $cluster_cidr from any interface; keep calico-node running here so felix and bird stay current"
+    case " $extra " in
+        *--allow-privileged*) ;;
+        *) say "note: the calico-node pod must keep running here: pass --allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/run/nodeagent --allow-host-path /sys/fs/bpf in --agent-args, and drop the mount-bpffs init container (it asks for all of /sys/fs)" ;;
+    esac
+    say "note: enable pod CIDR sync on calico-kube-controllers (ENABLE_POD_CIDR_SYNC=true, POD_CIDR_UPDATE_LOCATION=node) so bird keeps advertising this node's pod subnet; pass the Calico IP pool with --agent-args \"--native-trust-cidr <pool>\" if it differs from $cluster_cidr"
 fi
 [ "$mode" = migrate ] || exit 0
 
@@ -185,6 +205,10 @@ systemctl is-active --quiet docker || systemctl disable --now containerd >/dev/n
 if [ -n "$flannel" ]; then
     echo 0 > /proc/sys/net/ipv4/conf/flannel.1/rp_filter
     echo 1 > /proc/sys/net/ipv4/conf/flannel.1/forwarding
+fi
+if [ -n "$calico" ] && ip link show tunl0 >/dev/null 2>&1; then
+    echo 0 > /proc/sys/net/ipv4/conf/tunl0/rp_filter
+    echo 1 > /proc/sys/net/ipv4/conf/tunl0/forwarding
 fi
 for link in cni0 kube-ipvs0; do
     ip link delete "$link" >/dev/null 2>&1 || true

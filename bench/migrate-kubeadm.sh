@@ -5,6 +5,7 @@ NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
 BB=${BENCH_IMAGE:-busybox:1.37}
 CNI=${CNI:-ptp}
 FLANNEL_MANIFEST=${FLANNEL_MANIFEST:-https://raw.githubusercontent.com/flannel-io/flannel/v0.28.11/Documentation/kube-flannel.yml}
+CALICO_MANIFEST=${CALICO_MANIFEST:-https://raw.githubusercontent.com/projectcalico/calico/v3.29.0/manifests/calico.yaml}
 PFX=krab-migrate-$$
 NET=$PFX-net
 CP=$PFX-cp
@@ -28,6 +29,16 @@ cleanup() {
       kc -n kube-flannel get pods -o wide >&2 || true
       fp=$(kc -n kube-flannel get pods -o wide --no-headers | awk '$7=="w1" { print $1; exit }')
       [[ -z $fp ]] || kc -n kube-flannel describe pod "$fp" | tail -25 >&2 || true
+    fi
+    if [[ $CNI == calico ]]; then
+      kc -n kube-system get pods -o wide --no-headers 2>/dev/null | grep calico >&2 || true
+      for n in "$CP" "$W"; do
+        for c in $(docker exec "$n" crictl ps -a --name calico-node -q 2>/dev/null | head -2); do
+          docker exec "$n" crictl logs "$c" 2>&1 | tail -20 >&2 || true
+        done
+      done
+      fp=$(kc -n kube-system get pods -o wide --no-headers | awk '$7=="w1" && $1 ~ /^calico-node/ { print $1; exit }')
+      [[ -z $fp ]] || kc -n kube-system describe pod "$fp" | tail -25 >&2 || true
     fi
     kc get nodes,pods -A -o wide >&2 || true
   fi
@@ -57,7 +68,9 @@ start "$W" w1 $SUBNET.3
 if [[ $CNI == flannel ]]; then
   # flannel exits when /proc/sys/net/bridge is missing; the module is host-global.
   for n in "$CP" "$W"; do docker exec "$n" modprobe br_netfilter; done
-  # kindest/node ships ptp/host-local only; flannel's conflist delegates bridge and portmap.
+fi
+if [[ $CNI == flannel || $CNI == calico ]]; then
+  # kindest/node ships ptp/host-local only; the CNI conflists delegate bridge, portmap, bandwidth.
   for n in "$CP" "$W"; do
     docker exec "$n" sh -c 'curl -fsSL --retry 3 \
       https://github.com/containernetworking/plugins/releases/download/v1.8.0/cni-plugins-linux-amd64-v1.8.0.tgz -o /tmp/cni-plugins.tgz &&
@@ -113,6 +126,22 @@ if [[ $CNI == flannel ]]; then
   # kube-flannel.yml ships net-conf 10.244.0.0/16; its lease must contain the podSubnet.
   curl -fsSL "$FLANNEL_MANIFEST" | sed "s|10.244.0.0/16|$POD_SUBNET|" | kci apply -f -
   wait_until kc -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=30s
+elif [[ $CNI == calico ]]; then
+  # Calico for kubeadm: the IPAM pool must contain the podSubnet; IPIP stays off on
+  # one L2 subnet (direct BGP routing). mount-bpffs wants all of /sys/fs: dropped,
+  # felix runs in its default iptables mode. bird must advertise the node podCIDR,
+  # which kubelet no longer provides after the move: pod CIDR sync.
+  curl -fsSL "$CALICO_MANIFEST" |
+    sed -e '/CALICO_IPV4POOL_CIDR/,+1 s/# *//' -e "s|\"192.168.0.0/16\"|\"$POD_SUBNET\"|" \
+        -e '/CALICO_IPV4POOL_IPIP/,+1 s/"Always"/"Never"/' | kci apply -f -
+  kc -n kube-system get daemonset calico-node -o json |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["spec"]["template"]["spec"]; s["initContainers"]=[c for c in s["initContainers"] if c["name"]!="mount-bpffs"]; json.dump(d,sys.stdout)' |
+    kci apply -f -
+  kc -n kube-system patch deployment calico-kube-controllers --type json -p '[
+    {"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"ENABLE_POD_CIDR_SYNC","value":"true"}},
+    {"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"POD_CIDR_UPDATE_LOCATION","value":"node"}}]'
+  wait_until kc -n kube-system rollout status daemonset/calico-node --timeout=30s
+  wait_until kc -n kube-system rollout status deployment/calico-kube-controllers --timeout=30s
 else
   cni cp "$CP"
   cni w1 "$W"
@@ -120,7 +149,7 @@ fi
 kc wait --for=condition=Ready node/cp node/w1 --timeout=180s
 route() { docker exec "$1" ip route replace "$(kc get node "$2" -o jsonpath='{.spec.podCIDR}')" via "$3"; }
 routes() { route "$CP" w1 $SUBNET.3; route "$W" cp $SUBNET.2; }
-[[ $CNI == flannel ]] || routes
+if [[ $CNI == ptp ]]; then routes; fi
 
 kci apply -f - < deploy/cluster/krab-agent-rbac.yaml
 kc -n kube-system patch daemonset kube-proxy --type merge -p '{"spec":{"template":{"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"krab.io/agent","operator":"DoesNotExist"}]}]}}}}}}}'
@@ -149,7 +178,7 @@ spec:
 EOY
 kc rollout status deployment/web --timeout=180s
 
-if [[ $CNI == flannel ]]; then
+if [[ $CNI == flannel || $CNI == calico ]]; then
   kci apply -f - <<EOY
 apiVersion: apps/v1
 kind: Deployment
@@ -201,7 +230,7 @@ cross() {
   done
 }
 crosses() {
-  [[ $CNI == flannel ]] || return 0
+  if [[ $CNI == ptp ]]; then return 0; fi
   cross web-c web-w
   cross web-w web-c
 }
@@ -233,6 +262,17 @@ if [[ $CNI == flannel ]]; then
   AA=(--binaries /opt/krab-bin/krab /opt/krab-bin/youki
       --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin")
 fi
+if [[ $CNI == calico ]]; then
+  BIN=${KRAB_BENCH_BIN:-}
+  [[ -n $BIN && -x $BIN/krab && -x $BIN/youki ]] || { echo "CNI=calico needs KRAB_BENCH_BIN=/dir/with/krab-and-youki" >&2; exit 2; }
+  docker exec "$W" mkdir -p /opt/krab-bin
+  docker cp "$BIN/krab" "$W:/opt/krab-bin/krab"
+  docker cp "$BIN/youki" "$W:/opt/krab-bin/youki"
+  # Exact paths only: felix/bird live under DENY subtrees (/run, /etc) and krab needs the
+  # exact names; the stand already dropped mount-bpffs, so /sys/fs itself stays closed.
+  AA=(--binaries /opt/krab-bin/krab /opt/krab-bin/youki
+      --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/run/nodeagent --allow-host-path /sys/fs/bpf")
+fi
 
 drain
 if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1); then
@@ -255,12 +295,23 @@ approve() {
   [[ -n $csr ]] && kc certificate approve $csr
 }
 wait_until approve
-[[ $CNI == flannel ]] || routes
+if [[ $CNI == ptp ]]; then routes; fi
 kc uncordon w1
 if [[ $CNI == flannel ]]; then
   flannel_pod() { kc -n kube-flannel get pods -o wide --no-headers | awk '$7=="w1"' | grep -q Running; }
   wait_until flannel_pod
   echo "Passed kube-flannel under krab"
+fi
+if [[ $CNI == calico ]]; then
+  calico_pod() { kc -n kube-system get pods -o wide --no-headers | awk '$7=="w1" && $1 ~ /^calico-node-/' | grep -q Running; }
+  wait_until calico_pod
+  echo "Passed calico-node under krab"
+  # Honest gate for pod CIDR sync: cp must learn w1's pod subnet from bird (via w1's
+  # eth0), not from the docker bridge default route; crosses alone would pass either way.
+  pod_cidr=$(kc get node w1 -o jsonpath='{.spec.podCIDR}')
+  bgp_route() { docker exec "$CP" ip route show "$pod_cidr" | grep -qE "via $SUBNET\.3"; }
+  wait_until bgp_route
+  echo "Passed BGP route for the krab pod subnet"
 fi
 check_app
 crosses
@@ -269,10 +320,13 @@ echo "Passed migration to krab"
 drain
 docker exec "$W" sh /opt/deploy/migrate.sh --rollback
 [[ $(runtime) == containerd://* ]]
-[[ $CNI == flannel ]] || routes
+if [[ $CNI == ptp ]]; then routes; fi
 kc uncordon w1
 if [[ $CNI == flannel ]]; then
   wait_until kc -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=30s
+fi
+if [[ $CNI == calico ]]; then
+  wait_until kc -n kube-system rollout status daemonset/calico-node --timeout=30s
 fi
 check_app
 crosses

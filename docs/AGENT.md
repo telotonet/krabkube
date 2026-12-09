@@ -104,6 +104,22 @@ kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
   --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin"'
 ```
 
+A running Calico is supported too: the script detects its config with a live
+`calico-node` or `tunl0`, keeps felix and bird (and their `CALI*` chains), and
+accepts pod traffic from the cluster CIDR from any interface
+(`--native-trust-cidr`). Cross-node routes depend on BGP, so calico-node must
+keep running on the node and bird must advertise the node's pod subnet:
+enable pod CIDR sync on calico-kube-controllers (`ENABLE_POD_CIDR_SYNC=true`,
+`POD_CIDR_UPDATE_LOCATION=node`). felix runs in its default iptables mode; the
+`mount-bpffs` init container of the kubeadm manifest asks for all of `/sys/fs`
+and must be dropped (or covered by exact `--allow-host-path` grants). If the
+Calico IP pool is not the pod CIDR, pass it as an extra `--native-trust-cidr`.
+
+```sh
+kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
+  --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/run/nodeagent --allow-host-path /sys/fs/bpf"'
+```
+
 To go back, drain the node, then:
 
 ```sh
@@ -113,21 +129,30 @@ kubectl uncordon worker1
 
 Limits:
 
-- krab joins Flannel (vxlan) only: it keeps `flannel.1`, its routes and FDB
-  entries, and accepts pod traffic arriving there. Pod interfaces keep the
-  default MTU 1500 while the VXLAN path is 1450: TCP adapts through PMTU,
-  large UDP datagrams must be shrunk by the sender. Calico, Cilium and other
-  overlays are not joined and pods on a krab node reach pods on other nodes
-  over them only via routes you provide. `--force` skips the check if you have
-  arranged that yourself. After a node reboot `flannel.1` and its peers are
-  gone until the kube-flannel pod runs again on the node.
+- krab joins a live Flannel (vxlan) or Calico. With Flannel it keeps
+  `flannel.1`, its routes and FDB entries, and accepts pod traffic arriving
+  there. Pod interfaces keep the default MTU 1500 while the VXLAN path is
+  1450: TCP adapts through PMTU, large UDP datagrams must be shrunk by the
+  sender. Cilium and other overlays are not joined and pods on a krab node
+  reach pods on other nodes over them only via routes you provide. `--force`
+  skips the check if you have arranged that yourself. After a node reboot
+  `flannel.1` and its peers are gone until the kube-flannel pod runs again on
+  the node.
+- With Calico, felix never sees pods on the node: it has no `cali*` interfaces
+  for them, so Calico NetworkPolicies do not apply to them (krab's own
+  `--network-policy` applies instead). Cross-node pod routes must keep coming from BGP:
+  calico-node has to keep running on the node and pod CIDR sync has to be
+  enabled on calico-kube-controllers, or bird stops advertising the subnet
+  once kubelet is gone. An IPIP pool makes krab declare `tunl0` as its ingress
+  interface.
 - DaemonSet pods that need the host network or privileges, such as CNI agents,
   do not run on the node without the matching `--allow-*` flags.
 - Extra agent flags go in `--agent-args`.
 - [CI](../.github/workflows/migrate.yml) runs the migration, the automatic
-  restore and the rollback on kubeadm 1.34 with a plain routed CNI and with
-  Flannel (pods crossing nodes over vxlan, kube-flannel running under krab).
-  Other versions and k3s are not covered.
+  restore and the rollback on kubeadm 1.34 with a plain routed CNI, with
+  Flannel (pods crossing nodes over vxlan, kube-flannel running under krab)
+  and with Calico (felix and bird running under krab, the pod subnet
+  re-advertised by BGP). Other versions and k3s are not covered.
 
 ## Verify
 ```

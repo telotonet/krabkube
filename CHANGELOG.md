@@ -15,8 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deploy/migrate.sh` moves a Flannel (vxlan) worker instead of refusing: it
   keeps `flannel.1`, its routes and peers, and lets pods talk to the cluster
   over it. The kube-flannel pod keeps running on the node with `--agent-args
-  "--allow-privileged --allow-host-network --allow-host-path ..."`. Calico,
-  Cilium and other overlays still refuse without `--force`.
+  "--allow-privileged --allow-host-network --allow-host-path ..."`.
+- `deploy/migrate.sh` moves a Calico worker too: it keeps felix and bird
+  running (the node's pod subnet stays advertised by BGP once pod CIDR sync is
+  enabled on calico-kube-controllers) and accepts pod traffic from the cluster
+  CIDR from any interface with `--native-trust-cidr`. A live `tunl0` becomes
+  the declared ingress interface. Cilium and other overlays still refuse
+  without `--force`.
 
 ## [0.2.10] - 2026-12-08
 
