@@ -154,14 +154,14 @@ if [ -n "$flannel" ]; then
     say "flannel.1 found: krab keeps it and takes the pod subnet; remote pods arrive over flannel.1"
     case " $extra " in
         *--allow-privileged*) ;;
-        *) say "note: the kube-flannel pod must keep running here: pass --allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin in --agent-args" ;;
+        *) say "note: the kube-flannel pod must keep running here: pass --allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-capability NET_ADMIN in --agent-args" ;;
     esac
 fi
 if [ -n "$calico" ]; then
     say "calico found: krab accepts pod traffic from $cluster_cidr from any interface; keep calico-node running here so felix and bird stay current"
     case " $extra " in
         *--allow-privileged*) ;;
-        *) say "note: the calico-node pod must keep running here: pass --allow-privileged --allow-host-network plus an exact --allow-host-path for every hostPath volume of the calico-node Pod (calico.yaml v3.29: /etc/cni/net.d /opt/cni/bin /run/xtables.lock /var/run/calico /var/lib/calico /var/lib/cni/networks /var/log/calico/cni /lib/modules /proc /sys/fs /sys/fs/bpf) in --agent-args, and drop the mount-bpffs init container (it asks for all of /sys/fs)" ;;
+        *) say "note: the calico-node pod must keep running here: pass --allow-privileged --allow-host-network plus an exact --allow-host-path for every hostPath volume of the calico-node Pod (calico.yaml v3.29: /etc/cni/net.d /opt/cni/bin /run/xtables.lock /var/run/calico /var/lib/calico /var/lib/cni/networks /var/log/calico/cni /var/run/nodeagent /lib/modules /proc /sys/fs /sys/fs/bpf) in --agent-args, and drop the mount-bpffs init container (it asks for all of /sys/fs)" ;;
     esac
     say "note: bird advertises the block Calico IPAM assigned to this node while krab allocates pods from the node pod CIDR: keep calico-node running here and the Calico IP pool equal to the pod CIDR; pass the pool with --agent-args \"--native-trust-cidr <pool>\" if it differs from $cluster_cidr"
 fi

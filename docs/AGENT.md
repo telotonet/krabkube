@@ -97,11 +97,12 @@ A running Flannel (vxlan) is supported: the script detects `flannel.1` with
 `/run/flannel/subnet.env`, keeps the device and its routes and peers, hands the
 pod subnet to krab, and lets pod traffic in over `flannel.1`
 (`--native-ingress-iface`). The kube-flannel pod must keep running on the node
-so peers stay current: pass its permissions through `--agent-args`, for example
+so peers stay current (it adds `NET_ADMIN`, which needs an explicit grant): pass
+its permissions through `--agent-args`, for example
 
 ```sh
 kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
-  --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin"'
+  --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-capability NET_ADMIN"'
 ```
 
 A running Calico is supported too: the script detects its config with a live
@@ -119,7 +120,7 @@ Calico IP pool is not the pod CIDR, pass it as an extra `--native-trust-cidr`.
 
 ```sh
 kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
-  --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/lib/calico --allow-host-path /var/lib/cni/networks --allow-host-path /var/log/calico/cni --allow-host-path /lib/modules --allow-host-path /proc --allow-host-path /sys/fs --allow-host-path /sys/fs/bpf"'
+  --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/lib/calico --allow-host-path /var/lib/cni/networks --allow-host-path /var/log/calico/cni --allow-host-path /var/run/nodeagent --allow-host-path /lib/modules --allow-host-path /proc --allow-host-path /sys/fs --allow-host-path /sys/fs/bpf"'
 ```
 
 To go back, drain the node, then:

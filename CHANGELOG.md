@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deploy/migrate.sh` moves a Flannel (vxlan) worker instead of refusing: it
   keeps `flannel.1`, its routes and peers, and lets pods talk to the cluster
   over it. The kube-flannel pod keeps running on the node with `--agent-args
-  "--allow-privileged --allow-host-network --allow-host-path ..."`.
+  "--allow-privileged --allow-host-network --allow-host-path ...
+  --allow-capability NET_ADMIN"`.
 - `deploy/migrate.sh` moves a Calico worker too: it keeps felix and bird
   running (bird keeps advertising the block Calico IPAM assigned to the node)
   and accepts pod traffic from the cluster

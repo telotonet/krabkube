@@ -259,8 +259,9 @@ if [[ $CNI == flannel ]]; then
   docker exec "$W" mkdir -p /opt/krab-bin
   docker cp "$BIN/krab" "$W:/opt/krab-bin/krab"
   docker cp "$BIN/youki" "$W:/opt/krab-bin/youki"
+  # kube-flannel adds NET_ADMIN, outside krab's default capability set.
   AA=(--binaries /opt/krab-bin/krab /opt/krab-bin/youki
-      --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin")
+      --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-capability NET_ADMIN")
 fi
 if [[ $CNI == calico ]]; then
   BIN=${KRAB_BENCH_BIN:-}
@@ -269,10 +270,11 @@ if [[ $CNI == calico ]]; then
   docker cp "$BIN/krab" "$W:/opt/krab-bin/krab"
   docker cp "$BIN/youki" "$W:/opt/krab-bin/youki"
   # krab checks every hostPath volume of the Pod, including the ones only the
-  # dropped mount-bpffs init container mounts (/sys/fs, /proc): name all eleven
-  # exact calico.yaml paths, or the pod sits in Init:ContainerCreating.
+  # dropped mount-bpffs init container mounts (/sys/fs, /proc) and policysync's
+  # /var/run/nodeagent: name all twelve exact calico.yaml paths, or the pod
+  # sits in Init:ContainerCreating.
   AA=(--binaries /opt/krab-bin/krab /opt/krab-bin/youki
-      --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/lib/calico --allow-host-path /var/lib/cni/networks --allow-host-path /var/log/calico/cni --allow-host-path /lib/modules --allow-host-path /proc --allow-host-path /sys/fs --allow-host-path /sys/fs/bpf")
+      --agent-args "--allow-privileged --allow-host-network --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-host-path /run/xtables.lock --allow-host-path /var/run/calico --allow-host-path /var/lib/calico --allow-host-path /var/lib/cni/networks --allow-host-path /var/log/calico/cni --allow-host-path /var/run/nodeagent --allow-host-path /lib/modules --allow-host-path /proc --allow-host-path /sys/fs --allow-host-path /sys/fs/bpf")
 fi
 
 drain
@@ -287,6 +289,9 @@ grep -q "kubelet restored" <<<"$out"
 wait_until docker exec "$W" systemctl is-active --quiet kubelet
 echo "Passed automatic rollback"
 
+# Containers krab creates after the move start after this timestamp; a kubelet
+# status written before it (possibly stale "Running") can never pass the gates.
+MIG_MIN=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 docker exec "$CP" kubeadm token create | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}"
 [[ $(runtime) == krab-native://* ]]
 approve() {
@@ -298,14 +303,23 @@ approve() {
 wait_until approve
 if [[ $CNI == ptp ]]; then routes; fi
 kc uncordon w1
+# Ready=True with the named container running since MIG_MIN: proves the pod is
+# live under krab, not a kubelet status left over from before the move.
+cni_ready() {
+  kc -n "$1" get pods -o json --field-selector spec.nodeName=w1 2>/dev/null |
+    jq -e --arg c "$2" --arg t "$MIG_MIN" '
+      [.items[] | select(any(.status.containerStatuses[]?; .name == $c))] |
+      length == 1 and
+      ((.[0].status.containerStatuses | map(select(.name == $c))[0].state.running.startedAt // "") > $t) and
+      (([.[0].status.conditions[] | select(.type == "Ready")][0].status // "") == "True")
+    ' >/dev/null
+}
 if [[ $CNI == flannel ]]; then
-  flannel_pod() { kc -n kube-flannel get pods -o wide --no-headers | awk '$7=="w1"' | grep -q Running; }
-  wait_until flannel_pod
+  wait_until cni_ready kube-flannel kube-flannel
   echo "Passed kube-flannel under krab"
 fi
 if [[ $CNI == calico ]]; then
-  calico_pod() { kc -n kube-system get pods -o wide --no-headers | awk '$7=="w1" && $1 ~ /^calico-node-/' | grep -q Running; }
-  wait_until calico_pod
+  wait_until cni_ready kube-system calico-node
   echo "Passed calico-node under krab"
   # Honest gate for the BGP advertisement: cp must learn w1's pod subnet from
   # bird (via w1's eth0), not from the docker bridge default route; crosses
