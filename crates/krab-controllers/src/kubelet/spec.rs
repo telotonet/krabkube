@@ -1634,6 +1634,7 @@ pub(super) fn container_spec_with_volume_paths(
                 .unwrap_or_default()
                 .to_string()
         }),
+        share_process_namespace: pod["spec"]["shareProcessNamespace"].as_bool() == Some(true),
         cap_add,
         cap_drop,
         privileged,

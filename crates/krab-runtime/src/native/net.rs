@@ -494,7 +494,7 @@ pub struct Net {
     _lock: fs::File,
 }
 
-fn hash10(key: &str) -> String {
+pub(crate) fn hash10(key: &str) -> String {
     super::registry::sha256_hex(key.as_bytes())[..10].to_string()
 }
 

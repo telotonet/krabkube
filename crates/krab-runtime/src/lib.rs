@@ -154,6 +154,7 @@ pub struct ContainerSpec {
     pub dns_nameservers: Vec<String>,
     pub network: Option<String>,
     pub host_network: Option<String>,
+    pub share_process_namespace: bool,
     pub cap_add: Vec<String>,
     pub cap_drop: Vec<String>,
     pub privileged: bool,

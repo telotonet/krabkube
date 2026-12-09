@@ -209,6 +209,7 @@ pub struct Bundle<'a> {
     pub hostname_file: &'a Path,
     pub volume_root: &'a Path,
     pub netns: Option<&'a Path>,
+    pub pidns: Option<&'a Path>,
     pub seccomp: Option<&'a Value>,
 }
 
@@ -603,7 +604,10 @@ pub fn config_json(
         resources["cpu"]["shares"] = json!(shares);
     }
     let mut namespaces = vec![
-        json!({"type": "pid"}),
+        match b.pidns {
+            Some(p) => json!({"type": "pid", "path": p}),
+            None => json!({"type": "pid"}),
+        },
         json!({"type": "ipc"}),
         json!({"type": "uts"}),
         json!({"type": "mount"}),
@@ -988,6 +992,7 @@ mod tests {
             hostname_file: &root.join("hostname"),
             volume_root: &root.join("volumes"),
             netns: None,
+            pidns: None,
             seccomp: None,
         };
         let c = config_json(&spec, &p, &User::default(), &b).unwrap();
@@ -1064,6 +1069,20 @@ mod tests {
                 .any(|n| n["type"] == "network" && n["path"] == "/run/netns/krab-0123456789")
         );
         assert!(!nss.iter().any(|n| n["type"] == "user"));
+        let pid_ns = PathBuf::from("/proc/4242/ns/pid");
+        let with_pid = Bundle {
+            pidns: Some(&pid_ns),
+            ..b
+        };
+        let c3 = config_json(&spec, &p, &User::default(), &with_pid).unwrap();
+        let nss3 = c3["linux"]["namespaces"].as_array().unwrap();
+        let pid_nss: Vec<_> = nss3
+            .iter()
+            .filter(|n| n["type"] == "pid")
+            .collect::<Vec<_>>();
+        assert_eq!(pid_nss.len(), 1);
+        assert_eq!(pid_nss[0]["path"], "/proc/4242/ns/pid");
+        assert!(nss3.iter().any(|n| n["type"] == "ipc"));
         assert_eq!(c["root"]["path"], "rootfs");
         let mut bad = spec.clone();
         bad.mounts = vec![Mount::Tmpfs {
@@ -1227,6 +1246,7 @@ mod tests {
             hostname_file: &root.join("hostname"),
             volume_root: &root.join("volumes"),
             netns: None,
+            pidns: None,
             seccomp: Some(p.value()),
         };
         let c = config_json(&spec, &proc, &User::default(), &b).unwrap();

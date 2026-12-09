@@ -2,6 +2,7 @@ pub mod layer;
 pub mod logfile;
 pub mod net;
 pub mod oci;
+pub mod pause;
 pub mod registry;
 pub mod shim;
 pub mod sys;
@@ -1917,6 +1918,7 @@ impl Runtime for Native {
                 hostname_file: &d.join("hostname"),
                 volume_root: &self.inner.root.join("volumes"),
                 netns: attach.as_ref().map(|a| a.netns.as_path()),
+                pidns: None,
                 seccomp,
             };
             let cfg = oci::config_json(spec, &process, &user, &b)?;

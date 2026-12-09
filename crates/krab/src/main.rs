@@ -1130,6 +1130,7 @@ fn main() {
         "token" => token_cmd(&rest),
         "net-clean" => net_clean_cmd(&rest),
         "shim" => std::process::exit(krab_runtime::native::shim::main(&rest)),
+        "pause" => std::process::exit(krab_runtime::native::pause::main(&rest)),
         "keygen" => keygen_cmd(&rest),
         "rekey" => rekey_cmd(&rest),
         _ => usage(),
