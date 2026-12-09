@@ -54,6 +54,13 @@ start "$W" w1 $SUBNET.3
 if [[ $CNI == flannel ]]; then
   # flannel exits when /proc/sys/net/bridge is missing; the module is host-global.
   for n in "$CP" "$W"; do docker exec "$n" modprobe br_netfilter; done
+  # kindest/node ships ptp/host-local only; flannel's conflist delegates bridge and portmap.
+  for n in "$CP" "$W"; do
+    docker exec "$n" sh -c 'curl -fsSL --retry 3 \
+      https://github.com/containernetworking/plugins/releases/download/v1.8.0/cni-plugins-linux-amd64-v1.8.0.tgz -o /tmp/cni-plugins.tgz &&
+      echo "ab3bda535f9d90766cccc90d3dddb5482003dd744d7f22bcf98186bf8eea8be6  /tmp/cni-plugins.tgz" | sha256sum -c - &&
+      tar -xzf /tmp/cni-plugins.tgz -C /opt/cni/bin && rm /tmp/cni-plugins.tgz'
+  done
 fi
 docker exec "$W" sh -c 'apt-get update -qq && apt-get install -y -qq nftables openssl curl >/dev/null'
 docker cp deploy "$W:/opt/deploy"
