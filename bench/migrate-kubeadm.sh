@@ -10,6 +10,7 @@ NET=$PFX-net
 CP=$PFX-cp
 W=$PFX-w1
 SUBNET=172.33.88
+POD_SUBNET=${POD_SUBNET:-10.42.0.0/16}
 kc() { docker exec "$CP" kubectl --kubeconfig=/etc/kubernetes/admin.conf "$@"; }
 kci() { docker exec -i "$CP" kubectl --kubeconfig=/etc/kubernetes/admin.conf "$@"; }
 
@@ -68,7 +69,7 @@ localAPIEndpoint: {advertiseAddress: $SUBNET.2, bindPort: 6443}
 ---
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: ClusterConfiguration
-networking: {podSubnet: 10.42.0.0/16, serviceSubnet: 10.43.0.0/16}
+networking: {podSubnet: $POD_SUBNET, serviceSubnet: 10.43.0.0/16}
 ---
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
@@ -99,7 +100,8 @@ cni() {
 EOC
 }
 if [[ $CNI == flannel ]]; then
-  curl -fsSL "$FLANNEL_MANIFEST" | kci apply -f -
+  # kube-flannel.yml ships net-conf 10.244.0.0/16; its lease must contain the podSubnet.
+  curl -fsSL "$FLANNEL_MANIFEST" | sed "s|10.244.0.0/16|$POD_SUBNET|" | kci apply -f -
   wait_until kc -n kube-flannel rollout status daemonset/kube-flannel-ds --timeout=30s
 else
   cni cp "$CP"
