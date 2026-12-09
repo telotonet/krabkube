@@ -26,7 +26,7 @@ fn usage() -> ! {
          \x20            [--docker-sock PATH] [--volume-root DIR] [--network NAME] [--allow-host-path PATH]...\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR|auto]\n\
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR] [--static-pods DIR]\n\
-         \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--wireguard] [--wireguard-iface NAME]\n\
+         \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--cluster-cidr6 CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy] [--service-aliases]\n\
          \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-ingress-iface NAME]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR; --native-pod6-cidr auto adopts the IPv6 pod CIDR assigned to the Node)\n\
          \x20  krab agent join --server https://HOST:PORT --token-file FILE --ca-hash sha256:HEX [--data-dir DIR]\n\
@@ -242,6 +242,7 @@ fn agent(args: &[String]) {
     let mut node_name: Option<String> = None;
     let mut node_ip: Option<String> = None;
     let mut cluster_cidr: Option<String> = None;
+    let mut cluster_cidr6: Option<String> = None;
     let mut wireguard = false;
     let mut wg_iface = "wg-krab".to_string();
     let mut wg_port: u16 = 51820;
@@ -288,6 +289,7 @@ fn agent(args: &[String]) {
             "--node-name" => node_name = Some(next_val(&mut rest, &name)),
             "--node-ip" => node_ip = Some(next_val(&mut rest, &name)),
             "--cluster-cidr" => cluster_cidr = Some(next_val(&mut rest, &name)),
+            "--cluster-cidr6" => cluster_cidr6 = Some(next_val(&mut rest, &name)),
             "--wireguard" => wireguard = true,
             "--wireguard-iface" => wg_iface = next_val(&mut rest, &name),
             "--wireguard-port" => {
@@ -450,7 +452,8 @@ fn agent(args: &[String]) {
         || network_policy
         || allow_probe_host
         || !native_ingress.is_empty()
-        || cluster_cidr.is_some();
+        || cluster_cidr.is_some()
+        || cluster_cidr6.is_some();
     if wants_cluster && runtime != "native" {
         eprintln!("krab agent: cluster networking flags require --runtime native");
         std::process::exit(2);
@@ -512,6 +515,17 @@ fn agent(args: &[String]) {
                     );
                     std::process::exit(2);
                 };
+                if cluster_cidr6.is_some() && !wireguard {
+                    eprintln!("krab agent: --cluster-cidr6 requires --wireguard");
+                    std::process::exit(2);
+                }
+                if wireguard && net.pod6.is_some() && cluster_cidr6.is_none() {
+                    eprintln!(
+                        "krab agent: --cluster-cidr6 is required with --wireguard and \
+                         --native-pod6-cidr: pod IPv6 across workers stays unrouted without it"
+                    );
+                    std::process::exit(2);
+                }
                 let mut ingress: Vec<String> = if wireguard {
                     vec![wg_iface.clone()]
                 } else {
@@ -525,11 +539,20 @@ fn agent(args: &[String]) {
                 net = net
                     .with_cluster(cidr, &ingress, cluster_dns)
                     .unwrap_or_else(|e| fail("--cluster-cidr", e));
+                if let Some(cidr6) = &cluster_cidr6 {
+                    net = net
+                        .with_cluster6(cidr6)
+                        .unwrap_or_else(|e| fail("--cluster-cidr6", e));
+                }
+                let cluster6 = net.cluster6.first().copied();
+                let local6 = net.pod6_subnet();
                 opts.probe_hosts = allow_probe_host.then(|| net.cluster[0]);
                 opts.cluster = Some(krab_agent::Cluster {
                     wireguard: wireguard.then(|| krab_agent::WireGuard {
                         cluster_subnet: net.cluster[0],
                         local_subnet: net.subnet,
+                        cluster6,
+                        local6,
                         iface: wg_iface.clone(),
                         port: wg_port,
                         endpoint: wg_endpoint.clone(),

@@ -330,9 +330,18 @@ rules match both families. With `--service-proxy` the ClusterIP DNAT covers
 the IPv6 address of dual-stack Services (on `krab serve`, allocate it with
 `--native-svc6-cidr CIDR`), and with `--cluster-dns` pods get two
 `nameserver` lines in resolv.conf (IPv4 first) and resolve `A` and `AAAA`
-from the node resolver. The mode is IPv4-primary: IPv6 between pods on
-different workers is not routed yet (cross-node traffic stays IPv4), and
-IPv6-only nodes and IPv6 hostPort are not supported (ADR 0011).
+from the node resolver. The mode is IPv4-primary. Between two krab workers a
+Pod reaches another Pod's IPv6 address when you also pass `--cluster-cidr6
+CIDR`: the cluster-wide IPv6 supernet that contains every node's pod IPv6
+subnet. The agent then advertises each peer's `Node.spec.podCIDRs[1]` through
+the WireGuard tunnel (allowed-ips and an `ip -6 route`), admits that supernet
+across the forward chain, and leaves pod-to-pod IPv6 un-masqueraded inside it,
+so a peer keeps its real address and NetworkPolicy still applies. Without
+`--cluster-cidr6` the tunnel carries only IPv4 and cross-node traffic stays
+IPv4, as before. `--cluster-cidr6` is refused without `--wireguard`, and an
+IPv6 worker in a WireGuard mesh is refused without it, so a mesh never
+silently drops the second family. IPv6-only nodes and IPv6 hostPort are not
+supported (ADR 0011).
 
 ## NodePort
 

@@ -31,6 +31,8 @@ use std::time::Duration;
 pub struct WireGuard {
     pub cluster_subnet: krab_runtime::native::net::Subnet,
     pub local_subnet: krab_runtime::native::net::Subnet,
+    pub cluster6: Option<krab_runtime::native::net::Subnet6>,
+    pub local6: Option<krab_runtime::native::net::Subnet6>,
     pub iface: String,
     pub port: u16,
     pub endpoint: Option<String>,
@@ -333,6 +335,8 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             let o = wg::Opts {
                 cluster_subnet: w.cluster_subnet,
                 local_subnet: w.local_subnet,
+                cluster6: w.cluster6,
+                local6: w.local6,
                 iface: w.iface.clone(),
                 port: w.port,
                 endpoint: w.endpoint.clone(),

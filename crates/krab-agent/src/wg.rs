@@ -1,11 +1,12 @@
 use crate::client::Client;
 use crate::watcher::{self, Msg};
 use krab_controllers::util::{name, s};
-use krab_runtime::native::net::Subnet;
+use krab_runtime::native::net::{Subnet, Subnet6};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -21,6 +22,8 @@ pub const ENDPOINT: &str = "krab.io/wg-endpoint";
 pub struct Opts {
     pub cluster_subnet: Subnet,
     pub local_subnet: Subnet,
+    pub cluster6: Option<Subnet6>,
+    pub local6: Option<Subnet6>,
     pub iface: String,
     pub port: u16,
     pub endpoint: Option<String>,
@@ -34,6 +37,7 @@ pub struct Peer {
     pub key: String,
     pub endpoint: String,
     pub cidr: String,
+    pub cidr6: String,
     pub src: String,
 }
 
@@ -79,6 +83,27 @@ pub fn peers_from_nodes(nodes: &BTreeMap<String, Value>, me: &str, port: u16) ->
         if key.is_empty() || cidr.is_empty() {
             continue;
         }
+        let cidr6 = node["spec"]["podCIDRs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|c| *c != cidr)
+            .find_map(|c| {
+                let address = c.split_once('/').map(|(a, _)| a).unwrap_or(c);
+                if address.parse::<Ipv6Addr>().is_err() {
+                    return None;
+                }
+                if Subnet6::parse(c).is_some() {
+                    Some(c.to_string())
+                } else {
+                    eprintln!(
+                        "krab-agent: wireguard: node {n} has a non-canonical pod IPv6 CIDR {c:?}, ignoring it"
+                    );
+                    None
+                }
+            })
+            .unwrap_or_default();
         let ips: Vec<&str> = node["status"]["addresses"]
             .as_array()
             .into_iter()
@@ -110,7 +135,10 @@ pub fn peers_from_nodes(nodes: &BTreeMap<String, Value>, me: &str, port: u16) ->
             }
             e => e.to_string(),
         };
-        if out.iter().any(|p| p.key == key || p.cidr == cidr) {
+        if out
+            .iter()
+            .any(|p| p.key == key || p.cidr == cidr || (!cidr6.is_empty() && p.cidr6 == cidr6))
+        {
             eprintln!(
                 "krab-agent: wireguard: node {n} repeats the key or pod CIDR of another node, ignoring it"
             );
@@ -120,6 +148,7 @@ pub fn peers_from_nodes(nodes: &BTreeMap<String, Value>, me: &str, port: u16) ->
             key: key.to_string(),
             endpoint,
             cidr: cidr.to_string(),
+            cidr6,
             src,
         });
     }
@@ -196,6 +225,34 @@ fn peer_cidr_ok(cidr: &str, cluster: Subnet, local: Subnet) -> bool {
             && cluster.contains(peer.base.into())
             && !local.overlaps(&peer)
     })
+}
+
+/// A peer's pod IPv6 CIDR may only be routed when the operator configured
+/// both ends of the supernet (`--cluster-cidr6` and this node's
+/// `--native-pod6-cidr`): inside the cluster, no wider than the cluster, and
+/// never overlapping the node's own pod subnet.
+fn peer_cidr6_ok(cidr6: &str, cluster: Subnet6, local: Subnet6) -> bool {
+    Subnet6::parse(cidr6).is_some_and(|peer| {
+        peer.prefix >= cluster.prefix
+            && cluster.contains(Ipv6Addr::from(peer.base))
+            && !local.overlaps(&peer)
+    })
+}
+
+/// Without both configured supernets the v6 routes would hijack traffic the
+/// operator did not ask to carry, and an out-of-cluster or self-overlapping
+/// peer subnet would blackhole or loop the mesh. Drop those routes so the
+/// tunnel stays v4-only for that peer, exactly as before the flag existed.
+fn gate_v6(peers: &mut [Peer], cluster6: Option<Subnet6>, local6: Option<Subnet6>) {
+    let keep = match (cluster6, local6) {
+        (Some(c), Some(l)) => Some((c, l)),
+        _ => None,
+    };
+    for p in peers {
+        if !p.cidr6.is_empty() && !keep.is_some_and(|(c, l)| peer_cidr6_ok(&p.cidr6, c, l)) {
+            p.cidr6.clear();
+        }
+    }
 }
 
 fn rp_filter_path(dev: &str) -> PathBuf {
@@ -334,7 +391,9 @@ fn apply_msg(m: Msg, nodes: &mut BTreeMap<String, Value>, pins: &mut BTreeMap<St
     }
 }
 
-async fn current(iface: &str) -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
+async fn current(
+    iface: &str,
+) -> io::Result<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> {
     let peers: BTreeSet<String> = run_cmd("wg", &["show", iface, "peers"], None)
         .await?
         .lines()
@@ -347,7 +406,18 @@ async fn current(iface: &str) -> io::Result<(BTreeSet<String>, BTreeSet<String>)
         .filter(|c| cidr_ok(c))
         .map(str::to_string)
         .collect();
-    Ok((peers, routes))
+    let routes6: BTreeSet<String> = run_cmd("ip", &["-6", "route", "show", "dev", iface], None)
+        .await?
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        // The kernel keeps an fe80::/64 route on every up interface; it
+        // is not a pod route and must survive reconciliation.
+        .filter(|c| {
+            Subnet6::parse(c).is_some_and(|n| !Ipv6Addr::from(n.base).is_unicast_link_local())
+        })
+        .map(str::to_string)
+        .collect();
+    Ok((peers, routes, routes6))
 }
 
 fn endpoint_host(endpoint: &str) -> String {
@@ -365,6 +435,9 @@ fn endpoint_host(endpoint: &str) -> String {
 fn allowed_ips(p: &Peer) -> String {
     let ep = endpoint_host(&p.endpoint);
     let mut out = vec![p.cidr.clone()];
+    if !p.cidr6.is_empty() {
+        out.push(p.cidr6.clone());
+    }
     for host in [p.src.as_str(), ep.as_str()] {
         if host.is_empty()
             || host.parse::<std::net::Ipv4Addr>().is_err()
@@ -387,7 +460,7 @@ pub async fn reconcile(
     want: &[Peer],
     warned: &mut BTreeSet<String>,
 ) -> io::Result<()> {
-    let (have_peers, have_routes) = current(iface).await?;
+    let (have_peers, have_routes, have_routes6) = current(iface).await?;
     let (want, bad) = split_valid(want);
     for p in want.iter() {
         warned.remove(&p.key);
@@ -419,6 +492,14 @@ pub async fn reconcile(
         )
         .await?;
         run_cmd("ip", &["route", "replace", &p.cidr, "dev", iface], None).await?;
+        if !p.cidr6.is_empty() {
+            run_cmd(
+                "ip",
+                &["-6", "route", "replace", &p.cidr6, "dev", iface],
+                None,
+            )
+            .await?;
+        }
     }
     let keys: BTreeSet<&str> = want.iter().map(|p| p.key.as_str()).collect();
     for k in have_peers.iter().filter(|k| !keys.contains(k.as_str())) {
@@ -427,6 +508,14 @@ pub async fn reconcile(
     let cidrs: BTreeSet<&str> = want.iter().map(|p| p.cidr.as_str()).collect();
     for c in have_routes.iter().filter(|c| !cidrs.contains(c.as_str())) {
         run_cmd("ip", &["route", "del", c, "dev", iface], None).await?;
+    }
+    let cidrs6: BTreeSet<&str> = want
+        .iter()
+        .map(|p| p.cidr6.as_str())
+        .filter(|c| !c.is_empty())
+        .collect();
+    for c in have_routes6.iter().filter(|c| !cidrs6.contains(c.as_str())) {
+        run_cmd("ip", &["-6", "route", "del", c, "dev", iface], None).await?;
     }
     Ok(())
 }
@@ -513,6 +602,7 @@ async fn mesh(
         }
         let mut peers = peers_from_nodes(&nodes, &o.node, o.port);
         peers.retain(|p| peer_cidr_ok(&p.cidr, o.cluster_subnet, o.local_subnet));
+        gate_v6(&mut peers, o.cluster6, o.local6);
         if let Err(e) = reconcile(&o.iface, &peers, &mut warned).await {
             eprintln!("krab-agent: wireguard: {e}");
         }
@@ -613,6 +703,7 @@ mod tests {
             key: k.into(),
             endpoint: endpoint.into(),
             cidr: cidr.into(),
+            cidr6: String::new(),
             src: String::new(),
         };
         let peers = vec![
@@ -635,6 +726,7 @@ mod tests {
             key: K.into(),
             endpoint: endpoint.into(),
             cidr: cidr.into(),
+            cidr6: String::new(),
             src: src.into(),
         };
         assert_eq!(
@@ -654,6 +746,160 @@ mod tests {
             allowed_ips(&peer("10.42.1.0/24", "fd00::2", "")),
             "10.42.1.0/24"
         );
+    }
+
+    #[test]
+    fn allowed_ips_carry_the_pod_v6_cidr_too() {
+        let p = Peer {
+            key: K.into(),
+            endpoint: "10.0.0.2:51820".into(),
+            cidr: "10.42.1.0/24".into(),
+            cidr6: "fd00:10:244:1::/64".into(),
+            src: "10.0.0.2".into(),
+        };
+        assert_eq!(
+            allowed_ips(&p),
+            "10.42.1.0/24,fd00:10:244:1::/64,10.0.0.2/32"
+        );
+    }
+
+    #[test]
+    fn pod_cidr6_follows_the_nodes_dual_stack_assignment() {
+        let k2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let k3 = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=";
+        let mut m = BTreeMap::new();
+        m.insert(
+            "dual".into(),
+            json!({"metadata": {"name": "dual", "annotations": {PUBKEY: K}},
+                "spec": {"podCIDR": "10.42.1.0/24", "podCIDRs": ["10.42.1.0/24", "fd00:10:244:1::/64"]},
+                "status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.2"}]}}),
+        );
+        m.insert(
+            "v4only".into(),
+            node("v4only", k2, "10.42.2.0/24", "10.0.0.3", None),
+        );
+        m.insert(
+            "broken6".into(),
+            json!({"metadata": {"name": "broken6", "annotations": {PUBKEY: k3}},
+                "spec": {"podCIDR": "10.42.3.0/24", "podCIDRs": ["10.42.3.0/24", "fd00:10:244:1:80::/64"]},
+                "status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.4"}]}}),
+        );
+        let p = peers_from_nodes(&m, "me", 51820);
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].cidr, "10.42.3.0/24");
+        assert_eq!(
+            p[0].cidr6, "",
+            "a non-canonical v6 CIDR must not ride the tunnel"
+        );
+        assert_eq!(p[1].cidr6, "fd00:10:244:1::/64");
+        assert_eq!(p[2].cidr6, "");
+    }
+
+    #[test]
+    fn duplicate_pod_v6_cidrs_are_dropped() {
+        let k2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let mut m = BTreeMap::new();
+        m.insert(
+            "a".into(),
+            json!({"metadata": {"name": "a", "annotations": {PUBKEY: K}},
+                "spec": {"podCIDR": "10.42.1.0/24", "podCIDRs": ["10.42.1.0/24", "fd00:10:244:1::/64"]},
+                "status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.2"}]}}),
+        );
+        m.insert(
+            "b".into(),
+            json!({"metadata": {"name": "b", "annotations": {PUBKEY: k2}},
+                "spec": {"podCIDR": "10.42.2.0/24", "podCIDRs": ["10.42.2.0/24", "fd00:10:244:1::/64"]},
+                "status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.3"}]}}),
+        );
+        let p = peers_from_nodes(&m, "me", 51820);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].cidr, "10.42.1.0/24");
+    }
+
+    #[test]
+    fn peer_v6_routes_stay_in_the_cluster_and_avoid_the_local_subnet() {
+        let cluster = Subnet6::parse("fd00:10:244::/48").unwrap();
+        let local = Subnet6::parse("fd00:10:244:1::/64").unwrap();
+        assert!(peer_cidr6_ok("fd00:10:244:2::/64", cluster, local));
+        assert!(peer_cidr6_ok("fd00:10:244:2::/70", cluster, local));
+        for prefix in [
+            "fd00:10:244:1::/64",
+            "fd00:10:244:1::/65",
+            "fd00:10:245::/48",
+            "fd00:10::/32",
+            "::/0",
+            "fd00:10:244:1:80::/64",
+            "10.42.1.0/24",
+        ] {
+            assert!(!peer_cidr6_ok(prefix, cluster, local), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn gate_v6_strips_routes_without_the_configured_supernets() {
+        let mk = |cidr6: &str| Peer {
+            key: K.into(),
+            endpoint: "10.0.0.2:51820".into(),
+            cidr: "10.42.1.0/24".into(),
+            cidr6: cidr6.into(),
+            src: "10.0.0.2".into(),
+        };
+        let cluster = Subnet6::parse("fd00:10:244::/48");
+        let local = Subnet6::parse("fd00:10:244:1::/64");
+
+        // Both supernets configured: the in-cluster route survives, the
+        // out-of-cluster and self-overlapping ones are dropped.
+        let mut peers = vec![
+            mk("fd00:10:244:2::/64"),
+            mk("fd00:10:245::/48"),
+            mk("fd00:10:244:1::/64"),
+        ];
+        gate_v6(&mut peers, cluster, local);
+        assert_eq!(peers[0].cidr6, "fd00:10:244:2::/64");
+        assert_eq!(peers[1].cidr6, "");
+        assert_eq!(peers[2].cidr6, "");
+
+        // Missing either end of the supernet keeps the mesh purely v4.
+        for pair in [(cluster, None), (None, local), (None, None)] {
+            let mut peers = vec![mk("fd00:10:244:2::/64")];
+            gate_v6(&mut peers, pair.0, pair.1);
+            assert_eq!(peers[0].cidr6, "", "{pair:?}");
+        }
+
+        // A peer with no IPv6 at all is untouched.
+        let mut peers = vec![mk("")];
+        gate_v6(&mut peers, cluster, local);
+        assert_eq!(peers[0].cidr6, "");
+    }
+
+    #[test]
+    fn subnet6_parses_canonical_networks_only() {
+        assert_eq!(
+            Subnet6::parse("fd00:10:244:1::/64").map(|n| n.to_string()),
+            Some("fd00:10:244:1::/64".into())
+        );
+        assert_eq!(
+            Subnet6::parse("FD00::/8").map(|n| n.to_string()),
+            Some("fd00::/8".into())
+        );
+        assert!(Subnet6::parse("::/0").is_some());
+        assert!(Subnet6::parse("::1/128").is_some());
+        for bad in [
+            "fd00::1/64",
+            "fd00::/129",
+            "fd00::",
+            "10.0.0.0/8",
+            "fd00:10:244:1:80::/64",
+            "fd00::-/8",
+        ] {
+            assert_eq!(Subnet6::parse(bad), None, "{bad}");
+        }
+        let cluster = Subnet6::parse("fd00:10:244::/48").unwrap();
+        assert!(cluster.contains("fd00:10:244:ff::9".parse().unwrap()));
+        assert!(!cluster.contains("fd00:10:245::1".parse().unwrap()));
+        assert!(cluster.overlaps(&Subnet6::parse("fd00:10:244:9::/64").unwrap()));
+        assert!(Subnet6::parse("fd00:10::/32").unwrap().overlaps(&cluster));
+        assert!(!cluster.overlaps(&Subnet6::parse("fd00:11::/48").unwrap()));
     }
 
     #[test]
@@ -886,6 +1132,8 @@ mod mesh_tests {
         Opts {
             cluster_subnet: Subnet::parse_pod("10.42.0.0/16").unwrap(),
             local_subnet: Subnet::parse_pod("10.1.0.0/16").unwrap(),
+            cluster6: None,
+            local6: None,
             iface: "krab-wg9".into(),
             port: 51820,
             endpoint: endpoint.map(str::to_string),

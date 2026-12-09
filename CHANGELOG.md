@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `krab agent --cluster-cidr6 CIDR` routes pod IPv6 across krab workers:
+  each peer's `Node.spec.podCIDRs[1]` joins the WireGuard tunnel
+  (allowed-ips and routes), the supernet crosses the forward chain and stays
+  un-masqueraded, and NetworkPolicy keeps matching the traffic. The flag is
+  required when `--wireguard` runs with `--native-pod6-cidr`; without it the
+  mesh stays IPv4-only, as before.
 - `/stats/summary` on the agent carries the node root filesystem in the
   kubelet Summary API `fs` section: capacity, available and used bytes and
   inode counters. Filesystem counters exist only there, as on kubelet.
