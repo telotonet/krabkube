@@ -17,7 +17,13 @@ HA=${HA:-0}
 CSI_BENCH=${CSI_BENCH:-}
 REGISTRY_BENCH=${REGISTRY_BENCH:-}
 PCR_BENCH=${PCR_BENCH:-0}
+DUAL6=${DUAL6:-0}
 [[ "$RSS_PODS" =~ ^(0|[1-9][0-9]?)$ ]]
+if [[ "$DUAL6" != [01] ]]; then echo "DUAL6 must be 0 or 1" >&2; exit 1; fi
+if [[ "$DUAL6" == 1 && ( "$JOIN" == 1 || "$TOP" == 1 || "$HA" == 1 || "$NODEAUTH" == 1 || -n "$CSI_BENCH" || -n "$REGISTRY_BENCH" || "$PCR_BENCH" == 1 || "$RSS_PODS" != 0 || "${SECURITY_CASES:-0}" == 1 ) ]]; then
+  echo "DUAL6 runs standalone on plain kubeconfig credentials" >&2
+  exit 1
+fi
 SERVER=krab-net-server-$$
 NETWORK=krab-net-test-$$
 NODE=krab-net-node-$$
@@ -122,6 +128,9 @@ if [[ "$HA" == 1 ]]; then
   server_args+=(--tls-san "$HAP")
 fi
 [[ -n "$JOIN_ARGS" ]] && server_args+=($JOIN_ARGS)
+if [[ "$DUAL6" == 1 ]]; then
+  server_args+=(--cluster-cidr=10.42.0.0/16,fd00:10:244::/63 --service-cidr=10.43.0.0/16,fd00:10:96::/112)
+fi
 [[ -n "${K3S_EXTRA:-}" ]] && server_args+=($K3S_EXTRA)
 server_cmd=(server "${server_args[@]}")
 if [[ "$HA" == 1 ]]; then
@@ -325,6 +334,10 @@ for n in a b; do
   fi
   csi_mount=()
   csi_args=()
+  dual6_args=()
+  if [[ "$DUAL6" == 1 ]]; then
+    dual6_args=(--native-pod6-cidr auto --cluster-cidr6 fd00:10:244::/63 --network-policy)
+  fi
   if [[ "$CSI_BENCH" == mounted && "$n" == a ]]; then
     csi_mount=(-v "${CSI_DRIVER_BINARY:?path to CSI hostpathplugin}:/usr/local/bin/hostpathplugin:ro")
     csi_args=(--csi-driver hostpath.csi.k8s.io --csi-socket /data/csi-fixture/driver.sock)
@@ -357,7 +370,7 @@ export SSL_CERT_FILE=/data/ca-bundle.pem
     sh -ec "$agent_entry" sh \
     krab agent "${mode_args[@]}" --node-name node-$n --runtime native --youki /usr/local/bin/youki \
     --native-root /data/native --volume-root /data/volumes --serving-dir /data/serving "${auth_args[@]}" \
-    "${control_args[@]}" "${top_args[@]}" "${csi_args[@]}" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
+    "${control_args[@]}" "${top_args[@]}" "${dual6_args[@]}" "${csi_args[@]}" --native-subnet auto --cluster-cidr 10.42.0.0/16 --wireguard --service-proxy --cluster-dns >/dev/null
 done
 node_registered() { kc get node "$1" >/dev/null 2>&1; }
 for n in a b; do
@@ -677,7 +690,7 @@ dump_net_state() {
   for n in a b; do
     if docker inspect --type container "${NODE}-$n" >/dev/null 2>&1; then
       echo "node-$n net state:"
-      docker exec "${NODE}-$n" sh -c 'ip -4 addr show; ip -4 route show; wg show; nft list ruleset' 2>&1 \
+      docker exec "${NODE}-$n" sh -c 'ip -4 addr show; ip -4 route show; ip -6 addr show; ip -6 route show; wg show; nft list ruleset' 2>&1 \
         | sed "s/^/[node-$n] /"
       echo "node-$n reverse-path filters and counters:"
       docker exec "${NODE}-$n" sh -c \
@@ -942,6 +955,152 @@ wait "$PUMP" || true
 kc delete pod udp1 udp2 --ignore-not-found --wait=true
 kc delete svc/udp --ignore-not-found --wait=true
 echo "Passed UDP service flow cleanup when an endpoint is removed"
+
+if [[ "$DUAL6" == 1 ]]; then
+  for n in a b; do
+    cidr6=$(kc get node "node-$n" -o jsonpath='{.spec.podCIDRs[1]}')
+    [[ -n "$cidr6" ]] || {
+      echo "node-$n has no IPv6 pod CIDR in spec.podCIDRs" >&2
+      kc get node "node-$n" -o jsonpath='{.spec.podCIDR} {.spec.podCIDRs}' >&2
+      exit 1
+    }
+    echo "node-$n pod CIDRs: $(kc get node "node-$n" -o jsonpath='{.spec.podCIDR} {.spec.podCIDRs}')"
+  done
+
+  # The agent refuses --wireguard with a pod IPv6 subnet but no cluster IPv6
+  # supernet, and refuses the supernet without the mesh. Both gates must exit 2
+  # before the agent registers the Node or opens any netns.
+  gate_rejects() {
+    local desc=$1 rc=0 out
+    shift
+    out=$(docker exec "${NODE}-a" /usr/local/bin/krab agent "$@" 2>&1) || rc=$?
+    if [[ "$rc" != 2 || "$out" != *"--cluster-cidr6"* ]]; then
+      echo "$desc: expected exit 2 mentioning --cluster-cidr6, got exit $rc" >&2
+      echo "$out" >&2
+      exit 1
+    fi
+    echo "Passed the startup gate: $desc"
+  }
+  gate_rejects "WireGuard pod IPv6 without --cluster-cidr6" \
+    --kubeconfig /cfg/kubeconfig --node-name dual6-gate --runtime native \
+    --youki /usr/local/bin/youki --native-root /data/dual6-gate --native-subnet 10.42.99.0/24 \
+    --native-pod6-cidr fd00:10:244:fe00::/64 --cluster-cidr 10.42.99.0/24 --wireguard
+  gate_rejects "--cluster-cidr6 without --wireguard" \
+    --kubeconfig /cfg/kubeconfig --node-name dual6-gate --runtime native \
+    --youki /usr/local/bin/youki --native-root /data/dual6-gate --native-subnet 10.42.99.0/24 \
+    --cluster-cidr 10.42.99.0/24 --cluster-cidr6 fd00:10:244::/63 --service-proxy
+
+  kci apply -f - >/dev/null <<EOY
+apiVersion: v1
+kind: Pod
+metadata: {name: web6, labels: {app: web6}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-b}
+  containers:
+  - name: c
+    image: $BB
+    command: ["sh", "-c", "(while :; do timeout 30 nc -6 -l -p 8080 -e 'echo web6'; done) & while :; do timeout 30 nc -6 -u -w 2 -l -p 9091 | tr a-z A-Z; done"]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: client6, labels: {app: client6}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: node-a}
+  containers:
+  - name: c
+    image: $BB
+    command: ["sleep", "3600"]
+EOY
+  kc wait --for=condition=Ready pod/web6 pod/client6 --timeout=240s
+  WEB6=$(kc get pod web6 -o jsonpath='{.status.podIPs[1]}')
+  CLIENT6=$(kc get pod client6 -o jsonpath='{.status.podIPs[1]}')
+  if [[ "$WEB6" != *:* || "$CLIENT6" != *:* ]]; then
+    echo "web6 and client6 must publish a secondary IPv6 podIP, got '$WEB6' and '$CLIENT6'" >&2
+    exit 1
+  fi
+  if [[ "$(kc get pod web6 -o jsonpath='{.status.podIP}')" != "$(kc get pod web6 -o jsonpath='{.status.podIPs[0]}')" ]]; then
+    echo "IPv4 must stay the primary podIP of a dual-stack Pod" >&2
+    exit 1
+  fi
+  RB6=$(kc get node node-b -o jsonpath='{.spec.podCIDRs[1]}')
+  RA6=$(kc get node node-a -o jsonpath='{.spec.podCIDRs[1]}')
+  if ! docker exec "${NODE}-a" ip -6 route show | grep -qF "${RB6%%/*}"; then
+    echo "node-a has no pod IPv6 route for $RB6:" >&2
+    docker exec "${NODE}-a" ip -6 route show >&2
+    exit 1
+  fi
+  if ! docker exec "${NODE}-b" ip -6 route show | grep -qF "${RA6%%/*}"; then
+    echo "node-b has no pod IPv6 route for $RA6:" >&2
+    docker exec "${NODE}-b" ip -6 route show >&2
+    exit 1
+  fi
+  for n in a b; do
+    echo "node-$n wg allowed-ips: $(docker exec "${NODE}-$n" wg show wg-krab allowed-ips | tr '\n' ' ')"
+  done
+  echo "Cross-node IPv6 probe: client6 $CLIENT6 -> web6 $WEB6"
+  v6_tcp() { [[ "$(kc exec client6 -- sh -c "echo | nc -6 -w 3 $WEB6 8080" 2>/dev/null)" == web6 ]]; }
+  v6_udp() { [[ "$(kc exec client6 -- sh -c "echo ping | nc -6 -u -w 3 $WEB6 9091" 2>/dev/null)" == PING ]]; }
+  wait_until v6_tcp
+  wait_until v6_udp
+  # The reply only reaches the client when the answer goes back to the pod's own
+  # IPv6, but capture the arrival on the destination to prove the mesh neither
+  # SNATs nor tunnels pod IPv6 through a foreign source.
+  pid=$(docker inspect -f '{{.State.Pid}}' "${NODE}-b")
+  sudo -n nsenter -n -t "$pid" timeout 15 tcpdump -nn -q -l -i any "ip6 and (tcp port 8080 or udp port 9091)" -c 40 >"$TMP/tcpdump-v6.txt" 2>&1 &
+  sleep 1
+  wait_until v6_tcp
+  wait_until v6_udp
+  wait $! || true
+  if ! grep -q "IP6 $CLIENT6\." "$TMP/tcpdump-v6.txt"; then
+    echo "No web6 request arrived on node-b from the client pod address $CLIENT6:" >&2
+    sed "s/^/[node-b] /" "$TMP/tcpdump-v6.txt" >&2
+    exit 1
+  fi
+  foreign=$(grep -oE 'IP6 [0-9a-f:]+[0-9a-f]' "$TMP/tcpdump-v6.txt" | awk '{print $2}' | sort -u | grep -v -e "^$CLIENT6$" -e "^$WEB6$" || true)
+  if [[ -n "$foreign" ]]; then
+    echo "Pod IPv6 reached the peer node rewritten as: $foreign" >&2
+    sed "s/^/[node-b] /" "$TMP/tcpdump-v6.txt" >&2
+    exit 1
+  fi
+  echo "Passed cross-node pod TCP and UDP over IPv6 from the honest pod address"
+  kci apply -f - >/dev/null <<'EOY'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: web6-isolated}
+spec:
+  podSelector: {matchLabels: {app: web6}}
+  policyTypes: [Ingress]
+EOY
+  v6_down() { ! v6_tcp && ! v6_tcp && ! v6_udp; }
+  wait_until v6_down
+  kci apply -f - >/dev/null <<'EOY'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: web6-from-client6}
+spec:
+  podSelector: {matchLabels: {app: web6}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{podSelector: {matchLabels: {app: client6}}}]
+    ports: [{port: 8080, protocol: TCP}, {port: 9091, protocol: UDP}]
+EOY
+  wait_until v6_tcp
+  wait_until v6_udp
+  kc delete networkpolicy web6-isolated web6-from-client6 --wait=true
+  wait_until v6_tcp
+  echo "Passed the NetworkPolicy enforcement of pod IPv6 traffic: deny cut the cross-node path, allow restored it"
+  WBIP=$(kc get pod web -o jsonpath='{.status.podIP}')
+  if [[ "$(kc exec client -- wget -qO- -T 5 "http://$WBIP:8080/hostname")" != web ]]; then
+    echo "The cross-node IPv4 Pod path regressed next to the IPv6 mesh" >&2
+    exit 1
+  fi
+  if [[ "$(docker exec "${NODE}-a" wget -qO- -T 5 "http://$WBIP:8080/hostname" 2>/dev/null)" != web ]]; then
+    echo "The node-to-pod IPv4 path regressed next to the IPv6 mesh" >&2
+    exit 1
+  fi
+  echo "Passed the IPv4 path next to the pod IPv6 mesh"
+  for n in a b; do echo "RSS node-$n after IPv6 checks: $(rss ${NODE}-$n) KiB"; done
+fi
 
 if [[ "$TOP" == 1 ]]; then
   source ./prometheus-scrape.sh
