@@ -1101,7 +1101,7 @@ mod tests {
 
     struct HammerState {
         t0: std::time::Instant,
-        deletes: Vec<f64>,
+        deletes: Vec<(String, f64)>,
         posts: Vec<f64>,
         fail_deletes: bool,
         stale: Option<Value>,
@@ -1146,7 +1146,8 @@ mod tests {
                 None => Ok(hammer_json(404, &json!({"kind": "Status", "code": 404}))),
             },
             ("DELETE", p) if p.starts_with("/api/v1/namespaces/default/pods/") => {
-                st.deletes.push(elapsed);
+                let pod = p["/api/v1/namespaces/default/pods/".len()..].to_string();
+                st.deletes.push((pod, elapsed));
                 if st.fail_deletes {
                     return Ok(hammer_json(500, &json!({"kind": "Status", "code": 500})));
                 }
@@ -1247,7 +1248,7 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         handle.abort();
-        let deletes: Vec<f64> = {
+        let deletes: Vec<(String, f64)> = {
             let st = api.state.lock().unwrap();
             st.deletes.clone()
         };
@@ -1257,13 +1258,38 @@ mod tests {
              backoff, not a full retry every 300 ms",
             deletes.len()
         );
-        let late = timeline(&deletes, 1.5);
-        let gap = longest_gap(&late);
-        assert!(
-            gap > 1.0,
-            "late retries stayed ~300 ms apart (longest gap {gap:.2} s): entries must double \
-             their schedule, not re-fire every tick"
-        );
+        // The contract is per entry, not per timeline: 50 correctly backed-off
+        // chains interleave into a dense merged timeline whose longest gap can
+        // stay small under load. Each entry's own gaps have a hard floor — the
+        // client arms the next due at response time plus the delay, and the
+        // server stamps the request after it arrived — so load can only widen
+        // a gap, never shrink it below the doubling schedule.
+        for i in 0..50 {
+            let key = format!("pod-{i}");
+            let mut times: Vec<f64> = deletes
+                .iter()
+                .filter(|(pod, _)| *pod == key)
+                .map(|(_, at)| *at)
+                .collect();
+            times.sort_by(|a, b| a.total_cmp(b));
+            let fired = times.len();
+            assert!(
+                fired >= 3,
+                "pod-{i} fired {fired} delete attempts in 6 s: the first retries (0.3 s, \
+                 0.6 s) must land well inside the window",
+            );
+            for (g, win) in times.windows(2).enumerate() {
+                let gap = win[1] - win[0];
+                let retry_no = g + 1;
+                let floor = 0.3 * 2f64.powi(g as i32) * 0.9;
+                assert!(
+                    gap >= floor,
+                    "pod-{i} retry {retry_no} fired after {gap:.2} s, floor {floor:.2} s: \
+                     each entry must double its own schedule (0.3 s, 0.6 s, 1.2 s ...), \
+                     not re-fire every tick"
+                );
+            }
+        }
     }
 
     // The mirror retake wake (T318) must not degrade into a hammer when the
