@@ -75,6 +75,8 @@ struct Meta {
     cpu_quota_override: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory_limit_override: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pidns_key: Option<String>,
 }
 
 impl Meta {
@@ -295,6 +297,26 @@ fn pod_key(labels: &BTreeMap<String, String>) -> io::Result<String> {
     Ok(format!("{ns}/{pod}"))
 }
 
+/// Point the bundle's PID namespace at the pod's current holder. The holder pid
+/// can change while the container stays created (the holder died and a restart
+/// starts a new one), so the path is re-resolved before every youki create.
+fn set_pid_namespace(config: &mut Value, path: &Path) -> io::Result<bool> {
+    let want = path.display().to_string();
+    let namespaces = config
+        .pointer_mut("/linux/namespaces")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| io::Error::other("invalid OCI namespaces"))?;
+    let pid = namespaces
+        .iter_mut()
+        .find(|n| n["type"] == "pid")
+        .ok_or_else(|| io::Error::other("the bundle has no PID namespace entry"))?;
+    if pid["path"].as_str() == Some(want.as_str()) {
+        return Ok(false);
+    }
+    pid["path"] = want.into();
+    Ok(true)
+}
+
 impl Native {
     pub fn new(root: impl Into<PathBuf>, youki: impl Into<PathBuf>) -> io::Result<Self> {
         Self::new_with(root, youki, None)
@@ -368,6 +390,12 @@ impl Native {
             }),
         };
         me.load();
+        let keep: BTreeSet<String> = me
+            .lock()
+            .values()
+            .filter_map(|e| e.meta.pidns_key.as_deref().map(pause::holder_name))
+            .collect();
+        pause::gc_orphans(&me.inner.root, &keep);
         if let Some(n) = &me.inner.net {
             let (live, running, owners) = {
                 let g = me.lock();
@@ -888,6 +916,24 @@ impl Native {
                 &self.bundle_config(id),
                 &serde_json::to_vec(&config).map_err(io::Error::other)?,
             )?;
+        }
+        if let Some(key) = &meta.pidns_key {
+            // The holder started at create time may be gone by now: resolve the
+            // live one and point the bundle at it before youki joins the path.
+            let root = self.inner.root.clone();
+            let key = key.clone();
+            let uid = meta.labels.get("krab.io/uid").cloned().unwrap_or_default();
+            let ns = tokio::task::spawn_blocking(move || pause::ensure(&root, &key, &uid))
+                .await
+                .map_err(io::Error::other)??;
+            let mut config: Value = serde_json::from_slice(&fs::read(self.bundle_config(id))?)
+                .map_err(io::Error::other)?;
+            if set_pid_namespace(&mut config, &ns)? {
+                write_atomic(
+                    &self.bundle_config(id),
+                    &serde_json::to_vec(&config).map_err(io::Error::other)?,
+                )?;
+            }
         }
         let id = id.to_string();
         let _ = self.youki_status(&["delete", "--force", &id]).await;
@@ -1808,18 +1854,21 @@ impl Runtime for Native {
             .net
             .clone()
             .filter(|_| spec.host_network.is_none());
-        let attach = match pod_net {
-            Some(n) => {
-                let key = pod_key(&spec.labels)?;
-                let uid = spec.labels.get("krab.io/uid").cloned().unwrap_or_default();
+        let pod_key = (pod_net.is_some() || spec.share_process_namespace)
+            .then(|| pod_key(&spec.labels))
+            .transpose()?;
+        let uid = spec.labels.get("krab.io/uid").cloned().unwrap_or_default();
+        let attach = match (pod_net, &pod_key) {
+            (Some(n), Some(key)) => {
+                let (k, u) = (key.clone(), uid.clone());
                 let (aid, ports) = (id.clone(), spec.ports.clone());
                 Some(
-                    tokio::task::spawn_blocking(move || n.attach(&key, &aid, &uid, &ports))
+                    tokio::task::spawn_blocking(move || n.attach(&k, &aid, &u, &ports))
                         .await
                         .map_err(io::Error::other)??,
                 )
             }
-            None => None,
+            _ => None,
         };
         let d = self.dir(&id);
         let res = (|| -> io::Result<Meta> {
@@ -1911,6 +1960,12 @@ impl Runtime for Native {
                 ),
             };
             fs::write(d.join("hosts"), hosts)?;
+            let pidns = match &pod_key {
+                Some(k) if spec.share_process_namespace => {
+                    Some(pause::ensure(&self.inner.root, k, &uid)?)
+                }
+                _ => None,
+            };
             let b = oci::Bundle {
                 cgroups_path: &cg,
                 hosts: &d.join("hosts"),
@@ -1918,7 +1973,7 @@ impl Runtime for Native {
                 hostname_file: &d.join("hostname"),
                 volume_root: &self.inner.root.join("volumes"),
                 netns: attach.as_ref().map(|a| a.netns.as_path()),
-                pidns: None,
+                pidns: pidns.as_deref(),
                 seccomp,
             };
             let cfg = oci::config_json(spec, &process, &user, &b)?;
@@ -1950,6 +2005,7 @@ impl Runtime for Native {
                 hostname_domain: spec.hostname_domain.clone(),
                 no_new_privs: !spec.allow_privilege_escalation,
                 layers: rec.layers.clone(),
+                pidns_key: pod_key.filter(|_| spec.share_process_namespace),
                 ..Default::default()
             };
             self.persist(&m)?;
@@ -2076,6 +2132,7 @@ impl Runtime for Native {
     }
 
     async fn net_forget(&self, key: &str, uid: &str) {
+        pause::release(&self.inner.root, key, uid);
         if let Some(n) = self.inner.net.clone() {
             let (k, u) = (key.to_string(), uid.to_string());
             match tokio::task::spawn_blocking(move || n.forget(&k, &u)).await {
@@ -2301,6 +2358,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn pid_namespace_entry_follows_the_current_holder() {
+        let mut cfg =
+            serde_json::json!({"linux": {"namespaces": [{"type": "pid"}, {"type": "mount"}]}});
+        assert!(set_pid_namespace(&mut cfg, Path::new("/proc/7/ns/pid")).unwrap());
+        assert_eq!(cfg["linux"]["namespaces"][0]["path"], "/proc/7/ns/pid");
+        assert!(!set_pid_namespace(&mut cfg, Path::new("/proc/7/ns/pid")).unwrap());
+        assert!(set_pid_namespace(&mut cfg, Path::new("/proc/9/ns/pid")).unwrap());
+        assert_eq!(cfg["linux"]["namespaces"][0]["path"], "/proc/9/ns/pid");
+        assert_eq!(cfg["linux"]["namespaces"][1]["type"], "mount");
+        let mut no_pid = serde_json::json!({"linux": {"namespaces": [{"type": "mount"}]}});
+        assert!(set_pid_namespace(&mut no_pid, Path::new("/proc/7/ns/pid")).is_err());
+    }
+
+    #[test]
+    fn metas_from_before_shared_pid_load_unshared() {
+        let m: Meta = serde_json::from_str(
+            r#"{"id":"x","image":"i","image_id":"i","labels":{},"created":0,"state":"created",
+                "started_at":"","finished_at":"","exit_code":0,"restart_count":0,"tty":false,
+                "stdin":false,"pid":0,"restart":"Never","aliases":[],"hostname":"",
+                "no_new_privs":false,"layers":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.pidns_key, None);
+    }
 
     #[test]
     fn image_gc_can_reclaim_a_volume_after_unmount() {
