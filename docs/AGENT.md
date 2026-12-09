@@ -340,7 +340,9 @@ so a peer keeps its real address and NetworkPolicy still applies. Without
 `--cluster-cidr6` the tunnel carries only IPv4 and cross-node traffic stays
 IPv4, as before. `--cluster-cidr6` is refused without `--wireguard`, and an
 IPv6 worker in a WireGuard mesh is refused without it, so a mesh never
-silently drops the second family. IPv6-only nodes and IPv6 hostPort are not
+silently drops the second family. Connections that a node itself opens to a
+pod's IPv6 address are still not routed: the node-address watcher tracks IPv4
+only, like before. IPv6-only nodes and IPv6 hostPort are not
 supported (ADR 0011).
 
 ## NodePort
