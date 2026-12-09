@@ -475,6 +475,23 @@ in-place resize acts add no measurable steady-state cost. Both budgets
 hold (10240 idle, 15360 with Pods).
 [RSS release pair](https://github.com/telotonet/krabkube/actions/runs/47795606908)
 
+## CI churn soak on the released worker (v0.2.10, 2026-12-10)
+
+First live run of the churn gate (`worker-memory.yml` with `CHURN=12`, dispatched
+on commit `85b5761`, which installs the released v0.2.10 binary): twelve rolling
+restarts of the 20-Pod deployment on the 1 GB QEMU worker, 3 min 37 s of churn
+inside a 15 min 27 s job. The agent measured 7032 KiB idle and 9620 KiB with 20
+Pods (RssAnon 3356, RssFile 6264) before the churn, and 11612 KiB after it
+(RssAnon 5344, RssFile 6268). The twelve samples ran 10872 to 11636 KiB with a
+high-water mark of 12076 KiB; the peak sample was 11668 KiB, inside the
+existing 15360 KiB budget for 20 Pods, and the least-squares slope over samples
+5 to 12 was 5.5 KiB per rollout against the 40 gate. Most of the growth lands
+in the early restarts (9620 before the churn to 11220 after four) and the tail
+stays in a 220 KiB band, and it is anon-dominated: +1988 RssAnon against +4
+RssFile. Container restarts stayed 0 and the agent PID never moved. The
+nightly schedule runs the same gate on the release unattended, first planned
+run at 05:00 UTC. [churn soak run](https://github.com/telotonet/krabkube/actions/runs/48355516914)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
