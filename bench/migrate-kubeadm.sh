@@ -231,7 +231,7 @@ if [[ $CNI == flannel ]]; then
   docker cp "$BIN/krab" "$W:/opt/krab-bin/krab"
   docker cp "$BIN/youki" "$W:/opt/krab-bin/youki"
   AA=(--binaries /opt/krab-bin/krab /opt/krab-bin/youki
-      --agent-args "--allow-privileged --allow-host-network --allow-host-path /run --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin")
+      --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin")
 fi
 
 drain

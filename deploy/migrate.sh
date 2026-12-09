@@ -142,7 +142,7 @@ if [ -n "$flannel" ]; then
     say "flannel.1 found: krab keeps it and takes the pod subnet; remote pods arrive over flannel.1"
     case " $extra " in
         *--allow-privileged*) ;;
-        *) say "note: the kube-flannel pod must keep running here: pass --allow-privileged --allow-host-network --allow-host-path /run --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin in --agent-args" ;;
+        *) say "note: the kube-flannel pod must keep running here: pass --allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin in --agent-args" ;;
     esac
 fi
 [ "$mode" = migrate ] || exit 0
