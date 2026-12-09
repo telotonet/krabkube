@@ -6,6 +6,7 @@
 //! it is PID 1 of the shared namespace and every container of the pod joins it
 //! through `{"type": "pid", "path": "/proc/<holder pid>/ns/pid"}`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,17 @@ pub fn holder_name(key: &str) -> String {
 
 pub fn holder_dir(root: &Path, key: &str) -> PathBuf {
     root.join("pidns").join(holder_name(key))
+}
+
+fn uid_file(dir: &Path) -> PathBuf {
+    dir.join("uid")
+}
+
+fn recorded_uid(dir: &Path) -> String {
+    fs::read_to_string(uid_file(dir))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 fn ns_path(pid: u32) -> PathBuf {
@@ -47,41 +59,76 @@ pub fn live_holder(dir: &Path) -> Option<u32> {
 }
 
 /// The namespace path for the pod key, starting a holder when none is alive.
-pub fn ensure(root: &Path, key: &str) -> io::Result<PathBuf> {
+/// The uid is recorded so pod teardown cannot kill the holder of a pod that
+/// was recreated under the same namespace/name in the meantime.
+pub fn ensure(root: &Path, key: &str, uid: &str) -> io::Result<PathBuf> {
     let dir = holder_dir(root, key);
     fs::create_dir_all(&dir)?;
     let _guard = super::net::lock_dir(&dir)?;
-    if let Some(pid) = live_holder(&dir) {
-        return Ok(ns_path(pid));
+    let ns = match live_holder(&dir) {
+        Some(pid) => ns_path(pid),
+        None => {
+            let pidfile = dir.join("pid");
+            let _ = fs::remove_file(&pidfile);
+            let out = Command::new(std::env::current_exe()?)
+                .arg("pause")
+                .arg(&pidfile)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "cannot start the shared PID namespace holder: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            ns_path(live_holder(&dir).ok_or_else(|| {
+                io::Error::other("the shared PID namespace holder exited right after start")
+            })?)
+        }
+    };
+    if !uid.is_empty() && recorded_uid(&dir) != uid {
+        fs::write(uid_file(&dir), format!("{uid}\n"))?;
     }
-    let pidfile = dir.join("pid");
-    let _ = fs::remove_file(&pidfile);
-    let out = Command::new(std::env::current_exe()?)
-        .arg("pause")
-        .arg(&pidfile)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "cannot start the shared PID namespace holder: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    live_holder(&dir)
-        .map(ns_path)
-        .ok_or_else(|| io::Error::other("the shared PID namespace holder exited right after start"))
+    Ok(ns)
 }
 
-/// Stop the holder of the pod key. A namespace whose pod containers are still
-/// running survives the holder, so this belongs to pod teardown, not to a
-/// single container's removal.
-pub fn kill(root: &Path, key: &str) {
-    let dir = holder_dir(root, key);
-    if let Some(pid) = live_holder(&dir) {
+fn kill_dir(dir: &Path) {
+    if let Some(pid) = live_holder(dir) {
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Stop the holder of the pod key at pod teardown. A namespace whose pod
+/// containers are still running survives the holder, so this belongs to pod
+/// teardown, not to a single container's removal. A holder already recorded
+/// under a different pod uid belongs to a newer incarnation: leave it alone.
+pub fn release(root: &Path, key: &str, uid: &str) {
+    let dir = holder_dir(root, key);
+    if !dir.exists() {
+        return;
+    }
+    let recorded = recorded_uid(&dir);
+    if !recorded.is_empty() && !uid.is_empty() && recorded != uid {
+        return;
+    }
+    kill_dir(&dir);
+}
+
+/// Drop holders no live container references any more: the pod they served is
+/// gone or the agent was killed before its teardown could run. `keep` holds
+/// the holder names collected from the metas adopted at start.
+pub fn gc_orphans(root: &Path, keep: &BTreeSet<String>) {
+    let Ok(entries) = fs::read_dir(root.join("pidns")) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if keep.contains(&e.file_name().to_string_lossy().into_owned()) {
+            continue;
+        }
+        kill_dir(&e.path());
+    }
 }
 
 /// `krab pause <pidfile>`: become PID 1 of a fresh PID namespace and park there.
@@ -176,6 +223,35 @@ mod tests {
         // this is what blocks a recycled pid from pointing at a stranger.
         fs::write(d.join("pid"), format!("{}\n", std::process::id())).unwrap();
         assert_eq!(live_holder(&d), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn release_keeps_a_holder_recorded_for_a_newer_pod_uid() {
+        let d = tmp("release");
+        release(&d, "ns/a", "u-old");
+        assert!(!holder_dir(&d, "ns/a").exists());
+        fs::create_dir_all(holder_dir(&d, "ns/b")).unwrap();
+        fs::write(uid_file(&holder_dir(&d, "ns/b")), "u-new\n").unwrap();
+        release(&d, "ns/b", "u-old");
+        assert!(
+            holder_dir(&d, "ns/b").exists(),
+            "a holder owned by a recreated pod must survive the old pod's teardown"
+        );
+        release(&d, "ns/b", "u-new");
+        assert!(!holder_dir(&d, "ns/b").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn orphan_holders_are_dropped_and_kept_ones_survive() {
+        let d = tmp("gc");
+        fs::create_dir_all(holder_dir(&d, "ns/keep")).unwrap();
+        fs::create_dir_all(holder_dir(&d, "ns/gone")).unwrap();
+        fs::write(holder_dir(&d, "ns/gone").join("pid"), "12345\n").unwrap();
+        gc_orphans(&d, &[holder_name("ns/keep")].into_iter().collect());
+        assert!(holder_dir(&d, "ns/keep").exists());
+        assert!(!holder_dir(&d, "ns/gone").exists());
         let _ = fs::remove_dir_all(&d);
     }
 
