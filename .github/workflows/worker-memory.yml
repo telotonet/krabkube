@@ -1,5 +1,8 @@
 name: worker memory
+run-name: ${{ (github.event_name == 'schedule' || inputs.churn) && 'worker churn soak' || 'worker memory' }}
 on:
+  schedule:
+    - cron: '0 5 * * *'
   workflow_dispatch:
     inputs:
       candidate:
@@ -36,7 +39,15 @@ on:
       install_from:
         description: Published release tag for the installation lifecycle test
         type: string
-        default: v0.2.9
+        default: v0.2.10
+      churn:
+        description: Rolling restarts on the 1 GB worker to prove RSS stays bounded under churn
+        type: boolean
+        default: false
+      churn_rollouts:
+        description: Rolling restarts to run for the churn soak
+        type: string
+        default: '12'
   push:
     branches: ['bench/**']
 permissions:
@@ -44,11 +55,11 @@ permissions:
 jobs:
   vm:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.port_forward && 70 || ((inputs.candidate || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle) && 55 || 35) }}
+    timeout-minutes: ${{ (inputs.port_forward || github.event_name == 'schedule' || inputs.churn) && 70 || ((inputs.candidate || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle) && 55 || 35) }}
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
+        variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle || github.event_name == 'schedule' || inputs.churn) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -99,6 +110,7 @@ jobs:
           KRAB_VERSION: ${{ inputs.install_lifecycle && inputs.install_from || '' }}
           PODS: ${{ inputs.install_lifecycle && '1' || '20' }}
           SETTLE: ${{ inputs.install_lifecycle && '5' || '180' }}
+          CHURN: ${{ github.event_name == 'schedule' && '12' || (inputs.churn && inputs.churn_rollouts || '0') }}
         run: bash bench/vm-worker.sh
       - name: Measure the worker with the IPv6 pod CIDR
         if: inputs.pod6

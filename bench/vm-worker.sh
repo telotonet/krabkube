@@ -58,11 +58,17 @@ if [[ $STATIC_PODS == 1 ]]; then
   [[ $VARIANT == krab && -n $KRAB && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 && $DUAL_STACK == 0 ]] ||
     { echo "STATIC_PODS requires a candidate KRAB for the krab variant and no other feature toggles" >&2; exit 1; }
 fi
+CHURN=${CHURN:-0}
+if [[ ! $CHURN =~ ^[0-9]+$ ]]; then echo "CHURN must be a whole number of rolling restarts" >&2; exit 1; fi
+if (( CHURN > 0 )); then
+  [[ $VARIANT == krab && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 && $DUAL_STACK == 0 && $STATIC_PODS == 0 ]] ||
+    { echo "CHURN requires the krab variant and no other feature toggles" >&2; exit 1; }
+fi
 INSTALL_LIFECYCLE=${INSTALL_LIFECYCLE:-0}
 if [[ $INSTALL_LIFECYCLE != [01] ]]; then echo "INSTALL_LIFECYCLE must be 0 or 1" >&2; exit 1; fi
 if [[ $INSTALL_LIFECYCLE == 1 ]]; then
-  [[ $VARIANT == krab && -n $KRAB && $PODS == 1 && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 && $DUAL_STACK == 0 && $STATIC_PODS == 0 ]] ||
-    { echo "INSTALL_LIFECYCLE requires a candidate KRAB, one Pod and no other feature toggles" >&2; exit 1; }
+  [[ $VARIANT == krab && -n $KRAB && $PODS == 1 && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 && $DUAL_STACK == 0 && $STATIC_PODS == 0 && $CHURN == 0 ]] ||
+    { echo "INSTALL_LIFECYCLE requires a candidate KRAB, one Pod, no churn and no other feature toggles" >&2; exit 1; }
   [[ $KRAB_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
     { echo "INSTALL_LIFECYCLE requires a published release tag in KRAB_VERSION" >&2; exit 1; }
 fi
@@ -473,6 +479,47 @@ snapshot pods
 if [[ $INSTALL_LIFECYCLE == 1 ]]; then
   source ./agent-install-lifecycle.sh
   exit
+fi
+if (( CHURN > 0 )); then
+  churn_pid=$(vm 'systemctl show -p MainPID --value krab-agent')
+  [[ $churn_pid =~ ^[1-9][0-9]*$ ]] || { echo "churn needs a running krab-agent" >&2; exit 1; }
+  : > "$TMP/churn.tsv"
+  max_rss=0
+  for i in $(seq 1 "$CHURN"); do
+    kc rollout restart deployment/bb >/dev/null
+    kc rollout status deployment/bb --timeout=300s >/dev/null
+    sleep 15
+    [[ $(vm 'systemctl show -p MainPID --value krab-agent') == "$churn_pid" ]] ||
+      { echo "krab-agent restarted during the churn soak" >&2; exit 1; }
+    sample=$(vm "grep -E '^(VmRSS|VmHWM):' /proc/$churn_pid/status")
+    rss=$(sed -n 's/^VmRSS:[[:space:]]*\([0-9]*\) kB$/\1/p' <<<"$sample")
+    hwm=$(sed -n 's/^VmHWM:[[:space:]]*\([0-9]*\) kB$/\1/p' <<<"$sample")
+    [[ -n $rss && -n $hwm ]] || { echo "churn $i: no RSS sample for pid $churn_pid" >&2; exit 1; }
+    if (( rss > max_rss )); then max_rss=$rss; fi
+    printf 'churn %s rss=%s hwm=%s\n' "$i" "$rss" "$hwm" | tee -a "$OUT"
+    printf '%s %s\n' "$i" "$rss" >> "$TMP/churn.tsv"
+  done
+  churn_restarts=$(kc get pods --field-selector "spec.nodeName=$NODE" -l app=bb -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')
+  slope=$(awk 'NR <= 4 { next } { n++; x[n]=$1; y[n]=$2 } END {
+      if (n < 4) { print "na"; exit }
+      sx=0; sy=0; sxx=0; sxy=0
+      for (i = 1; i <= n; i++) { sx += x[i]; sy += y[i]; sxx += x[i]*x[i]; sxy += x[i]*y[i] }
+      printf "%.1f", (n*sxy - sx*sy) / (n*sxx - sx*sx)
+    }' "$TMP/churn.tsv")
+  if (( max_rss > 15360 )); then
+    echo "Churn soak peak rss $max_rss KiB exceeds the 20-Pod budget 15360 KiB" >&2
+    exit 1
+  fi
+  if (( churn_restarts != 0 )); then
+    echo "Churn soak left $churn_restarts container restarts" >&2
+    exit 1
+  fi
+  if [[ $slope != na ]] && ! awk -v s="$slope" 'BEGIN { exit !(s <= 40.0) }'; then
+    echo "Churn soak rss grows $slope KiB per rolling restart, over the 40 KiB budget" >&2
+    exit 1
+  fi
+  echo "Passed churn: $CHURN rolling restarts, peak rss $max_rss KiB, slope $slope KiB/rollout, restarts $churn_restarts" | tee -a "$OUT"
+  snapshot churn
 fi
 if [[ $DUAL_SVC == 1 ]]; then
   vm 'sudo systemctl stop krab-agent && sudo nft list table ip6 krab_svc >/dev/null'
