@@ -999,7 +999,7 @@ spec:
   containers:
   - name: c
     image: $BB
-    command: ["sh", "-c", "(while :; do timeout 30 nc -6 -l -p 8080 -e 'echo web6'; done) & while :; do timeout 30 nc -6 -u -w 2 -l -p 9091 -e 'tr a-z A-Z'; done"]
+    command: ["sh", "-c", "nc -lk -p 8080 -e echo web6 & while :; do timeout 15 nc -u -l -p 9091 -e tr a-z A-Z; done"]
 ---
 apiVersion: v1
 kind: Pod
@@ -1042,10 +1042,13 @@ EOY
     echo "node-$n wg allowed-ips: $(docker exec "${NODE}-$n" wg show wg-krab allowed-ips | tr '\n' ' ')"
   done
   echo "Cross-node IPv6 probe: client6 $CLIENT6 -> web6 $WEB6"
-  v6_tcp() { [[ "$(kc exec client6 -- sh -c "echo | nc -6 -w 3 $WEB6 8080" 2>/dev/null)" == web6 ]]; }
-  v6_udp() { [[ "$(kc exec client6 -- sh -c "echo ping | nc -6 -u -w 3 $WEB6 9091" 2>/dev/null)" == PING ]]; }
-  wait_until v6_tcp
-  wait_until v6_udp
+  # busybox nc has no -6: the family follows the literal address, and -l binds
+  # [::] via AF_UNSPEC. -e splits words, so no quotes; -lk persists TCP without
+  # a restart window; UDP re-associates every 15 s, so probes retry via wait_until.
+  v6_tcp() { [[ "$(kc exec client6 -- sh -c "echo | nc -w 3 $WEB6 8080" 2>/dev/null)" == web6 ]]; }
+  v6_udp() { [[ "$(kc exec client6 -- sh -c "echo ping | nc -u -w 3 $WEB6 9091" 2>/dev/null)" == PING ]]; }
+  wait_until v6_tcp || { kc logs web6 --tail=30 >&2; exit 1; }
+  wait_until v6_udp || { kc logs web6 --tail=30 >&2; exit 1; }
   # The reply only reaches the client when the answer goes back to the pod's own
   # IPv6, but capture the arrival on the destination to prove the mesh neither
   # SNATs nor tunnels pod IPv6 through a foreign source.
