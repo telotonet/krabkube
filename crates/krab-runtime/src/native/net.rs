@@ -103,6 +103,48 @@ impl fmt::Display for Subnet {
     }
 }
 
+/// An IPv6 network used only as literal route and rule text, so parsing
+/// rejects host bits: `nft` sets and `ip -6 route` take network addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subnet6 {
+    pub base: u128,
+    pub prefix: u8,
+}
+
+impl Subnet6 {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (address, prefix) = s.split_once('/')?;
+        let prefix = prefix.parse::<u8>().ok()?;
+        if prefix > 128 {
+            return None;
+        }
+        let base = u128::from(address.parse::<Ipv6Addr>().ok()?);
+        (base & !Self::mask(prefix) == 0).then_some(Self { base, prefix })
+    }
+
+    fn mask(prefix: u8) -> u128 {
+        if prefix == 0 {
+            0
+        } else {
+            u128::MAX << (128 - prefix)
+        }
+    }
+
+    pub fn contains(&self, ip: Ipv6Addr) -> bool {
+        u128::from(ip) & Self::mask(self.prefix) == self.base
+    }
+
+    pub fn overlaps(&self, o: &Subnet6) -> bool {
+        self.contains(Ipv6Addr::from(o.base)) || o.contains(Ipv6Addr::from(self.base))
+    }
+}
+
+impl fmt::Display for Subnet6 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", Ipv6Addr::from(self.base), self.prefix)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetConfig {
     pub bridge: String,
@@ -110,6 +152,7 @@ pub struct NetConfig {
     pub pod6: Option<String>,
     pub allow: Vec<Subnet>,
     pub cluster: Vec<Subnet>,
+    pub cluster6: Vec<Subnet6>,
     pub ingress: Vec<String>,
     pub dns: bool,
     pub trust: Vec<Subnet>,
@@ -136,6 +179,7 @@ impl NetConfig {
             pod6: None,
             allow: Vec::new(),
             cluster: Vec::new(),
+            cluster6: Vec::new(),
             ingress: Vec::new(),
             trust: Vec::new(),
             host_ports: Vec::new(),
@@ -201,8 +245,45 @@ impl NetConfig {
         Ok(self)
     }
 
+    /// The IPv6 counterpart of `with_cluster`: the cluster-wide pod IPv6
+    /// supernet that contains this node's pod IPv6 subnet. Cross-node pod
+    /// IPv6 traffic is only admitted and left un-NATed inside it, the same
+    /// containment the v4 cluster CIDR gives the WireGuard mesh.
+    pub fn with_cluster6(mut self, cidr: &str) -> io::Result<Self> {
+        let n = Subnet6::parse(cidr).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--cluster-cidr6 {cidr:?} must be a network address like fd00:10:244::/48"),
+            )
+        })?;
+        let pod = self
+            .pod6
+            .as_deref()
+            .and_then(Subnet6::parse)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--cluster-cidr6 requires --native-pod6-cidr",
+                )
+            })?;
+        if n.prefix > pod.prefix || !n.contains(Ipv6Addr::from(pod.base)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--cluster-cidr6 {cidr:?} must be a network address containing the pod IPv6 subnet"
+                ),
+            ));
+        }
+        self.cluster6.push(n);
+        Ok(self)
+    }
+
     pub fn dns_ip(&self) -> Option<Ipv4Addr> {
         self.dns.then(|| self.subnet.gateway())
+    }
+
+    pub fn pod6_subnet(&self) -> Option<Subnet6> {
+        self.pod6.as_deref().and_then(Subnet6::parse)
     }
 
     pub fn dns6_ip(&self) -> Option<Ipv6Addr> {
@@ -937,6 +1018,15 @@ pub fn nft_script(
         filt.push_str(&format!("\t\tiifname \"{br}\" ip daddr {n} drop\n"));
     }
     if cfg.pod6.is_some() {
+        // Pod traffic to the cluster's own pod IPv6 supernet (peers reached
+        // through the WireGuard mesh live there) crosses before the default
+        // blocks, which drop ULA and link-local by default like kube-proxy's
+        // cluster-route exception.
+        for n in &cfg.cluster6 {
+            filt.push_str(&format!(
+                "\t\tiifname \"{br}\" meta nfproto ipv6 ip6 daddr {n} accept\n"
+            ));
+        }
         for n in DEFAULT_BLOCK6 {
             filt.push_str(&format!(
                 "\t\tiifname \"{br}\" meta nfproto ipv6 ip6 daddr {n} drop\n"
@@ -952,6 +1042,11 @@ pub fn nft_script(
         for c in &cfg.cluster {
             ingress.push_str(&format!(
                 "\t\tiifname \"{i}\" oifname \"{br}\" ip saddr {c} accept\n"
+            ));
+        }
+        for c in &cfg.cluster6 {
+            ingress.push_str(&format!(
+                "\t\tiifname \"{i}\" oifname \"{br}\" meta nfproto ipv6 ip6 saddr {c} accept\n"
             ));
         }
     }
@@ -1022,9 +1117,20 @@ pub fn nft_script(
         None => format!("\t\tiifname \"{br}\" meta nfproto ipv6 drop\n"),
     };
     let masq6 = match &cfg.pod6 {
-        Some(cidr) => format!(
-            "\t\tmeta nfproto ipv6 iifname \"{br}\" ip6 saddr {cidr} oifname != \"{br}\" masquerade\n"
-        ),
+        Some(cidr) => {
+            // Node answers to pods cross un-SNATed on v4 through the watched
+            // node addresses; nodeaddrs tracks IPv4 only, so the v6 exclusion
+            // is the cluster supernet and node->pod v6 stays a documented gap.
+            let nomasq6 = if cfg.cluster6.is_empty() {
+                String::new()
+            } else {
+                let nets: Vec<String> = cfg.cluster6.iter().map(Subnet6::to_string).collect();
+                format!(" ip6 daddr != {{ {} }}", nets.join(", "))
+            };
+            format!(
+                "\t\tmeta nfproto ipv6 iifname \"{br}\" ip6 saddr {cidr} oifname != \"{br}\"{nomasq6} masquerade\n"
+            )
+        }
         None => String::new(),
     };
     let guard = format!(
@@ -2740,6 +2846,69 @@ table inet x {
             &[],
         );
         assert!(!no6.contains("ip6 daddr"));
+    }
+
+    #[test]
+    fn cluster6_opens_the_mesh_for_pod_ipv6() {
+        let c = NetConfig::new("krab1", "10.42.1.0/24")
+            .unwrap()
+            .with_pod6("fd00:10:244:1::/64")
+            .unwrap()
+            .with_cluster("10.42.0.0/16", &["wg-krab".into()], true)
+            .unwrap()
+            .with_cluster6("fd00:10:244::/48")
+            .unwrap();
+        let s = nft_script(&c, &[], &[], &[], &[]);
+        assert!(s.contains("iifname \"wg-krab\" oifname \"krab1\" meta nfproto ipv6 ip6 saddr fd00:10:244::/48 accept\n"));
+        assert!(s.contains(
+            "meta nfproto ipv6 iifname \"krab1\" ip6 saddr fd00:10:244:1::/64 oifname != \"krab1\" ip6 daddr != { fd00:10:244::/48 } masquerade\n"
+        ));
+        let forward = &s[s.find("chain forward {").unwrap()..];
+        assert!(
+            forward
+                .find("iifname \"krab1\" meta nfproto ipv6 ip6 daddr fd00:10:244::/48 accept")
+                .unwrap()
+                < forward
+                    .find("meta nfproto ipv6 ip6 daddr fc00::/7 drop")
+                    .unwrap(),
+            "the cluster's pod IPv6 supernet must cross before the ULA block"
+        );
+        assert!(
+            NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_cluster("10.42.0.0/16", &[], false)
+                .unwrap()
+                .with_cluster6("fd00:10:244::/48")
+                .is_err(),
+            "--cluster-cidr6 needs the node's own pod IPv6 subnet"
+        );
+        assert!(
+            NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_pod6("fd00:10:244:1::/64")
+                .unwrap()
+                .with_cluster6("fd00:10:244:1::/48")
+                .is_err(),
+            "--cluster-cidr6 must be a network address"
+        );
+        assert!(
+            NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_pod6("fd00:10:244:1::/64")
+                .unwrap()
+                .with_cluster6("fd00:10:245::/48")
+                .is_err(),
+            "--cluster-cidr6 must contain the pod IPv6 subnet"
+        );
+        assert!(
+            NetConfig::new("krab1", "10.42.1.0/24")
+                .unwrap()
+                .with_pod6("fd00:10:244:1::/64")
+                .unwrap()
+                .with_cluster6("fd00:10:244:1::/64")
+                .is_ok(),
+            "the node's own subnet may be the whole cluster"
+        );
     }
 
     #[test]
