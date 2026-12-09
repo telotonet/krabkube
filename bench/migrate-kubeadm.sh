@@ -129,17 +129,17 @@ if [[ $CNI == flannel ]]; then
 elif [[ $CNI == calico ]]; then
   # Calico for kubeadm: the IPAM pool must contain the podSubnet; IPIP stays off on
   # one L2 subnet (direct BGP routing). mount-bpffs wants all of /sys/fs: dropped,
-  # felix runs in its default iptables mode. bird must advertise the node podCIDR,
-  # which kubelet no longer provides after the move: pod CIDR sync.
+  # felix runs in its default iptables mode. bird advertises the block Calico IPAM
+  # assigned to the node, which happens while the baseline pods run on kubelet.
+  # The commented pool keeps "# - name" and "#   value" shapes: strip the hash and
+  # exactly one space, or the value line loses its two-space indent and the DaemonSet
+  # stops parsing ("yaml: did not find expected '-' indicator").
   curl -fsSL "$CALICO_MANIFEST" |
-    sed -e '/CALICO_IPV4POOL_CIDR/,+1 s/# *//' -e "s|\"192.168.0.0/16\"|\"$POD_SUBNET\"|" \
+    sed -e '/CALICO_IPV4POOL_CIDR/,+1 s/# //' -e "s|\"192.168.0.0/16\"|\"$POD_SUBNET\"|" \
         -e '/CALICO_IPV4POOL_IPIP/,+1 s/"Always"/"Never"/' | kci apply -f -
   kc -n kube-system get daemonset calico-node -o json |
     python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["spec"]["template"]["spec"]; s["initContainers"]=[c for c in s["initContainers"] if c["name"]!="mount-bpffs"]; json.dump(d,sys.stdout)' |
     kci apply -f -
-  kc -n kube-system patch deployment calico-kube-controllers --type json -p '[
-    {"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"ENABLE_POD_CIDR_SYNC","value":"true"}},
-    {"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"POD_CIDR_UPDATE_LOCATION","value":"node"}}]'
   wait_until kc -n kube-system rollout status daemonset/calico-node --timeout=30s
   wait_until kc -n kube-system rollout status deployment/calico-kube-controllers --timeout=30s
 else
@@ -306,8 +306,9 @@ if [[ $CNI == calico ]]; then
   calico_pod() { kc -n kube-system get pods -o wide --no-headers | awk '$7=="w1" && $1 ~ /^calico-node-/' | grep -q Running; }
   wait_until calico_pod
   echo "Passed calico-node under krab"
-  # Honest gate for pod CIDR sync: cp must learn w1's pod subnet from bird (via w1's
-  # eth0), not from the docker bridge default route; crosses alone would pass either way.
+  # Honest gate for the BGP advertisement: cp must learn w1's pod subnet from
+  # bird (via w1's eth0), not from the docker bridge default route; crosses
+  # alone would pass either way.
   pod_cidr=$(kc get node w1 -o jsonpath='{.spec.podCIDR}')
   bgp_route() { docker exec "$CP" ip route show "$pod_cidr" | grep -qE "via $SUBNET\.3"; }
   wait_until bgp_route
