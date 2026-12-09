@@ -210,6 +210,9 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         &format!("nodes/{}", opts.node_name),
         node_obj.clone(),
     );
+    if kport == 0 {
+        node::announce_kubelet_api_disabled(&client, &node_obj).await;
+    }
     let mut cfg = Config::new(opts.node_name.clone());
     cfg.local_persistent_volumes = false;
     if let Some(v) = opts.volume_root {
@@ -388,6 +391,10 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
                 eprintln!("krab-agent: kubelet api: {e}");
             }
         });
+    } else {
+        eprintln!(
+            "krab-agent: kubelet API is off (--kubelet-listen off): this node reports port 0 and refuses kubectl top, logs and exec"
+        );
     }
     {
         let (c, rt, name) = (client.clone(), rt.clone(), opts.node_name.clone());

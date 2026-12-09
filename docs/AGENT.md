@@ -194,6 +194,12 @@ Filesystem counters live only here, as on kubelet, where `/metrics/resource`
 has none. The image filesystem, network and volume sections are not reported
 yet.
 
+Run the agent with `--kubelet-listen off` and the node reports port `0` in
+`status.daemonEndpoints.kubeletEndpoint`, the truth as kubelet does with a
+zero port, and posts a `KubeletAPIDisabled` event on the node object:
+`kubectl describe node` then explains why `kubectl top`, `logs` and `exec`
+refuse that node instead of timing out toward a port nobody listens on.
+
 ## Upgrade and remove a worker
 
 On the worker, set `tag` to the published release tag and rerun

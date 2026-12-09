@@ -511,6 +511,15 @@ unsupported_pvc() {
 until_true 30 unsupported_pvc
 check "the agent reports unsupported PVCs as FailedMount" unsupported_pvc
 
+kubelet_endpoint_serves_the_published_port() {
+  local port ip
+  port=$(kc get node "$NODE" -o jsonpath='{.status.daemonEndpoints.kubeletEndpoint.Port}')
+  ip=$(kc get node "$NODE" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+  [[ $port == 10250 && -n $ip ]] &&
+    [[ $(curl -sk --max-time 10 "https://$ip:$port/healthz") == ok ]]
+}
+check "the node advertises the kubelet port that really answers" kubelet_endpoint_serves_the_published_port
+
 pass=$(grep -c '^PASS' "$RESULTS")
 fail=$(grep -c '^FAIL' "$RESULTS")
 skip=$(grep -c '^SKIP' "$RESULTS")

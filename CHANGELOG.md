@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/stats/summary` on the agent carries the node root filesystem in the
   kubelet Summary API `fs` section: capacity, available and used bytes and
   inode counters. Filesystem counters exist only there, as on kubelet.
+- An agent started with `--kubelet-listen off` posts a `KubeletAPIDisabled`
+  event on its node object, so `kubectl describe node` explains why
+  `kubectl top`, `logs` and `exec` refuse that node.
 - `krab agent --native-ingress-iface NAME` (repeatable) accepts pod traffic
   into the pod subnet from another interface, such as `flannel.1`, beside the
   WireGuard tunnel.
@@ -29,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`IP_AUTODETECTION_METHOD=kubernetes-internal-ip`), or it would take over the
   krab0 bridge's pod-gateway address as its BGP identity and lose every peering.
   Cilium and other overlays still refuse without `--force`.
+
+### Fixed
+
+- A node started with `--kubelet-listen off` no longer advertises its kubelet
+  endpoint on port 10250: it reports the port it really listens on, `0`, as
+  kubelet does with a zero port. `--kubelet-listen ADDR:0` is now rejected
+  with that hint instead of opening an ephemeral port.
 
 ## [0.2.10] - 2026-12-08
 

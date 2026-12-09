@@ -374,7 +374,13 @@ fn agent(args: &[String]) {
     }
     let kubelet_bind = match kubelet_listen.as_str() {
         "off" => None,
-        addr => match addr.parse() {
+        addr => match addr.parse::<std::net::SocketAddr>() {
+            Ok(a) if a.port() == 0 => {
+                eprintln!(
+                    "krab agent: --kubelet-listen port 0 means an ephemeral port; pass --kubelet-listen off to disable the API"
+                );
+                std::process::exit(2);
+            }
             Ok(a) => Some(a),
             Err(e) => fail("--kubelet-listen", e),
         },

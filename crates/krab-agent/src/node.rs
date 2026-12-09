@@ -261,7 +261,7 @@ fn status(
         "allocatable": allocatable,
         "conditions": conditions(phase, since, p, pt),
         "addresses": [{"type": "InternalIP", "address": ip}, {"type": "Hostname", "address": node}],
-        "daemonEndpoints": {"kubeletEndpoint": {"Port": if kport == 0 { 10250 } else { kport }}},
+        "daemonEndpoints": {"kubeletEndpoint": {"Port": kport}},
         "nodeInfo": {
             "machineID": host.machine_id,
             "systemUUID": host.machine_id,
@@ -291,6 +291,47 @@ fn bad(what: &str, code: u16, body: &Value) -> io::Error {
 
 pub fn runtime_version(name: &str) -> String {
     format!("krab-{name}://{}", env!("CARGO_PKG_VERSION"))
+}
+
+pub fn kubelet_api_disabled_event(node: &str, uid: &str) -> Value {
+    let now = now_rfc();
+    let mut involved = json!({"apiVersion": "v1", "kind": "Node", "name": node});
+    if !uid.is_empty() {
+        involved["uid"] = json!(uid);
+    }
+    json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": {"name": format!("{node}.kubelet-api-disabled"), "namespace": "default"},
+        "involvedObject": involved,
+        "reason": "KubeletAPIDisabled",
+        "message": "kubelet API is off (--kubelet-listen off): kubectl top, logs and exec cannot reach this node",
+        "type": "Normal",
+        "source": {"component": "krab", "host": node},
+        "firstTimestamp": now,
+        "lastTimestamp": now,
+        "count": 1,
+        "reportingComponent": "krab",
+        "reportingInstance": "krab"
+    })
+}
+
+pub async fn announce_kubelet_api_disabled(c: &Client, node_obj: &Value) {
+    let (node, uid) = (s(node_obj, "/metadata/name"), s(node_obj, "/metadata/uid"));
+    let body = kubelet_api_disabled_event(node, uid);
+    let (code, out) = match c.post("/api/v1/namespaces/default/events", &body).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("krab-agent: announce kubelet api off: {e}");
+            return;
+        }
+    };
+    if !matches!(code, 200 | 201 | 409) {
+        eprintln!(
+            "krab-agent: announce kubelet api off: HTTP {code} {}",
+            s(&out, "/message")
+        );
+    }
 }
 
 pub async fn register(
@@ -705,6 +746,53 @@ mod pressure_tests {
         assert!(unknown["capacity"].get("ephemeral-storage").is_none());
         assert!(unknown["allocatable"].get("ephemeral-storage").is_none());
     }
+
+    #[test]
+    fn daemon_endpoints_publish_the_real_kubelet_port() {
+        let st = |kport: u16| {
+            status(
+                &HostInfo::default(),
+                "n1",
+                ("10.0.0.1", kport),
+                "krab-test://0",
+                Phase::Ready,
+                "t",
+                Pressure::default(),
+                &t3(),
+            )
+        };
+        assert_eq!(
+            st(10250)["daemonEndpoints"]["kubeletEndpoint"]["Port"],
+            10250
+        );
+        assert_eq!(
+            st(11443)["daemonEndpoints"]["kubeletEndpoint"]["Port"],
+            11443
+        );
+        assert_eq!(st(0)["daemonEndpoints"]["kubeletEndpoint"]["Port"], 0);
+    }
+
+    #[test]
+    fn the_disabled_kubelet_api_event_points_at_the_node() {
+        let ev = kubelet_api_disabled_event("w1", "u7");
+        assert_eq!(ev["metadata"]["namespace"], "default");
+        assert_eq!(ev["metadata"]["name"], "w1.kubelet-api-disabled");
+        assert_eq!(ev["involvedObject"]["kind"], "Node");
+        assert_eq!(ev["involvedObject"]["name"], "w1");
+        assert_eq!(ev["involvedObject"]["uid"], "u7");
+        assert_eq!(ev["reason"], "KubeletAPIDisabled");
+        assert_eq!(ev["type"], "Normal");
+        assert!(
+            ev["message"]
+                .as_str()
+                .unwrap()
+                .contains("--kubelet-listen off")
+        );
+        assert_eq!(
+            kubelet_api_disabled_event("w1", "")["involvedObject"].get("uid"),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -836,6 +924,17 @@ mod registration_tests {
             ("PATCH", p) if p.starts_with("/apis/coordination.k8s.io/") => {
                 Ok(json_response(200, &json!({})))
             }
+            ("POST", "/api/v1/namespaces/default/events") => {
+                let dup = api.calls.lock().unwrap().iter().any(|(_, p, b)| {
+                    p == "/api/v1/namespaces/default/events"
+                        && b["metadata"]["name"] == body["metadata"]["name"]
+                });
+                if dup {
+                    return Ok(json_response(409, &json!({"kind": "Status", "code": 409})));
+                }
+                api.calls.lock().unwrap().push((method, path, body.clone()));
+                Ok(json_response(201, &body))
+            }
             _ => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
         }
     }
@@ -927,6 +1026,32 @@ mod registration_tests {
         assert_eq!(ready_of(&calls[0].2["status"])["status"], "Unknown");
         assert_eq!(calls[1].0, "PATCH");
         assert_eq!(ready_of(&calls[1].2["status"])["status"], "Unknown");
+        assert_eq!(
+            calls[1].2["status"]["daemonEndpoints"]["kubeletEndpoint"]["Port"],
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disabled_kubelet_api_is_announced_once_with_a_deduping_api() {
+        let (_dir, client, api) = fixture().await;
+        let node =
+            json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1", "uid": "u2"}});
+        announce_kubelet_api_disabled(&client, &node).await;
+        announce_kubelet_api_disabled(&client, &node).await;
+        let calls = api.calls.lock().unwrap();
+        let posted: Vec<&Value> = calls
+            .iter()
+            .filter(|(_, p, _)| p == "/api/v1/namespaces/default/events")
+            .map(|(_, _, b)| b)
+            .collect();
+        assert_eq!(
+            posted.len(),
+            1,
+            "the deterministic event name lets only one create through"
+        );
+        assert_eq!(posted[0]["involvedObject"]["uid"], "u2");
+        assert_eq!(posted[0]["reason"], "KubeletAPIDisabled");
     }
 
     #[test]
