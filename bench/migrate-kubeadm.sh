@@ -25,6 +25,9 @@ cleanup() {
           docker exec "$n" crictl logs "$c" 2>&1 | tail -20 >&2 || true
         done
       done
+      kc -n kube-flannel get pods -o wide >&2 || true
+      fp=$(kc -n kube-flannel get pods -o wide --no-headers | awk '$7=="w1" { print $1; exit }')
+      [[ -z $fp ]] || kc -n kube-flannel describe pod "$fp" | tail -25 >&2 || true
     fi
     kc get nodes,pods -A -o wide >&2 || true
   fi
@@ -228,7 +231,7 @@ if [[ $CNI == flannel ]]; then
   docker cp "$BIN/krab" "$W:/opt/krab-bin/krab"
   docker cp "$BIN/youki" "$W:/opt/krab-bin/youki"
   AA=(--binaries /opt/krab-bin/krab /opt/krab-bin/youki
-      --agent-args "--allow-privileged --allow-host-network --allow-host-path /run --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin")
+      --agent-args "--allow-privileged --allow-host-network --allow-host-path /run --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin")
 fi
 
 drain

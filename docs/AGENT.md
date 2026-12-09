@@ -101,7 +101,7 @@ so peers stay current: pass its permissions through `--agent-args`, for example
 
 ```sh
 kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
-  --agent-args "--allow-privileged --allow-host-network --allow-host-path /run --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin"'
+  --agent-args "--allow-privileged --allow-host-network --allow-host-path /run --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin"'
 ```
 
 To go back, drain the node, then:
