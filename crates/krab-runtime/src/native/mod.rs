@@ -2797,6 +2797,52 @@ mod tests {
         let _ = fs::remove_file(&pf);
     }
 
+    #[tokio::test]
+    async fn launch_restores_resize_overrides_from_checkpoint() {
+        let r = root("resize-checkpoint");
+        let youki = r.join("missing-youki");
+        let n = Native::new(&r, &youki).unwrap();
+        let id = "krab_default_resize_app";
+        let config_path = n.bundle_config(id);
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            br#"{
+                "linux": {"resources": {
+                    "cpu": {"shares": 1024, "quota": 50000, "period": 100000},
+                    "memory": {"limit": -1, "swap": -1},
+                    "pids": {"limit": 256}
+                }}
+            }"#,
+        )
+        .unwrap();
+        n.persist(&Meta {
+            id: id.into(),
+            state: "exited".into(),
+            cpu_shares_override: Some(2048),
+            cpu_quota_override: Some(75000),
+            memory_limit_override: Some(52428800),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(n);
+
+        let n = Native::open(r.clone(), youki, None, r.join("missing-shim"), None).unwrap();
+        let meta = n.meta(id).unwrap();
+        let err = n.run_launch(id, &meta, 0).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+        assert_eq!(
+            config["linux"]["resources"],
+            serde_json::json!({
+                "cpu": {"shares": 2048, "quota": 75000, "period": 100000},
+                "memory": {"limit": 52428800, "swap": 52428800},
+                "pids": {"limit": 256}
+            }),
+        );
+        fs::remove_dir_all(r).unwrap();
+    }
+
     #[test]
     fn loads_state_and_lists_managed() {
         let r = root("load");

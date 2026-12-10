@@ -411,6 +411,8 @@ that publish a nodePort are covered too.
   expected swap limit. If the update fails partway through, the agent rolls
   back the cgroup values it already changed and reports any rollback error.
   It restores the committed settings if a restart interrupts the resize.
+  When a resized container starts again, the runtime reapplies the saved CPU
+  shares, CPU quota and memory limit to its OCI configuration.
   The k3s v1.37 compatibility check adds a 50 MiB
   memory limit to a running container and checks that `memory.swap.max`
   changes from `max` to `0` without restarting the container.
