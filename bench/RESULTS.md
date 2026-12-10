@@ -514,6 +514,15 @@ The release was measured at idle and with 20 Pods in this pair. Its
 to compare the two binaries' memory growth under rollouts.
 [Paired RSS and candidate churn run](https://github.com/telotonet/krabkube/actions/runs/48477040610)
 
+To run 36 rollouts on both the released worker and main in the same job:
+
+```sh
+gh workflow run worker-memory.yml --ref main -f candidate=true -f churn=true -f churn_rollouts=36
+```
+
+The release samples are in the `worker-krab-baseline` artifact and the
+candidate samples are in `worker-krab`.
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
