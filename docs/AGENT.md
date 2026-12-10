@@ -408,8 +408,10 @@ that publish a nodePort are covered too.
   Removing a memory limit still restarts it. The agent verifies the cgroup
   before publishing the allocation in Pod status, including
   `memory.swap.max` when the kernel exposes it and the container has an
-  expected swap limit. It restores the committed settings if a restart
-  interrupts the resize. The k3s v1.37 compatibility check adds a 50 MiB
+  expected swap limit. If the update fails partway through, the agent rolls
+  back the cgroup values it already changed and reports any rollback error.
+  It restores the committed settings if a restart interrupts the resize.
+  The k3s v1.37 compatibility check adds a 50 MiB
   memory limit to a running container and checks that `memory.swap.max`
   changes from `max` to `0` without restarting the container.
 - Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).

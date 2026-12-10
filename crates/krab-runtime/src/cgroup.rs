@@ -495,6 +495,17 @@ mod tests {
         assert!(matches_startup_resources(&dir, &old, 4096));
 
         fs::write(dir.join("memory.swap.current"), "0\n").unwrap();
+        let memory_max = dir.join("memory.max");
+        fs::remove_file(&memory_max).unwrap();
+        let error = update_resources(&dir, &new, 4096, false, true, must_not_commit).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read_to_string(dir.join("cpu.weight")).unwrap(), "17\n");
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.swap.max")).unwrap(),
+            "max\n"
+        );
+        fs::write(&memory_max, "max\n").unwrap();
+
         assert!(
             update_resources(&dir, &new, 4096, false, true, || {
                 assert!(matches_startup_resources(&dir, &new, 4096));
