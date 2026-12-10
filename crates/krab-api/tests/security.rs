@@ -577,3 +577,118 @@ async fn non_admin_identities_are_read_only() {
     .await;
     assert_eq!(v["status"]["allowed"], true);
 }
+
+#[tokio::test]
+async fn extra_segments_after_privileged_subs_are_404() {
+    let tokens =
+        StaticTokens::parse("tok-admin,admin,u1,\"system:masters\"\ntok-user,bob,u2,\"dev\"\n")
+            .unwrap();
+    let auth = Authn {
+        static_tokens: tokens,
+        signer: None,
+    };
+    let addr = start_with(Fake::default(), Vec::new(), Some(auth)).await;
+    let as_ = |t: &'static str| {
+        [(
+            "authorization",
+            if t == "admin" {
+                "Bearer tok-admin"
+            } else {
+                "Bearer tok-user"
+            },
+        )]
+    };
+    let up = |t: &str| {
+        [
+            ("connection", "Upgrade"),
+            ("upgrade", "SPDY/3.1"),
+            (
+                "authorization",
+                if t == "admin" {
+                    "Bearer tok-admin"
+                } else {
+                    "Bearer tok-user"
+                },
+            ),
+        ]
+    };
+    let pods = "/api/v1/namespaces/default/pods";
+    let body = pod("p", json!({"containers": [nginx(json!({}))]}));
+    assert_eq!(
+        req(addr, "POST", pods, J, &body, &as_("admin")).await.0,
+        201
+    );
+    assert_eq!(
+        req(
+            addr,
+            "GET",
+            &format!("{pods}/p/status"),
+            "",
+            "",
+            &as_("admin")
+        )
+        .await
+        .0,
+        200,
+        "three-segment subresources are routed"
+    );
+    for sub in ["log", "exec", "attach", "portforward"] {
+        assert_ne!(
+            req(
+                addr,
+                "GET",
+                &format!("{pods}/p/{sub}?container=c"),
+                "",
+                "",
+                &as_("admin")
+            )
+            .await
+            .0,
+            404,
+            "{sub} must be a routed subresource"
+        );
+    }
+    for sub in ["log", "exec", "attach", "portforward", "proxy"] {
+        for tail in ["x", "x/y"] {
+            let path = format!("{pods}/p/{sub}/{tail}");
+            assert_eq!(
+                req(addr, "GET", &path, "", "", &as_("admin")).await.0,
+                404,
+                "{sub}/{tail} as admin"
+            );
+            assert_eq!(
+                req(addr, "GET", &path, "", "", &as_("user")).await.0,
+                404,
+                "{sub}/{tail} as reader"
+            );
+        }
+        assert_eq!(
+            req(
+                addr,
+                "GET",
+                &format!("{pods}/p/{sub}/x?container=c"),
+                "",
+                "",
+                &up("user")
+            )
+            .await
+            .0,
+            404,
+            "upgraded {sub}/x as reader"
+        );
+    }
+    assert_eq!(
+        req(
+            addr,
+            "GET",
+            &format!("{pods}/p/exec?container=c"),
+            "",
+            "",
+            &as_("user")
+        )
+        .await
+        .0,
+        403
+    );
+    alive(addr).await;
+}

@@ -241,7 +241,7 @@ fn encode_name(name: &str) -> Option<Vec<u8>> {
                 return None;
             }
             total += len + 1;
-            if total > MAX_NAME_LEN {
+            if total > MAX_NAME_LEN + 1 {
                 return None;
             }
             out.push(len as u8);
@@ -880,9 +880,20 @@ async fn serve_tcp(listener: TcpListener, records: Records, cfg: Config, permits
     let suffix = normalize(&cfg.zone_suffix);
     let dot_suffix = format!(".{suffix}");
     let conns = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
+    let mut accept_fails = 0u32;
     loop {
-        let Ok((stream, _src)) = listener.accept().await else {
-            continue;
+        let (stream, _src) = match listener.accept().await {
+            Ok(v) => {
+                accept_fails = 0;
+                v
+            }
+            Err(_) => {
+                accept_fails = accept_fails.saturating_add(1);
+                if let Some(d) = recv_backoff(accept_fails) {
+                    tokio::time::sleep(d).await;
+                }
+                continue;
+            }
         };
         let Ok(conn_permit) = Arc::clone(&conns).try_acquire_owned() else {
             continue;
@@ -1003,6 +1014,19 @@ mod tests {
         assert_eq!(recv_backoff(5), Some(Duration::from_millis(100)));
         assert_eq!(recv_backoff(10), Some(Duration::from_millis(3200)));
         assert_eq!(recv_backoff(10_000), Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn max_length_name_response_keeps_the_question_section() {
+        let name = "a.".repeat(126) + "a";
+        assert_eq!(name.len(), 253);
+        let q = build_query(7, &name, TYPE_A);
+        let query = parse_query(&q).unwrap();
+        assert_eq!(query.name, name);
+        let resp = build_response(&query, NXDOMAIN, &[]);
+        assert_eq!(rcode(&resp), NXDOMAIN);
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 1, "QDCOUNT");
+        assert!(resp.len() > HEADER_LEN);
     }
 
     fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
