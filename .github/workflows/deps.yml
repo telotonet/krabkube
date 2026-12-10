@@ -1,0 +1,25 @@
+name: deps
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/deps.yml
+  pull_request:
+    paths:
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/deps.yml
+  schedule:
+    - cron: '30 5 * * 1'
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check

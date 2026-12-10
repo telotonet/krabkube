@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `krab agent --native-ingress-iface NAME` (repeatable) accepts pod traffic
   into the pod subnet from another interface, such as `flannel.1`, beside the
   WireGuard tunnel.
+- Dependency checks run in CI (`deps` workflow, weekly and on every
+  `Cargo.lock` change): `cargo deny` rejects RustSec advisories, yanked
+  crates, licenses outside the allow list, wildcard versions and sources
+  other than crates.io. The rules live in `deny.toml`.
 - `deploy/migrate.sh` moves a Flannel (vxlan) worker instead of refusing: it
   keeps `flannel.1`, its routes and peers, and lets pods talk to the cluster
   over it. The kube-flannel pod keeps running on the node with `--agent-args
