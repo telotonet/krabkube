@@ -284,8 +284,8 @@ fi
 
 drain
 if [[ $CNI == ptp ]]; then
-  docker exec "$W" mkdir -p /tmp/migrate-preflight
-  docker exec -i "$W" sh -c 'cat > /tmp/migrate-preflight/kubectl && chmod +x /tmp/migrate-preflight/kubectl' <<'EOS'
+  docker exec "$W" mkdir -p /opt/migrate-preflight
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
 #!/bin/sh
 case "$*" in
   *'jsonpath={.status.addresses['*) exit "$INTERNAL_IP_RESULT" ;;
@@ -295,8 +295,13 @@ EOS
   reject_internal_ip() {
     local result=$1 expected=$2 out
     if out=$(docker exec "$W" sh -ec '
-      KUBECTL_REAL=$(command -v kubectl) INTERNAL_IP_RESULT=$1 PATH=/tmp/migrate-preflight:$PATH \
-        sh /opt/deploy/migrate.sh --check
+      KUBECTL_REAL=$(command -v kubectl)
+      export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL INTERNAL_IP_RESULT="$1"
+      if [ "$(command -v kubectl)" != /opt/migrate-preflight/kubectl ]; then
+        echo "Migration test kubectl wrapper is missing from PATH" >&2
+        exit 1
+      fi
+      sh /opt/deploy/migrate.sh --check
     ' sh "$result" 2>&1) || [[ "$out" != *"$expected"* ]]; then
       printf 'Expected migration preflight to fail with %s, got:\n%s\n' "$expected" "$out" >&2
       return 1
