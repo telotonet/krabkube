@@ -126,6 +126,21 @@ struct Pressure {
     pid: bool,
 }
 
+impl Pressure {
+    fn published(conditions: &[Value]) -> Self {
+        let active = |kind| {
+            conditions
+                .iter()
+                .any(|c| c["type"] == kind && c["status"] == "True")
+        };
+        Self {
+            memory: active("MemoryPressure"),
+            disk: active("DiskPressure"),
+            pid: active("PIDPressure"),
+        }
+    }
+}
+
 fn pressure_from(mem_avail_kib: u64, disk_free: Option<u64>, pid_used: Option<u64>) -> Pressure {
     Pressure {
         memory: mem_avail_kib < MEM_AVAILABLE_MIN_KIB,
@@ -284,6 +299,13 @@ fn node_path(node: &str) -> String {
     format!("/api/v1/nodes/{node}")
 }
 
+fn node_conditions(node: &Value) -> &[Value] {
+    node["status"]["conditions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
 fn lease_path(node: &str) -> String {
     format!("/apis/coordination.k8s.io/v1/namespaces/{LEASE_NS}/leases/{node}")
 }
@@ -345,20 +367,38 @@ pub async fn register(
     runtime: &str,
 ) -> io::Result<Value> {
     let host = host_info();
-    let st = status(
-        &host,
-        node,
-        (ip, kport),
-        runtime,
-        Phase::Starting,
-        pressure(),
-        &[],
-    );
-    register_with(c, node, &host, &st).await
+    register_with(c, node, &host, |previous| {
+        let raw = pressure();
+        let published = Pressure::published(previous);
+        status(
+            &host,
+            node,
+            (ip, kport),
+            runtime,
+            Phase::Starting,
+            Pressure {
+                memory: raw.memory || published.memory,
+                disk: raw.disk || published.disk,
+                pid: raw.pid || published.pid,
+            },
+            previous,
+        )
+    })
+    .await
 }
 
-async fn register_with(c: &Client, node: &str, host: &HostInfo, st: &Value) -> io::Result<Value> {
+async fn register_with(
+    c: &Client,
+    node: &str,
+    host: &HostInfo,
+    make_status: impl FnOnce(&[Value]) -> Value,
+) -> io::Result<Value> {
     let (code, existing) = c.get(&node_path(node)).await?;
+    let st = match code {
+        200 => make_status(node_conditions(&existing)),
+        404 => make_status(&[]),
+        _ => return Err(bad("get node", code, &existing)),
+    };
     if code == 404 {
         let body = json!({
             "apiVersion": "v1",
@@ -370,14 +410,12 @@ async fn register_with(c: &Client, node: &str, host: &HostInfo, st: &Value) -> i
                 "krab.io/agent": "true"
             }},
             "spec": {},
-            "status": st
+            "status": &st
         });
         let (code, created) = c.post("/api/v1/nodes", &body).await?;
         if code != 201 && code != 200 && code != 409 {
             return Err(bad("create node", code, &created));
         }
-    } else if code != 200 {
-        return Err(bad("get node", code, &existing));
     }
     let (code, out) = c
         .patch(
@@ -456,12 +494,13 @@ pub async fn run<R: Runtime>(
     let host = host_info();
     let runtime = runtime_version(rt.name());
     let mut last_phase = Phase::Starting;
-    let mut last_pressure = Pressure::default();
+    let mut last_pressure = Pressure::published(node_conditions(&node_obj));
     let mut last_addr = addr.borrow_and_update().clone();
     let mut tick = tokio::time::interval(cadence.heartbeat);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let wake = shutdown.as_ref().map(|s| s.wake());
-    let mut latches: [SignalLatch; 3] = Default::default();
+    let mut latches = [last_pressure.memory, last_pressure.disk, last_pressure.pid]
+        .map(|steady| SignalLatch { steady, gone: 0 });
     let mut ready_latch = SignalLatch::default();
     let mut n = 0u32;
     loop {
@@ -488,10 +527,6 @@ pub async fn run<R: Runtime>(
             || ip != last_addr
             || n >= cadence.status_every
         {
-            let previous_conditions = node_obj["status"]["conditions"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
             let st = status(
                 &host,
                 node,
@@ -499,7 +534,7 @@ pub async fn run<R: Runtime>(
                 &runtime,
                 phase,
                 pr,
-                previous_conditions,
+                node_conditions(&node_obj),
             );
             match c
                 .patch(
@@ -517,7 +552,7 @@ pub async fn run<R: Runtime>(
                     n = 0;
                 }
                 Ok((404, _)) => {
-                    if let Ok(out) = register_with(c, node, &host, &st).await {
+                    if let Ok(out) = register_with(c, node, &host, |_| st).await {
                         node_obj = out;
                         last_phase = phase;
                         last_pressure = pr;
@@ -959,6 +994,60 @@ mod registration_tests {
             calls[1].2["status"]["daemonEndpoints"]["kubeletEndpoint"]["Port"],
             0
         );
+    }
+
+    #[tokio::test]
+    async fn starting_and_first_heartbeat_preserve_published_pressure() {
+        let (_dir, client, api) = fixture().await;
+        let since = "2026-01-01T00:00:00Z";
+        let kinds = ["MemoryPressure", "DiskPressure", "PIDPressure"];
+        *api.node.lock().unwrap() = Some(json!({
+            "kind": "Node",
+            "metadata": {"name": "n1", "uid": "u1"},
+            "status": {"conditions": kinds.map(|kind| json!({
+                "type": kind, "status": "True", "lastTransitionTime": since
+            }))}
+        }));
+        let node_obj = register(&client, "n1", "10.0.0.1", 0, "krab-fake://t")
+            .await
+            .unwrap();
+        let assert_pressure = |status: &Value| {
+            let conditions = status["conditions"].as_array().unwrap();
+            for kind in kinds {
+                let condition = conditions.iter().find(|c| c["type"] == kind).unwrap();
+                assert_eq!(condition["status"], "True", "{kind}");
+                assert_eq!(condition["lastTransitionTime"], since, "{kind}");
+            }
+        };
+        assert_pressure(&node_obj["status"]);
+
+        let (_tx, rx) = watch::channel("10.0.0.1".to_string());
+        let task = tokio::spawn(async move {
+            let rt = Rt {
+                down: AtomicBool::new(false),
+            };
+            run(
+                &client,
+                "n1",
+                rx,
+                0,
+                &rt,
+                node_obj,
+                None,
+                Cadence::default(),
+            )
+            .await;
+        });
+        let first = poll_until(&api, |calls| {
+            calls.iter().find_map(|(_, path, body)| {
+                (path == "/api/v1/nodes/n1/status" && ready_of(&body["status"])["status"] == "True")
+                    .then(|| body["status"].clone())
+            })
+        })
+        .await
+        .expect("the first Ready status patch");
+        task.abort();
+        assert_pressure(&first);
     }
 
     #[tokio::test]

@@ -252,6 +252,8 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
 
 ## Behaviour worth knowing
 - Node conditions MemoryPressure (under 100 MiB available), DiskPressure (under 10% free) and PIDPressure (over 90% of threads) are real; the control plane stops scheduling. Under memory pressure the agent evicts one pod per 30 s: BestEffort first, then Burstable, newest first; Guaranteed, `kube-system` and `system-*` priority are spared.
+  Active node pressure conditions survive agent restarts. Each clears after
+  30 consecutive healthy samples in the node status loop.
 - Unused native images are removed when free disk drops under 15% (down to 25% free); images younger than 10 minutes are kept.
 - ConfigMap and Secret updates reach running pods in 1 to 3 minutes (not `subPath`, not env vars, as in kubelet).
 - With `--service-proxy`, `sessionAffinity: ClientIP` sticks ClusterIP connections to one endpoint for `sessionAffinityConfig.clientIP.timeoutSeconds` (default 10800 s) using kernel sets: the records survive rule reconciles and agent restarts, and reset when the endpoint is removed, the timeout changes or affinity is switched off, like kube-proxy's affinity tables.

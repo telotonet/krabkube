@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restarting the agent preserves active node pressure conditions through
+  the normal recovery window.
 - Node condition transition times follow the status accepted by the API
   server. If it rejects a NotReady update and the runtime recovers, the
   next Ready heartbeat keeps the previously published transition time.
