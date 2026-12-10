@@ -142,16 +142,9 @@ fn pressure() -> Pressure {
     )
 }
 
-fn pressure_cond(
-    kind: &str,
-    on: bool,
-    now: &str,
-    since: &str,
-    good: (&str, &str),
-    bad: (&str, &str),
-) -> Value {
+fn pressure_cond(kind: &str, on: bool, now: &str, good: (&str, &str), bad: (&str, &str)) -> Value {
     let (reason, msg) = if on { bad } else { good };
-    json!({"type": kind, "status": if on { "True" } else { "False" }, "lastHeartbeatTime": now, "lastTransitionTime": since, "reason": reason, "message": msg})
+    json!({"type": kind, "status": if on { "True" } else { "False" }, "lastHeartbeatTime": now, "lastTransitionTime": now, "reason": reason, "message": msg})
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,35 +167,7 @@ impl Phase {
     }
 }
 
-fn bump_transitions(
-    last: Phase,
-    last_p: Pressure,
-    phase: Phase,
-    p: Pressure,
-    since: &mut String,
-    pt: &mut [String; 3],
-    now: &str,
-) {
-    if (phase == Phase::Ready) != (last == Phase::Ready) {
-        *since = now.to_string();
-    }
-    if p.memory != last_p.memory {
-        pt[0] = now.to_string();
-    }
-    if p.disk != last_p.disk {
-        pt[1] = now.to_string();
-    }
-    if p.pid != last_p.pid {
-        pt[2] = now.to_string();
-    }
-}
-
-#[cfg(test)]
-fn t3() -> [String; 3] {
-    ["t".to_string(), "t".to_string(), "t".to_string()]
-}
-
-fn conditions(phase: Phase, since: &str, p: Pressure, pt: &[String; 3]) -> Value {
+fn conditions(phase: Phase, p: Pressure, previous: &[Value]) -> [Value; 4] {
     let now = now_rfc();
     let (st, reason, msg) = match phase {
         Phase::Starting => (
@@ -222,24 +187,62 @@ fn conditions(phase: Phase, since: &str, p: Pressure, pt: &[String; 3]) -> Value
             "container runtime is unreachable",
         ),
     };
-    json!([
-        {"type": "Ready", "status": st, "lastHeartbeatTime": now, "lastTransitionTime": since, "reason": reason, "message": msg},
-        pressure_cond("MemoryPressure", p.memory, &now, &pt[0], ("KubeletHasSufficientMemory", "kubelet has sufficient memory available"), ("KubeletHasInsufficientMemory", "kubelet has insufficient memory available")),
-        pressure_cond("DiskPressure", p.disk, &now, &pt[1], ("KubeletHasNoDiskPressure", "kubelet has no disk pressure"), ("KubeletHasDiskPressure", "kubelet has disk pressure")),
-        pressure_cond("PIDPressure", p.pid, &now, &pt[2], ("KubeletHasSufficientPID", "kubelet has sufficient PID available"), ("KubeletHasInsufficientPID", "kubelet has insufficient PID available"))
-    ])
+    let mut current = [
+        json!({"type": "Ready", "status": st, "lastHeartbeatTime": now, "lastTransitionTime": now, "reason": reason, "message": msg}),
+        pressure_cond(
+            "MemoryPressure",
+            p.memory,
+            &now,
+            (
+                "KubeletHasSufficientMemory",
+                "kubelet has sufficient memory available",
+            ),
+            (
+                "KubeletHasInsufficientMemory",
+                "kubelet has insufficient memory available",
+            ),
+        ),
+        pressure_cond(
+            "DiskPressure",
+            p.disk,
+            &now,
+            ("KubeletHasNoDiskPressure", "kubelet has no disk pressure"),
+            ("KubeletHasDiskPressure", "kubelet has disk pressure"),
+        ),
+        pressure_cond(
+            "PIDPressure",
+            p.pid,
+            &now,
+            (
+                "KubeletHasSufficientPID",
+                "kubelet has sufficient PID available",
+            ),
+            (
+                "KubeletHasInsufficientPID",
+                "kubelet has insufficient PID available",
+            ),
+        ),
+    ];
+    for condition in &mut current {
+        if let Some(since) = previous
+            .iter()
+            .find(|last| last["type"] == condition["type"] && last["status"] == condition["status"])
+            .and_then(|last| last["lastTransitionTime"].as_str())
+        {
+            condition["lastTransitionTime"] = json!(since);
+        }
+    }
+    current
 }
 
-#[allow(clippy::too_many_arguments)]
 fn status(
     host: &HostInfo,
     node: &str,
     (ip, kport): (&str, u16),
     runtime: &str,
     phase: Phase,
-    since: &str,
     p: Pressure,
-    pt: &[String; 3],
+    previous_conditions: &[Value],
 ) -> Value {
     let mem = format!("{}Ki", host.mem_total_kib);
     let alloc = format!(
@@ -259,7 +262,7 @@ fn status(
     json!({
         "capacity": capacity,
         "allocatable": allocatable,
-        "conditions": conditions(phase, since, p, pt),
+        "conditions": conditions(phase, p, previous_conditions),
         "addresses": [{"type": "InternalIP", "address": ip}, {"type": "Hostname", "address": node}],
         "daemonEndpoints": {"kubeletEndpoint": {"Port": kport}},
         "nodeInfo": {
@@ -342,17 +345,14 @@ pub async fn register(
     runtime: &str,
 ) -> io::Result<Value> {
     let host = host_info();
-    let now = now_rfc();
-    let pt = [now.clone(), now.clone(), now.clone()];
     let st = status(
         &host,
         node,
         (ip, kport),
         runtime,
         Phase::Starting,
-        &now,
         pressure(),
-        &pt,
+        &[],
     );
     register_with(c, node, &host, &st).await
 }
@@ -455,11 +455,9 @@ pub async fn run<R: Runtime>(
 ) {
     let host = host_info();
     let runtime = runtime_version(rt.name());
-    let mut since = now_rfc();
     let mut last_phase = Phase::Starting;
     let mut last_pressure = Pressure::default();
     let mut last_addr = addr.borrow_and_update().clone();
-    let mut pt = [since.clone(), since.clone(), since.clone()];
     let mut tick = tokio::time::interval(cadence.heartbeat);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let wake = shutdown.as_ref().map(|s| s.wake());
@@ -490,16 +488,19 @@ pub async fn run<R: Runtime>(
             || ip != last_addr
             || n >= cadence.status_every
         {
-            bump_transitions(
-                last_phase,
-                last_pressure,
+            let previous_conditions = node_obj["status"]["conditions"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let st = status(
+                &host,
+                node,
+                (&ip, kport),
+                &runtime,
                 phase,
                 pr,
-                &mut since,
-                &mut pt,
-                &now_rfc(),
+                previous_conditions,
             );
-            let st = status(&host, node, (&ip, kport), &runtime, phase, &since, pr, &pt);
             match c
                 .patch(
                     &format!("{}/status", node_path(node)),
@@ -601,117 +602,51 @@ mod pressure_tests {
     fn conditions_report_pressure_with_reasons() {
         let c = conditions(
             Phase::Ready,
-            "t",
             Pressure {
                 memory: true,
                 disk: false,
                 pid: false,
             },
-            &t3(),
+            &[],
         );
-        let mem = c
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["type"] == "MemoryPressure")
-            .unwrap();
+        let mem = c.iter().find(|x| x["type"] == "MemoryPressure").unwrap();
         assert_eq!(mem["status"], "True");
         assert_eq!(mem["reason"], "KubeletHasInsufficientMemory");
-        let disk = c
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["type"] == "DiskPressure")
-            .unwrap();
+        let disk = c.iter().find(|x| x["type"] == "DiskPressure").unwrap();
         assert_eq!(disk["status"], "False");
     }
 
     #[test]
-    fn conditions_stamp_each_condition_with_its_own_transition_time() {
-        let pt = ["tm".to_string(), "td".to_string(), "tp".to_string()];
-        let c = conditions(Phase::Ready, "ts", Pressure::default(), &pt);
-        let get = |kind: &str| {
-            c.as_array()
-                .unwrap()
-                .iter()
-                .find(|x| x["type"] == kind)
-                .unwrap()["lastTransitionTime"]
-                .clone()
-        };
-        assert_eq!(get("Ready"), "ts");
-        assert_eq!(get("MemoryPressure"), "tm");
-        assert_eq!(get("DiskPressure"), "td");
-        assert_eq!(get("PIDPressure"), "tp");
-    }
-
-    #[test]
-    fn transition_times_follow_each_condition_status_change() {
-        let mut since = "t0".to_string();
-        let mut pt = ["t0".to_string(), "t0".to_string(), "t0".to_string()];
-        bump_transitions(
-            Phase::Ready,
-            Pressure::default(),
-            Phase::NotReady,
-            Pressure::default(),
-            &mut since,
-            &mut pt,
-            "t1",
-        );
-        assert_eq!(since, "t1");
-        assert!(pt.iter().all(|x| x == "t0"));
-        bump_transitions(
-            Phase::NotReady,
-            Pressure::default(),
-            Phase::Shutdown,
-            Pressure::default(),
-            &mut since,
-            &mut pt,
-            "t2",
-        );
-        assert_eq!(since, "t1");
-        assert!(pt.iter().all(|x| x == "t0"));
-        let mem = Pressure {
-            memory: true,
+    fn transition_times_follow_each_published_condition_status() {
+        let previous = [
+            json!({"type": "DiskPressure", "status": "True", "lastTransitionTime": "td"}),
+            json!({"type": "Ready", "status": "Unknown", "lastTransitionTime": "tr"}),
+            json!({"type": "MemoryPressure", "status": "False", "lastTransitionTime": "tm"}),
+            json!({"type": "PIDPressure", "status": "True", "lastTransitionTime": "tp"}),
+        ];
+        let pressure = Pressure {
+            memory: false,
             disk: false,
-            pid: false,
-        };
-        bump_transitions(
-            Phase::Shutdown,
-            Pressure::default(),
-            Phase::Shutdown,
-            mem,
-            &mut since,
-            &mut pt,
-            "t3",
-        );
-        assert_eq!(pt, ["t3".to_string(), "t0".to_string(), "t0".to_string()]);
-        let all = Pressure {
-            memory: true,
-            disk: true,
             pid: true,
         };
-        bump_transitions(
-            Phase::Shutdown,
-            mem,
-            Phase::Ready,
-            all,
-            &mut since,
-            &mut pt,
-            "t4",
+        let current = conditions(Phase::NotReady, pressure, &previous);
+        let ready = &current[0];
+        let disk = &current[2];
+        assert_eq!(ready["status"], "False");
+        assert_eq!(ready["lastTransitionTime"], ready["lastHeartbeatTime"]);
+        assert_ne!(ready["lastTransitionTime"], "tr");
+        assert_eq!(disk["status"], "False");
+        assert_eq!(disk["lastTransitionTime"], disk["lastHeartbeatTime"]);
+        assert_ne!(disk["lastTransitionTime"], "td");
+        assert_eq!(current[1]["lastTransitionTime"], "tm");
+        assert_eq!(current[3]["lastTransitionTime"], "tp");
+
+        let shutdown = conditions(Phase::Shutdown, pressure, &current);
+        assert_eq!(shutdown[0]["reason"], "NodeShutdownInProgress");
+        assert_eq!(
+            shutdown[0]["lastTransitionTime"],
+            ready["lastTransitionTime"]
         );
-        assert_eq!(since, "t4");
-        assert_eq!(pt, ["t3".to_string(), "t4".to_string(), "t4".to_string()]);
-        bump_transitions(
-            Phase::Ready,
-            all,
-            Phase::Ready,
-            Pressure::default(),
-            &mut since,
-            &mut pt,
-            "t5",
-        );
-        assert_eq!(since, "t4");
-        assert!(pt.iter().all(|x| x == "t5"));
     }
 
     #[test]
@@ -727,9 +662,8 @@ mod pressure_tests {
             ("10.0.0.1", 10250),
             "krab-test://0",
             Phase::Ready,
-            "t",
             Pressure::default(),
-            &t3(),
+            &[],
         );
         assert_eq!(st["capacity"]["ephemeral-storage"], "100000000Ki");
         assert_eq!(st["allocatable"]["ephemeral-storage"], "90000000Ki");
@@ -739,9 +673,8 @@ mod pressure_tests {
             ("10.0.0.1", 10250),
             "krab-test://0",
             Phase::Ready,
-            "t",
             Pressure::default(),
-            &t3(),
+            &[],
         );
         assert!(unknown["capacity"].get("ephemeral-storage").is_none());
         assert!(unknown["allocatable"].get("ephemeral-storage").is_none());
@@ -756,9 +689,8 @@ mod pressure_tests {
                 ("10.0.0.1", kport),
                 "krab-test://0",
                 Phase::Ready,
-                "t",
                 Pressure::default(),
-                &t3(),
+                &[],
             )
         };
         assert_eq!(
@@ -801,26 +733,16 @@ mod shutdown_tests {
 
     #[test]
     fn shutdown_marks_ready_false_with_reason() {
-        let c = conditions(Phase::Shutdown, "t", Pressure::default(), &t3());
-        let ready = c
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["type"] == "Ready")
-            .unwrap();
+        let c = conditions(Phase::Shutdown, Pressure::default(), &[]);
+        let ready = c.iter().find(|x| x["type"] == "Ready").unwrap();
         assert_eq!(ready["status"], "False");
         assert_eq!(ready["reason"], "NodeShutdownInProgress");
     }
 
     #[test]
     fn ready_recovers_after_shutdown_flag_clears() {
-        let c = conditions(Phase::Ready, "t", Pressure::default(), &t3());
-        let ready = c
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["type"] == "Ready")
-            .unwrap();
+        let c = conditions(Phase::Ready, Pressure::default(), &[]);
+        let ready = c.iter().find(|x| x["type"] == "Ready").unwrap();
         assert_eq!(ready["status"], "True");
         assert_eq!(ready["reason"], "KubeletReady");
     }
@@ -865,6 +787,7 @@ mod registration_tests {
     struct Api {
         node: Arc<Mutex<Option<Value>>>,
         calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+        reject_not_ready: Arc<AtomicBool>,
     }
 
     fn json_response(
@@ -912,6 +835,11 @@ mod registration_tests {
             }
             ("PATCH", "/api/v1/nodes/n1/status") => {
                 api.calls.lock().unwrap().push((method, path, body.clone()));
+                if api.reject_not_ready.load(Ordering::SeqCst)
+                    && ready_of(&body["status"])["status"] == "False"
+                {
+                    return Ok(json_response(503, &json!({"kind": "Status", "code": 503})));
+                }
                 let mut guard = api.node.lock().unwrap();
                 match guard.as_mut() {
                     Some(n) => {
@@ -974,6 +902,7 @@ mod registration_tests {
         let api = Api {
             node: Arc::new(Mutex::new(None)),
             calls: Arc::new(Mutex::new(Vec::new())),
+            reject_not_ready: Arc::new(AtomicBool::new(false)),
         };
         tokio::spawn(serve_api(listener, acceptor, api.clone()));
         std::fs::write(dir.path().join("ca-test.pem"), pki.ca_cert_pem.as_bytes()).unwrap();
@@ -1056,13 +985,8 @@ mod registration_tests {
 
     #[test]
     fn starting_publishes_an_unknown_ready_that_a_scheduler_will_not_bind_to() {
-        let c = conditions(Phase::Starting, "ts", Pressure::default(), &t3());
-        let ready = c
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["type"] == "Ready")
-            .unwrap();
+        let c = conditions(Phase::Starting, Pressure::default(), &[]);
+        let ready = c.iter().find(|x| x["type"] == "Ready").unwrap();
         assert_eq!(ready["status"], "Unknown");
         assert_eq!(ready["reason"], "KubeletNotReady");
     }
@@ -1165,6 +1089,61 @@ mod registration_tests {
             first_ready["lastTransitionTime"]
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_not_ready_patch_preserves_the_published_ready_transition() {
+        let (_dir, client, api) = fixture().await;
+        let node_obj = register(&client, "n1", "10.0.0.1", 0, "krab-fake://t")
+            .await
+            .unwrap();
+        let rt = Arc::new(Rt {
+            down: AtomicBool::new(false),
+        });
+        let (_tx, rx) = watch::channel("10.0.0.1".to_string());
+        let cadence = Cadence {
+            heartbeat: Duration::from_millis(50),
+            status_every: 3,
+        };
+        let task = tokio::spawn({
+            let rt = rt.clone();
+            async move { run(&client, "n1", rx, 0, rt.as_ref(), node_obj, None, cadence).await }
+        });
+        let first = poll_until(&api, |calls| {
+            calls
+                .iter()
+                .map(|c| ready_of(&c.2["status"]))
+                .find(|ready| ready["status"] == "True")
+        })
+        .await
+        .expect("first Ready patch");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        api.reject_not_ready.store(true, Ordering::SeqCst);
+        rt.down.store(true, Ordering::SeqCst);
+        let (rejected_at, rejected) = poll_until(&api, |calls| {
+            calls
+                .iter()
+                .map(|c| ready_of(&c.2["status"]))
+                .enumerate()
+                .find(|(_, ready)| ready["status"] == "False")
+        })
+        .await
+        .expect("rejected NotReady patch");
+        assert_ne!(rejected["lastTransitionTime"], first["lastTransitionTime"]);
+
+        rt.down.store(false, Ordering::SeqCst);
+        let next = poll_until(&api, |calls| {
+            calls
+                .iter()
+                .skip(rejected_at + 1)
+                .map(|c| ready_of(&c.2["status"]))
+                .find(|ready| ready["status"] == "True")
+        })
+        .await
+        .expect("Ready heartbeat after recovery");
+        task.abort();
+        assert_eq!(next["lastTransitionTime"], first["lastTransitionTime"]);
     }
 
     struct Flaky {

@@ -49,6 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Node condition transition times follow the status accepted by the API
+  server. If it rejects a NotReady update and the runtime recovers, the
+  next Ready heartbeat keeps the previously published transition time.
 - A node whose kernel is booted with `ipv6.disable=1` keeps reconciling its
   WireGuard mesh for IPv4: an unreadable IPv6 route table reads as empty, and
   IPv6 routes are applied after every IPv4 peer and route, so a configured
