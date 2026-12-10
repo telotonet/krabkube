@@ -550,6 +550,36 @@ dominated by RssFile, matching the earlier 7008→7108 pair. As of
 triggered by the daily schedule.
 [Matched paired churn run](https://github.com/telotonet/krabkube/actions/runs/48483733651)
 
+## Matched 36-rollout churn for main 2be9ddb and v0.2.10 (2026-12-11)
+
+The same QEMU runner measured the published v0.2.10 binary first and
+the candidate built from `2be9ddb` second. Both measurements used a
+20-Pod Deployment, a 180-second settle, and 36 rolling restarts.
+
+- **Idle.** VmRSS rose from 6960 to 7276 KiB (+316). RssAnon rose from
+  1004 to 1064 KiB and RssFile from 5956 to 6212 KiB.
+- **20 Pods before churn.** VmRSS rose from 9604 to 9876 KiB (+272).
+  RssAnon rose from 3340 to 3408 KiB and RssFile from 6264 to 6468 KiB.
+- **During churn.** Sampled VmRSS ranged from 10912 to 11948 KiB on
+  v0.2.10 and from 11152 to 12152 KiB on the candidate. The process
+  high-water marks were 12952 and 13308 KiB. Least-squares slopes over
+  rollouts 5–36 were 13.3 and 13.7 KiB per rollout, both below the
+  40 KiB gate.
+- **After churn.** VmRSS was 11864 and 12032 KiB (+168). RssAnon was
+  5596 and 5564 KiB, and RssFile was 6268 and 6468 KiB. From the 20-Pod
+  snapshots to the end of churn, VmRSS grew by 2260 KiB on v0.2.10
+  and 2156 KiB on the candidate.
+
+Each measurement included all 36 samples, a stable agent PID across
+the rollouts, and 20 Running Pods with zero container restarts at the
+end. Both builds met the 10240 KiB idle and 15360 KiB loaded budgets.
+The difference between slopes is smaller than the variation between the
+two release baselines (13.3 and 14.2 KiB per rollout). RssFile accounted
+for most of the idle and loaded RSS deltas in both matched comparisons. Both
+ran the release first, so the reproducibility of the deltas in reverse
+order remains unverified.
+[Paired churn run and artifacts](https://github.com/telotonet/krabkube/actions/runs/48650066158)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
