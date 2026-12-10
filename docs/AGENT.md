@@ -403,7 +403,8 @@ that publish a nodePort are covered too.
   have pending errors, `PodResizeInProgress` shows the first affected regular
   container in spec order, then falls back to init containers in spec order.
   Applying or rolling back a resize clears only that container's error and
-  retry delay.
+  retry delay. A regular init container also clears them when it completes
+  successfully.
   Removing a memory limit still restarts it. The agent verifies the cgroup
   before publishing the allocation in Pod status and restores the committed
   settings if a restart interrupts the resize.

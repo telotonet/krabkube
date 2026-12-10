@@ -1912,6 +1912,7 @@ impl<R: Runtime> Worker<R> {
         if code == 0 {
             c.done = true;
             c.backoff = 0;
+            c.resize_retry = None;
             return;
         }
         if self.policy() == "Never" {
@@ -4364,6 +4365,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn successful_init_completion_clears_its_resize_error() {
+        let (mut worker, _) = pod_with_two_pending_resizes();
+        let init = worker.main.pop().unwrap();
+        let init_id = init.id.clone().unwrap();
+        worker.init.push(init);
+        let desired = worker.pod["spec"]["containers"].as_array_mut().unwrap();
+        let init_desired = desired.pop().unwrap();
+        let app_desired = desired[0].clone();
+        worker.pod["spec"]["initContainers"] = json!([init_desired]);
+        let rt = worker.sh.rt.clone();
+
+        worker.step_init(0).await;
+        let message = published_resize_error(&mut worker).unwrap();
+        assert!(
+            message.contains("cannot resize container other"),
+            "{message}"
+        );
+
+        {
+            let mut state = rt.st.lock().unwrap();
+            let info = state.containers.get_mut(&init_id).unwrap();
+            info.state = "exited".into();
+            info.exit_code = 0;
+        }
+        worker.step_init(0).await;
+        assert!(worker.init[0].done);
+
+        rt.st.lock().unwrap().startup_resources_verified = true;
+        worker.step_main(0).await;
+        assert_eq!(worker.main[0].spec, app_desired);
+        assert_eq!(published_resize_error(&mut worker), None);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn sidecar_resize_updates_the_running_init_container_in_place() {
         let rt = Arc::new(crate::fake::Fake::default());
         let sh = Arc::new(Shared {
@@ -4389,7 +4424,9 @@ mod tests {
             ..Default::default()
         };
         let pod = json!({"metadata":{"uid":"u1"}, "spec":{"initContainers":[desired.clone()]}});
-        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        let key = "pods/default/p";
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh, key.into(), pod);
         worker.cid_scheme = "native".into();
         worker.init[0].spec = current.clone();
         worker.init[0].id = Some(info.id.clone());
@@ -4399,14 +4436,21 @@ mod tests {
             .unwrap()
             .containers
             .insert(info.id.clone(), info);
-        assert!(worker.reconcile_spec(Role::Init, 0).await);
+        worker.step_init(0).await;
         assert_eq!(worker.init[0].spec, current);
         assert_eq!(worker.init[0].id.as_deref(), Some("c0"));
+        assert!(worker.init[0].done);
+        let message = published_resize_error(&mut worker).unwrap();
+        assert!(
+            message.contains("cannot resize container side"),
+            "{message}"
+        );
 
         tokio::time::sleep(RESIZE_RETRY_AFTER).await;
         rt.st.lock().unwrap().startup_resources_verified = true;
-        assert!(worker.reconcile_spec(Role::Init, 0).await);
+        worker.step_init(0).await;
         assert_eq!(worker.init[0].spec, desired);
+        assert_eq!(published_resize_error(&mut worker), None);
         let status =
             Worker::<crate::fake::Fake>::container_status(&worker.init[0], "native", Role::Init);
         assert_eq!(status["restartCount"], 0);

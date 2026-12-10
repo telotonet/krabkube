@@ -61,6 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repeats the first failure message, and repeated failures bump the count
   of the container's `FailedResize` event. Each container keeps its own retry
   delay and error, so another container's rollback cannot hide the error.
+- A regular init container clears its pending resize error when it exits
+  successfully, allowing the Pod to drop `PodResizeInProgress` when no
+  other resize errors remain.
 - Restarting the agent preserves active node pressure conditions through
   the normal recovery window.
 - Node condition transition times follow the status accepted by the API
