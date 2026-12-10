@@ -489,8 +489,8 @@ existing 15360 KiB budget for 20 Pods, and the least-squares slope over samples
 in the early restarts (9620 before the churn to 11220 after four) and the tail
 stays in a 220 KiB band, and it is anon-dominated: +1988 RssAnon against +4
 RssFile. Container restarts stayed 0 and the agent PID never moved. The
-nightly schedule runs the same gate on the release unattended, first planned
-run at 05:00 UTC. [churn soak run](https://github.com/telotonet/krabkube/actions/runs/48355516914)
+workflow schedules the same gate on the release daily at 05:00 UTC.
+[churn soak run](https://github.com/telotonet/krabkube/actions/runs/48355516914)
 
 ## Main 0696ed0 against v0.2.10 with candidate churn (2026-12-10)
 
@@ -535,10 +535,9 @@ least-squares slope over rollouts 5–36 was 14.2 KiB per rollout.
 
 The candidate (main at `60c20ef`) measured 7108 KiB idle and 9772 KiB with
 20 Pods (RssAnon 1024 and 3380, RssFile 6084 and 6392), deltas of +144 KiB
-on both snapshots. The whole delta is RssFile +128 (binary text layout, the
-`0ce09e7` effect recorded for v0.2.9); RssAnon moved only +16. Under churn
-its samples ran 11120 to 12028 KiB, high-water mark 12812 KiB, and the
-slope over rollouts 5–36 was 9.5 KiB per rollout, below the release's own
+on both snapshots. RssFile accounts for 128 KiB of the delta and RssAnon
+accounts for 16 KiB. Under churn its samples ran 11120 to 12028 KiB, with
+a high-water mark of 12812 KiB. The slope over rollouts 5–36 was 9.5 KiB per rollout, below the release's own
 14.2 and far below the 40 gate. Post-churn VmRSS was 11940 KiB, up 2168
 from its 20-Pod snapshot (+2164 RssAnon, +4 RssFile), the same shape as the
 baseline. Both sides kept every budget (10240 idle, 15360 loaded, peak
@@ -546,9 +545,9 @@ sample 12028) and reported zero container restarts with a stable agent PID.
 
 No memory-growth regression: the candidate's churn slope is lower than the
 release's measured in the same job, and the steady-state delta is
-layout-dominated, matching the earlier 7008→7108 pair. The nightly
-schedule (05:00 UTC, 12 rollouts) had not fired yet at this commit; the
-first planned run is 2026-12-11.
+dominated by RssFile, matching the earlier 7008→7108 pair. As of
+2026-12-10, the workflow was active and GitHub Actions listed no runs
+triggered by the daily schedule.
 [Matched paired churn run](https://github.com/telotonet/krabkube/actions/runs/48483733651)
 
 ## Not comparable
