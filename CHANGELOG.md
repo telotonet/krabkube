@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- DNS replies keep the question section for exactly-253-character query
+  names: the response encoder and the query parser now share one name limit,
+  so an NXDOMAIN for a maximum-length name is no longer sent as a bare header.
 - Restarting the agent preserves active node pressure conditions through
   the normal recovery window.
 - Node condition transition times follow the status accepted by the API
