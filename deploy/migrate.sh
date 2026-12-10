@@ -237,6 +237,10 @@ trap 'exit 130' INT TERM HUP
 printf '%s' "$token" > /etc/krab/join-token
 
 stage_snapshot "$SNAPSHOT.new"
+say "stopping kubelet and containerd"
+trap 'echo "migrate: failed, restoring kubelet" >&2; rm -f /etc/krab/join-token; restore_kubelet; echo "migrate: kubelet restored" >&2' EXIT
+systemctl disable --now kubelet >/dev/null 2>&1
+
 iptables-save > "$SNAPSHOT.new/iptables.v4" || die "could not save IPv4 firewall rules"
 if command -v ip6tables-save >/dev/null 2>&1; then
     if ! ip6tables-save > "$SNAPSHOT.new/iptables.v6"; then
@@ -244,10 +248,6 @@ if command -v ip6tables-save >/dev/null 2>&1; then
         say "could not save IPv6 firewall rules, leaving them in place"
     fi
 fi
-
-say "stopping kubelet and containerd"
-trap 'echo "migrate: failed, restoring kubelet" >&2; rm -f /etc/krab/join-token; restore_kubelet; echo "migrate: kubelet restored" >&2' EXIT
-systemctl disable --now kubelet >/dev/null 2>&1
 mv -T "$SNAPSHOT.new" "$SNAPSHOT"
 pods=$(crictl pods -q 2>/dev/null || true)
 if [ -n "$pods" ]; then

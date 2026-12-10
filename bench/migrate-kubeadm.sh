@@ -294,6 +294,7 @@ check_firewall_rule() {
   docker exec "$W" "$1" -C INPUT -j KUBE-KEEP-TEST
   docker exec "$W" "$1" -C KUBE-KEEP-TEST -p tcp --dport 12345 -j DROP
 }
+migrate_cmd=(sh /opt/deploy/migrate.sh)
 if [[ $CNI == ptp ]]; then
   docker exec "$W" mkdir -p /opt/migrate-preflight
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
@@ -341,18 +342,44 @@ EOS
     docker exec "$W" "$fw" -D KUBE-KEEP-TEST -p tcp --dport 12347 -j DROP
   done
   echo "Passed rollback after failed migration preparation"
+
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/systemctl && chmod +x /opt/migrate-preflight/systemctl' <<'EOS'
+#!/bin/sh
+set -e
+"$SYSTEMCTL_REAL" "$@"
+if [ "$*" = "disable --now kubelet" ]; then
+  for fw in iptables ip6tables; do
+    "$fw" -A KUBE-KEEP-TEST -p tcp --dport 12348 -j DROP
+  done
 fi
-if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1); then
+EOS
+  migrate_cmd=(sh -ec '
+    SYSTEMCTL_REAL=$(command -v systemctl)
+    export PATH=/opt/migrate-preflight:$PATH SYSTEMCTL_REAL
+    [ "$(command -v systemctl)" = /opt/migrate-preflight/systemctl ]
+    exec sh /opt/deploy/migrate.sh "$@"
+  ' sh)
+fi
+if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" "${migrate_cmd[@]}" "${AA[@]}" 2>&1); then
   echo "migration with a bad token succeeded" >&2
   exit 1
 fi
 echo "$out"
 grep -q "stopping kubelet" <<<"$out"
+grep -q "starting krab" <<<"$out"
 grep -q "kubelet restored" <<<"$out"
 [[ $(runtime) == containerd://* ]]
 wait_until docker exec "$W" systemctl is-active --quiet kubelet
 check_firewall_rule iptables
 check_firewall_rule ip6tables
+if [[ $CNI == ptp ]]; then
+  docker exec "$W" rm /opt/migrate-preflight/systemctl
+  for fw in iptables ip6tables; do
+    docker exec "$W" "$fw" -C KUBE-KEEP-TEST -p tcp --dport 12348 -j DROP
+    docker exec "$W" "$fw" -D KUBE-KEEP-TEST -p tcp --dport 12348 -j DROP
+  done
+  echo "Passed automatic rollback with firewall changes during kubelet shutdown"
+fi
 echo "Passed automatic rollback"
 
 # Containers krab creates after the move start after this timestamp; a kubelet
@@ -455,6 +482,12 @@ EOS
     exit 1
   fi
   docker exec "$W" test -s /etc/krab/migrate/iptables/iptables.v4
+elif [[ $CNI == flannel ]]; then
+  docker exec "$W" sh -ec '
+    cd /etc/krab/migrate
+    mv iptables/iptables.v4 iptables/iptables.v6 .
+    rmdir iptables
+  '
 fi
 docker exec "$W" sh /opt/deploy/migrate.sh --rollback
 [[ $(runtime) == containerd://* ]]
@@ -463,6 +496,8 @@ check_firewall_rule ip6tables
 if [[ $CNI == ptp ]]; then
   docker exec "$W" ip6tables -C KUBE-KEEP-TEST -p tcp --dport 12346 -j DROP
   echo "Passed retried IPv4 restore and rollback without an IPv6 snapshot"
+elif [[ $CNI == flannel ]]; then
+  echo "Passed rollback with legacy IPv4 and IPv6 snapshots"
 fi
 for fw in iptables ip6tables; do
   docker exec "$W" "$fw" -A KUBE-KEEP-TEST -p tcp --dport 12347 -j DROP

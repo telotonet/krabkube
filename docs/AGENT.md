@@ -92,13 +92,13 @@ sh deploy/cluster/approve-serving-csr.sh worker1 && kubectl uncordon worker1
 nothing. The script stops if the node is not drained, is a control-plane node,
 has a CNI krab cannot join, or has no readable `InternalIP` in its Node status.
 If krab does not become Ready within three minutes it starts kubelet and
-containerd again. Each migration prepares firewall snapshots after writing the
-agent configuration and makes them available to rollback under
-`/etc/krab/migrate/iptables` once kubelet has stopped. If preparation fails,
-fix the reported error and retry the migration. Rules added in the meantime
-survive a rollback. The IPv4 snapshot is required. If saving IPv6 fails or
-`ip6tables-save` is missing, the script leaves the IPv6 iptables rules in
-place. Automatic and manual rollback restore that migration's
+containerd again. Each migration saves the firewall rules after stopping kubelet,
+before removing pod sandboxes or changing the network. The snapshots are
+published under `/etc/krab/migrate/iptables` and include rules changed during
+kubelet shutdown. If saving the required IPv4 snapshot fails, the script
+restarts kubelet and containerd so you can fix the error and retry.
+If saving IPv6 fails or `ip6tables-save` is missing, the script leaves the IPv6
+iptables rules in place. Automatic and manual rollback restore that migration's
 snapshots after cleaning krab's rules, including user rules with
 `KUBE-`/`CNI-` marks. Each successful restore consumes its snapshot, so a
 later rollback preserves rules added after the restore. If either restore
