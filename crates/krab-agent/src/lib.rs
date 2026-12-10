@@ -397,7 +397,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         });
     } else {
         eprintln!(
-            "krab-agent: kubelet API is off (--kubelet-listen off): this node reports port 0 and refuses kubectl top, logs and exec"
+            "krab-agent: kubelet API is off (--kubelet-listen off): no local kubelet API listener; reporting port 0"
         );
     }
     {

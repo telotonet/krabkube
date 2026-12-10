@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   kubelet Summary API `fs` section: capacity, available and used bytes and
   inode counters. Filesystem counters exist only there, as on kubelet.
 - An agent started with `--kubelet-listen off` posts a `KubeletAPIDisabled`
-  event on its node object, so `kubectl describe node` explains why
-  `kubectl top`, `logs` and `exec` refuse that node.
+  event on its node object. Use `kubectl describe node` to diagnose
+  missing metrics and connection failures from `kubectl logs` and `exec`.
 - `krab agent --native-ingress-iface NAME` (repeatable) accepts pod traffic
   into the pod subnet from another interface, such as `flannel.1`, beside the
   WireGuard tunnel.

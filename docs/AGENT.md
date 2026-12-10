@@ -211,10 +211,12 @@ has none. The image filesystem, network and volume sections are not reported
 yet.
 
 Run the agent with `--kubelet-listen off` and the node reports port `0` in
-`status.daemonEndpoints.kubeletEndpoint`, the truth as kubelet does with a
-zero port, and posts a `KubeletAPIDisabled` event on the node object:
-`kubectl describe node` then explains why `kubectl top`, `logs` and `exec`
-refuse that node instead of timing out toward a port nobody listens on.
+`status.daemonEndpoints.kubeletEndpoint`. The agent posts a
+`KubeletAPIDisabled` event that you can see with `kubectl describe node <name>`.
+The API server and metrics-server fall back to their configured kubelet port
+(normally 10250) when the node reports port `0`. Expect connection errors or
+timeouts from `kubectl logs` and `kubectl exec`, and missing metrics in
+`kubectl top`.
 
 ## Upgrade and remove a worker
 
