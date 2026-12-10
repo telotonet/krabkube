@@ -361,6 +361,11 @@ pod's IPv6 address are still not routed: the node-address watcher tracks IPv4
 only, like before. IPv6-only nodes and IPv6 hostPort are not
 supported (ADR 0011).
 
+The `dual6` agent compatibility check verifies that ingress isolation blocks
+cross-node TCP and UDP over IPv6 while both listeners still answer from inside
+the destination Pod. Each blocked probe must report a completed attempt with
+no reply. An allow policy must then restore both cross-node connections.
+
 ## NodePort
 
 With `--service-proxy` the agent also DNATs NodePorts on the node's own

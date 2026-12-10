@@ -999,7 +999,7 @@ spec:
   containers:
   - name: c
     image: $BB
-    command: ["sh", "-c", "nc -lk -p 8080 -e echo web6 & while :; do timeout 15 nc -u -l -p 9091 -e tr a-z A-Z; done"]
+    command: ["sh", "-c", "nc -lk -p 8080 -e echo web6 & while :; do timeout 15 nc -u -l -p 9091 -e head -n 1; done"]
 ---
 apiVersion: v1
 kind: Pod
@@ -1043,10 +1043,29 @@ EOY
   done
   echo "Cross-node IPv6 probe: client6 $CLIENT6 -> web6 $WEB6"
   # busybox nc has no -6: the family follows the literal address, and -l binds
-  # [::] via AF_UNSPEC. -e splits words, so no quotes; -lk persists TCP without
-  # a restart window; UDP re-associates every 15 s, so probes retry via wait_until.
-  v6_tcp() { [[ "$(kc exec client6 -- sh -c "echo | nc -w 3 $WEB6 8080" 2>/dev/null)" == web6 ]]; }
-  v6_udp() { [[ "$(kc exec client6 -- sh -c "echo ping | nc -u -w 3 $WEB6 9091" 2>/dev/null)" == PING ]]; }
+  # [::] via AF_UNSPEC. The UDP listener releases the peer after one reply.
+  v6_probe() {
+    local pod=$1 expected=$2 answer=$3 input=$4 port=$5 result
+    shift 5
+    if ! result=$(kc exec "$pod" -- sh -c '
+      answer=$1 input=$2
+      shift 2
+      status=0
+      reply=$(printf "%s\n" "$input" | nc -w 3 "$@") || status=$?
+      case "$status:$reply" in
+        0:"$answer"|1:"$answer") echo reply ;;
+        1:) echo no-reply ;;
+        0:) [ "$1" = -u ] && echo no-reply || exit 1 ;;
+        *) printf "Unexpected netcat status %s and reply %s\n" "$status" "$reply" >&2; exit 1 ;;
+      esac
+    ' sh "$answer" "$input" "$@" "$WEB6" "$port"); then
+      echo "IPv6 probe from $pod to $WEB6 port $port failed to run" >&2
+      return 1
+    fi
+    [[ "$result" == "$expected" ]]
+  }
+  v6_tcp() { v6_probe "${1:-client6}" "${2:-reply}" web6 '' 8080; }
+  v6_udp() { v6_probe "${1:-client6}" "${2:-reply}" PING PING 9091 -u; }
   wait_until v6_tcp || { kc logs web6 --tail=30 >&2; exit 1; }
   wait_until v6_udp || { kc logs web6 --tail=30 >&2; exit 1; }
   # The reply only reaches the client when the answer goes back to the pod's own
@@ -1078,7 +1097,10 @@ spec:
   podSelector: {matchLabels: {app: web6}}
   policyTypes: [Ingress]
 EOY
-  v6_down() { ! v6_tcp && ! v6_tcp && ! v6_udp; }
+  v6_down() {
+    v6_tcp client6 no-reply && v6_udp client6 no-reply &&
+      v6_tcp web6 && v6_udp web6
+  }
   wait_until v6_down
   kci apply -f - >/dev/null <<'EOY'
 apiVersion: networking.k8s.io/v1
