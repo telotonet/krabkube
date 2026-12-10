@@ -320,6 +320,7 @@ EOS
   }
   reject_internal_ip 0 'node w1 has no InternalIP'
   reject_internal_ip 1 'cannot read InternalIP for node w1'
+  docker exec "$W" rm /opt/migrate-preflight/kubectl
   docker exec "$W" systemctl is-active --quiet kubelet
   echo "Passed migration preflight with missing and unreadable InternalIP"
 fi
