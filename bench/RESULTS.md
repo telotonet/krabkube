@@ -492,6 +492,28 @@ RssFile. Container restarts stayed 0 and the agent PID never moved. The
 nightly schedule runs the same gate on the release unattended, first planned
 run at 05:00 UTC. [churn soak run](https://github.com/telotonet/krabkube/actions/runs/48355516914)
 
+## Main 0696ed0 against v0.2.10 with candidate churn (2026-12-10)
+
+One QEMU CI runner measured both binaries with 20 Pods and the same 180-second
+settle time. Idle VmRSS rose from 7008 to 7108 KiB (+100), with RssAnon
+1052 to 1024 KiB and RssFile 5956 to 6084 KiB. With 20 Pods, VmRSS rose
+from 9580 to 9748 KiB (+168), with RssAnon 3316 to 3356 KiB and RssFile
+6264 to 6392 KiB. Both runs stayed within the 10240 KiB idle and 15360 KiB
+loaded budgets, with zero container restarts.
+
+The paired run exercised 36 rolling restarts on the candidate. All 36
+samples were present. Sampled VmRSS ranged from 11020 to 12008 KiB, with
+a process high-water mark of 12884 KiB. The least-squares slope over
+rollouts 5–36 was +12.0 KiB per rollout, below the 40 KiB gate. The agent
+PID stayed constant and the final deployment reported zero container
+restarts. After churn, VmRSS was 11944 KiB, up 2196 KiB from the 20-Pod
+snapshot (+2192 RssAnon, +4 RssFile).
+
+The release was measured at idle and with 20 Pods in this pair. Its
+12-rollout soak above ran in a separate job. A matched churn run is needed
+to compare the two binaries' memory growth under rollouts.
+[Paired RSS and candidate churn run](https://github.com/telotonet/krabkube/actions/runs/48477040610)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
