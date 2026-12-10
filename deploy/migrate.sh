@@ -5,6 +5,7 @@ KC=/etc/kubernetes/kubelet.conf
 CA=/etc/kubernetes/pki/ca.crt
 CERT=/var/lib/kubelet/pki/kubelet-client-current.pem
 STATE=/etc/krab/migrate
+SNAPSHOT=$STATE/iptables
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 mode=migrate
@@ -56,6 +57,13 @@ done
 [ -n "$node" ] || node=$(openssl x509 -in "$CERT" -noout -subject | sed -n 's/.*system:node:\([a-z0-9.-]*\).*/\1/p')
 [ -n "$node" ] || die "cannot read the node name, pass --node-name"
 
+if [ "$mode" != check ]; then
+    command -v flock >/dev/null 2>&1 || die "flock is required"
+    (umask 077; mkdir -p "$STATE")
+    exec 9>"$STATE/lock"
+    flock -n 9 || die "a migration or rollback is already running"
+fi
+
 runtime_version() { k get node "$node" -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}' 2>/dev/null; }
 node_ready() { [ "$(k get node "$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
 
@@ -71,7 +79,32 @@ wait_runtime() {
     return 1
 }
 
+stage_snapshot() {
+    mkdir -p "$SNAPSHOT.new"
+    rm -f "$SNAPSHOT.new/iptables.v4" "$SNAPSHOT.new/iptables.v6"
+}
+
+restore_table() {
+    [ -f "$2" ] || return 0
+    if [ ! -s "$2" ] || "$1" < "$2"; then
+        rm -f "$2" && return 0
+    fi
+    say "could not restore or retire $2, retry with --rollback" >&2
+    return 1
+}
+
 restore_kubelet() {
+    if [ ! -d "$SNAPSHOT" ] && ! systemctl is-active --quiet kubelet &&
+        ! systemctl is-enabled --quiet kubelet; then
+        stage_snapshot
+        if [ -f "$STATE/iptables.v4" ]; then
+            cp "$STATE/iptables.v4" "$SNAPSHOT.new/iptables.v4"
+            if [ -f "$STATE/iptables.v6" ] && [ ! "$STATE/iptables.v6" -ot "$STATE/iptables.v4" ]; then
+                cp "$STATE/iptables.v6" "$SNAPSHOT.new/iptables.v6"
+            fi
+        fi
+        mv -T "$SNAPSHOT.new" "$SNAPSHOT"
+    fi
     if systemctl cat krab-agent >/dev/null 2>&1 && systemctl is-active --quiet krab-agent; then
         sed -i '/^KRAB_ARGS=/ s/$/ --teardown-on-exit/' /etc/krab/agent.env
         systemctl restart krab-agent
@@ -81,21 +114,20 @@ restore_kubelet() {
     if [ -x /usr/local/bin/krab ]; then
         /usr/local/bin/krab net-clean --native-root /var/lib/krab-agent/native >/dev/null 2>&1 || true
     fi
-    if [ -s "$STATE/iptables.v4" ]; then
-        iptables-restore < "$STATE/iptables.v4" || say "could not restore $STATE/iptables.v4, check iptables-save"
-    fi
-    if [ -s "$STATE/iptables.v6" ] && command -v ip6tables-restore >/dev/null 2>&1; then
-        ip6tables-restore < "$STATE/iptables.v6" || say "could not restore $STATE/iptables.v6, check ip6tables-save"
-    fi
+    restore_failed=
+    restore_table iptables-restore "$SNAPSHOT/iptables.v4" || restore_failed=1
+    restore_table ip6tables-restore "$SNAPSHOT/iptables.v6" || restore_failed=1
     k label node "$node" krab.io/agent- >/dev/null 2>&1 || true
     systemctl enable --now containerd >/dev/null 2>&1 || true
     systemctl enable --now kubelet >/dev/null 2>&1
 }
 
 if [ "$mode" = rollback ]; then
+    umask 077
     say "returning $node to kubelet"
     restore_kubelet
     wait_runtime containerd:// || die "kubelet did not become Ready, see journalctl -u kubelet"
+    [ -z "$restore_failed" ] || die "kubelet is Ready but firewall restoration is incomplete"
     say "$node runs kubelet again. Run: kubectl uncordon $node"
     exit 0
 fi
@@ -183,6 +215,8 @@ if [ -z "$token" ]; then
     read -r token || true
 fi
 echo "$token" | grep -Eq '^[a-z0-9]{6}\.[a-z0-9]{16}$' || die "no valid join token, nothing changed"
+[ ! -e "$SNAPSHOT/iptables.v4" ] && [ ! -e "$SNAPSHOT/iptables.v6" ] ||
+    die "firewall snapshots are pending, run --rollback before migrating again"
 
 if [ -n "$krab_bin" ]; then
     sh "$script_dir/install-agent.sh" "$krab_bin" "$youki_bin" >/dev/null
@@ -191,16 +225,15 @@ else
 fi
 
 umask 077
-mkdir -p "$STATE"
-iptables-save > "$STATE/iptables.v4.new"
-mv "$STATE/iptables.v4.new" "$STATE/iptables.v4"
+stage_snapshot
+iptables-save > "$SNAPSHOT.new/iptables.v4" || die "could not save IPv4 firewall rules"
 if command -v ip6tables-save >/dev/null 2>&1; then
-    if ip6tables-save > "$STATE/iptables.v6.new"; then
-        mv "$STATE/iptables.v6.new" "$STATE/iptables.v6"
-    else
-        rm -f "$STATE/iptables.v6.new"
+    if ! ip6tables-save > "$SNAPSHOT.new/iptables.v6"; then
+        rm -f "$SNAPSHOT.new/iptables.v6"
+        say "could not save IPv6 firewall rules, leaving them in place"
     fi
 fi
+mv -T "$SNAPSHOT.new" "$SNAPSHOT"
 cat > /etc/krab/agent.env <<EOF
 KRAB_SERVER=$server
 KRAB_CA_HASH=$hash
@@ -235,7 +268,7 @@ done
 strip='KUBE-|CNI-'
 [ -n "$flannel" ] || strip="$strip|FLANNEL"
 iptables-save | grep -Ev "$strip" | iptables-restore
-if command -v ip6tables-save >/dev/null 2>&1; then
+if [ -s "$SNAPSHOT/iptables.v6" ]; then
     ip6tables-save | grep -Ev "$strip" | ip6tables-restore || true
 fi
 

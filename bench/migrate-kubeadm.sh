@@ -285,9 +285,15 @@ fi
 drain
 # A user chain whose name carries the KUBE- mark: the migration strips it and
 # only the saved-snapshot restore brings it back.
-docker exec "$W" sh -c 'iptables -N KUBE-KEEP-TEST &&
-  iptables -A KUBE-KEEP-TEST -p tcp --dport 12345 -j DROP &&
-  iptables -I INPUT -j KUBE-KEEP-TEST'
+for fw in iptables ip6tables; do
+  docker exec "$W" "$fw" -N KUBE-KEEP-TEST
+  docker exec "$W" "$fw" -A KUBE-KEEP-TEST -p tcp --dport 12345 -j DROP
+  docker exec "$W" "$fw" -I INPUT -j KUBE-KEEP-TEST
+done
+check_firewall_rule() {
+  docker exec "$W" "$1" -C INPUT -j KUBE-KEEP-TEST
+  docker exec "$W" "$1" -C KUBE-KEEP-TEST -p tcp --dport 12345 -j DROP
+}
 if [[ $CNI == ptp ]]; then
   docker exec "$W" mkdir -p /opt/migrate-preflight
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
@@ -326,14 +332,42 @@ grep -q "stopping kubelet" <<<"$out"
 grep -q "kubelet restored" <<<"$out"
 [[ $(runtime) == containerd://* ]]
 wait_until docker exec "$W" systemctl is-active --quiet kubelet
-docker exec "$W" iptables -S KUBE-KEEP-TEST | grep -q -- '--dport 12345'
+check_firewall_rule iptables
+check_firewall_rule ip6tables
 echo "Passed automatic rollback"
 
 # Containers krab creates after the move start after this timestamp; a kubelet
 # status written before it (possibly stale "Running") can never pass the gates.
 MIG_MIN=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-docker exec "$CP" kubeadm token create | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}"
+if [[ $CNI == ptp ]]; then
+  docker exec "$W" sh -ec 'ip6tables-save > /etc/krab/migrate/iptables.v6'
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/ip6tables-save && chmod +x /opt/migrate-preflight/ip6tables-save' <<'EOS'
+#!/bin/sh
+echo "incomplete snapshot"
+exit 1
+EOS
+  migration=$(docker exec "$CP" kubeadm token create | docker exec -i "$W" sh -ec '
+    export PATH=/opt/migrate-preflight:$PATH
+    [ "$(command -v ip6tables-save)" = /opt/migrate-preflight/ip6tables-save ]
+    sh /opt/deploy/migrate.sh "$@"
+  ' sh "${AA[@]}")
+  echo "$migration"
+  grep -q 'could not save IPv6 firewall rules' <<<"$migration"
+  docker exec "$W" test ! -e /etc/krab/migrate/iptables/iptables.v6
+  check_firewall_rule ip6tables
+  docker exec "$W" ip6tables -A KUBE-KEEP-TEST -p tcp --dport 12346 -j DROP
+else
+  docker exec "$CP" kubeadm token create | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}"
+  if docker exec "$W" ip6tables -S KUBE-KEEP-TEST; then
+    echo "Expected the IPv6 chain to be removed during migration" >&2
+    exit 1
+  fi
+fi
 [[ $(runtime) == krab-native://* ]]
+if docker exec "$W" iptables -S KUBE-KEEP-TEST; then
+  echo "Expected the IPv4 chain to be removed during migration" >&2
+  exit 1
+fi
 approve() {
   local csr
   csr=$(kc get csr --no-headers -o custom-columns=N:.metadata.name,S:.spec.signerName,C:.status.conditions |
@@ -388,8 +422,38 @@ crosses
 echo "Passed migration to krab"
 
 drain
+if [[ $CNI == ptp ]]; then
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/iptables-restore && chmod +x /opt/migrate-preflight/iptables-restore' <<'EOS'
+#!/bin/sh
+exit 1
+EOS
+  if rollback=$(docker exec "$W" sh -ec '
+    export PATH=/opt/migrate-preflight:$PATH
+    [ "$(command -v iptables-restore)" = /opt/migrate-preflight/iptables-restore ]
+    sh /opt/deploy/migrate.sh --rollback
+  ' 2>&1) || [[ "$rollback" != *"kubelet is Ready but firewall restoration is incomplete"* ]]; then
+    printf 'Expected the IPv4 restore to fail with kubelet Ready, got:\n%s\n' "$rollback" >&2
+    exit 1
+  fi
+  docker exec "$W" test -s /etc/krab/migrate/iptables/iptables.v4
+fi
 docker exec "$W" sh /opt/deploy/migrate.sh --rollback
 [[ $(runtime) == containerd://* ]]
+check_firewall_rule iptables
+check_firewall_rule ip6tables
+if [[ $CNI == ptp ]]; then
+  docker exec "$W" ip6tables -C KUBE-KEEP-TEST -p tcp --dport 12346 -j DROP
+  echo "Passed retried IPv4 restore and rollback without an IPv6 snapshot"
+fi
+for fw in iptables ip6tables; do
+  docker exec "$W" "$fw" -A KUBE-KEEP-TEST -p tcp --dport 12347 -j DROP
+done
+docker exec "$W" sh /opt/deploy/migrate.sh --rollback
+for fw in iptables ip6tables; do
+  check_firewall_rule "$fw"
+  docker exec "$W" "$fw" -C KUBE-KEEP-TEST -p tcp --dport 12347 -j DROP
+done
+echo "Passed repeated rollback with new firewall rules"
 if [[ $CNI == ptp ]]; then routes; fi
 kc uncordon w1
 if [[ $CNI == flannel ]]; then
@@ -400,5 +464,6 @@ if [[ $CNI == calico ]]; then
 fi
 check_app
 crosses
-docker exec "$W" iptables -S KUBE-KEEP-TEST | grep -q -- '--dport 12345'
+check_firewall_rule iptables
+check_firewall_rule ip6tables
 echo "Passed rollback to kubelet"

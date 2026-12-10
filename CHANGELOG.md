@@ -57,10 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoint on port 10250: it reports the port it really listens on, `0`, as
   kubelet does with a zero port. `--kubelet-listen ADDR:0` is now rejected
   with that hint instead of opening an ephemeral port.
-- `deploy/migrate.sh` restores the iptables and ip6tables it saved before the
-  move on every rollback, automatic or manual: user rules carrying the stripped
-  `KUBE-`/`CNI-` marks survive a failed or undone migration instead of being
-  dropped for good.
+- `deploy/migrate.sh` restores and consumes the firewall snapshots from the
+  current move on rollback. A failed restore can be retried. User rules with
+  `KUBE-`/`CNI-` marks come back after rollback, and later rollbacks preserve
+  rules added after the restore.
 
 ## [0.2.10] - 2026-12-08
 
