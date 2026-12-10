@@ -575,10 +575,34 @@ the rollouts, and 20 Running Pods with zero container restarts at the
 end. Both builds met the 10240 KiB idle and 15360 KiB loaded budgets.
 The difference between slopes is smaller than the variation between the
 two release baselines (13.3 and 14.2 KiB per rollout). RssFile accounted
-for most of the idle and loaded RSS deltas in both matched comparisons. Both
-ran the release first, so the reproducibility of the deltas in reverse
-order remains unverified.
+for most of the idle and loaded RSS deltas in both release-first comparisons.
 [Paired churn run and artifacts](https://github.com/telotonet/krabkube/actions/runs/48650066158)
+
+### Reverse order on the same pair of builds
+
+A second QEMU job measured `2be9ddb` first and the published v0.2.10
+second, with the same workload and settings. The values below are listed
+in release-to-candidate order for comparison with the first run.
+
+- **Idle.** VmRSS was 6984 → 7244 KiB (+260), RssAnon was 1028 → 1032
+  KiB and RssFile was 5956 → 6212 KiB.
+- **20 Pods before churn.** VmRSS was 9648 → 9804 KiB (+156), RssAnon
+  was 3384 → 3336 KiB and RssFile was 6264 → 6468 KiB.
+- **During churn.** Sampled VmRSS ranged from 10976 to 11916 KiB on the
+  release and from 11244 to 12104 KiB on the candidate. VmHWM was 12744 →
+  12936 KiB, and slopes over rollouts 5–36 were 16.5 → 9.2 KiB per
+  rollout. Both measurements passed the 40 KiB slope gate.
+- **After churn.** VmRSS was 11876 → 12032 KiB (+156), RssAnon was
+  5608 → 5564 KiB and RssFile was 6268 → 6468 KiB.
+
+Both measurements passed the agent PID check and finished with 36 samples,
+20 Running Pods and zero container restarts. Both builds met the idle and
+loaded budgets. With either order, the candidate used 156–272 KiB more RSS
+with 20 Pods and 156–168 KiB more after churn, with the largest differences
+in RssFile. The slope difference changed from +0.4 to −7.3 KiB per
+rollout. These two pairs leave the effect of run order on the slope
+undetermined.
+[Reverse-order churn run and artifacts](https://github.com/telotonet/krabkube/actions/runs/48665173260)
 
 ## Not comparable
 
