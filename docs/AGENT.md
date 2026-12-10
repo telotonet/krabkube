@@ -92,18 +92,22 @@ sh deploy/cluster/approve-serving-csr.sh worker1 && kubectl uncordon worker1
 nothing. The script stops if the node is not drained, is a control-plane node,
 has a CNI krab cannot join, or has no readable `InternalIP` in its Node status.
 If krab does not become Ready within three minutes it starts kubelet and
-containerd again. Each migration saves its IPv4 firewall rules and, when
-available, its IPv6 rules under `/etc/krab/migrate/iptables`. If saving IPv6
-fails or `ip6tables-save` is missing, the script leaves the IPv6 iptables
-rules in place. Automatic and manual rollback restore that migration's
+containerd again. Each migration prepares firewall snapshots after writing the
+agent configuration and makes them available to rollback under
+`/etc/krab/migrate/iptables` once kubelet has stopped. If preparation fails,
+fix the reported error and retry the migration. Rules added in the meantime
+survive a rollback. The IPv4 snapshot is required. If saving IPv6 fails or
+`ip6tables-save` is missing, the script leaves the IPv6 iptables rules in
+place. Automatic and manual rollback restore that migration's
 snapshots after cleaning krab's rules, including user rules with
 `KUBE-`/`CNI-` marks. Each successful restore consumes its snapshot, so a
 later rollback preserves rules added after the restore. If either restore
 fails, resolve the reported error and rerun `--rollback` before migrating
 again. The script uses `flock` to serialize migration and rollback.
 For workers migrated with the previous snapshot layout, rollback imports the
-old files only while kubelet is stopped and disabled. It skips an old IPv6
-file whose modification time predates the IPv4 snapshot.
+old files only while kubelet is stopped and disabled and there is no staged
+snapshot from a new migration. It skips an old IPv6 file whose modification
+time predates the IPv4 snapshot.
 
 A running Flannel (vxlan) is supported: the script detects `flannel.1` with
 `/run/flannel/subnet.env`, keeps the device and its routes and peers, hands the

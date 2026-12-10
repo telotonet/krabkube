@@ -80,8 +80,8 @@ wait_runtime() {
 }
 
 stage_snapshot() {
-    mkdir -p "$SNAPSHOT.new"
-    rm -f "$SNAPSHOT.new/iptables.v4" "$SNAPSHOT.new/iptables.v6"
+    mkdir -p "$1"
+    rm -f "$1/iptables.v4" "$1/iptables.v6"
 }
 
 restore_table() {
@@ -94,16 +94,17 @@ restore_table() {
 }
 
 restore_kubelet() {
-    if [ ! -d "$SNAPSHOT" ] && ! systemctl is-active --quiet kubelet &&
+    if [ ! -d "$SNAPSHOT" ] && [ ! -d "$SNAPSHOT.new" ] &&
+        ! systemctl is-active --quiet kubelet &&
         ! systemctl is-enabled --quiet kubelet; then
-        stage_snapshot
+        stage_snapshot "$SNAPSHOT.import"
         if [ -f "$STATE/iptables.v4" ]; then
-            cp "$STATE/iptables.v4" "$SNAPSHOT.new/iptables.v4"
+            cp "$STATE/iptables.v4" "$SNAPSHOT.import/iptables.v4"
             if [ -f "$STATE/iptables.v6" ] && [ ! "$STATE/iptables.v6" -ot "$STATE/iptables.v4" ]; then
-                cp "$STATE/iptables.v6" "$SNAPSHOT.new/iptables.v6"
+                cp "$STATE/iptables.v6" "$SNAPSHOT.import/iptables.v6"
             fi
         fi
-        mv -T "$SNAPSHOT.new" "$SNAPSHOT"
+        mv -T "$SNAPSHOT.import" "$SNAPSHOT"
     fi
     if systemctl cat krab-agent >/dev/null 2>&1 && systemctl is-active --quiet krab-agent; then
         sed -i '/^KRAB_ARGS=/ s/$/ --teardown-on-exit/' /etc/krab/agent.env
@@ -225,7 +226,17 @@ else
 fi
 
 umask 077
-stage_snapshot
+cat > /etc/krab/agent.env <<EOF
+KRAB_SERVER=$server
+KRAB_CA_HASH=$hash
+KRAB_CLUSTER_CIDR=$cluster_cidr
+KRAB_ARGS=$args
+EOF
+trap 'rm -f /etc/krab/join-token' EXIT
+trap 'exit 130' INT TERM HUP
+printf '%s' "$token" > /etc/krab/join-token
+
+stage_snapshot "$SNAPSHOT.new"
 iptables-save > "$SNAPSHOT.new/iptables.v4" || die "could not save IPv4 firewall rules"
 if command -v ip6tables-save >/dev/null 2>&1; then
     if ! ip6tables-save > "$SNAPSHOT.new/iptables.v6"; then
@@ -233,20 +244,11 @@ if command -v ip6tables-save >/dev/null 2>&1; then
         say "could not save IPv6 firewall rules, leaving them in place"
     fi
 fi
-mv -T "$SNAPSHOT.new" "$SNAPSHOT"
-cat > /etc/krab/agent.env <<EOF
-KRAB_SERVER=$server
-KRAB_CA_HASH=$hash
-KRAB_CLUSTER_CIDR=$cluster_cidr
-KRAB_ARGS=$args
-EOF
-printf '%s' "$token" > /etc/krab/join-token
-
-trap 'echo "migrate: failed, restoring kubelet" >&2; rm -f /etc/krab/join-token; restore_kubelet; echo "migrate: kubelet restored" >&2' EXIT
-trap 'exit 130' INT TERM HUP
 
 say "stopping kubelet and containerd"
+trap 'echo "migrate: failed, restoring kubelet" >&2; rm -f /etc/krab/join-token; restore_kubelet; echo "migrate: kubelet restored" >&2' EXIT
 systemctl disable --now kubelet >/dev/null 2>&1
+mv -T "$SNAPSHOT.new" "$SNAPSHOT"
 pods=$(crictl pods -q 2>/dev/null || true)
 if [ -n "$pods" ]; then
     crictl stopp $pods >/dev/null 2>&1 || true

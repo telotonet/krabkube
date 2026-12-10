@@ -323,6 +323,24 @@ EOS
   docker exec "$W" rm /opt/migrate-preflight/kubectl
   docker exec "$W" systemctl is-active --quiet kubelet
   echo "Passed migration preflight with missing and unreadable InternalIP"
+
+  docker exec "$W" mkdir -p /etc/krab/agent.env
+  if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1) ||
+      [[ "$out" != *'/etc/krab/agent.env'* || "$out" == *'stopping kubelet'* ]]; then
+    printf 'Expected migration to fail while writing agent.env, got:\n%s\n' "$out" >&2
+    exit 1
+  fi
+  docker exec "$W" rmdir /etc/krab/agent.env
+  docker exec "$W" systemctl is-active --quiet kubelet
+  for fw in iptables ip6tables; do
+    docker exec "$W" "$fw" -A KUBE-KEEP-TEST -p tcp --dport 12347 -j DROP
+  done
+  docker exec "$W" sh /opt/deploy/migrate.sh --rollback
+  for fw in iptables ip6tables; do
+    docker exec "$W" "$fw" -C KUBE-KEEP-TEST -p tcp --dport 12347 -j DROP
+    docker exec "$W" "$fw" -D KUBE-KEEP-TEST -p tcp --dport 12347 -j DROP
+  done
+  echo "Passed rollback after failed migration preparation"
 fi
 if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1); then
   echo "migration with a bad token succeeded" >&2
