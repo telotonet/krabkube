@@ -81,6 +81,12 @@ restore_kubelet() {
     if [ -x /usr/local/bin/krab ]; then
         /usr/local/bin/krab net-clean --native-root /var/lib/krab-agent/native >/dev/null 2>&1 || true
     fi
+    if [ -s "$STATE/iptables.v4" ]; then
+        iptables-restore < "$STATE/iptables.v4" || say "could not restore $STATE/iptables.v4, check iptables-save"
+    fi
+    if [ -s "$STATE/iptables.v6" ] && command -v ip6tables-restore >/dev/null 2>&1; then
+        ip6tables-restore < "$STATE/iptables.v6" || say "could not restore $STATE/iptables.v6, check ip6tables-save"
+    fi
     k label node "$node" krab.io/agent- >/dev/null 2>&1 || true
     systemctl enable --now containerd >/dev/null 2>&1 || true
     systemctl enable --now kubelet >/dev/null 2>&1
@@ -186,7 +192,15 @@ fi
 
 umask 077
 mkdir -p "$STATE"
-iptables-save > "$STATE/iptables.v4"
+iptables-save > "$STATE/iptables.v4.new"
+mv "$STATE/iptables.v4.new" "$STATE/iptables.v4"
+if command -v ip6tables-save >/dev/null 2>&1; then
+    if ip6tables-save > "$STATE/iptables.v6.new"; then
+        mv "$STATE/iptables.v6.new" "$STATE/iptables.v6"
+    else
+        rm -f "$STATE/iptables.v6.new"
+    fi
+fi
 cat > /etc/krab/agent.env <<EOF
 KRAB_SERVER=$server
 KRAB_CA_HASH=$hash

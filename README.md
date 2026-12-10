@@ -39,7 +39,7 @@ kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh'
 sh deploy/cluster/approve-serving-csr.sh worker1 && kubectl uncordon worker1
 ```
 
-The node keeps its name, address and pod CIDR. The script checks everything before it changes anything, and restores kubelet if krab does not become Ready. To go back later, drain the node and run `migrate.sh --rollback`.
+The node keeps its name, address and pod CIDR. The script checks everything before it changes anything, and restores kubelet if krab does not become Ready. It saves the node's iptables and ip6tables before the move, and every rollback puts them back. To go back later, drain the node and run `migrate.sh --rollback`.
 
 It needs pod networks that are routable between nodes. A running Flannel (vxlan) or Calico is kept during the move: krab takes the pod subnet and the CNI pod keeps running on the node. Cilium and other overlays are not joined, so the script refuses to move a node that uses one. [Setup and limits](docs/AGENT.md#move-a-kubeadm-worker).
 

@@ -283,6 +283,11 @@ if [[ $CNI == calico ]]; then
 fi
 
 drain
+# A user chain whose name carries the KUBE- mark: the migration strips it and
+# only the saved-snapshot restore brings it back.
+docker exec "$W" sh -c 'iptables -N KUBE-KEEP-TEST &&
+  iptables -A KUBE-KEEP-TEST -p tcp --dport 12345 -j DROP &&
+  iptables -I INPUT -j KUBE-KEEP-TEST'
 if [[ $CNI == ptp ]]; then
   docker exec "$W" mkdir -p /opt/migrate-preflight
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
@@ -321,6 +326,7 @@ grep -q "stopping kubelet" <<<"$out"
 grep -q "kubelet restored" <<<"$out"
 [[ $(runtime) == containerd://* ]]
 wait_until docker exec "$W" systemctl is-active --quiet kubelet
+docker exec "$W" iptables -S KUBE-KEEP-TEST | grep -q -- '--dport 12345'
 echo "Passed automatic rollback"
 
 # Containers krab creates after the move start after this timestamp; a kubelet
@@ -394,4 +400,5 @@ if [[ $CNI == calico ]]; then
 fi
 check_app
 crosses
+docker exec "$W" iptables -S KUBE-KEEP-TEST | grep -q -- '--dport 12345'
 echo "Passed rollback to kubelet"
