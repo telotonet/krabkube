@@ -4153,9 +4153,19 @@ mod tests {
             "{first}"
         );
 
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        worker.write_status();
+        assert_eq!(rt.st.lock().unwrap().resize_fails, 1);
+        let stored = util::get(&sh.store, key).unwrap();
+        assert_eq!(
+            util::condition(&stored, "PodResizeInProgress").expect("condition")["message"],
+            first
+        );
+
         tokio::time::sleep(RESIZE_RETRY_AFTER).await;
         assert!(worker.reconcile_spec(Role::Main, 0).await);
         worker.write_status();
+        assert_eq!(rt.st.lock().unwrap().resize_fails, 2);
         let stored = util::get(&sh.store, key).unwrap();
         let condition = util::condition(&stored, "PodResizeInProgress").expect("condition");
         assert_eq!(condition["message"], first);
