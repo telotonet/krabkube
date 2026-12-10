@@ -409,7 +409,9 @@ that publish a nodePort are covered too.
   before publishing the allocation in Pod status, including
   `memory.swap.max` when the kernel exposes it and the container has an
   expected swap limit. It restores the committed settings if a restart
-  interrupts the resize.
+  interrupts the resize. The k3s v1.37 compatibility check adds a 50 MiB
+  memory limit to a running container and checks that `memory.swap.max`
+  changes from `max` to `0` without restarting the container.
 - Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
   `spec.podCIDRs` and falls back to `spec.podCIDR`. `--native-pod6-cidr auto`
