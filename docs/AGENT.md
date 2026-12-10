@@ -90,8 +90,9 @@ sh deploy/cluster/approve-serving-csr.sh worker1 && kubectl uncordon worker1
 
 `sh deploy/migrate.sh --check` on the worker runs the checks and changes
 nothing. The script stops if the node is not drained, is a control-plane node,
-or has a CNI krab cannot join. If krab does not become Ready within three
-minutes it starts kubelet and containerd again.
+has a CNI krab cannot join, or has no readable `InternalIP` in its Node status.
+If krab does not become Ready within three minutes it starts kubelet and
+containerd again.
 
 A running Flannel (vxlan) is supported: the script detects `flannel.1` with
 `/run/flannel/subnet.env`, keeps the device and its routes and peers, hands the

@@ -135,7 +135,10 @@ hash=sha256:$(openssl x509 -in "$CA" -pubkey -noout | openssl pkey -pubin -outfo
 host=${server#https://}
 host=${host%:*}
 api_ip=$(getent ahostsv4 "$host" | awk 'NR == 1 { print $1 }')
-node_ip=$(k get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' | awk '{ print $1 }')
+node_ips=$(k get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}') ||
+    die "cannot read InternalIP for node $node"
+node_ip=$(printf '%s\n' "$node_ips" | awk 'NR == 1 { print $1 }')
+[ -n "$node_ip" ] || die "node $node has no InternalIP"
 args="--node-name $node --node-ip $node_ip"
 [ -z "$api_ip" ] || args="$args --native-allow-cidr $api_ip/32"
 [ -z "$flannel" ] || args="$args --native-ingress-iface flannel.1"

@@ -283,6 +283,30 @@ if [[ $CNI == calico ]]; then
 fi
 
 drain
+if [[ $CNI == ptp ]]; then
+  docker exec "$W" mkdir -p /tmp/migrate-preflight
+  docker exec -i "$W" sh -c 'cat > /tmp/migrate-preflight/kubectl && chmod +x /tmp/migrate-preflight/kubectl' <<'EOS'
+#!/bin/sh
+case "$*" in
+  *'jsonpath={.status.addresses['*) exit "$INTERNAL_IP_RESULT" ;;
+esac
+exec "$KUBECTL_REAL" "$@"
+EOS
+  reject_internal_ip() {
+    local result=$1 expected=$2 out
+    if out=$(docker exec "$W" sh -ec '
+      KUBECTL_REAL=$(command -v kubectl) INTERNAL_IP_RESULT=$1 PATH=/tmp/migrate-preflight:$PATH \
+        sh /opt/deploy/migrate.sh --check
+    ' sh "$result" 2>&1) || [[ "$out" != *"$expected"* ]]; then
+      printf 'Expected migration preflight to fail with %s, got:\n%s\n' "$expected" "$out" >&2
+      return 1
+    fi
+  }
+  reject_internal_ip 0 'node w1 has no InternalIP'
+  reject_internal_ip 1 'cannot read InternalIP for node w1'
+  docker exec "$W" systemctl is-active --quiet kubelet
+  echo "Passed migration preflight with missing and unreadable InternalIP"
+fi
 if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1); then
   echo "migration with a bad token succeeded" >&2
   exit 1
