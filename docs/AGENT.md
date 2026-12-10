@@ -398,7 +398,8 @@ that publish a nodePort are covered too.
   `NotRequired` policy can change CPU and memory requests and add or change
   CPU and memory limits. Adding or lowering a memory limit requires usage
   below the new limit and no active swap; while the usage stays too high the
-  agent keeps retrying the resize without restarting the container.
+  agent retries the resize at most once every 10 s without restarting the
+  container, repeating the first failure message.
   Removing a memory limit still restarts it. The agent verifies the cgroup
   before publishing the allocation in Pod status and restores the committed
   settings if a restart interrupts the resize.

@@ -56,6 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - DNS replies keep the question section for exactly-253-character query
   names: the response encoder and the query parser now share one name limit,
   so an NXDOMAIN for a maximum-length name is no longer sent as a bare header.
+- A stuck in-place memory resize no longer posts a new event and a Pod
+  status patch on every retry: the agent retries at most once every 10 s,
+  repeats the first failure message, and repeated failures bump the count
+  of the one `FailedResize` event.
 - Restarting the agent preserves active node pressure conditions through
   the normal recovery window.
 - Node condition transition times follow the status accepted by the API

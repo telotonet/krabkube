@@ -22,6 +22,7 @@ pub struct State {
     pub aliases: HashMap<String, Vec<String>>,
     pub pod6: Option<String>,
     pub startup_resources_verified: bool,
+    pub resize_fails: u64,
     pub next: u64,
 }
 
@@ -146,7 +147,11 @@ impl Runtime for Fake {
     ) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
         if !st.startup_resources_verified {
-            return Err(io::Error::other("cgroup readback failed"));
+            st.resize_fails += 1;
+            return Err(io::Error::other(format!(
+                "cgroup readback failed on attempt {}",
+                st.resize_fails
+            )));
         }
         let container = st.containers.get_mut(&info.id).ok_or_else(nf)?;
         container

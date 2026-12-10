@@ -28,6 +28,7 @@ const GATE_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_SYNC: u64 = 15;
 const SERVICE_ENV_WAIT: u64 = 60;
 const RESIZABLE_LIMITS: [&str; 2] = ["cpu", "memory"];
+const RESIZE_RETRY_AFTER: Duration = Duration::from_secs(10);
 
 fn startup_resources(container: &Value, spec: &ContainerSpec) -> Value {
     let request = &container["resources"]["requests"];
@@ -282,6 +283,7 @@ struct CState {
     last_backoff: Option<Instant>,
     next_start: Option<Instant>,
     waiting: Option<(String, String)>,
+    resize_retry: Option<(String, Instant, Option<String>)>,
     done: bool,
     sidecar: bool,
     gate_passed: bool,
@@ -309,6 +311,7 @@ impl CState {
             last_backoff: None,
             next_start: None,
             waiting: None,
+            resize_retry: None,
             done: false,
             sidecar: s(spec, "/restartPolicy") == "Always",
             gate_passed: false,
@@ -484,7 +487,7 @@ pub struct Worker<R> {
     svc_hold: Option<Instant>,
     running_guard: Option<RunningRegular>,
     cid_scheme: String,
-    resize_error: Option<String>,
+    resize_error: Option<(String, String)>,
 }
 
 impl<R: Runtime> Worker<R> {
@@ -2000,6 +2003,15 @@ impl<R: Runtime> Worker<R> {
             Role::Ephemeral => false,
         };
         if !same_name || !changed {
+            if same_name
+                && self
+                    .resize_error
+                    .as_ref()
+                    .is_some_and(|(owner, _)| *owner == name)
+            {
+                self.resize_error = None;
+                self.slot(role, i).resize_retry = None;
+            }
             if same_name && role == Role::Main && self.cid_scheme == "native" {
                 let rt = self.sh.rt.clone();
                 let c = self.slot(role, i);
@@ -2027,9 +2039,26 @@ impl<R: Runtime> Worker<R> {
         }
         if matches!(role, Role::Main | Role::Init) && self.cid_scheme == "native" {
             let rt = self.sh.rt.clone();
+            let retry_key = desired["resources"].to_string();
+            let held = self
+                .slot(role, i)
+                .resize_retry
+                .clone()
+                .filter(|(key, _, _)| *key == retry_key);
             let c = self.slot(role, i);
-            if c.state() == "running"
-                && can_resize_in_place(&c.spec, &desired)
+            let in_place = c.state() == "running" && can_resize_in_place(&c.spec, &desired);
+            if in_place
+                && let Some((_, at, message)) = &held
+                && at.elapsed() < RESIZE_RETRY_AFTER
+            {
+                if self.resize_error.is_none()
+                    && let Some(message) = message
+                {
+                    self.resize_error = Some((name.clone(), message.clone()));
+                }
+                return true;
+            }
+            if in_place
                 && let Some(info) = c.info.as_mut()
                 && let Some(snapshot) = info.labels.get(STARTUP_RESOURCES)
                 && let Ok(Value::Object(mut resources)) = serde_json::from_str::<Value>(snapshot)
@@ -2047,16 +2076,12 @@ impl<R: Runtime> Worker<R> {
                     if *applied != old_limits[resource]
                         || set_limit(&mut resources, resource, &new_limits[resource]).is_none()
                     {
-                        self.event(
-                            "FailedResize",
-                            &format!(
-                                "cannot verify the previous {resource} limit for container {name}"
-                            ),
-                            true,
-                        );
-                        self.resize_error = Some(format!(
+                        let message = format!(
                             "cannot verify the previous {resource} limit for container {name}"
-                        ));
+                        );
+                        self.event("FailedResize", &message, true);
+                        self.slot(role, i).resize_retry = Some((retry_key, Instant::now(), None));
+                        self.resize_error = Some((name, message));
                         return true;
                     }
                 }
@@ -2083,13 +2108,19 @@ impl<R: Runtime> Worker<R> {
                     Ok(()) => {
                         c.startup_resources_verified = true;
                         c.spec = desired;
+                        c.resize_retry = None;
                         self.resize_error = None;
                     }
                     Err(error) => {
                         c.startup_resources_verified = rt.startup_resources_verified(info);
-                        let message = format!("cannot resize container {name}: {error}");
+                        let message = match &held {
+                            Some((_, _, Some(held))) => held.clone(),
+                            _ => format!("cannot resize container {name}: {error}"),
+                        };
                         self.event("FailedResize", &message, true);
-                        self.resize_error = Some(message);
+                        self.slot(role, i).resize_retry =
+                            Some((retry_key, Instant::now(), Some(message.clone())));
+                        self.resize_error = Some((name, message));
                     }
                 }
                 return true;
@@ -2128,8 +2159,15 @@ impl<R: Runtime> Worker<R> {
                 c.restarts += 1;
             }
         }
-        self.resize_error = None;
+        if self
+            .resize_error
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == name)
+        {
+            self.resize_error = None;
+        }
         let c = self.slot(role, i);
+        c.resize_retry = None;
         c.spec = desired;
         c.info = None;
         c.startup_resources_verified = false;
@@ -2716,7 +2754,7 @@ impl<R: Runtime> Worker<R> {
                 set_condition(p, "Ready", false, "ReadinessGatesNotReady", &message);
             }
             match &resize_error {
-                Some(message) => {
+                Some((_, message)) => {
                     set_condition(p, "PodResizeInProgress", true, "Error", message);
                 }
                 None => util::clear_condition(p, "PodResizeInProgress"),
@@ -3919,7 +3957,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn request_resize_keeps_the_running_container_and_restores_its_prior_spec() {
         let rt = Arc::new(crate::fake::Fake::default());
         let sh = Arc::new(Shared {
@@ -3981,6 +4019,7 @@ mod tests {
         assert_eq!(worker.main[0].spec, current);
         assert_eq!(worker.main[0].id.as_deref(), Some("c1"));
 
+        tokio::time::sleep(RESIZE_RETRY_AFTER).await;
         rt.st.lock().unwrap().startup_resources_verified = true;
         assert!(worker.reconcile_spec(Role::Main, 0).await);
         assert_eq!(worker.main[0].spec, desired);
@@ -3993,7 +4032,7 @@ mod tests {
         assert_eq!(rt.count("stop"), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_in_place_resize_publishes_the_resize_error_condition() {
         let rt = Arc::new(crate::fake::Fake::default());
         let sh = Arc::new(Shared {
@@ -4053,11 +4092,144 @@ mod tests {
         assert!(worker.reconcile_spec(Role::Main, 0).await);
         worker.write_status();
         let stored = util::get(&sh.store, key).unwrap();
+        assert_eq!(worker.main[0].spec, current);
+        assert!(util::condition(&stored, "PodResizeInProgress").is_some());
+        tokio::time::sleep(RESIZE_RETRY_AFTER).await;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        worker.write_status();
+        let stored = util::get(&sh.store, key).unwrap();
         assert!(util::condition(&stored, "PodResizeInProgress").is_none());
         assert_eq!(worker.main[0].spec, desired);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn repeated_resize_failures_keep_the_first_message_and_one_event() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let key = "pods/default/p";
+        let current = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"cpu":"100m", "memory":"8Mi"}, "limits":{"memory":"32Mi"}
+        }});
+        let mut desired = current.clone();
+        desired["resources"]["requests"]["memory"] = json!("10Ki");
+        desired["resources"]["limits"]["memory"] = json!("10Ki");
+        let info = ContainerInfo {
+            id: "c1".into(),
+            state: "running".into(),
+            labels: [
+                (SPEC_HASH.into(), spec_hash(&current)),
+                (STARTUP_RESOURCES.into(), current["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let pod = json!({"metadata":{"namespace":"default","name":"p","uid":"u1"},
+            "spec":{"containers":[desired.clone()]}});
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh.clone(), key.into(), pod);
+        worker.cid_scheme = "native".into();
+        worker.main[0].spec = current.clone();
+        worker.main[0].id = Some(info.id.clone());
+        worker.main[0].info = Some(info.clone());
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        worker.write_status();
+        let stored = util::get(&sh.store, key).unwrap();
+        let first =
+            util::condition(&stored, "PodResizeInProgress").expect("condition")["message"].clone();
+        assert!(
+            first.as_str().is_some_and(|m| m.contains("attempt 1")),
+            "{first}"
+        );
+
+        tokio::time::sleep(RESIZE_RETRY_AFTER).await;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        worker.write_status();
+        let stored = util::get(&sh.store, key).unwrap();
+        let condition = util::condition(&stored, "PodResizeInProgress").expect("condition");
+        assert_eq!(condition["message"], first);
+        assert_eq!(worker.main[0].spec, current);
+        let events = crate::util::list(&sh.store, "events/");
+        let resize_events: Vec<&Value> = events
+            .iter()
+            .filter(|(_, e)| e["reason"] == "FailedResize")
+            .map(|(_, e)| e)
+            .collect();
+        assert_eq!(resize_events.len(), 1, "{resize_events:?}");
+        assert_eq!(resize_events[0]["count"], 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rolled_back_resize_clears_the_error_condition() {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let key = "pods/default/p";
+        let current = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"cpu":"100m", "memory":"8Mi"}, "limits":{"memory":"32Mi"}
+        }});
+        let mut desired = current.clone();
+        desired["resources"]["requests"]["memory"] = json!("10Ki");
+        desired["resources"]["limits"]["memory"] = json!("10Ki");
+        let info = ContainerInfo {
+            id: "c1".into(),
+            state: "running".into(),
+            labels: [
+                (SPEC_HASH.into(), spec_hash(&current)),
+                (STARTUP_RESOURCES.into(), current["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let pod = json!({"metadata":{"namespace":"default","name":"p","uid":"u1"},
+            "spec":{"containers":[desired.clone()]}});
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh.clone(), key.into(), pod);
+        worker.cid_scheme = "native".into();
+        worker.main[0].spec = current.clone();
+        worker.main[0].id = Some(info.id.clone());
+        worker.main[0].info = Some(info.clone());
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        worker.write_status();
+        let stored = util::get(&sh.store, key).unwrap();
+        assert!(util::condition(&stored, "PodResizeInProgress").is_some());
+        assert!(worker.main[0].resize_retry.is_some());
+
+        util::update(&sh.store, key, |p| {
+            p["spec"]["containers"][0] = current.clone();
+            true
+        });
+        worker.pod["spec"]["containers"][0] = current.clone();
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        worker.write_status();
+        let stored = util::get(&sh.store, key).unwrap();
+        assert!(util::condition(&stored, "PodResizeInProgress").is_none());
+        assert!(worker.main[0].resize_retry.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn sidecar_resize_updates_the_running_init_container_in_place() {
         let rt = Arc::new(crate::fake::Fake::default());
         let sh = Arc::new(Shared {
@@ -4097,6 +4269,7 @@ mod tests {
         assert_eq!(worker.init[0].spec, current);
         assert_eq!(worker.init[0].id.as_deref(), Some("c0"));
 
+        tokio::time::sleep(RESIZE_RETRY_AFTER).await;
         rt.st.lock().unwrap().startup_resources_verified = true;
         assert!(worker.reconcile_spec(Role::Init, 0).await);
         assert_eq!(worker.init[0].spec, desired);
@@ -4108,7 +4281,7 @@ mod tests {
         assert_eq!(rt.count("remove"), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn equivalent_cpu_limit_resize_recovers_and_keeps_the_running_container() {
         let (rt, sh) = sidecar_shared();
         let current = json!({"name":"app", "image":"app:1", "resources":{
@@ -4181,6 +4354,7 @@ mod tests {
         assert_eq!(worker.main[0].spec, current);
         assert_eq!(worker.main[0].id.as_deref(), Some("c1"));
 
+        tokio::time::sleep(RESIZE_RETRY_AFTER).await;
         rt.st.lock().unwrap().startup_resources_verified = true;
         assert!(worker.reconcile_spec(Role::Main, 0).await);
         assert_eq!(worker.main[0].spec, desired);
@@ -4199,7 +4373,7 @@ mod tests {
         assert_eq!(rt.count("stop"), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn adding_a_memory_limit_recovers_the_prior_spec_and_keeps_the_container() {
         let (rt, sh) = sidecar_shared();
         let current = json!({"name":"app", "image":"app:1", "resources":{
@@ -4256,6 +4430,7 @@ mod tests {
         assert_eq!(worker.main[0].spec, current);
         assert_eq!(worker.main[0].id.as_deref(), Some("c1"));
 
+        tokio::time::sleep(RESIZE_RETRY_AFTER).await;
         rt.st.lock().unwrap().startup_resources_verified = true;
         assert!(worker.reconcile_spec(Role::Main, 0).await);
         assert_eq!(worker.main[0].spec, desired);
