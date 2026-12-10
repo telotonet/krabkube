@@ -523,6 +523,34 @@ gh workflow run worker-memory.yml --ref main -f candidate=true -f churn=true -f 
 The release samples are in the `worker-krab-baseline` artifact and the
 candidate samples are in `worker-krab`.
 
+## Matched 36-rollout churn: main 60c20ef against v0.2.10 (2026-12-10)
+
+One QEMU CI runner measured both binaries with the same 20-Pod deployment,
+180-second settle and 36 rolling restarts in one job. The released v0.2.10
+baseline measured 6964 KiB idle and 9628 KiB with 20 Pods (RssAnon 1008 and
+3364, RssFile 5956 and 6264). After churn its VmRSS was 11760 KiB
+(+2132 from the 20-Pod snapshot, +2128 RssAnon, +4 RssFile); all 36 samples
+were present, 10780 to 11940 KiB, high-water mark 12716 KiB, and the
+least-squares slope over rollouts 5–36 was 14.2 KiB per rollout.
+
+The candidate (main at `60c20ef`) measured 7108 KiB idle and 9772 KiB with
+20 Pods (RssAnon 1024 and 3380, RssFile 6084 and 6392), deltas of +144 KiB
+on both snapshots. The whole delta is RssFile +128 (binary text layout, the
+`0ce09e7` effect recorded for v0.2.9); RssAnon moved only +16. Under churn
+its samples ran 11120 to 12028 KiB, high-water mark 12812 KiB, and the
+slope over rollouts 5–36 was 9.5 KiB per rollout, below the release's own
+14.2 and far below the 40 gate. Post-churn VmRSS was 11940 KiB, up 2168
+from its 20-Pod snapshot (+2164 RssAnon, +4 RssFile), the same shape as the
+baseline. Both sides kept every budget (10240 idle, 15360 loaded, peak
+sample 12028) and reported zero container restarts with a stable agent PID.
+
+No memory-growth regression: the candidate's churn slope is lower than the
+release's measured in the same job, and the steady-state delta is
+layout-dominated, matching the earlier 7008→7108 pair. The nightly
+schedule (05:00 UTC, 12 rollouts) had not fired yet at this commit; the
+first planned run is 2026-12-11.
+[Matched paired churn run](https://github.com/telotonet/krabkube/actions/runs/48483733651)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
