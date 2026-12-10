@@ -406,8 +406,10 @@ that publish a nodePort are covered too.
   retry delay. A regular init container also clears them when it completes
   successfully.
   Removing a memory limit still restarts it. The agent verifies the cgroup
-  before publishing the allocation in Pod status and restores the committed
-  settings if a restart interrupts the resize.
+  before publishing the allocation in Pod status, including
+  `memory.swap.max` when the kernel exposes it and the container has an
+  expected swap limit. It restores the committed settings if a restart
+  interrupts the resize.
 - Linux only. No Windows or in-tree cloud volumes. IPv6 is opt-in dual-stack on IPv4-primary native workers (see above).
 - With `--native-subnet auto`, the worker reads the primary CIDR from Node
   `spec.podCIDRs` and falls back to `spec.podCIDR`. `--native-pod6-cidr auto`

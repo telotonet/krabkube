@@ -505,11 +505,28 @@ mod tests {
         assert!(matches_startup_resources(&dir, &old, 4096));
         update_resources(&dir, &new, 4096, false, true, || Ok(())).unwrap();
         assert!(matches_startup_resources(&dir, &new, 4096));
+
+        let swap_max = dir.join("memory.swap.max");
+        fs::write(&swap_max, "max\n").unwrap();
+        let error = update_resources(&dir, &new, 4096, false, false, || {
+            panic!("resources committed with a mismatched swap limit")
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cgroup resources did not match the requested update"
+        );
+        assert!(!matches_startup_resources(&dir, &new, 4096));
+
+        fs::write(&swap_max, "0\n").unwrap();
         realign_startup_resources(&dir, &old, 4096).unwrap();
         assert!(matches_startup_resources(&dir, &old, 4096));
+        fs::write(&swap_max, "0\n").unwrap();
+        assert!(!matches_startup_resources(&dir, &old, 4096));
 
-        fs::remove_file(dir.join("memory.swap.max")).unwrap();
+        fs::remove_file(swap_max).unwrap();
         fs::remove_file(dir.join("memory.swap.current")).unwrap();
+        assert!(matches_startup_resources(&dir, &old, 4096));
         update_resources(&dir, &new, 4096, false, true, || Ok(())).unwrap();
         assert!(matches_startup_resources(&dir, &new, 4096));
         fs::remove_dir_all(dir).unwrap();
