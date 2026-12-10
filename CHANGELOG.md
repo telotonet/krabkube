@@ -59,7 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A stuck in-place memory resize no longer posts a new event and a Pod
   status patch on every retry: the agent retries at most once every 10 s,
   repeats the first failure message, and repeated failures bump the count
-  of the one `FailedResize` event.
+  of the container's `FailedResize` event. Each container keeps its own retry
+  delay and error, so another container's rollback cannot hide the error.
 - Restarting the agent preserves active node pressure conditions through
   the normal recovery window.
 - Node condition transition times follow the status accepted by the API

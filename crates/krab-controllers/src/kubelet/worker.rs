@@ -266,6 +266,17 @@ enum Role {
     Ephemeral,
 }
 
+enum ResizeFailure {
+    Verification(String),
+    Update(String),
+}
+
+struct ResizeRetry {
+    target: String,
+    attempted_at: Instant,
+    failure: ResizeFailure,
+}
+
 struct CState {
     spec: Value,
     id: Option<String>,
@@ -283,7 +294,7 @@ struct CState {
     last_backoff: Option<Instant>,
     next_start: Option<Instant>,
     waiting: Option<(String, String)>,
-    resize_retry: Option<(String, Instant, Option<String>)>,
+    resize_retry: Option<Box<ResizeRetry>>,
     done: bool,
     sidecar: bool,
     gate_passed: bool,
@@ -487,7 +498,6 @@ pub struct Worker<R> {
     svc_hold: Option<Instant>,
     running_guard: Option<RunningRegular>,
     cid_scheme: String,
-    resize_error: Option<(String, String)>,
 }
 
 impl<R: Runtime> Worker<R> {
@@ -533,7 +543,6 @@ impl<R: Runtime> Worker<R> {
             svc_hold: None,
             running_guard: None,
             cid_scheme,
-            resize_error: None,
         }
     }
 
@@ -1980,7 +1989,6 @@ impl<R: Runtime> Worker<R> {
         );
         self.main = Self::slot_list(&self.pod, "containers", &self.sh.cfg.volume_root, &self.uid);
         self.init_failed = false;
-        self.resize_error = None;
         self.write_status();
     }
 
@@ -2003,15 +2011,7 @@ impl<R: Runtime> Worker<R> {
             Role::Ephemeral => false,
         };
         if !same_name || !changed {
-            if same_name
-                && self
-                    .resize_error
-                    .as_ref()
-                    .is_some_and(|(owner, _)| *owner == name)
-            {
-                self.resize_error = None;
-                self.slot(role, i).resize_retry = None;
-            }
+            self.slot(role, i).resize_retry = None;
             if same_name && role == Role::Main && self.cid_scheme == "native" {
                 let rt = self.sh.rt.clone();
                 let c = self.slot(role, i);
@@ -2039,23 +2039,16 @@ impl<R: Runtime> Worker<R> {
         }
         if matches!(role, Role::Main | Role::Init) && self.cid_scheme == "native" {
             let rt = self.sh.rt.clone();
-            let retry_key = desired["resources"].to_string();
-            let held = self
-                .slot(role, i)
-                .resize_retry
-                .clone()
-                .filter(|(key, _, _)| *key == retry_key);
             let c = self.slot(role, i);
             let in_place = c.state() == "running" && can_resize_in_place(&c.spec, &desired);
+            let target = desired["resources"].to_string();
+            let retry = c
+                .resize_retry
+                .as_deref()
+                .filter(|retry| retry.target == target);
             if in_place
-                && let Some((_, at, message)) = &held
-                && at.elapsed() < RESIZE_RETRY_AFTER
+                && retry.is_some_and(|retry| retry.attempted_at.elapsed() < RESIZE_RETRY_AFTER)
             {
-                if self.resize_error.is_none()
-                    && let Some(message) = message
-                {
-                    self.resize_error = Some((name.clone(), message.clone()));
-                }
                 return true;
             }
             if in_place
@@ -2080,8 +2073,11 @@ impl<R: Runtime> Worker<R> {
                             "cannot verify the previous {resource} limit for container {name}"
                         );
                         self.event("FailedResize", &message, true);
-                        self.slot(role, i).resize_retry = Some((retry_key, Instant::now(), None));
-                        self.resize_error = Some((name, message));
+                        self.slot(role, i).resize_retry = Some(Box::new(ResizeRetry {
+                            target,
+                            attempted_at: Instant::now(),
+                            failure: ResizeFailure::Verification(message),
+                        }));
                         return true;
                     }
                 }
@@ -2109,23 +2105,25 @@ impl<R: Runtime> Worker<R> {
                         c.startup_resources_verified = true;
                         c.spec = desired;
                         c.resize_retry = None;
-                        self.resize_error = None;
                     }
                     Err(error) => {
                         c.startup_resources_verified = rt.startup_resources_verified(info);
-                        let message = match &held {
-                            Some((_, _, Some(held))) => held.clone(),
+                        let message = match retry.map(|retry| &retry.failure) {
+                            Some(ResizeFailure::Update(message)) => message.clone(),
                             _ => format!("cannot resize container {name}: {error}"),
                         };
                         self.event("FailedResize", &message, true);
-                        self.slot(role, i).resize_retry =
-                            Some((retry_key, Instant::now(), Some(message.clone())));
-                        self.resize_error = Some((name, message));
+                        self.slot(role, i).resize_retry = Some(Box::new(ResizeRetry {
+                            target,
+                            attempted_at: Instant::now(),
+                            failure: ResizeFailure::Update(message),
+                        }));
                     }
                 }
                 return true;
             }
         }
+        self.slot(role, i).resize_retry = None;
         if let Some(id) = self.slot(role, i).id.clone() {
             self.event(
                 "Killing",
@@ -2159,15 +2157,7 @@ impl<R: Runtime> Worker<R> {
                 c.restarts += 1;
             }
         }
-        if self
-            .resize_error
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == name)
-        {
-            self.resize_error = None;
-        }
         let c = self.slot(role, i);
-        c.resize_retry = None;
         c.spec = desired;
         c.info = None;
         c.startup_resources_verified = false;
@@ -2676,7 +2666,16 @@ impl<R: Runtime> Worker<R> {
         };
         let host_ips = self.host_ips();
         let uid = self.uid.clone();
-        let resize_error = self.resize_error.clone();
+        let resize_error = self
+            .main
+            .iter()
+            .chain(&self.init)
+            .find_map(|c| c.resize_retry.as_deref())
+            .map(|retry| match &retry.failure {
+                ResizeFailure::Verification(message) | ResizeFailure::Update(message) => {
+                    message.as_str()
+                }
+            });
         let observed_generation = self.pod["metadata"]["generation"]
             .as_i64()
             .unwrap_or_default();
@@ -2753,8 +2752,8 @@ impl<R: Runtime> Worker<R> {
                 );
                 set_condition(p, "Ready", false, "ReadinessGatesNotReady", &message);
             }
-            match &resize_error {
-                Some((_, message)) => {
+            match resize_error {
+                Some(message) => {
                     set_condition(p, "PodResizeInProgress", true, "Error", message);
                 }
                 None => util::clear_condition(p, "PodResizeInProgress"),
@@ -4237,6 +4236,131 @@ mod tests {
         let stored = util::get(&sh.store, key).unwrap();
         assert!(util::condition(&stored, "PodResizeInProgress").is_none());
         assert!(worker.main[0].resize_retry.is_none());
+    }
+
+    fn pod_with_two_pending_resizes() -> (Worker<crate::fake::Fake>, [Value; 2]) {
+        let rt = Arc::new(crate::fake::Fake::default());
+        let sh = Arc::new(Shared {
+            store: krab_store::MemStore::new(1 << 20, 16),
+            rt: rt.clone(),
+            rec: Arc::new(crate::Recorder::default()),
+            cfg: super::super::Config::new("node"),
+            net: tokio::sync::Mutex::new(false),
+        });
+        let current = ["app", "other"].map(|name| {
+            json!({"name":name, "image":"app:1", "resources":{
+                "requests":{"cpu":"100m", "memory":"8Mi"}, "limits":{"memory":"32Mi"}
+            }})
+        });
+        let desired = current.clone().map(|mut container| {
+            container["resources"]["requests"]["memory"] = json!("10Ki");
+            container["resources"]["limits"]["memory"] = json!("10Ki");
+            container
+        });
+        let pod = json!({"metadata":{"namespace":"default","name":"p","uid":"u1"},
+            "spec":{"containers":desired}});
+        let key = "pods/default/p";
+        util::create(&sh.store, key, pod.clone());
+        let mut worker = Worker::new(sh, key.into(), pod);
+        worker.cid_scheme = "native".into();
+        for (i, spec) in current.iter().enumerate() {
+            let info = ContainerInfo {
+                id: format!("c{i}"),
+                state: "running".into(),
+                labels: [
+                    (SPEC_HASH.into(), spec_hash(spec)),
+                    (STARTUP_RESOURCES.into(), spec["resources"].to_string()),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            worker.main[i].spec = spec.clone();
+            worker.main[i].id = Some(info.id.clone());
+            worker.main[i].info = Some(info.clone());
+            rt.st
+                .lock()
+                .unwrap()
+                .containers
+                .insert(info.id.clone(), info);
+        }
+        (worker, current)
+    }
+
+    fn published_resize_error(worker: &mut Worker<crate::fake::Fake>) -> Option<String> {
+        worker.write_status();
+        let pod = util::get(&worker.sh.store, &worker.key).unwrap();
+        let condition = util::condition(&pod, "PodResizeInProgress")?;
+        assert_eq!(condition["reason"], "Error");
+        Some(condition["message"].as_str().unwrap().into())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resize_rollback_allows_immediate_resubmission_while_a_peer_is_failing() {
+        let (mut worker, current) = pod_with_two_pending_resizes();
+        let desired = worker.pod["spec"]["containers"][0].clone();
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert!(worker.reconcile_spec(Role::Main, 1).await);
+
+        worker.pod["spec"]["containers"][0] = current[0].clone();
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        worker.pod["spec"]["containers"][0] = desired.clone();
+        worker.sh.rt.st.lock().unwrap().startup_resources_verified = true;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(worker.main[0].spec, desired);
+        let message = published_resize_error(&mut worker).unwrap();
+        assert!(
+            message.contains("cannot resize container other"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn staggered_resize_retries_keep_the_published_error_and_count_events_per_container() {
+        let (mut worker, _) = pod_with_two_pending_resizes();
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        let stagger = Duration::from_secs(2);
+        tokio::time::sleep(stagger).await;
+        assert!(worker.reconcile_spec(Role::Main, 1).await);
+        let first = published_resize_error(&mut worker);
+        assert!(first.is_some());
+
+        tokio::time::sleep(RESIZE_RETRY_AFTER - stagger).await;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert!(worker.reconcile_spec(Role::Main, 1).await);
+        assert_eq!(worker.sh.rt.st.lock().unwrap().resize_fails, 3);
+        assert_eq!(published_resize_error(&mut worker), first);
+
+        tokio::time::sleep(stagger).await;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert!(worker.reconcile_spec(Role::Main, 1).await);
+        assert_eq!(worker.sh.rt.st.lock().unwrap().resize_fails, 4);
+        assert_eq!(published_resize_error(&mut worker), first);
+        let events: Vec<_> = util::list(&worker.sh.store, "events/")
+            .into_iter()
+            .filter(|(_, event)| event["reason"] == "FailedResize")
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|(_, event)| event["count"] == 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_resize_verification_error_survives_peer_rollback() {
+        let (mut worker, current) = pod_with_two_pending_resizes();
+        let info = worker.main[0].info.as_mut().unwrap();
+        info.labels.insert(
+            STARTUP_RESOURCES.into(),
+            json!({"limits":{"memory":"64Mi"}}).to_string(),
+        );
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert!(worker.reconcile_spec(Role::Main, 1).await);
+        worker.pod["spec"]["containers"][1] = current[1].clone();
+        assert!(worker.reconcile_spec(Role::Main, 1).await);
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        let message = published_resize_error(&mut worker).unwrap();
+        assert_eq!(
+            message,
+            "cannot verify the previous memory limit for container app"
+        );
     }
 
     #[tokio::test(start_paused = true)]
