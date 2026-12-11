@@ -38,6 +38,7 @@ const START_TRIES: u32 = 300;
 #[cfg(test)]
 const START_TRIES: u32 = 4;
 const IMAGE_GC_MIN_AGE: u64 = 600;
+const LAUNCH_MARKER: &str = "launch";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const POD_IP: &str = "127.0.0.1";
 
@@ -110,11 +111,16 @@ struct ExecState {
     code: Option<i64>,
 }
 
+enum Adopt {
+    Starting,
+    Running(i32),
+}
+
 struct Inner {
     root: PathBuf,
     youki: PathBuf,
     shim: PathBuf,
-    adopt: Mutex<Vec<(String, u64, i32)>>,
+    adopt: Mutex<Vec<(String, u64, Adopt)>>,
     state: Mutex<HashMap<String, Entry>>,
     execs: Mutex<HashMap<String, ExecState>>,
     pull_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -179,6 +185,31 @@ fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+fn launch_guard(dir: &Path) -> io::Result<fs::File> {
+    let tmp = dir.join("launch.tmp");
+    let guard = fs::File::create(&tmp)?;
+    guard.lock()?;
+    guard.sync_all()?;
+    fs::rename(tmp, dir.join(LAUNCH_MARKER))?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(guard)
+}
+
+async fn wait_shim_publication(dir: &Path) -> io::Result<()> {
+    let guard = fs::File::options()
+        .write(true)
+        .open(dir.join(LAUNCH_MARKER))?;
+    loop {
+        match guard.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 fn overlay_whiteout(p: &Path, w: layer::Whiteout) -> io::Result<()> {
@@ -391,7 +422,7 @@ impl Native {
                 seccomp: profile,
             }),
         };
-        me.load();
+        me.load()?;
         me.gc_pid_namespaces(None);
         if let Some(n) = &me.inner.net {
             let (live, running, owners) = {
@@ -399,7 +430,9 @@ impl Native {
                 (
                     g.keys().cloned().collect(),
                     g.values()
-                        .filter(|e| e.meta.state == "running" || e.meta.cleanup_pending)
+                        .filter(|e| {
+                            e.starting || e.meta.state == "running" || e.meta.cleanup_pending
+                        })
                         .map(|e| e.meta.id.clone())
                         .collect(),
                     g.iter()
@@ -470,8 +503,11 @@ impl Native {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        for (id, epoch, pid) in pending {
-            tokio::spawn(self.clone().watch(id, epoch, pid));
+        for (id, epoch, adopt) in pending {
+            match adopt {
+                Adopt::Starting => tokio::spawn(self.clone().recover_launch(id, epoch)),
+                Adopt::Running(pid) => tokio::spawn(self.clone().watch(id, epoch, pid)),
+            };
         }
     }
 
@@ -499,11 +535,12 @@ impl Native {
         }
     }
 
-    fn load(&self) {
+    fn load(&self) -> io::Result<()> {
         let Ok(rd) = fs::read_dir(self.inner.root.join("containers")) else {
-            return;
+            return Ok(());
         };
         let mut map = HashMap::new();
+        let mut adopt = Vec::new();
         for d in rd.flatten() {
             let Ok(b) = fs::read(d.path().join("meta.json")) else {
                 continue;
@@ -515,8 +552,14 @@ impl Native {
                 continue;
             }
             let epoch = self.inner.seq.fetch_add(1, Ordering::Relaxed);
-            if let Some(x) = shim::read_exit(&d.path())
-                && (m.state == "running" || x.cleanup_pending)
+            let marker = d.path().join(LAUNCH_MARKER);
+            let interrupted = marker.try_exists()?;
+            let exit = shim::read_exit(&d.path());
+            let starting = interrupted && exit.is_none();
+            if starting {
+                adopt.push((m.id.clone(), epoch, Adopt::Starting));
+            } else if let Some(x) = exit
+                && (interrupted || m.state == "running" || x.cleanup_pending)
             {
                 m.state = "exited".into();
                 m.exit_code = x.code;
@@ -524,15 +567,13 @@ impl Native {
                 m.finished_at = x.finished_at;
                 m.pid = 0;
                 m.cleanup_pending = x.cleanup_pending;
-                let _ = self.persist(&m);
+                if self.persist(&m).is_ok() && interrupted {
+                    let _ = fs::remove_file(marker);
+                }
             } else if m.state == "running"
                 && let Some(pid) = self.shim_alive(&d.path())
             {
-                self.inner
-                    .adopt
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((m.id.clone(), epoch, pid));
+                adopt.push((m.id.clone(), epoch, Adopt::Running(pid)));
             } else if m.state == "running" {
                 m.state = "exited".into();
                 m.exit_code = 137;
@@ -566,12 +607,18 @@ impl Native {
                     epoch,
                     backoff_ms: 0,
                     launched: None,
-                    starting: false,
+                    starting,
                     removing: false,
                 },
             );
         }
         *self.lock() = map;
+        *self
+            .inner
+            .adopt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = adopt;
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
@@ -687,10 +734,12 @@ impl Native {
     fn clear_cleanup_pending(&self, id: &str) -> io::Result<()> {
         let mut entries = self.lock();
         let entry = entries.get_mut(id).ok_or_else(|| not_found(id))?;
-        if let Err(error) = fs::remove_file(self.dir(id).join("exit"))
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(error);
+        for file in [LAUNCH_MARKER, "exit"] {
+            if let Err(error) = fs::remove_file(self.dir(id).join(file))
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
         }
         let mut meta = entry.meta.clone();
         meta.cleanup_pending = false;
@@ -1000,9 +1049,8 @@ impl Native {
                 )?;
             }
         }
-        let id = id.to_string();
-        let _ = self.youki_status(&["delete", "--force", &id]).await;
-        let d = self.dir(&id);
+        let _ = self.youki_status(&["delete", "--force", id]).await;
+        let d = self.dir(id);
         for f in ["pid", "init.pid", "exit", "shim.pid"] {
             if let Err(error) = fs::remove_file(d.join(f))
                 && error.kind() != io::ErrorKind::NotFound
@@ -1015,28 +1063,63 @@ impl Native {
             root: self.inner.root.join("youki"),
             bundle: d.join("bundle"),
             dir: d.clone(),
-            log: self.log_path(&id),
+            log: self.log_path(id),
             log_max: LOG_MAX,
-            id: id.clone(),
+            id: id.into(),
             stdin: meta.stdin,
             tty: meta.tty,
         };
         let mut cmd = Command::new(&self.inner.shim);
         cmd.arg("shim")
             .args(args.to_args())
-            .stdin(Stdio::null())
+            .arg("--launch-guard")
+            .stdin(Stdio::from(launch_guard(&d)?))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let st = tokio::time::timeout(Duration::from_secs(10), cmd.status())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "krab shim timed out"))??;
-        let mut pid = 0i64;
-        let mut early = (!st.success()).then(|| shim::Exit::new(-1, false));
-        for _ in 0..START_TRIES {
-            if early.is_some() {
-                break;
+        let child = cmd.spawn();
+        drop(cmd);
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = fs::remove_file(d.join(LAUNCH_MARKER));
+                return Err(error);
             }
+        };
+        let launcher = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+        drop(child);
+        wait_shim_publication(&d).await?;
+        let result = self.finish_launch(id, epoch).await;
+        if launcher.is_err() && result.is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "krab shim timed out",
+            ));
+        }
+        result
+    }
+
+    async fn recover_launch(self, id: String, epoch: u64) {
+        if let Err(error) = wait_shim_publication(&self.dir(&id)).await {
+            eprintln!("krab: recovering launch of {id}: {error}");
+            return;
+        }
+        let _guard = Starting {
+            n: &self,
+            id: &id,
+            epoch,
+        };
+        if let Err(error) = self.finish_launch(&id, epoch).await {
+            eprintln!("krab: recovering launch: {error}");
+        }
+    }
+
+    async fn finish_launch(&self, id: &str, epoch: u64) -> io::Result<()> {
+        let d = self.dir(id);
+        let live_shim = self.shim_alive(&d).is_some();
+        let mut pid = 0i64;
+        let mut early = None;
+        for _ in 0..START_TRIES {
             if let Some(x) = shim::read_exit(&d) {
                 early = Some(x);
                 break;
@@ -1047,6 +1130,9 @@ impl Native {
                 pid = p;
                 break;
             }
+            if !live_shim {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let shim_pid = match early {
@@ -1054,25 +1140,32 @@ impl Native {
             _ => None,
         };
         let Some(shim_pid) = shim_pid else {
-            let x = early.or_else(|| shim::read_exit(&d)).unwrap_or_else(|| {
-                if pid <= 0
-                    && let Some(sp) = self.shim_alive(&d)
-                {
-                    unsafe {
-                        libc::kill(sp, libc::SIGKILL);
-                    }
+            let recorded = early.or_else(|| shim::read_exit(&d));
+            if recorded.is_none()
+                && pid <= 0
+                && let Some(sp) = self.shim_alive(&d)
+            {
+                unsafe {
+                    libc::kill(sp, libc::SIGKILL);
                 }
-                let code = if pid > 0 || d.join("init.pid").exists() {
+                wait_exit(sp, &d).await;
+            }
+            let x = recorded.or_else(|| shim::read_exit(&d)).unwrap_or_else(|| {
+                let was_running = self
+                    .lock()
+                    .get(id)
+                    .is_some_and(|e| e.meta.state == "running");
+                let code = if was_running || pid > 0 || d.join("init.pid").exists() {
                     137
                 } else {
                     -1
                 };
-                shim::Exit::new(code, true)
+                shim::Exit::new(code, code == 137 || d.join("shim.pid").exists())
             });
-            let oom = x.code == 137 && oom_killed(&id);
+            let oom = x.code == 137 && oom_killed(id);
             {
                 let mut g = self.lock();
-                if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
+                if let Some(e) = g.get_mut(id).filter(|e| e.epoch == epoch) {
                     e.meta.state = "exited".into();
                     e.meta.exit_code = x.code;
                     e.meta.oom_killed = oom;
@@ -1083,9 +1176,10 @@ impl Native {
                     self.persist(&e.meta)?;
                 }
             }
+            fs::remove_file(d.join(LAUNCH_MARKER))?;
             if x.cleanup_pending {
-                self.delete_instance(&id).await?;
-                self.clear_cleanup_pending(&id)?;
+                self.delete_instance(id).await?;
+                self.clear_cleanup_pending(id)?;
             }
             if x.code == 0 || d.join("pid").exists() {
                 return Ok(());
@@ -1097,17 +1191,21 @@ impl Native {
         };
         {
             let mut g = self.lock();
-            if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
+            if let Some(e) = g.get_mut(id).filter(|e| e.epoch == epoch) {
+                if e.meta.state != "running" {
+                    e.meta.started_at = logfile::now_ts();
+                }
                 e.meta.state = "running".into();
-                e.meta.started_at = logfile::now_ts();
                 e.meta.finished_at = String::new();
                 e.meta.exit_code = 0;
                 e.meta.oom_killed = false;
                 e.meta.pid = pid;
-                let _ = self.persist(&e.meta);
+                if self.persist(&e.meta).is_ok() {
+                    let _ = fs::remove_file(d.join(LAUNCH_MARKER));
+                }
             }
         }
-        tokio::spawn(self.clone().watch(id, epoch, shim_pid));
+        tokio::spawn(self.clone().watch(id.into(), epoch, shim_pid));
         Ok(())
     }
 
@@ -2132,6 +2230,7 @@ impl Runtime for Native {
     }
 
     async fn start(&self, id: &str) -> io::Result<()> {
+        self.adopt_pending();
         self.ensure_managed(id)?;
         self.launch(id, None).await
     }
@@ -3422,6 +3521,116 @@ mod tests {
         assert!(!n.pod_cleanup_pending("default/p", "original"));
         assert!(!open("false").meta(id).unwrap().cleanup_pending);
         fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_launch_waits_for_publication_and_keeps_failed_cleanup() {
+        let r = root("interrupted-launch");
+        let open = |youki| Native::new(&r, net::which(youki).unwrap()).unwrap();
+        let n = open("false");
+        let id = "krab_default_p_c";
+        managed(&n, id, "created");
+        let mut meta = n.meta(id).unwrap();
+        meta.labels
+            .insert("krab.io/namespace".into(), "default".into());
+        meta.labels.insert("krab.io/pod".into(), "p".into());
+        meta.labels.insert("krab.io/uid".into(), "original".into());
+        let d = n.dir(id);
+        fs::create_dir_all(&d).unwrap();
+        n.persist(&meta).unwrap();
+        let guard = launch_guard(&d).unwrap();
+        drop(n);
+
+        let n = open("false");
+        n.list().await.unwrap();
+        assert!(n.pod_cleanup_pending("default/p", "original"));
+        assert_eq!(
+            n.remove(id, true).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(n.meta(id).unwrap().state, "created");
+        assert!(d.join(LAUNCH_MARKER).exists());
+        fs::write(d.join("init.pid"), "42").unwrap();
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while n.lock()[id].starting {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let meta = n.meta(id).unwrap();
+        assert_eq!(
+            (meta.state.as_str(), meta.exit_code, meta.pid),
+            ("exited", 137, 0)
+        );
+        assert!(meta.cleanup_pending);
+        assert!(n.pod_cleanup_pending("default/p", "original"));
+        assert!(!d.join(LAUNCH_MARKER).exists());
+        drop(n);
+
+        let n = open("true");
+        assert!(n.meta(id).unwrap().cleanup_pending);
+        n.stop(id, 0).await.unwrap();
+        assert!(!n.pod_cleanup_pending("default/p", "original"));
+        fs::remove_dir_all(r).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn interrupted_launch_adopts_a_live_shim() {
+        let r = root("adopt-interrupted-launch");
+        let sleep = fs::canonicalize(net::which("sleep").unwrap()).unwrap();
+        let n = Native::open(
+            r.clone(),
+            net::which("false").unwrap(),
+            None,
+            sleep.clone(),
+            None,
+        )
+        .unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "created");
+        let d = n.dir(id);
+        fs::create_dir_all(&d).unwrap();
+        n.persist(&n.meta(id).unwrap()).unwrap();
+        let guard = launch_guard(&d).unwrap();
+
+        let mut shim = Command::new(&sleep)
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = shim.id().unwrap() as i32;
+        let start = shim::proc_starttime(pid).unwrap();
+        fs::write(d.join("shim.pid"), format!("{pid} {start}")).unwrap();
+        drop(n);
+
+        let n = Native::open(r.clone(), net::which("false").unwrap(), None, sleep, None).unwrap();
+        n.list().await.unwrap();
+        assert!(n.lock()[id].starting);
+        fs::write(d.join("pid"), "42").unwrap();
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while n.lock()[id].starting {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let meta = n.meta(id).unwrap();
+        assert_eq!((meta.state.as_str(), meta.pid), ("running", 42));
+        assert!(!d.join(LAUNCH_MARKER).exists());
+        fs::write(
+            d.join("exit"),
+            br#"{"code":0,"finished_at":"2026-12-11T00:00:01Z"}"#,
+        )
+        .unwrap();
+        shim.kill().await.unwrap();
+        assert!(n.wait_not_running(id, Duration::from_secs(5)).await);
+        assert!(!n.meta(id).unwrap().cleanup_pending);
+        fs::remove_dir_all(r).unwrap();
     }
 
     #[tokio::test]

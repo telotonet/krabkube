@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -294,9 +294,13 @@ fn set_subreaper() {
 fn set_subreaper() {}
 
 pub fn main(args: &[String]) -> i32 {
+    let (args, launch_guard) = match args.split_last() {
+        Some((flag, rest)) if flag == "--launch-guard" => (rest, true),
+        _ => (args, false),
+    };
     let Some(a) = Args::parse(args) else {
         eprintln!(
-            "usage: krab shim --youki P --root P --bundle P --dir P --log P --log-max N --id ID [--stdin] [--tty]"
+            "usage: krab shim --youki P --root P --bundle P --dir P --log P --log-max N --id ID [--stdin] [--tty] [--launch-guard]"
         );
         return 2;
     };
@@ -314,6 +318,15 @@ pub fn main(args: &[String]) -> i32 {
         return 1;
     };
     if fs::write(a.dir.join("shim.pid"), format!("{me} {start}")).is_err() {
+        return 1;
+    }
+    if launch_guard
+        && io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| fs::File::from(fd).unlock())
+            .is_err()
+    {
         return 1;
     }
     let exit = run(&a).unwrap_or_else(|_| Exit::new(-1, true));
