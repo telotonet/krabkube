@@ -534,24 +534,29 @@ impl Native {
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((m.id.clone(), epoch, pid));
             } else if m.state == "running" {
-                let youki = |args: &[&str]| {
-                    std::process::Command::new(&self.inner.youki)
-                        .arg("--root")
-                        .arg(self.inner.root.join("youki"))
-                        .args(args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                };
-                let _ = youki(&["kill", &m.id, "SIGKILL"]);
-                std::thread::sleep(Duration::from_millis(200));
-                let _ = youki(&["delete", "--force", &m.id]);
                 m.state = "exited".into();
                 m.exit_code = 137;
                 m.finished_at = logfile::now_ts();
                 m.pid = 0;
-                let _ = self.persist(&m);
+                m.cleanup_pending = true;
+                if self.persist(&m).is_ok() {
+                    let youki = |args: &[&str]| {
+                        std::process::Command::new(&self.inner.youki)
+                            .arg("--root")
+                            .arg(self.inner.root.join("youki"))
+                            .args(args)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                    };
+                    let _ = youki(&["kill", &m.id, "SIGKILL"]);
+                    std::thread::sleep(Duration::from_millis(200));
+                    if youki(&["delete", "--force", &m.id]).is_ok_and(|status| status.success()) {
+                        m.cleanup_pending = false;
+                        let _ = self.persist(&m);
+                    }
+                }
             }
             map.insert(
                 m.id.clone(),
@@ -1109,7 +1114,7 @@ impl Native {
     async fn watch(self, id: String, epoch: u64, shim_pid: i32) {
         let d = self.dir(&id);
         wait_exit(shim_pid, &d).await;
-        let x = shim::read_exit(&d).unwrap_or_else(|| shim::Exit::new(137, false));
+        let x = shim::read_exit(&d).unwrap_or_else(|| shim::Exit::new(137, true));
         let code = x.code;
         let oom = code == 137 && oom_killed(&id);
         let delay = {
@@ -3358,6 +3363,7 @@ mod tests {
             (get(&n, lost).state.as_str(), get(&n, lost).exit_code),
             ("exited", 137)
         );
+        assert!(get(&n, lost).cleanup_pending);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3381,6 +3387,67 @@ mod tests {
                 (5, 4, "2026-11-30T00:00:01Z")
             );
         });
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn losing_a_running_shim_keeps_cleanup_pending_across_restarts() {
+        let r = root("lost-running-shim");
+        let open = |youki| Native::new(&r, net::which(youki).unwrap()).unwrap();
+        let id = "krab_default_p_c";
+        let n = open("false");
+        managed(&n, id, "running");
+        let mut meta = n.meta(id).unwrap();
+        meta.pid = 42;
+        meta.labels
+            .insert("krab.io/namespace".into(), "default".into());
+        meta.labels.insert("krab.io/pod".into(), "p".into());
+        meta.labels.insert("krab.io/uid".into(), "original".into());
+        fs::create_dir_all(n.dir(id)).unwrap();
+        n.persist(&meta).unwrap();
+        drop(n);
+
+        let n = open("false");
+        let m = n.meta(id).unwrap();
+        assert_eq!((m.state.as_str(), m.exit_code, m.pid), ("exited", 137, 0));
+        assert!(n.pod_cleanup_pending("default/p", "original"));
+        assert!(n.stop(id, 0).await.is_err());
+        assert!(n.remove(id, false).await.is_err());
+        assert!(n.dir(id).join("meta.json").exists());
+        drop(n);
+
+        let n = open("true");
+        assert!(n.meta(id).unwrap().cleanup_pending);
+        n.stop(id, 0).await.unwrap();
+        assert!(!n.pod_cleanup_pending("default/p", "original"));
+        assert!(!open("false").meta(id).unwrap().cleanup_pending);
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_keeps_cleanup_pending_when_running_shim_leaves_no_exit() {
+        let r = root("watch-lost-shim");
+        let n = Native::new(&r, net::which("false").unwrap()).unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "running");
+        fs::create_dir_all(n.dir(id)).unwrap();
+        n.persist(&n.meta(id).unwrap()).unwrap();
+        let mut shim = Command::new(net::which("sleep").unwrap())
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = shim.id().unwrap() as i32;
+        let epoch = n.lock()[id].epoch;
+        let watch = tokio::spawn(n.clone().watch(id.into(), epoch, pid));
+        shim.kill().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), watch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n.meta(id).unwrap().cleanup_pending);
+        let reopened = Native::new(&r, net::which("false").unwrap()).unwrap();
+        assert!(reopened.meta(id).unwrap().cleanup_pending);
         fs::remove_dir_all(&r).unwrap();
     }
 
