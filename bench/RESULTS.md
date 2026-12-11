@@ -668,6 +668,24 @@ were 13084 → 12824 KiB, and slopes over rollouts 5–36 were 14.6 → 13.4
 KiB per rollout at a 40 KiB gate.
 [Same-runner build and mapping artifacts](https://github.com/telotonet/krabkube/actions/runs/48692989355)
 
+### ELF growth across revisions
+
+The release builds used Rust 1.100.1, musl 1.2.4-2, and locked dependencies.
+At both ends of the nine-revision series, the binary SHA-256 and ELF load
+segments matched the QEMU pair above. From `8aff8e8` to `2be9ddb`, the
+executable segment grew by 48032 bytes. The largest increase between
+sampled revisions was 13696 bytes from `4809f23` to `281ac7c`.
+[Nine-revision ELF artifacts](https://github.com/telotonet/krabkube/actions/runs/48702887140)
+
+A five-revision run reproduced both binaries for that range. The
+executable segment changed by +640 bytes at `71e8e43`, −1088 at
+`7880194`, and zero at `fe30c5a`. Preserving node pressure across agent
+restarts in `281ac7c` added 14144 bytes to the executable segment and
+2848 bytes to the second read-only segment. These measurements cover ELF
+file sizes. The corresponding change in resident pages is still under
+investigation.
+[Five-revision ELF artifacts](https://github.com/telotonet/krabkube/actions/runs/48704934972)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
