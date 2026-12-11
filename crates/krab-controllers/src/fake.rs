@@ -170,9 +170,9 @@ impl Runtime for Fake {
 
     fn realign_cpu_shares(&self, info: &mut ContainerInfo, shares: u64) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
+        st.calls.push(format!("realign_cpu_shares {shares}"));
         st.containers.get_mut(&info.id).ok_or_else(nf)?;
         st.startup_resources_verified = true;
-        st.calls.push(format!("realign_cpu_shares {shares}"));
         Ok(())
     }
 

@@ -269,10 +269,11 @@ enum Role {
 enum ResizeFailure {
     Verification(String),
     Update(String),
+    Realign(String),
 }
 
 struct ResizeRetry {
-    target: String,
+    target: Option<String>,
     attempted_at: Instant,
     failure: ResizeFailure,
 }
@@ -1393,6 +1394,13 @@ impl<R: Runtime> Worker<R> {
                         && previous.started_at == info.started_at
                         && (info.state != "running" || previous.pid == info.pid)
                 });
+                if !same_start
+                    && c.resize_retry
+                        .as_ref()
+                        .is_some_and(|retry| retry.target.is_none())
+                {
+                    c.resize_retry = None;
+                }
                 c.startup_resources_verified = role != Role::Ephemeral
                     && info.labels.contains_key(STARTUP_RESOURCES)
                     && (same_start && c.startup_resources_verified
@@ -1422,6 +1430,12 @@ impl<R: Runtime> Worker<R> {
                 c.id = None;
                 c.info = None;
                 c.startup_resources_verified = false;
+                if c.resize_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.target.is_none())
+                {
+                    c.resize_retry = None;
+                }
                 if role != Role::Ephemeral {
                     c.restarts += 1;
                 }
@@ -2012,27 +2026,41 @@ impl<R: Runtime> Worker<R> {
             Role::Ephemeral => false,
         };
         if !same_name || !changed {
-            self.slot(role, i).resize_retry = None;
-            if same_name && role == Role::Main && self.cid_scheme == "native" {
-                let rt = self.sh.rt.clone();
-                let c = self.slot(role, i);
-                if c.state() == "running"
-                    && !c.startup_resources_verified
-                    && let Some(info) = c.info.as_mut()
+            if !same_name || role != Role::Main || self.cid_scheme != "native" {
+                self.slot(role, i).resize_retry = None;
+                return true;
+            }
+            let rt = self.sh.rt.clone();
+            let c = self.slot(role, i);
+            let retry = c.resize_retry.take().filter(|retry| retry.target.is_none());
+            if c.state() == "running"
+                && !c.startup_resources_verified
+                && let Some(info) = c.info.as_mut()
+            {
+                if retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.attempted_at.elapsed() < RESIZE_RETRY_AFTER)
                 {
-                    match rt.realign_cpu_shares(info, cpu_shares(&desired)) {
-                        Ok(()) => {
-                            c.startup_resources_verified = rt.startup_resources_verified(info);
-                        }
-                        Err(error) => {
-                            self.event(
-                                "FailedResize",
-                                &format!(
-                                    "cannot realign startup resources for container {name}: {error}"
-                                ),
-                                true,
-                            );
-                        }
+                    c.resize_retry = retry;
+                    return true;
+                }
+                match rt.realign_cpu_shares(info, cpu_shares(&desired)) {
+                    Ok(()) => {
+                        c.startup_resources_verified = rt.startup_resources_verified(info);
+                    }
+                    Err(error) => {
+                        let message = match retry.map(|retry| retry.failure) {
+                            Some(ResizeFailure::Realign(message)) => message,
+                            _ => format!(
+                                "cannot realign startup resources for container {name}: {error}"
+                            ),
+                        };
+                        self.event("FailedResize", &message, true);
+                        self.slot(role, i).resize_retry = Some(Box::new(ResizeRetry {
+                            target: None,
+                            attempted_at: Instant::now(),
+                            failure: ResizeFailure::Realign(message),
+                        }));
                     }
                 }
             }
@@ -2046,7 +2074,7 @@ impl<R: Runtime> Worker<R> {
             let retry = c
                 .resize_retry
                 .as_deref()
-                .filter(|retry| retry.target == target);
+                .filter(|retry| retry.target.as_ref() == Some(&target));
             if in_place
                 && retry.is_some_and(|retry| retry.attempted_at.elapsed() < RESIZE_RETRY_AFTER)
             {
@@ -2075,7 +2103,7 @@ impl<R: Runtime> Worker<R> {
                         );
                         self.event("FailedResize", &message, true);
                         self.slot(role, i).resize_retry = Some(Box::new(ResizeRetry {
-                            target,
+                            target: Some(target),
                             attempted_at: Instant::now(),
                             failure: ResizeFailure::Verification(message),
                         }));
@@ -2115,7 +2143,7 @@ impl<R: Runtime> Worker<R> {
                         };
                         self.event("FailedResize", &message, true);
                         self.slot(role, i).resize_retry = Some(Box::new(ResizeRetry {
-                            target,
+                            target: Some(target),
                             attempted_at: Instant::now(),
                             failure: ResizeFailure::Update(message),
                         }));
@@ -2667,16 +2695,14 @@ impl<R: Runtime> Worker<R> {
         };
         let host_ips = self.host_ips();
         let uid = self.uid.clone();
-        let resize_error = self
-            .main
-            .iter()
-            .chain(&self.init)
-            .find_map(|c| c.resize_retry.as_deref())
-            .map(|retry| match &retry.failure {
+        let resize_error = self.main.iter().chain(&self.init).find_map(|c| {
+            match &c.resize_retry.as_deref()?.failure {
                 ResizeFailure::Verification(message) | ResizeFailure::Update(message) => {
-                    message.as_str()
+                    Some(message.as_str())
                 }
-            });
+                ResizeFailure::Realign(_) => None,
+            }
+        });
         let observed_generation = self.pod["metadata"]["generation"]
             .as_i64()
             .unwrap_or_default();
@@ -4744,8 +4770,8 @@ mod tests {
         assert_eq!(rt.count("realign_cpu_shares 102"), 1);
     }
 
-    #[tokio::test]
-    async fn failed_cpu_realign_hides_allocated_resources() {
+    #[tokio::test(start_paused = true)]
+    async fn failed_cpu_realign_waits_before_retrying_and_hides_allocated_resources() {
         let rt = Arc::new(crate::fake::Fake::default());
         let store = krab_store::MemStore::new(1 << 20, 16);
         let sh = Arc::new(Shared {
@@ -4768,12 +4794,15 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let pod = json!({"metadata":{"uid":"u1"}, "spec":{"containers":[committed.clone()]}});
-        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        let key = "pods/default/p";
+        let pod = json!({"metadata":{"namespace":"default","name":"p","uid":"u1"},
+            "spec":{"containers":[committed.clone()]}});
+        util::create(&store, key, pod.clone());
+        let mut worker = Worker::new(sh, key.into(), pod);
         worker.cid_scheme = "native".into();
         worker.main[0].spec = committed.clone();
         worker.main[0].id = Some(info.id.clone());
-        worker.main[0].info = Some(info);
+        worker.main[0].info = Some(info.clone());
 
         assert!(worker.reconcile_spec(Role::Main, 0).await);
         assert!(!worker.main[0].startup_resources_verified);
@@ -4783,11 +4812,37 @@ mod tests {
             status.get("resources").is_none() && status.get("allocatedResources").is_none(),
             "resources stay hidden until the cgroup readback matches: {status}"
         );
-        assert!(crate::util::list(&store, "events/").iter().any(|(_, e)| {
-            e["reason"] == "FailedResize"
-                && e["message"].as_str().is_some_and(|m| {
-                    m.contains("cannot realign startup resources for container app")
-                })
-        }));
+        worker.write_status();
+        let stored = util::get(&store, key).unwrap();
+        assert!(util::condition(&stored, "PodResizeInProgress").is_none());
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(rt.count("realign_cpu_shares 102"), 1);
+        tokio::time::sleep(RESIZE_RETRY_AFTER).await;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(rt.count("realign_cpu_shares 102"), 2);
+        let events: Vec<_> = crate::util::list(&store, "events/")
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| event["reason"] == "FailedResize")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["count"], 2);
+        assert!(
+            events[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot realign startup resources for container app")
+        );
+
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+        tokio::time::sleep(RESIZE_RETRY_AFTER).await;
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(rt.count("realign_cpu_shares 102"), 3);
+        assert!(worker.main[0].startup_resources_verified);
+        assert!(worker.main[0].resize_retry.is_none());
     }
 }
