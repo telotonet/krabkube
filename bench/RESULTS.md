@@ -701,10 +701,30 @@ the two snapshots.
 
 The second read-only mapping lost 12 KiB in both snapshots. The first
 read-only mapping and vDSO contributed 184 KiB and 4 KiB in each
-snapshot. The four mappings accounted for all RssFile. This pair
-covers four commits. Comparing `281ac7c` with its parent `fe30c5a`
-will isolate the change from node pressure persistence.
+snapshot. The four mappings accounted for all RssFile.
 [Four-commit QEMU comparison](https://github.com/telotonet/krabkube/actions/runs/48703354527)
+
+### Resident mappings before and after node pressure persistence
+
+A second paired QEMU run measured `fe30c5a` first and its child
+`281ac7c` second on kernel 6.8.0-147-generic, with 20 Pods and no
+rollouts. Both binary SHA-256 hashes and all four ELF load segments
+matched the five-revision run. Both workers met the RSS budgets and
+had a stable agent PID, 20 Running Pods, and zero restarts.
+
+- **Idle.** VmRSS was 7056 → 7300 KiB (+244). RssFile was
+  6020 → 6276 KiB (+256), with +268 in the executable mapping.
+- **20 Pods.** VmRSS was 9688 → 9864 KiB (+176). RssFile was
+  6336 → 6532 KiB (+196), with +208 in the executable mapping.
+
+The second read-only mapping lost 12 KiB in both snapshots. The first
+read-only mapping and vDSO again accounted for 184 KiB and 4 KiB,
+respectively, in every snapshot. The three binary mappings and vDSO
+accounted for all RssFile. The single-commit comparison reproduced
+the increase across the change that added node pressure persistence.
+The parent ran first, and the functions behind the additional resident
+pages remain unidentified.
+[Parent-child QEMU comparison](https://github.com/telotonet/krabkube/actions/runs/48707088985)
 
 ## Not comparable
 
