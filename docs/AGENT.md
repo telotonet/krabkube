@@ -195,8 +195,8 @@ Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/
 
 In the kubeadm compatibility checks, the app waits for the file written by
 its `postStart` exec hook because the app and hook may start in either order.
-If the app never logs the marker, the check records the pod status, events
-and container logs in `node-checks.txt`.
+When the marker or the exit and restart-policy checks fail, the fixture records
+the affected pod's status, events and container logs in `node-checks.txt`.
 
 ### Prometheus
 

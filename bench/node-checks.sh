@@ -30,6 +30,19 @@ check() {
   fi
 }
 
+with_pod_diagnostics() {
+  local pod=$1
+  shift
+  if "$@"; then
+    return 0
+  fi
+  {
+    kc --request-timeout=5s -n "$NS" describe pod "$pod"
+    kc --request-timeout=5s -n "$NS" logs "$pod"
+  } 2>&1 | tee -a "$RESULTS"
+  return 1
+}
+
 until [[ "$(kc get namespace $NS -o jsonpath='{.status.phase}' 2>/dev/null)" == Active ]]; do
   kc create namespace $NS >/dev/null 2>&1
   sleep 2
@@ -122,15 +135,15 @@ pod p-ignore Always '  terminationGracePeriodSeconds: 4' '["sh","-c","trap \"\" 
 
 sleep 14
 EARLY_READY=$(jp p-ready-http '{.status.containerStatuses[0].ready}')
-check "exit 0 container reaches Succeeded with Completed" bash -c "
+check "exit 0 container reaches Succeeded with Completed" with_pod_diagnostics p-ok bash -c "
   for _ in \$(seq 45); do [[ \"\$($KC -n $NS get pod p-ok -o jsonpath='{.status.phase}')\" == Succeeded ]] && break; sleep 2; done
   [[ \"\$($KC -n $NS get pod p-ok -o jsonpath='{.status.containerStatuses[0].state.terminated.reason}')\" == Completed ]] && $KC -n $NS logs p-ok | grep -q hi-ok"
-check "exit 1 container reaches Failed with Error and exit code 1" bash -c "
+check "exit 1 container reaches Failed with Error and exit code 1" with_pod_diagnostics p-false bash -c "
   for _ in \$(seq 45); do [[ \"\$($KC -n $NS get pod p-false -o jsonpath='{.status.phase}')\" == Failed ]] && break; sleep 2; done
   [[ \"\$($KC -n $NS get pod p-false -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}')\" == 1 ]]"
-check "OnFailure restarts a failing container" bash -c "
+check "OnFailure restarts a failing container" with_pod_diagnostics p-onfail bash -c "
   for _ in \$(seq 45); do r=\$($KC -n $NS get pod p-onfail -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && exit 0; sleep 2; done; exit 1"
-check "Always shows CrashLoopBackOff and counts restarts" bash -c "
+check "Always shows CrashLoopBackOff and counts restarts" with_pod_diagnostics p-crash bash -c "
   for _ in \$(seq 50); do r=\$($KC -n $NS get pod p-crash -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && break; sleep 2; done
   [ \"\${r:-0}\" -ge 1 ] && [[ \"\$($KC -n $NS get pod p-crash -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}')\" == 3 ]]"
 
@@ -195,17 +208,7 @@ check "startupProbe holds liveness until the app is up (no restart)" bash -c "
 reads_poststart_marker() {
   kc --request-timeout=5s -n "$NS" logs p-poststart 2>/dev/null | grep -Fx started >/dev/null
 }
-reports_poststart_marker() {
-  if until_true 40 reads_poststart_marker; then
-    return 0
-  fi
-  {
-    kc --request-timeout=5s -n "$NS" describe pod p-poststart
-    kc --request-timeout=5s -n "$NS" logs p-poststart
-  } 2>&1 | tee -a "$RESULTS"
-  return 1
-}
-check "app reads the file written by the postStart exec hook" reports_poststart_marker
+check "app reads the file written by the postStart exec hook" with_pod_diagnostics p-poststart until_true 40 reads_poststart_marker
 check "failing postStart hook kills and restarts the container" bash -c "
   for _ in \$(seq 40); do r=\$($KC -n $NS get pod p-poststart-fail -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && exit 0; sleep 2; done; exit 1"
 
