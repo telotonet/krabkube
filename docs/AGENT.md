@@ -459,8 +459,12 @@ that publish a nodePort are covered too.
   init and ephemeral ones) in one shared PID namespace. A small holder process
   started by the agent (`krab pause`) is PID 1 of that namespace, the role the
   pause container plays upstream; it survives agent restarts and is stopped
-  with the pod. Containers started before the pod got to a krab worker that
-  supports this keep their own PID namespace until they are recreated.
+  with the pod. The holder belongs to the pod UID, including for
+  `hostNetwork` pods. A replacement with the same name waits until the
+  previous holder is released. The agent retries deferred release after
+  removing the old containers. Containers started before the pod got to a
+  krab worker that supports this keep their own PID namespace until they are
+  recreated.
 - Privileged containers run only with `--allow-privileged` (off by default; they get every capability, the node's `/dev` and no seccomp). `no-new-privileges` is applied unless the container sets `allowPrivilegeEscalation: true` or is privileged; upstream kubelet escalates when the field is unset, krab does not.
 - The operator sets the seccomp profile for native pods with `--native-seccomp-profile`.
 - Native disk-backed EmptyDir supports `subPath` and `subPathExpr`. The latter

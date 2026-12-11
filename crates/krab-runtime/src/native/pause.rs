@@ -6,7 +6,7 @@
 //! it is PID 1 of the shared namespace and every container of the pod joins it
 //! through `{"type": "pid", "path": "/proc/<holder pid>/ns/pid"}`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,11 +24,22 @@ fn uid_file(dir: &Path) -> PathBuf {
     dir.join("uid")
 }
 
-fn recorded_uid(dir: &Path) -> String {
-    fs::read_to_string(uid_file(dir))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+fn recorded_uid(dir: &Path) -> io::Result<String> {
+    match fs::read_to_string(uid_file(dir)) {
+        Ok(uid) => Ok(uid.trim().to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn lock(root: &Path) -> io::Result<fs::File> {
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("pidns/.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn ns_path(pid: u32) -> PathBuf {
@@ -38,11 +49,8 @@ fn ns_path(pid: u32) -> PathBuf {
 /// The recorded holder pid, but only while a live `krab pause` process carries
 /// it: pids get recycled, so the cmdline is checked like the shim identity is.
 pub fn live_holder(dir: &Path) -> Option<u32> {
-    let pid: u32 = fs::read_to_string(dir.join("pid"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
+    let pidfile = dir.join("pid");
+    let pid: u32 = fs::read_to_string(&pidfile).ok()?.trim().parse().ok()?;
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
@@ -50,11 +58,16 @@ pub fn live_holder(dir: &Path) -> Option<u32> {
     }
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::ffi::OsStrExt;
+
         let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let mut argv = cmdline.split(|b| *b == 0);
         let comm = argv.next()?;
         let comm = comm.rsplit(|b| *b == b'/').next().unwrap_or(comm);
-        (comm == b"krab" && argv.next() == Some(&b"pause"[..])).then_some(pid)
+        (comm == b"krab"
+            && argv.next() == Some(&b"pause"[..])
+            && argv.next() == Some(pidfile.as_os_str().as_bytes()))
+        .then_some(pid)
     }
 }
 
@@ -62,14 +75,34 @@ pub fn live_holder(dir: &Path) -> Option<u32> {
 /// The uid is recorded so pod teardown cannot kill the holder of a pod that
 /// was recreated under the same namespace/name in the meantime.
 pub fn ensure(root: &Path, key: &str, uid: &str) -> io::Result<PathBuf> {
+    if uid.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a shared PID namespace requires a pod UID",
+        ));
+    }
+    fs::create_dir_all(root.join("pidns"))?;
+    let _guard = lock(root)?;
     let dir = holder_dir(root, key);
     fs::create_dir_all(&dir)?;
-    let _guard = super::net::lock_dir(&dir)?;
-    let ns = match live_holder(&dir) {
-        Some(pid) => ns_path(pid),
+    let owner = recorded_uid(&dir)?;
+    if dir.join("retired").try_exists()? || (!owner.is_empty() && owner != uid) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("waiting for the previous shared PID namespace of pod {key} to be released"),
+        ));
+    }
+    match live_holder(&dir) {
+        Some(pid) if owner == uid => Ok(ns_path(pid)),
+        Some(_) => Err(io::Error::other(format!(
+            "the shared PID namespace of pod {key} has no recorded owner"
+        ))),
         None => {
             let pidfile = dir.join("pid");
             let _ = fs::remove_file(&pidfile);
+            if owner.is_empty() {
+                super::write_atomic(&uid_file(&dir), uid.as_bytes())?;
+            }
             let out = Command::new(std::env::current_exe()?)
                 .arg("pause")
                 .arg(&pidfile)
@@ -82,53 +115,75 @@ pub fn ensure(root: &Path, key: &str, uid: &str) -> io::Result<PathBuf> {
                     String::from_utf8_lossy(&out.stderr).trim()
                 )));
             }
-            ns_path(live_holder(&dir).ok_or_else(|| {
+            Ok(ns_path(live_holder(&dir).ok_or_else(|| {
                 io::Error::other("the shared PID namespace holder exited right after start")
-            })?)
+            })?))
         }
-    };
-    if !uid.is_empty() && recorded_uid(&dir) != uid {
-        fs::write(uid_file(&dir), format!("{uid}\n"))?;
     }
-    Ok(ns)
 }
 
-fn kill_dir(dir: &Path) {
-    if let Some(pid) = live_holder(dir) {
-        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+fn kill_dir(dir: &Path) -> io::Result<()> {
+    if let Some(pid) = live_holder(dir)
+        && unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0
+    {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            return Err(e);
+        }
     }
-    let _ = fs::remove_dir_all(dir);
+    fs::remove_dir_all(dir)
 }
 
 /// Stop the holder of the pod key at pod teardown. A namespace whose pod
 /// containers are still running survives the holder, so this belongs to pod
 /// teardown, not to a single container's removal. A holder already recorded
 /// under a different pod uid belongs to a newer incarnation: leave it alone.
-pub fn release(root: &Path, key: &str, uid: &str) {
+pub fn release(root: &Path, key: &str, uid: &str, defer: bool) -> io::Result<()> {
     let dir = holder_dir(root, key);
-    if !dir.exists() {
-        return;
+    if uid.is_empty() || !dir.try_exists()? {
+        return Ok(());
     }
-    let recorded = recorded_uid(&dir);
-    if !recorded.is_empty() && !uid.is_empty() && recorded != uid {
-        return;
+    let _guard = lock(root)?;
+    if recorded_uid(&dir)? != uid {
+        return Ok(());
     }
-    kill_dir(&dir);
+    super::write_atomic(&dir.join("retired"), b"")?;
+    if defer { Ok(()) } else { kill_dir(&dir) }
 }
 
-/// Drop holders no live container references any more: the pod they served is
-/// gone or the agent was killed before its teardown could run. `keep` holds
-/// the holder names collected from the metas adopted at start.
-pub fn gc_orphans(root: &Path, keep: &BTreeSet<String>) {
-    let Ok(entries) = fs::read_dir(root.join("pidns")) else {
-        return;
-    };
-    for e in entries.flatten() {
-        if keep.contains(&e.file_name().to_string_lossy().into_owned()) {
+pub fn gc(
+    root: &Path,
+    assigned: Option<&BTreeMap<String, String>>,
+    keep: impl FnOnce() -> BTreeSet<String>,
+) -> io::Result<()> {
+    if !root.join("pidns").try_exists()? {
+        return Ok(());
+    }
+    let _guard = lock(root)?;
+    let keep = keep();
+    let assigned: BTreeSet<_> = assigned
+        .into_iter()
+        .flatten()
+        .map(|(key, uid)| (holder_name(key), uid.as_str()))
+        .collect();
+    let mut result = Ok(());
+    for entry in fs::read_dir(root.join("pidns"))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type()?.is_dir() || keep.contains(&name) {
             continue;
         }
-        kill_dir(&e.path());
+        let dir = entry.path();
+        if !dir.join("retired").try_exists()?
+            && assigned.contains(&(name, recorded_uid(&dir)?.as_str()))
+        {
+            continue;
+        }
+        if let Err(e) = kill_dir(&dir) {
+            result = Err(e);
+        }
     }
+    result
 }
 
 /// `krab pause <pidfile>`: become PID 1 of a fresh PID namespace and park there.
@@ -229,18 +284,35 @@ mod tests {
     #[test]
     fn release_keeps_a_holder_recorded_for_a_newer_pod_uid() {
         let d = tmp("release");
-        release(&d, "ns/a", "u-old");
+        release(&d, "ns/a", "u-old", false).unwrap();
         assert!(!holder_dir(&d, "ns/a").exists());
         fs::create_dir_all(holder_dir(&d, "ns/b")).unwrap();
         fs::write(uid_file(&holder_dir(&d, "ns/b")), "u-new\n").unwrap();
-        release(&d, "ns/b", "u-old");
+        release(&d, "ns/b", "u-old", false).unwrap();
         assert!(
             holder_dir(&d, "ns/b").exists(),
             "a holder owned by a recreated pod must survive the old pod's teardown"
         );
-        release(&d, "ns/b", "u-new");
+        release(&d, "ns/b", "u-new", false).unwrap();
         assert!(!holder_dir(&d, "ns/b").exists());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ensure_preserves_the_recorded_owner_until_release() {
+        let d = tmp("owner");
+        let dir = holder_dir(&d, "ns/a");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(uid_file(&dir), "u-old\n").unwrap();
+        let error = ensure(&d, "ns/a", "u-new").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(recorded_uid(&dir).unwrap(), "u-old");
+        let error = ensure(&d, "ns/a", "").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        release(&d, "ns/a", "u-old", true).unwrap();
+        let error = ensure(&d, "ns/a", "u-old").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -249,10 +321,29 @@ mod tests {
         fs::create_dir_all(holder_dir(&d, "ns/keep")).unwrap();
         fs::create_dir_all(holder_dir(&d, "ns/gone")).unwrap();
         fs::write(holder_dir(&d, "ns/gone").join("pid"), "12345\n").unwrap();
-        gc_orphans(&d, &[holder_name("ns/keep")].into_iter().collect());
+        gc(&d, None, || BTreeSet::from([holder_name("ns/keep")])).unwrap();
         assert!(holder_dir(&d, "ns/keep").exists());
         assert!(!holder_dir(&d, "ns/gone").exists());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reconciliation_keeps_holders_only_for_the_assigned_uid_without_containers() {
+        let d = tmp("assigned");
+        let active = holder_dir(&d, "ns/active");
+        let stale = holder_dir(&d, "ns/stale");
+        for dir in [&active, &stale] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(uid_file(dir), "old-uid\n").unwrap();
+        }
+        let assigned = BTreeMap::from([
+            ("ns/active".into(), "old-uid".into()),
+            ("ns/stale".into(), "new-uid".into()),
+        ]);
+        gc(&d, Some(&assigned), BTreeSet::new).unwrap();
+        assert!(active.exists());
+        assert!(!stale.exists());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

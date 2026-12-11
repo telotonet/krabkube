@@ -256,6 +256,7 @@ spec:
   nodeName: $NODE
   hostNetwork: true
   dnsPolicy: ClusterFirstWithHostNet
+  shareProcessNamespace: true
   containers:
   - name: c
     image: $BB
@@ -266,6 +267,7 @@ HOSTIP=$(kc get node $NODE -o jsonpath='{.status.addresses[?(@.type=="InternalIP
 check "hostNetwork pod uses the node IP" bash -c "[[ \"\$($KC -n $NS get pod p-hostnet -o jsonpath='{.status.podIP}')\" == $HOSTIP ]] && $KC -n $NS exec p-hostnet -- ip -4 addr | grep -qF ' $HOSTIP/'"
 check "hostNetwork pod keeps the node hosts file" bash -c "! $KC -n $NS exec p-hostnet -- cat /etc/hosts | grep -q 'Kubernetes-managed'"
 check "ClusterFirstWithHostNet resolves cluster DNS" bash -c "$KC -n $NS exec p-hostnet -- nslookup kubernetes.default.svc.cluster.local >/dev/null"
+check "hostNetwork keeps the shared PID namespace" kc -n "$NS" exec p-hostnet -- grep -qx krab /proc/1/comm
 
 kc -n $NS apply -f - >/dev/null <<EOY
 apiVersion: v1
@@ -333,6 +335,29 @@ for p in p-pidns p-pidpriv; do until_true 60 phase_is $p Running; done
 check "shareProcessNamespace gives the pod holder PID 1" bash -c "$KC -n $NS exec p-pidns -c c2 -- grep -q krab /proc/1/comm"
 check "shareProcessNamespace shows the sibling container's process" bash -c "$KC -n $NS exec p-pidns -c c2 -- sh -c 'grep -q 4567 /proc/[0-9]*/cmdline'"
 check "without shareProcessNamespace the container keeps its own PID 1" bash -c "$KC -n $NS exec p-pidpriv -- grep -q sleep /proc/1/comm"
+
+pidns_replacement() {
+  local pod=$1 hostnet=$2 old_uid new_uid
+  old_uid=$(jp "$pod" '{.metadata.uid}') && [[ -n "$old_uid" ]] || return 1
+  kc -n "$NS" delete pod "$pod" --timeout=60s >/dev/null || return 1
+  kc -n "$NS" create -f - >/dev/null <<EOY || return 1
+apiVersion: v1
+kind: Pod
+metadata: {name: $pod}
+spec:
+  nodeName: $NODE
+  hostNetwork: $hostnet
+  shareProcessNamespace: true
+  containers:
+  - {name: c, image: $BB, command: ["sleep","3600"]}
+EOY
+  until_true 60 phase_is "$pod" Running || return 1
+  new_uid=$(jp "$pod" '{.metadata.uid}') &&
+    [[ -n "$new_uid" && "$new_uid" != "$old_uid" ]] &&
+    kc -n "$NS" exec "$pod" -- grep -qx krab /proc/1/comm
+}
+check "a recreated pod gets a shared PID namespace under its new UID" pidns_replacement p-pidns false
+check "a recreated hostNetwork pod gets a shared PID namespace under its new UID" pidns_replacement p-hostnet true
 
 kc -n $NS apply -f - >/dev/null <<EOY
 apiVersion: v1

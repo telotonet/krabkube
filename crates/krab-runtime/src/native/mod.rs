@@ -392,12 +392,7 @@ impl Native {
             }),
         };
         me.load();
-        let keep: BTreeSet<String> = me
-            .lock()
-            .values()
-            .filter_map(|e| e.meta.pidns_key.as_deref().map(pause::holder_name))
-            .collect();
-        pause::gc_orphans(&me.inner.root, &keep);
+        me.gc_pid_namespaces(None);
         if let Some(n) = &me.inner.net {
             let (live, running, owners) = {
                 let g = me.lock();
@@ -698,6 +693,17 @@ impl Native {
                 && entry.meta.labels.get("krab.io/uid").map(String::as_str) == Some(uid)
                 && pod_key(&entry.meta.labels).is_ok_and(|pod| pod == key)
         })
+    }
+
+    fn gc_pid_namespaces(&self, assigned: Option<&BTreeMap<String, String>>) {
+        if let Err(e) = pause::gc(&self.inner.root, assigned, || {
+            self.lock()
+                .values()
+                .filter_map(|e| e.meta.pidns_key.as_deref().map(pause::holder_name))
+                .collect()
+        }) {
+            eprintln!("krab: shared PID namespace cleanup: {e}");
+        }
     }
 
     fn meta(&self, id: &str) -> io::Result<Meta> {
@@ -2218,27 +2224,39 @@ impl Runtime for Native {
     }
 
     async fn net_forget(&self, key: &str, uid: &str) {
-        if self.pod_cleanup_pending(key, uid) {
-            return;
-        }
-        pause::release(&self.inner.root, key, uid);
-        if let Some(n) = self.inner.net.clone() {
-            let (k, u) = (key.to_string(), uid.to_string());
-            match tokio::task::spawn_blocking(move || n.forget(&k, &u)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("krab: pod network cleanup for {key}: {e}"),
-                Err(e) => eprintln!("krab: pod network cleanup task: {e}"),
+        let rt = self.clone();
+        let (key, uid) = (key.to_string(), uid.to_string());
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            let pending = rt.pod_cleanup_pending(&key, &uid);
+            if let Err(e) = pause::release(&rt.inner.root, &key, &uid, pending) {
+                eprintln!("krab: shared PID namespace cleanup for {key}: {e}");
             }
+            if !pending
+                && let Some(n) = &rt.inner.net
+                && let Err(e) = n.forget(&key, &uid)
+            {
+                eprintln!("krab: pod network cleanup for {key}: {e}");
+            }
+        })
+        .await
+        {
+            eprintln!("krab: pod cleanup task: {e}");
         }
     }
 
     async fn net_reconcile(&self, assigned: BTreeMap<String, String>) {
-        if let Some(n) = self.inner.net.clone() {
-            match tokio::task::spawn_blocking(move || n.reconcile(&assigned)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("krab: pod network reconciliation: {e}"),
-                Err(e) => eprintln!("krab: pod network reconciliation task: {e}"),
+        let rt = self.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            rt.gc_pid_namespaces(Some(&assigned));
+            if let Some(n) = &rt.inner.net
+                && let Err(e) = n.reconcile(&assigned)
+            {
+                eprintln!("krab: pod network reconciliation: {e}");
             }
+        })
+        .await
+        {
+            eprintln!("krab: pod reconciliation task: {e}");
         }
     }
 
@@ -3554,6 +3572,50 @@ fi
             assert_eq!(n.meta(id).unwrap_err().kind(), io::ErrorKind::NotFound);
             fs::remove_dir_all(&r).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_releases_the_retired_pid_namespace_after_removal() {
+        let r = root("retired-pidns");
+        let youki = net::which("true").unwrap();
+        let open = || Native::open(r.clone(), youki.clone(), None, "krab".into(), None).unwrap();
+        let n = open();
+        let id = "krab_default_p_c";
+        managed(&n, id, "exited");
+        {
+            let mut entries = n.lock();
+            let meta = &mut entries.get_mut(id).unwrap().meta;
+            meta.labels
+                .insert("krab.io/namespace".into(), "default".into());
+            meta.labels.insert("krab.io/pod".into(), "p".into());
+            meta.labels.insert("krab.io/uid".into(), "original".into());
+            meta.host_ip = Some("192.0.2.1".into());
+            meta.cleanup_pending = true;
+            meta.pidns_key = Some("default/p".into());
+        }
+        fs::create_dir_all(n.dir(id)).unwrap();
+        n.persist(&n.meta(id).unwrap()).unwrap();
+
+        let holder = pause::holder_dir(&n.inner.root, "default/p");
+        fs::create_dir_all(&holder).unwrap();
+        fs::write(holder.join("uid"), "original\n").unwrap();
+        n.net_forget("default/p", "original").await;
+        drop(n);
+
+        let n = open();
+        let assigned = BTreeMap::from([("default/p".into(), "original".into())]);
+        n.net_reconcile(assigned.clone()).await;
+        assert!(holder.exists());
+        assert_eq!(
+            pause::ensure(&n.inner.root, "default/p", "replacement")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        n.remove(id, false).await.unwrap();
+        n.net_reconcile(assigned).await;
+        assert!(!holder.exists());
+        fs::remove_dir_all(&r).unwrap();
     }
 
     #[test]
