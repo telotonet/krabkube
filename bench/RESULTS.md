@@ -726,6 +726,32 @@ The parent ran first, and the functions behind the additional resident
 pages remain unidentified.
 [Parent-child QEMU comparison](https://github.com/telotonet/krabkube/actions/runs/48707088985)
 
+### Current worker after 36 rollouts
+
+One QEMU job measured published v0.2.10 first and `c72ab4f` second,
+with 20 Pods and kernel 6.8.0-147-generic in both guests. Values below
+are in KiB.
+
+- **Idle.** VmRSS was 7000 → 7148 (+148), RssAnon was 1044 → 1064,
+  and RssFile was 5956 → 6084.
+- **20 Pods before churn.** VmRSS was 9560 → 9704 (+144), RssAnon was
+  3296 → 3368, and RssFile was 6264 → 6336.
+- **During churn.** Sampled VmRSS ranged from 11084 to 11944 on the
+  release and from 10908 to 11968 on the candidate. VmHWM was 12872 →
+  12684. Slopes over rollouts 5–36 were 11.9 → 12.7 KiB per rollout
+  against a 40 KiB gate.
+- **After churn.** VmRSS was 11776 → 11968 (+192), RssAnon was
+  5508 → 5632, and RssFile was 6268 → 6336.
+
+Both series met the 10240 KiB idle and 15360 KiB loaded budgets, passed
+the agent PID check at all 36 samples, and finished with 20 Running Pods
+and zero container restarts. Compared with the two earlier pairs on
+`2be9ddb`, the release-to-candidate VmRSS gaps were smaller at idle and
+with 20 Pods and larger after churn. RssAnon accounted for 124 of the
+192 KiB post-churn gap. This pair used one run order and provides one
+measurement per build.
+[Paired QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/48724368711)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
