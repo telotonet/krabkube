@@ -635,6 +635,39 @@ restarts. The slopes over rollouts 5–36 were 14.6 → 12.2 KiB/rollout at a
 40 KiB/rollout gate.
 [Paired mapping snapshots and ELF headers](https://github.com/telotonet/krabkube/actions/runs/48678816618)
 
+### Both revisions built on the measurement runner
+
+The QEMU job built the baseline from the v0.2.10 tag (`8aff8e8`) and
+the candidate from `9c04b39` using Rust 1.100.1, the same musl toolchain,
+and locked dependencies for each revision. Both builds used the same Cargo
+release profile. Both guests ran kernel 6.8.0-147-generic. The job measured
+the baseline first. The candidate's SHA-256 matched the earlier pair. The rebuilt
+baseline had SHA-256
+`ab59f1207240b2daf0f7807f7828247e55dda2747e95ba28ec1ed13ff298a61e`.
+
+- **Idle.** VmRSS was 7064 → 7264 KiB (+200). RssFile was
+  6020 → 6212 KiB (+192), with +176 in the executable mapping and
+  +16 in the second read-only mapping of `krab`.
+- **20 Pods.** VmRSS was 9712 → 9828 KiB (+116). RssFile was
+  6328 → 6468 KiB (+140), with +124 and +16 in those mappings.
+- **After 36 rollouts.** VmRSS was 12032 → 12064 KiB (+32). RssFile was
+  6332 → 6468 KiB (+136), with +120 and +16 in those mappings.
+
+The binary and the 4 KiB vDSO accounted for all RssFile in each snapshot.
+The candidate's executable and second read-only ELF segments grew by
+48032 and 10624 bytes. The rebuilt baseline had 64 KiB more RssFile at
+each snapshot than the published binary measured in the earlier pair.
+A file-backed RSS increase remained with both revisions built on the
+same runner. The source and dependency changes responsible for making
+those pages resident remain undetermined.
+
+Both builds met the 10240 KiB idle and 15360 KiB loaded budgets. Each
+series had 36 samples, a stable PID, and 20 Running Pods with zero
+restarts. Sampled peaks were 12068 → 12172 KiB, process high-water marks
+were 13084 → 12824 KiB, and slopes over rollouts 5–36 were 14.6 → 13.4
+KiB per rollout at a 40 KiB gate.
+[Same-runner build and mapping artifacts](https://github.com/telotonet/krabkube/actions/runs/48692989355)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
