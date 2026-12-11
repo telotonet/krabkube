@@ -287,7 +287,10 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   shim disappeared before recording an exit. The shim records the OCI
   command's PID and start time under a cleanup lock before executing it.
   The runtime retains the pod's network reservation while the recorded
-  command is alive, including after shim loss.
+  command is alive, including after shim loss. The agent also records the
+  identity of its own OCI delete commands. If a delete outlives the agent,
+  the replacement agent waits before retrying cleanup or starting that
+  container.
   For a TTY container with an init PID, cleanup can signal the container
   to let the OCI run command exit before retrying removal. The agent waits
   for youki to report a running TTY, and the shim confirms removal after

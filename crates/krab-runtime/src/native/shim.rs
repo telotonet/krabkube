@@ -213,7 +213,7 @@ const OCI_PID: &str = "oci.pid";
 pub(super) fn oci_active_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
-        "waiting for the shim's OCI command to finish",
+        "waiting for an OCI command to finish",
     )
 }
 
@@ -236,24 +236,75 @@ pub(super) fn active_oci(dir: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn guarded_oci(a: &Args, operation: &str) -> io::Result<Command> {
-    let guard = fs::File::options()
+pub(super) fn open_oci_lock(dir: &Path) -> io::Result<fs::File> {
+    fs::File::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(a.dir.join(OCI_LOCK))?;
+        .open(dir.join(OCI_LOCK))
+}
+
+fn guarded_oci(a: &Args, operation: &str) -> io::Result<Command> {
+    let guard = open_oci_lock(&a.dir)?;
     guard.lock()?;
     if active_oci(&a.dir)?.is_some() {
         return Err(oci_active_error());
     }
-    let mut command = Command::new("/proc/self/exe");
+    oci_command(
+        Path::new("/proc/self/exe"),
+        guard,
+        &a.dir,
+        &a.youki,
+        &a.root,
+        &[operation],
+    )
+}
+
+pub(super) fn oci_command(
+    executable: &Path,
+    guard: fs::File,
+    dir: &Path,
+    youki: &Path,
+    root: &Path,
+    args: &[&str],
+) -> io::Result<Command> {
+    let fd = guard.as_raw_fd().to_string();
+    let command_args = [
+        fd.as_ref(),
+        dir.as_os_str(),
+        youki.as_os_str(),
+        "--root".as_ref(),
+        root.as_os_str(),
+    ];
+    let mut command = Command::new(executable);
     command
-        .args(["shim", "--exec-oci", &guard.as_raw_fd().to_string()])
-        .arg(&a.dir)
-        .arg(&a.youki)
-        .arg("--root")
-        .arg(&a.root)
-        .arg(operation);
+        .args(["shim", "--exec-oci"])
+        .args(command_args)
+        .args(args);
+    #[cfg(all(test, target_os = "linux"))]
+    {
+        command = Command::new(std::env::current_exe()?);
+        let command_args: Vec<_> = command_args
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .chain(args.iter().copied())
+            .collect();
+        command
+            .args([
+                "--exact",
+                "native::shim::tests::exec_oci_child",
+                "--nocapture",
+            ])
+            .env(
+                "KRAB_TEST_OCI_ARGS",
+                serde_json::to_string(&command_args).unwrap(),
+            );
+    }
+    #[cfg(all(test, not(target_os = "linux")))]
+    {
+        command = Command::new(youki);
+        command.arg("--root").arg(root).args(args);
+    }
     unsafe {
         command.pre_exec(move || {
             if libc::fcntl(guard.as_raw_fd(), libc::F_SETFD, 0) == -1 {
@@ -408,7 +459,13 @@ pub fn main(args: &[String]) -> i32 {
     if let Some((flag, rest)) = args.split_first()
         && flag == "--exec-oci"
     {
-        return i32::from(exec_oci(rest).is_err());
+        return match exec_oci(rest) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("krab: OCI command failed: {error}");
+                1
+            }
+        };
     }
     let (args, launch_guard) = match args.split_last() {
         Some((flag, rest)) if flag == "--launch-guard" => (rest, true),
@@ -456,6 +513,16 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_oci_child() {
+        if let Ok(args) = std::env::var("KRAB_TEST_OCI_ARGS") {
+            let mut args = serde_json::from_str::<Vec<String>>(&args).unwrap();
+            args.insert(0, "--exec-oci".into());
+            std::process::exit(main(&args));
+        }
+    }
 
     #[test]
     fn args_roundtrip() {

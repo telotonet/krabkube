@@ -221,23 +221,16 @@ async fn wait_shim_publication(dir: &Path) -> io::Result<()> {
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "krab shim did not publish its PID"))?
 }
 
-fn try_oci_guard(dir: &Path) -> io::Result<Option<fs::File>> {
-    let guard = match fs::File::options()
-        .write(true)
-        .open(dir.join(shim::OCI_LOCK))
-    {
-        Ok(guard) => guard,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
+fn try_oci_guard(dir: &Path) -> io::Result<fs::File> {
+    let guard = shim::open_oci_lock(dir)?;
     match guard.try_lock() {
-        Ok(()) => Ok(Some(guard)),
+        Ok(()) => Ok(guard),
         Err(fs::TryLockError::WouldBlock) => Err(shim::oci_active_error()),
         Err(fs::TryLockError::Error(error)) => Err(error),
     }
 }
 
-fn try_cleanup_guard(dir: &Path) -> io::Result<Option<fs::File>> {
+fn try_cleanup_guard(dir: &Path) -> io::Result<fs::File> {
     let guard = try_oci_guard(dir)?;
     if shim::active_oci(dir)?.is_some() {
         return Err(shim::oci_active_error());
@@ -629,7 +622,7 @@ impl Native {
                 m.pid = 0;
                 m.cleanup_pending = true;
                 if self.persist(&m).is_ok()
-                    && let Ok(_guard) = try_cleanup_guard(&d.path())
+                    && let Ok(guard) = try_cleanup_guard(&d.path())
                 {
                     let youki = |args: &[&str]| {
                         std::process::Command::new(&self.inner.youki)
@@ -643,7 +636,12 @@ impl Native {
                     };
                     let _ = youki(&["kill", &m.id, "SIGKILL"]);
                     std::thread::sleep(Duration::from_millis(200));
-                    if youki(&["delete", "--force", &m.id]).is_ok_and(|status| status.success()) {
+                    let deleted =
+                        self.oci_delete(&d.path(), &m.id, guard)
+                            .and_then(|mut command| {
+                                command.stdout(Stdio::null()).stderr(Stdio::null()).status()
+                            });
+                    if deleted.is_ok_and(|status| status.success()) {
                         m.cleanup_pending = false;
                         let _ = self.persist(&m);
                     }
@@ -759,24 +757,48 @@ impl Native {
     }
 
     async fn youki_status(&self, args: &[&str]) -> io::Result<std::process::Output> {
-        let mut c = self.youki();
-        c.args(args).kill_on_drop(true);
-        tokio::time::timeout(Duration::from_secs(30), c.output())
+        let mut command = self.youki();
+        command.args(args);
+        Self::youki_output(command).await
+    }
+
+    async fn youki_output(mut command: Command) -> io::Result<std::process::Output> {
+        command.kill_on_drop(true);
+        tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "youki timed out"))?
     }
 
+    fn oci_delete(
+        &self,
+        dir: &Path,
+        id: &str,
+        guard: fs::File,
+    ) -> io::Result<std::process::Command> {
+        let mut command = shim::oci_command(
+            &self.inner.shim,
+            guard,
+            dir,
+            &self.inner.youki,
+            &self.inner.root.join("youki"),
+            &["delete", "--force", id],
+        )?;
+        command.stdin(Stdio::null());
+        Ok(command)
+    }
+
     async fn delete_instance(&self, id: &str) -> io::Result<()> {
         let dir = self.dir(id);
-        let _guard = try_oci_guard(&dir)?;
+        fs::create_dir_all(&dir)?;
+        let guard = try_oci_guard(&dir)?;
         if let Some(operation) = shim::active_oci(&dir)? {
             if operation == "run" && (dir.join("init.pid").exists() || dir.join("pid").exists()) {
                 let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
             }
             return Err(shim::oci_active_error());
         }
-        let output = self
-            .youki_status(&["delete", "--force", id])
+        let command = Command::from(self.oci_delete(&dir, id, guard)?);
+        let output = Self::youki_output(command)
             .await
             .map_err(|e| io::Error::new(e.kind(), format!("youki cleanup for {id}: {e}")))?;
         if output.status.success() {
@@ -1114,10 +1136,9 @@ impl Native {
             }
         }
         let d = self.dir(id);
-        {
-            let _guard = try_cleanup_guard(&d)?;
-            let _ = self.youki_status(&["delete", "--force", id]).await;
-        }
+        let oci_guard = try_cleanup_guard(&d)?;
+        let command = Command::from(self.oci_delete(&d, id, oci_guard)?);
+        Self::youki_output(command).await?;
         for f in ["pid", "init.pid", "exit", "shim.pid"] {
             if let Err(error) = fs::remove_file(d.join(f))
                 && error.kind() != io::ErrorKind::NotFound
@@ -3653,6 +3674,102 @@ fi
         n.stop(id, 0).await.unwrap();
         assert!(!n.pod_cleanup_pending("default/p", "original"));
         assert!(!open("false").meta(id).unwrap().cleanup_pending);
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    const DELETE_TEST_ID: &str = "krab_default_p_c";
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn prelaunch_delete_child() {
+        let Some(root) = std::env::var_os("KRAB_TEST_DELETE_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let n = Native::new(&root, root.join("youki-fixture")).unwrap();
+        let meta = n.meta(DELETE_TEST_ID).unwrap();
+        let epoch = n.lock()[DELETE_TEST_ID].epoch;
+        n.run_launch(&meta, n.starting(DELETE_TEST_ID, epoch))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn prelaunch_delete_survives_agent_loss_and_blocks_retry() {
+        let r = root("prelaunch-delete");
+        let youki = r.join("youki-fixture");
+        let n = Native::new(&r, &youki).unwrap();
+        let id = DELETE_TEST_ID;
+        managed(&n, id, "created");
+        fs::create_dir_all(n.dir(id)).unwrap();
+        n.persist(&n.meta(id).unwrap()).unwrap();
+        fs::write(
+            &youki,
+            r#"#!/bin/sh
+set -eu
+[ "$3" = delete ]
+base=${0%/*}
+echo delete >> "$base/calls"
+mkdir "$base/deleting" 2>/dev/null || exit 0
+for i in $(seq 200); do
+    [ -f "$base/release" ] && exit 0
+    sleep 0.05
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&youki, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut agent = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native::tests::prelaunch_delete_child"])
+            .env("KRAB_TEST_DELETE_ROOT", &r)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !r.join("deleting").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        agent.kill().await.unwrap();
+        drop(n);
+
+        let n = Native::new(&r, &youki).unwrap();
+        let dir = n.dir(id);
+        assert_eq!(shim::active_oci(&dir).unwrap().as_deref(), Some("delete"));
+        assert_eq!(
+            n.remove(id, false).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let meta = n.meta(id).unwrap();
+        let epoch = n.lock()[id].epoch;
+        assert_eq!(
+            n.run_launch(&meta, n.starting(id, epoch))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read_to_string(r.join("calls")).unwrap(), "delete\n");
+        assert!(!dir.join(LAUNCH_MARKER).exists());
+
+        fs::write(r.join("release"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shim::active_oci(&dir).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        n.remove(id, false).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(r.join("calls")).unwrap(),
+            "delete\ndelete\n"
+        );
+        assert!(!dir.exists());
         fs::remove_dir_all(&r).unwrap();
     }
 
