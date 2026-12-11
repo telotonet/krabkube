@@ -469,6 +469,30 @@ echo "Passed migration to krab"
 
 drain
 if [[ $CNI == ptp ]]; then
+  docker exec "$W" systemctl stop krab-agent
+  docker exec "$W" ip link show krab0
+  marker=/var/lib/krab-agent/native/containers/krab_default_pending_app/launch
+  docker exec "$W" mkdir -p "${marker%/*}"
+  docker exec "$W" touch "$marker"
+  if rollback=$(docker exec "$W" sh /opt/deploy/migrate.sh --rollback 2>&1) ||
+      [[ "$rollback" != *"krab launch is still pending"* ]]; then
+    printf 'Expected rollback to preserve the pending launch, got:\n%s\n' "$rollback" >&2
+    exit 1
+  fi
+  docker exec "$W" sh -ec '
+    if systemctl is-active --quiet kubelet || systemctl is-active --quiet containerd; then
+      echo "Rollback started the old runtime while krab had a pending launch" >&2
+      exit 1
+    fi
+    ip link show krab0
+    test -s /etc/krab/migrate/iptables/iptables.v4
+    test -f "$1"
+    rm "$1"
+    rmdir "${1%/*}"
+    systemctl start krab-agent
+  ' sh "$marker"
+  echo "Passed rollback refusal with a pending launch"
+
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/iptables-restore && chmod +x /opt/migrate-preflight/iptables-restore' <<'EOS'
 #!/bin/sh
 exit 1

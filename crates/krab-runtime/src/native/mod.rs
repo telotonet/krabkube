@@ -544,13 +544,25 @@ impl Native {
     }
 
     pub async fn shutdown_all(&self) {
+        if let Err(error) = self.teardown().await {
+            eprintln!("krab: teardown: {error}");
+        }
+    }
+
+    async fn teardown(&self) -> io::Result<()> {
         self.adopt_pending();
-        let ids: Vec<(String, bool)> = {
-            let mut g = self.lock();
-            for e in g.values_mut() {
-                e.stopping = true;
+        for e in self.lock().values_mut() {
+            e.stopping = true;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while self.lock().values().any(|e| e.starting) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            g.values()
+        })
+        .await;
+        let ids: Vec<(String, bool)> = {
+            self.lock()
+                .values()
                 .filter(|e| e.meta.state == "running" || e.starting || e.meta.cleanup_pending)
                 .map(|e| (e.meta.id.clone(), e.meta.state == "running"))
                 .collect()
@@ -558,22 +570,34 @@ impl Native {
         for (id, _) in ids.iter().filter(|(_, running)| *running) {
             let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
         }
-        let mut cleaned = true;
+        let mut cleanup_error = None;
         for (id, running) in &ids {
             if *running {
                 self.wait_not_running(id, Duration::from_secs(5)).await;
             }
-            if self.lock().get(id).is_some_and(|e| e.starting) {
-                cleaned = false;
-                eprintln!("krab: preserving network during teardown: {id} is still starting");
-            } else if let Err(error) = self.delete_instance(id).await {
-                cleaned = false;
-                eprintln!("krab: preserving network during teardown: {error}");
+            let starting = self.lock().get(id).is_some_and(|e| e.starting);
+            let result = if starting {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("{id} is still starting"),
+                ))
+            } else {
+                self.delete_instance(id).await
+            };
+            if let Err(error) = result {
+                eprintln!("krab: preserving network during teardown: {id}: {error}");
+                cleanup_error.get_or_insert(error);
             }
         }
-        if cleaned && let Some(n) = self.inner.net.clone() {
-            let _ = tokio::task::spawn_blocking(move || n.shutdown()).await;
+        if let Some(error) = cleanup_error {
+            return Err(error);
         }
+        if let Some(n) = self.inner.net.clone() {
+            tokio::task::spawn_blocking(move || n.clean())
+                .await
+                .map_err(io::Error::other)??;
+        }
+        Ok(())
     }
 
     fn load(&self) -> io::Result<()> {
@@ -2659,6 +2683,10 @@ impl Runtime for Native {
         self.shutdown_all().await
     }
 
+    async fn try_shutdown(&self) -> io::Result<()> {
+        self.teardown().await
+    }
+
     async fn exec_exit_code(&self, exec_id: &str) -> io::Result<i64> {
         let mut ex = self.execs();
         match ex.get(exec_id).map(|s| s.code) {
@@ -3616,15 +3644,28 @@ fi
         fs::set_permissions(&youki, fs::Permissions::from_mode(0o700)).unwrap();
         let n = Native::new(&r, &youki).unwrap();
         let (running, pending) = ("krab_default_p_running", "krab_default_p_pending");
-        managed(&n, running, "running");
+        managed(&n, running, "created");
         managed(&n, pending, "exited");
+        n.lock().get_mut(running).unwrap().starting = true;
         n.lock().get_mut(pending).unwrap().meta.cleanup_pending = true;
         fs::create_dir_all(n.dir(running)).unwrap();
         fs::create_dir_all(n.dir(pending)).unwrap();
         let lock = fs::File::create(n.dir(pending).join(shim::OCI_LOCK)).unwrap();
         lock.lock().unwrap();
 
-        n.shutdown_all().await;
+        let launch = n.clone();
+        let finish = tokio::spawn(async move {
+            while !launch.lock()[running].stopping {
+                tokio::task::yield_now().await;
+            }
+            let mut entries = launch.lock();
+            let entry = entries.get_mut(running).unwrap();
+            entry.meta.state = "running".into();
+            entry.starting = false;
+        });
+        let error = n.try_shutdown().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        finish.await.unwrap();
 
         assert!(r.join(format!("deleted-{running}")).exists());
         assert!(!r.join(format!("deleted-{pending}")).exists());

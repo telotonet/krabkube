@@ -448,6 +448,9 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     if !opts.teardown_on_exit {
         return res;
     }
+    rt.try_shutdown()
+        .await
+        .map_err(|e| format!("runtime teardown: {e}"))?;
     if let Some(cl) = &opts.cluster {
         if let Some(w) = &cl.wireguard {
             wg::teardown(&w.iface, &opts.serving_dir).await;
@@ -456,7 +459,6 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
             services::teardown().await;
         }
     }
-    rt.shutdown().await;
     res
 }
 

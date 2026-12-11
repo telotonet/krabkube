@@ -6,6 +6,7 @@ CA=/etc/kubernetes/pki/ca.crt
 CERT=/var/lib/kubelet/pki/kubelet-client-current.pem
 STATE=/etc/krab/migrate
 SNAPSHOT=$STATE/iptables
+NATIVE=/var/lib/krab-agent/native
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 mode=migrate
@@ -93,7 +94,39 @@ restore_table() {
     return 1
 }
 
+stop_krab() {
+    unit=$(systemctl show --property=LoadState --value krab-agent.service) ||
+        die "could not inspect krab-agent.service"
+    if [ "$unit" != not-found ]; then
+        if systemctl is-active --quiet krab-agent; then
+            sed -Ei '/^KRAB_ARGS=/ { /(^KRAB_ARGS=|[[:space:]])--teardown-on-exit([[:space:]]|$)/! s/$/ --teardown-on-exit/; }' /etc/krab/agent.env
+            systemctl restart krab-agent || die "could not restart krab-agent for teardown"
+            sleep 10
+        fi
+        systemctl disable --now krab-agent >/dev/null ||
+            die "could not disable and stop krab-agent, retry with --rollback"
+    fi
+
+    if [ -d "$NATIVE/containers" ]; then
+        launch=$(find "$NATIVE/containers" -mindepth 2 -maxdepth 2 -name launch -print -quit) ||
+            die "could not inspect krab launches"
+        [ -z "$launch" ] ||
+            die "krab launch is still pending at $launch; recover krab-agent and retry with --rollback"
+    fi
+    if [ -d "$NATIVE/youki" ]; then
+        containers=$(/usr/local/bin/youki --root "$NATIVE/youki" list --quiet) ||
+            die "could not inspect krab OCI state, retry with --rollback"
+        [ -z "$containers" ] ||
+            die "krab still owns OCI containers; recover krab-agent and retry with --rollback"
+    fi
+    if [ -d "$NATIVE/net" ]; then
+        /usr/local/bin/krab net-clean --native-root "$NATIVE" ||
+            die "could not clean the krab network, retry with --rollback"
+    fi
+}
+
 restore_kubelet() {
+    stop_krab
     if [ ! -d "$SNAPSHOT" ] && [ ! -d "$SNAPSHOT.new" ] &&
         ! systemctl is-active --quiet kubelet &&
         ! systemctl is-enabled --quiet kubelet; then
@@ -105,15 +138,6 @@ restore_kubelet() {
             fi
         fi
         mv -T "$SNAPSHOT.import" "$SNAPSHOT"
-    fi
-    if systemctl cat krab-agent >/dev/null 2>&1 && systemctl is-active --quiet krab-agent; then
-        sed -i '/^KRAB_ARGS=/ s/$/ --teardown-on-exit/' /etc/krab/agent.env
-        systemctl restart krab-agent
-        sleep 10
-    fi
-    systemctl disable --now krab-agent >/dev/null 2>&1 || true
-    if [ -x /usr/local/bin/krab ]; then
-        /usr/local/bin/krab net-clean --native-root /var/lib/krab-agent/native >/dev/null 2>&1 || true
     fi
     restore_failed=
     restore_table iptables-restore "$SNAPSHOT/iptables.v4" || restore_failed=1
@@ -238,7 +262,7 @@ printf '%s' "$token" > /etc/krab/join-token
 
 stage_snapshot "$SNAPSHOT.new"
 say "stopping kubelet and containerd"
-trap 'echo "migrate: failed, restoring kubelet" >&2; rm -f /etc/krab/join-token; restore_kubelet; echo "migrate: kubelet restored" >&2' EXIT
+trap 'echo "migrate: failed, restoring kubelet" >&2; rm -f /etc/krab/join-token; restore_kubelet; [ -z "$restore_failed" ] || die "kubelet restored but firewall restoration is incomplete"; echo "migrate: kubelet restored" >&2' EXIT
 systemctl disable --now kubelet >/dev/null 2>&1
 
 iptables-save > "$SNAPSHOT.new/iptables.v4" || die "could not save IPv4 firewall rules"

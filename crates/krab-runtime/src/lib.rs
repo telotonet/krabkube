@@ -396,6 +396,12 @@ pub trait Runtime: Send + Sync + 'static {
     fn shutdown(&self) -> impl Future<Output = ()> + Send {
         async {}
     }
+    fn try_shutdown(&self) -> impl Future<Output = io::Result<()>> + Send {
+        async {
+            self.shutdown().await;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
