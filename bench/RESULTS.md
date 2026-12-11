@@ -752,6 +752,32 @@ with 20 Pods and larger after churn. RssAnon accounted for 124 of the
 measurement per build.
 [Paired QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/48724368711)
 
+### Churn before and after consolidating node registration
+
+One QEMU job built `08529bb` and `05b2d9c` with Rust 1.100.1, the
+same musl toolchain, and locked dependencies. The worker code at
+`05b2d9c` matches `c72ab4f`. Both guests ran kernel
+6.8.0-147-generic, with `08529bb` measured first. Values below are in KiB.
+
+- **Idle.** VmRSS was 7208 → 7124 (−84), RssAnon was 996 → 1040,
+  and RssFile was 6212 → 6084.
+- **20 Pods before churn.** VmRSS was 9896 → 9788 (−108), RssAnon
+  was 3428 → 3452, and RssFile was 6468 → 6336.
+- **During churn.** Sampled VmRSS ranged from 11172 to 12152 on the
+  baseline and from 11080 to 12000 on the candidate. VmHWM was
+  12804 → 13160. Slopes over rollouts 5–36 were 15.8 → 11.1 KiB
+  per rollout against a 40 KiB gate.
+- **After churn.** VmRSS was 12004 → 12000 (−4), RssAnon was
+  5536 → 5664 (+128), and RssFile was 6468 → 6336 (−132).
+
+Both series met the 10240 KiB idle and 15360 KiB loaded budgets, passed
+the agent PID check at all 36 samples, and finished with 20 Running Pods
+and zero container restarts. The file-backed decrease offset the anonymous
+increase in the final snapshot. The pair used one run order and one
+measurement per build. The candidate guest also ran `fwupd` by the
+final snapshot, so the comparison uses agent process RSS.
+[Parent-child QEMU churn run and artifacts](https://github.com/telotonet/krabkube/actions/runs/48735324118)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
