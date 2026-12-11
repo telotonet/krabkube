@@ -480,7 +480,12 @@ mod tests {
             .arg(d.join("init.pid.go"))
             .status()
             .unwrap();
-        let exit = run(&a).unwrap();
+        let exit = run(&a, |operation| {
+            let mut command = Command::new(&a.youki);
+            command.arg("--root").arg(&a.root).arg(operation);
+            Ok(command)
+        })
+        .unwrap();
         assert_eq!(exit.code, 7);
         assert!(!exit.cleanup_pending);
         assert!(d.join("pid").exists());
