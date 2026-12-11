@@ -356,28 +356,13 @@ mod tests {
 
     #[test]
     fn failed_oci_start_keeps_the_pid_private_and_reports_failed_cleanup() {
-        use std::os::unix::fs::PermissionsExt;
-
         let d = std::env::temp_dir().join(format!("krab-shim-fail-{}", std::process::id()));
         fs::create_dir(&d).unwrap();
-        let fake = d.join("youki");
-        fs::write(
-            &fake,
-            r#"#!/bin/sh
-shift 2
-case "$1" in
-create) printf '42\n' > "$5" ;;
-start)
-    test ! -e "${0%/*}/pid" && touch "${0%/*}/start-failed"
-    exit 1 ;;
-delete) test -e "${0%/*}/allow-delete" ;;
-esac
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let fake =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/youki-start-failure.sh");
         let args = Args {
             youki: fake,
+            root: d.clone(),
             dir: d.clone(),
             log: d.join("container.log"),
             log_max: 4096,
