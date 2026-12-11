@@ -73,6 +73,7 @@ EOY
 pod p-ok Never "" '["sh","-c","echo hi-ok"]'
 pod p-pvc Never '  volumes: [{name: work, persistentVolumeClaim: {claimName: missing}}]' '["true"]' '    volumeMounts: [{name: work, mountPath: /work}]'
 pod p-false Never "" '["false"]'
+pod p-tty Never "" '["sh","-c","test -t 1 || exit 99; exit 7"]' '    tty: true'
 pod p-onfail OnFailure "" '["sh","-c","echo run; exit 1"]'
 pod p-crash Always "" '["sh","-c","exit 3"]'
 pod p-env Never "" '["env"]' '    resources: {limits: {memory: 64Mi, cpu: 200m}, requests: {memory: 32Mi}}
@@ -141,6 +142,11 @@ check "exit 0 container reaches Succeeded with Completed" with_pod_diagnostics p
 check "exit 1 container reaches Failed with Error and exit code 1" with_pod_diagnostics p-false bash -c "
   for _ in \$(seq 45); do [[ \"\$($KC -n $NS get pod p-false -o jsonpath='{.status.phase}')\" == Failed ]] && break; sleep 2; done
   [[ \"\$($KC -n $NS get pod p-false -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}')\" == 1 ]]"
+tty_exit_is_recorded() {
+  phase_is p-tty Failed &&
+    [[ "$(jp p-tty '{.status.containerStatuses[0].state.terminated.exitCode}')" == 7 ]]
+}
+check "a short-lived TTY keeps the workload exit code" with_pod_diagnostics p-tty until_true 90 tty_exit_is_recorded
 check "OnFailure restarts a failing container" with_pod_diagnostics p-onfail bash -c "
   for _ in \$(seq 45); do r=\$($KC -n $NS get pod p-onfail -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && exit 0; sleep 2; done; exit 1"
 check "Always shows CrashLoopBackOff and counts restarts" with_pod_diagnostics p-crash bash -c "

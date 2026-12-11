@@ -221,7 +221,7 @@ async fn wait_shim_publication(dir: &Path) -> io::Result<()> {
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "krab shim did not publish its PID"))?
 }
 
-fn try_cleanup_guard(dir: &Path) -> io::Result<Option<fs::File>> {
+fn try_oci_guard(dir: &Path) -> io::Result<Option<fs::File>> {
     let guard = match fs::File::options()
         .write(true)
         .open(dir.join(shim::OCI_LOCK))
@@ -232,12 +232,17 @@ fn try_cleanup_guard(dir: &Path) -> io::Result<Option<fs::File>> {
     };
     match guard.try_lock() {
         Ok(()) => Ok(Some(guard)),
-        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "waiting for the shim's OCI command to finish",
-        )),
+        Err(fs::TryLockError::WouldBlock) => Err(shim::oci_active_error()),
         Err(fs::TryLockError::Error(error)) => Err(error),
     }
+}
+
+fn try_cleanup_guard(dir: &Path) -> io::Result<Option<fs::File>> {
+    let guard = try_oci_guard(dir)?;
+    if shim::active_oci(dir)?.is_some() {
+        return Err(shim::oci_active_error());
+    }
+    Ok(guard)
 }
 
 fn overlay_whiteout(p: &Path, w: layer::Whiteout) -> io::Result<()> {
@@ -547,25 +552,33 @@ impl Native {
 
     pub async fn shutdown_all(&self) {
         self.adopt_pending();
-        let ids: Vec<String> = {
+        let ids: Vec<(String, bool)> = {
             let mut g = self.lock();
             for e in g.values_mut() {
                 e.stopping = true;
             }
             g.values()
-                .filter(|e| e.meta.state == "running")
-                .map(|e| e.meta.id.clone())
+                .filter(|e| e.meta.state == "running" || e.starting || e.meta.cleanup_pending)
+                .map(|e| (e.meta.id.clone(), e.meta.state == "running"))
                 .collect()
         };
-        for id in &ids {
+        for (id, _) in ids.iter().filter(|(_, running)| *running) {
             let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
         }
-        for id in &ids {
-            if self.wait_not_running(id, Duration::from_secs(5)).await {
-                let _ = self.delete_instance(id).await;
+        let mut cleaned = true;
+        for (id, running) in &ids {
+            if *running {
+                self.wait_not_running(id, Duration::from_secs(5)).await;
+            }
+            if self.lock().get(id).is_some_and(|e| e.starting) {
+                cleaned = false;
+                eprintln!("krab: preserving network during teardown: {id} is still starting");
+            } else if let Err(error) = self.delete_instance(id).await {
+                cleaned = false;
+                eprintln!("krab: preserving network during teardown: {error}");
             }
         }
-        if let Some(n) = self.inner.net.clone() {
+        if cleaned && let Some(n) = self.inner.net.clone() {
             let _ = tokio::task::spawn_blocking(move || n.shutdown()).await;
         }
     }
@@ -755,18 +768,13 @@ impl Native {
 
     async fn delete_instance(&self, id: &str) -> io::Result<()> {
         let dir = self.dir(id);
-        let _guard = match try_cleanup_guard(&dir) {
-            Ok(guard) => guard,
-            Err(error) => {
-                if error.kind() == io::ErrorKind::WouldBlock
-                    && dir.join("pid").exists()
-                    && self.meta(id).is_ok_and(|meta| meta.tty)
-                {
-                    let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
-                }
-                return Err(error);
+        let _guard = try_oci_guard(&dir)?;
+        if let Some(operation) = shim::active_oci(&dir)? {
+            if operation == "run" && (dir.join("init.pid").exists() || dir.join("pid").exists()) {
+                let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
             }
-        };
+            return Err(shim::oci_active_error());
+        }
         let output = self
             .youki_status(&["delete", "--force", id])
             .await
@@ -1192,6 +1200,7 @@ impl Native {
     async fn finish_launch(&self, id: &str, epoch: u64) -> io::Result<()> {
         let d = self.dir(id);
         let live_shim = self.shim_alive(&d).is_some();
+        let tty = self.meta(id)?.tty;
         let mut pid = 0i64;
         let mut early = None;
         for _ in 0..START_TRIES {
@@ -1199,7 +1208,15 @@ impl Native {
                 early = Some(x);
                 break;
             }
-            if let Ok(s) = fs::read_to_string(d.join("pid"))
+            if tty {
+                if let Some(s) = shim::oci_state(&self.inner.root.join("youki"), id)
+                    && s.status == "running"
+                    && let Some(p) = s.pid.filter(|p| *p > 0)
+                {
+                    pid = p;
+                    break;
+                }
+            } else if let Ok(s) = fs::read_to_string(d.join("pid"))
                 && let Ok(p) = s.trim().parse::<i64>()
             {
                 pid = p;
@@ -1256,7 +1273,7 @@ impl Native {
                 self.delete_instance(id).await?;
                 self.clear_cleanup_pending(id)?;
             }
-            if x.code == 0 || d.join("pid").exists() {
+            if (!tty && x.code == 0) || d.join("pid").exists() {
                 return Ok(());
             }
             return Err(io::Error::other(format!(
@@ -3562,6 +3579,40 @@ mod tests {
             );
         });
         fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn teardown_forces_deletion_after_status_wait_but_respects_the_oci_guard() {
+        let r = root("teardown-oci");
+        fs::create_dir_all(&r).unwrap();
+        let youki = r.join("youki-fixture");
+        fs::write(
+            &youki,
+            r#"#!/bin/sh
+if [ "$3" = delete ]; then
+    touch "${0%/*}/deleted-$5"
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&youki, fs::Permissions::from_mode(0o700)).unwrap();
+        let n = Native::new(&r, &youki).unwrap();
+        let (running, pending) = ("krab_default_p_running", "krab_default_p_pending");
+        managed(&n, running, "running");
+        managed(&n, pending, "exited");
+        n.lock().get_mut(pending).unwrap().meta.cleanup_pending = true;
+        fs::create_dir_all(n.dir(running)).unwrap();
+        fs::create_dir_all(n.dir(pending)).unwrap();
+        let lock = fs::File::create(n.dir(pending).join(shim::OCI_LOCK)).unwrap();
+        lock.lock().unwrap();
+
+        n.shutdown_all().await;
+
+        assert!(r.join(format!("deleted-{running}")).exists());
+        assert!(!r.join(format!("deleted-{pending}")).exists());
+        assert!(n.meta(pending).unwrap().cleanup_pending);
+        drop(lock);
+        fs::remove_dir_all(r).unwrap();
     }
 
     #[tokio::test]

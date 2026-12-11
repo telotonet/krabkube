@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -91,20 +91,33 @@ impl Args {
 }
 
 pub fn proc_starttime(pid: i32) -> Option<u64> {
-    let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    s.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    proc_identity(pid).ok().map(|(_, start)| start)
 }
 
-pub fn read_shim_pid(dir: &Path) -> Option<(i32, u64)> {
-    let s = fs::read_to_string(dir.join("shim.pid")).ok()?;
+fn proc_identity(pid: i32) -> io::Result<(bool, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(')').ok_or_else(invalid_pid_record)?;
+    let mut fields = fields.split_whitespace();
+    let state = fields.next().ok_or_else(invalid_pid_record)?;
+    let start = fields
+        .nth(18)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(invalid_pid_record)?;
+    Ok((!matches!(state, "Z" | "X"), start))
+}
+
+fn invalid_pid_record() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid process identity")
+}
+
+fn parse_pid_record(s: &str) -> Option<(i32, u64)> {
     let mut it = s.split_whitespace();
     let pid = it.next()?.parse().ok().filter(|p: &i32| *p > 0)?;
     Some((pid, it.next()?.parse().ok()?))
+}
+
+pub fn read_shim_pid(dir: &Path) -> Option<(i32, u64)> {
+    parse_pid_record(&fs::read_to_string(dir.join("shim.pid")).ok()?)
 }
 
 pub fn read_exit(dir: &Path) -> Option<Exit> {
@@ -195,6 +208,33 @@ fn reap(pid: i32, code: &mut Option<i64>) {
 }
 
 pub(super) const OCI_LOCK: &str = "oci.lock";
+const OCI_PID: &str = "oci.pid";
+
+pub(super) fn oci_active_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "waiting for the shim's OCI command to finish",
+    )
+}
+
+pub(super) fn active_oci(dir: &Path) -> io::Result<Option<String>> {
+    let record = match fs::read_to_string(dir.join(OCI_PID)) {
+        Ok(record) => record,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let (pid, start) = parse_pid_record(&record).ok_or_else(invalid_pid_record)?;
+    let operation = record
+        .split_whitespace()
+        .nth(2)
+        .ok_or_else(invalid_pid_record)?;
+    match proc_identity(pid) {
+        Ok((true, current)) if current == start => Ok(Some(operation.to_owned())),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 fn guarded_oci(a: &Args, operation: &str) -> io::Result<Command> {
     let guard = fs::File::options()
@@ -203,9 +243,13 @@ fn guarded_oci(a: &Args, operation: &str) -> io::Result<Command> {
         .truncate(false)
         .open(a.dir.join(OCI_LOCK))?;
     guard.lock()?;
+    if active_oci(&a.dir)?.is_some() {
+        return Err(oci_active_error());
+    }
     let mut command = Command::new("/proc/self/exe");
     command
-        .args(["shim", "--wait-oci", &guard.as_raw_fd().to_string()])
+        .args(["shim", "--exec-oci", &guard.as_raw_fd().to_string()])
+        .arg(&a.dir)
         .arg(&a.youki)
         .arg("--root")
         .arg(&a.root)
@@ -221,20 +265,50 @@ fn guarded_oci(a: &Args, operation: &str) -> io::Result<Command> {
     Ok(command)
 }
 
-fn wait_oci(args: &[String]) -> i32 {
-    let [fd, youki, args @ ..] = args else {
-        return 2;
+fn exec_oci(args: &[String]) -> io::Result<()> {
+    let [fd, dir, youki, root_flag, root, operation, args @ ..] = args else {
+        return Err(invalid_pid_record());
     };
-    let Ok(fd) = fd.parse::<RawFd>() else {
-        return 2;
-    };
+    let fd = fd.parse::<RawFd>().map_err(io::Error::other)?;
     if fd < 3 || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-        return 2;
+        return Err(invalid_pid_record());
     }
-    Command::new(youki)
+    let guard = unsafe { fs::File::from_raw_fd(fd) };
+    let pid = std::process::id() as i32;
+    let (_, start) = proc_identity(pid)?;
+    super::write_atomic(
+        &Path::new(dir).join(OCI_PID),
+        format!("{pid} {start} {operation}").as_bytes(),
+    )?;
+    guard.unlock()?;
+    drop(guard);
+    Err(Command::new(youki)
+        .args([root_flag, root, operation])
         .args(args)
-        .status()
-        .map_or(1, |status| status_code(status) as i32)
+        .exec())
+}
+
+#[derive(Deserialize)]
+pub(super) struct OciState {
+    pub status: String,
+    pub pid: Option<i64>,
+}
+
+pub(super) fn oci_state(root: &Path, id: &str) -> Option<OciState> {
+    serde_json::from_slice(&fs::read(root.join(id).join("state.json")).ok()?).ok()
+}
+
+fn delete_oci(youki: &impl Fn(&str) -> io::Result<Command>, id: &str) -> bool {
+    youki("delete")
+        .and_then(|mut command| {
+            command
+                .args(["--force", id])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        })
+        .is_ok_and(|s| s.success())
 }
 
 fn run(a: &Args, youki: impl Fn(&str) -> io::Result<Command>) -> io::Result<Exit> {
@@ -248,12 +322,14 @@ fn run(a: &Args, youki: impl Fn(&str) -> io::Result<Command>) -> io::Result<Exit
         (Stdio::null(), None)
     };
     let pidfile = a.dir.join("pid");
+    let init_pidfile = a.dir.join("init.pid");
     if a.tty {
         let mut child = youki("run")?
+            .arg("--keep")
             .arg("--bundle")
             .arg(&a.bundle)
             .arg("--pid-file")
-            .arg(&pidfile)
+            .arg(&init_pidfile)
             .arg(&a.id)
             .stdin(stdin)
             .stdout(ow)
@@ -263,10 +339,12 @@ fn run(a: &Args, youki: impl Fn(&str) -> io::Result<Command>) -> io::Result<Exit
             matches!(child.try_wait(), Ok(Some(_)))
         });
         let status = child.wait()?;
-        let cleanup_pending = !status.success() && !pidfile.try_exists()?;
+        if oci_state(&a.root, &a.id).is_some_and(|s| s.status == "stopped") {
+            let _ = fs::rename(&init_pidfile, &pidfile);
+        }
+        let cleanup_pending = !delete_oci(&youki, &a.id);
         return Ok(Exit::new(status_code(status), cleanup_pending));
     }
-    let init_pidfile = a.dir.join("init.pid");
     let st = youki("create")?
         .arg("--bundle")
         .arg(&a.bundle)
@@ -295,16 +373,7 @@ fn run(a: &Args, youki: impl Fn(&str) -> io::Result<Command>) -> io::Result<Exit
             .is_ok_and(|s| s.success())
         && fs::rename(init_pidfile, pidfile).is_ok();
     let Some(pid) = pid.filter(|_| started) else {
-        let removed = youki("delete")
-            .and_then(|mut command| {
-                command
-                    .args(["--force", &a.id])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-            })
-            .is_ok_and(|s| s.success());
+        let removed = delete_oci(&youki, &a.id);
         pump(&mut log, [Some(or), Some(er)], || true);
         return Ok(Exit::new(
             if st.success() { 1 } else { status_code(st) },
@@ -337,9 +406,9 @@ fn set_subreaper() {}
 
 pub fn main(args: &[String]) -> i32 {
     if let Some((flag, rest)) = args.split_first()
-        && flag == "--wait-oci"
+        && flag == "--exec-oci"
     {
-        return wait_oci(rest);
+        return i32::from(exec_oci(rest).is_err());
     }
     let (args, launch_guard) = match args.split_last() {
         Some((flag, rest)) if flag == "--launch-guard" => (rest, true),
@@ -448,6 +517,61 @@ mod tests {
         assert_eq!(exit.code, 1);
         assert!(!exit.cleanup_pending);
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn tty_exit_preserves_the_workload_code_and_checks_cleanup() {
+        let dir = std::env::temp_dir().join(format!("krab-shim-tty-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let a = Args {
+            root: dir.join("youki"),
+            dir: dir.clone(),
+            log: dir.join("container.log"),
+            log_max: 4096,
+            id: "krab_default_p_c".into(),
+            tty: true,
+            ..Default::default()
+        };
+        let state = a.root.join(&a.id);
+        fs::create_dir_all(&state).unwrap();
+        for (status, code, deleted) in [("created", 1, false), ("stopped", 7, true)] {
+            let command = |operation: &str| {
+                let mut command = Command::new("/bin/sh");
+                if operation == "run" {
+                    command
+                        .args([
+                            "-c",
+                            r#"test "$5" = --keep || exit 2
+printf '42' > "$9"
+printf '{"status":"%s"}' "$2" > "$1/state.json"
+exit "$3""#,
+                            "youki",
+                        ])
+                        .arg(&state)
+                        .arg(status)
+                        .arg(code.to_string())
+                        .arg("run");
+                } else {
+                    assert_eq!(operation, "delete");
+                    command
+                        .args([
+                            "-c",
+                            r#"touch "$1/delete-attempted"; test "$2" = yes"#,
+                            "youki",
+                        ])
+                        .arg(&dir)
+                        .arg(if deleted { "yes" } else { "no" });
+                }
+                Ok(command)
+            };
+
+            let exit = run(&a, command).unwrap();
+            assert_eq!(exit.code, code);
+            assert_eq!(exit.cleanup_pending, !deleted);
+            assert_eq!(dir.join("pid").exists(), status == "stopped");
+            fs::remove_file(dir.join("delete-attempted")).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]

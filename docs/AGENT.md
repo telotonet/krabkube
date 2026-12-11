@@ -284,11 +284,15 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   publish its identity. If the launch marker is inaccessible or the shim
   takes more than ten seconds to publish, the runtime retries while keeping
   the network reserved. It adopts a live shim or retries OCI cleanup if the
-  shim disappeared before recording an exit. A separate process holds the
-  cleanup lock until the current OCI command returns even if the shim dies.
-  While the lock is held, the runtime retains the pod's network reservation.
-  For a TTY container with a published PID, cleanup can signal the container
-  to let the OCI run command exit before retrying removal.
+  shim disappeared before recording an exit. The shim records the OCI
+  command's PID and start time under a cleanup lock before executing it.
+  The runtime retains the pod's network reservation while the recorded
+  command is alive, including after shim loss.
+  For a TTY container with an init PID, cleanup can signal the container
+  to let the OCI run command exit before retrying removal. The agent waits
+  for youki to report a running TTY, and the shim confirms removal after
+  foreground execution. If teardown cannot remove an instance, it keeps the
+  node's pod network in place for recovery.
 - ConfigMap and Secret updates reach running pods in 1 to 3 minutes (not `subPath`, not env vars, as in kubelet).
 - With `--service-proxy`, `sessionAffinity: ClientIP` sticks ClusterIP connections to one endpoint for `sessionAffinityConfig.clientIP.timeoutSeconds` (default 10800 s) using kernel sets: the records survive rule reconciles and agent restarts, and reset when the endpoint is removed, the timeout changes or affinity is switched off, like kube-proxy's affinity tables.
 - The native runtime shares memory-backed `emptyDir` volumes across containers in a pod and honors positive `sizeLimit` values, mounted `noexec` with mode `1777` (`2770` and the group with `fsGroup`), like kubelet. Existing pods that use the legacy per-container layout keep it until they are recreated.

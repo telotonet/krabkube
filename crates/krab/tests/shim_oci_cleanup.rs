@@ -42,8 +42,8 @@ async fn exercise(root: &Path, tty: bool) {
 dir="${2%/youki}/containers/krab_default_p_c"
 case "$3" in
     create|run)
-        [ "$3" != run ] || echo "$$" > "$7"
-        touch "$dir/oci-started"
+        [ "$3" != run ] || echo "$$" > "$8"
+        echo "$$" > "$dir/oci-started"
         for attempt in $(seq 1 400); do
             if [ -e "$dir/release" ]; then
                 touch "$dir/oci-finished"
@@ -88,7 +88,23 @@ esac
         launcher.arg("--tty");
     }
     assert!(launcher.status().unwrap().success());
-    wait_for(|| dir.join("oci-started").exists()).await;
+    wait_for(|| {
+        fs::read_to_string(dir.join("oci-started"))
+            .is_ok_and(|pid| pid.trim().parse::<i32>().is_ok())
+    })
+    .await;
+    let oci_record = fs::read_to_string(dir.join("oci.pid")).unwrap();
+    let oci_pid = oci_record.split_whitespace().next().unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("oci-started")).unwrap().trim(),
+        oci_pid
+    );
+    let lock = fs::File::options()
+        .write(true)
+        .open(dir.join("oci.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    lock.unlock().unwrap();
     let pid_record = fs::read_to_string(dir.join("shim.pid")).unwrap();
     let pid = pid_record.split_whitespace().next().unwrap();
     assert!(
@@ -119,6 +135,7 @@ esac
         io::ErrorKind::WouldBlock
     );
     assert!(!dir.join("delete-called").exists());
+    assert!(fs::read_link(format!("/proc/{oci_pid}/exe")).is_ok());
     if tty {
         assert!(dir.join("oci-signaled").exists());
     }
