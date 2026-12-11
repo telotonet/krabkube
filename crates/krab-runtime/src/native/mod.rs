@@ -1208,16 +1208,13 @@ impl Native {
                 early = Some(x);
                 break;
             }
-            if tty {
-                if let Some(s) = shim::oci_state(&self.inner.root.join("youki"), id)
-                    && s.status == "running"
-                    && let Some(p) = s.pid.filter(|p| *p > 0)
-                {
-                    pid = p;
-                    break;
-                }
-            } else if let Ok(s) = fs::read_to_string(d.join("pid"))
+            let pid_file = if tty { "init.pid" } else { "pid" };
+            if let Ok(s) = fs::read_to_string(d.join(pid_file))
                 && let Ok(p) = s.trim().parse::<i64>()
+                && p > 0
+                && (!tty
+                    || shim::oci_state(&self.inner.root.join("youki"), id)
+                        .is_some_and(|s| s.status == "running" && s.pid == Some(p)))
             {
                 pid = p;
                 break;
