@@ -193,6 +193,11 @@ kubectl top nodes                              # needs metrics-server
 ```
 Agent memory: `grep VmRSS /proc/$(systemctl show -p MainPID --value krab-agent)/status`; `systemctl show krab-agent -p MemoryCurrent` includes youki and containers.
 
+In the kubeadm compatibility checks, the app waits for the file written by
+its `postStart` exec hook because the app and hook may start in either order.
+If the app never logs the marker, the check records the pod status, events
+and container logs in `node-checks.txt`.
+
 ### Prometheus
 
 Scrape `https://NODE_INTERNAL_IP:10250/metrics` with the CA that signed the

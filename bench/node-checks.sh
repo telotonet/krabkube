@@ -114,7 +114,7 @@ pod p-ready-http Always "" '["sh","-c","mkdir -p /www; (sleep 40; echo ok > /www
 pod p-ready-tcp Always "" '["sh","-c","sleep 12; httpd -f -p 9000 -h /tmp"]' '    readinessProbe: {tcpSocket: {port: 9000}, initialDelaySeconds: 1, periodSeconds: 2}'
 pod p-startup Always "" '["sh","-c","sleep 10; touch /tmp/up; sleep 3600"]' '    startupProbe: {exec: {command: [cat, /tmp/up]}, periodSeconds: 2, failureThreshold: 15}
     livenessProbe: {exec: {command: [cat, /tmp/up]}, periodSeconds: 2, failureThreshold: 1}'
-pod p-poststart Always "" '["sh","-c","sleep 2; cat /tmp/ps; sleep 3600"]' '    lifecycle: {postStart: {exec: {command: [sh, -c, "echo started > /tmp/ps"]}}}'
+pod p-poststart Always "" '["sh","-c","until [ -s /tmp/ps ]; do sleep 1; done; cat /tmp/ps; exec sleep 3600"]' '    lifecycle: {postStart: {exec: {command: [sh, -c, "echo started > /tmp/ps"]}}}'
 pod p-poststart-fail Always "" '["sleep","3600"]' '    lifecycle: {postStart: {exec: {command: ["false"]}}}'
 pod p-sigterm Always '  terminationGracePeriodSeconds: 30' '["sh","-c","trap \"echo got-term; exit 0\" TERM; while true; do sleep 1; done"]'
 pod p-ignore Always '  terminationGracePeriodSeconds: 4' '["sh","-c","trap \"\" TERM; while true; do sleep 1; done"]'
@@ -192,8 +192,20 @@ check "tcpSocket readiness becomes ready after the port opens" bash -c "
 check "startupProbe holds liveness until the app is up (no restart)" bash -c "
   for _ in \$(seq 40); do [[ \"\$($KC -n $NS get pod p-startup -o jsonpath='{.status.containerStatuses[0].started}')\" == true ]] && break; sleep 2; done
   [[ \"\$($KC -n $NS get pod p-startup -o jsonpath='{.status.containerStatuses[0].started}')\" == true && \"\$($KC -n $NS get pod p-startup -o jsonpath='{.status.containerStatuses[0].restartCount}')\" == 0 ]]"
-check "postStart exec hook runs before the app reads its file" bash -c "
-  for _ in \$(seq 20); do $KC -n $NS logs p-poststart 2>/dev/null | grep -q started && exit 0; sleep 2; done; exit 1"
+reads_poststart_marker() {
+  kc --request-timeout=5s -n "$NS" logs p-poststart 2>/dev/null | grep -Fx started >/dev/null
+}
+reports_poststart_marker() {
+  if until_true 40 reads_poststart_marker; then
+    return 0
+  fi
+  {
+    kc --request-timeout=5s -n "$NS" describe pod p-poststart
+    kc --request-timeout=5s -n "$NS" logs p-poststart
+  } 2>&1 | tee -a "$RESULTS"
+  return 1
+}
+check "app reads the file written by the postStart exec hook" reports_poststart_marker
 check "failing postStart hook kills and restarts the container" bash -c "
   for _ in \$(seq 40); do r=\$($KC -n $NS get pod p-poststart-fail -o jsonpath='{.status.containerStatuses[0].restartCount}'); [ \"\${r:-0}\" -ge 1 ] && exit 0; sleep 2; done; exit 1"
 
