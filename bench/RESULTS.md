@@ -682,9 +682,29 @@ executable segment changed by +640 bytes at `71e8e43`, −1088 at
 `7880194`, and zero at `fe30c5a`. Preserving node pressure across agent
 restarts in `281ac7c` added 14144 bytes to the executable segment and
 2848 bytes to the second read-only segment. These measurements cover ELF
-file sizes. The corresponding change in resident pages is still under
-investigation.
+file sizes.
 [Five-revision ELF artifacts](https://github.com/telotonet/krabkube/actions/runs/48704934972)
+
+### Resident mappings across the largest ELF increase
+
+A paired QEMU run measured `4809f23` first and `281ac7c` second with
+kernel 6.8.0-147-generic, 20 Pods, and no rollouts. Both binary SHA-256
+hashes and all four ELF load segments matched the five-revision run.
+Both workers met the 10240 KiB idle and 15360 KiB loaded budgets.
+Each had 20 Running Pods, zero restarts, and a stable agent PID across
+the two snapshots.
+
+- **Idle.** VmRSS was 7136 → 7320 KiB (+184). RssFile was
+  6084 → 6276 KiB (+192), with +204 in the executable mapping.
+- **20 Pods.** VmRSS was 9792 → 9876 KiB (+84). RssFile was
+  6392 → 6532 KiB (+140), with +152 in the executable mapping.
+
+The second read-only mapping lost 12 KiB in both snapshots. The first
+read-only mapping and vDSO contributed 184 KiB and 4 KiB in each
+snapshot. The four mappings accounted for all RssFile. This pair
+covers four commits. Comparing `281ac7c` with its parent `fe30c5a`
+will isolate the change from node pressure persistence.
+[Four-commit QEMU comparison](https://github.com/telotonet/krabkube/actions/runs/48703354527)
 
 ## Not comparable
 
