@@ -622,11 +622,12 @@ code to `2be9ddb`. Values below are in KiB.
   6268 → 6468 (+200), comprising +116 from the executable mapping and
   +84 from the same read-only mapping.
 
-At each snapshot, the sum of `Rss - Anonymous` for the binary's mappings
-equalled the process RssFile. The candidate's executable and second
-read-only ELF segments grew by 47328 and 10608 bytes on disk. The pair
-leaves the contributions of source changes and the build environment
-unresolved.
+At each snapshot, the binary's mappings accounted for all but 4 KiB of
+process RssFile, measured as the sum of their `Rss - Anonymous` values.
+The `[vdso]` mapping accounted for the remaining 4 KiB in both builds.
+The candidate's executable and second read-only ELF segments grew by
+47328 and 10608 bytes on disk. The pair leaves the contributions of
+source changes and the build environment unresolved.
 
 Both builds met the 10240 KiB idle and 15360 KiB loaded budgets. Each
 series had 36 samples, a stable PID and 20 Running Pods with zero
