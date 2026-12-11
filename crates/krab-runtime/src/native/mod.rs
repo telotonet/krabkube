@@ -54,6 +54,8 @@ struct Meta {
     exit_code: i64,
     #[serde(default)]
     oom_killed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cleanup_pending: bool,
     restart_count: u64,
     tty: bool,
     stdin: bool,
@@ -402,7 +404,7 @@ impl Native {
                 (
                     g.keys().cloned().collect(),
                     g.values()
-                        .filter(|e| e.meta.state == "running")
+                        .filter(|e| e.meta.state == "running" || e.meta.cleanup_pending)
                         .map(|e| e.meta.id.clone())
                         .collect(),
                     g.iter()
@@ -665,6 +667,39 @@ impl Native {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "youki timed out"))?
     }
 
+    async fn delete_instance(&self, id: &str) -> io::Result<()> {
+        let output = self
+            .youki_status(&["delete", "--force", id])
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("youki cleanup for {id}: {e}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "youki cleanup for {id} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+
+    fn clear_cleanup_pending(&self, id: &str) -> io::Result<()> {
+        let mut entries = self.lock();
+        let entry = entries.get_mut(id).ok_or_else(|| not_found(id))?;
+        let mut meta = entry.meta.clone();
+        meta.cleanup_pending = false;
+        self.persist(&meta)?;
+        entry.meta = meta;
+        Ok(())
+    }
+
+    fn pod_cleanup_pending(&self, key: &str, uid: &str) -> bool {
+        self.lock().values().any(|entry| {
+            (entry.starting || entry.meta.cleanup_pending)
+                && entry.meta.labels.get("krab.io/uid").map(String::as_str) == Some(uid)
+                && pod_key(&entry.meta.labels).is_ok_and(|pod| pod == key)
+        })
+    }
+
     fn meta(&self, id: &str) -> io::Result<Meta> {
         let g = self.lock();
         g.get(id)
@@ -872,6 +907,11 @@ impl Native {
             {
                 return Ok(());
             }
+            if e.meta.cleanup_pending {
+                return Err(io::Error::other(format!(
+                    "container {id} still needs cleanup after losing its shim"
+                )));
+            }
             self.mount_rootfs(&id, &e.meta.layers)?;
             e.starting = true;
             if expect.is_some() {
@@ -988,8 +1028,8 @@ impl Native {
             _ => None,
         };
         let Some(shim_pid) = shim_pid else {
-            let x = if let Some(x) = early.or_else(|| shim::read_exit(&d)) {
-                x
+            let (x, cleanup_pending) = if let Some(x) = early.or_else(|| shim::read_exit(&d)) {
+                (x, false)
             } else {
                 if pid <= 0
                     && let Some(sp) = self.shim_alive(&d)
@@ -998,22 +1038,31 @@ impl Native {
                         libc::kill(sp, libc::SIGKILL);
                     }
                 }
-                let _ = self.youki_status(&["delete", "--force", &id]).await;
-                shim::Exit {
-                    code: if pid > 0 { 137 } else { -1 },
-                    finished_at: logfile::now_ts(),
-                }
+                (
+                    shim::Exit {
+                        code: if pid > 0 { 137 } else { -1 },
+                        finished_at: logfile::now_ts(),
+                    },
+                    true,
+                )
             };
             let oom = x.code == 137 && oom_killed(&id);
-            let mut g = self.lock();
-            if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
-                e.meta.state = "exited".into();
-                e.meta.exit_code = x.code;
-                e.meta.oom_killed = oom;
-                e.meta.started_at = logfile::now_ts();
-                e.meta.finished_at = x.finished_at;
-                e.meta.pid = 0;
-                let _ = self.persist(&e.meta);
+            {
+                let mut g = self.lock();
+                if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
+                    e.meta.state = "exited".into();
+                    e.meta.exit_code = x.code;
+                    e.meta.oom_killed = oom;
+                    e.meta.started_at = logfile::now_ts();
+                    e.meta.finished_at = x.finished_at;
+                    e.meta.pid = 0;
+                    e.meta.cleanup_pending = cleanup_pending;
+                    self.persist(&e.meta)?;
+                }
+            }
+            if cleanup_pending {
+                self.delete_instance(&id).await?;
+                self.clear_cleanup_pending(&id)?;
             }
             if x.code == 0 || d.join("pid").exists() {
                 return Ok(());
@@ -1099,6 +1148,25 @@ impl Native {
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn stop_running(&self, id: &str, timeout_secs: u64) -> io::Result<()> {
+        if !self.is_running(id) {
+            return Ok(());
+        }
+        let _ = self.youki_status(&["kill", id, "SIGTERM"]).await;
+        if self
+            .wait_not_running(id, Duration::from_secs(timeout_secs))
+            .await
+        {
+            return Ok(());
+        }
+        let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
+        if self.wait_not_running(id, Duration::from_secs(10)).await {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("container {id} did not stop")))
         }
     }
 
@@ -2040,22 +2108,33 @@ impl Runtime for Native {
     }
 
     async fn start(&self, id: &str) -> io::Result<()> {
-        self.ensure_managed(id)?;
+        if self.ensure_managed(id)?.cleanup_pending {
+            self.stop(id, 0).await?;
+        }
         self.launch(id, None).await
     }
 
     async fn stop(&self, id: &str, timeout_secs: u64) -> io::Result<()> {
         self.adopt_pending();
         self.ensure_managed(id)?;
-        {
-            let mut g = self.lock();
-            if let Some(e) = g.get_mut(id) {
-                e.stopping = true;
-            }
-        }
         let wait_started = Instant::now();
         let startup_wait = Duration::from_secs(timeout_secs.max(1));
-        while self.lock().get(id).is_some_and(|entry| entry.starting) {
+        let cleanup_pending = loop {
+            {
+                let mut entries = self.lock();
+                let entry = entries.get_mut(id).ok_or_else(|| not_found(id))?;
+                if entry.removing {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "container cleanup is in progress",
+                    ));
+                }
+                entry.stopping = true;
+                if !entry.starting {
+                    entry.removing = entry.meta.cleanup_pending;
+                    break entry.meta.cleanup_pending;
+                }
+            }
             if wait_started.elapsed() >= startup_wait {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -2063,26 +2142,29 @@ impl Runtime for Native {
                 ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if !cleanup_pending {
+            return self.stop_running(id, timeout_secs).await;
         }
-        if !self.is_running(id) {
-            return Ok(());
-        }
-        let _ = self.youki_status(&["kill", id, "SIGTERM"]).await;
-        if self
-            .wait_not_running(id, Duration::from_secs(timeout_secs))
-            .await
-        {
-            return Ok(());
-        }
-        let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
-        if self.wait_not_running(id, Duration::from_secs(10)).await {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("container {id} did not stop")))
-        }
+        let rt = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let result = async {
+                rt.delete_instance(&id).await?;
+                rt.clear_cleanup_pending(&id)
+            }
+            .await;
+            if let Some(entry) = rt.lock().get_mut(&id) {
+                entry.removing = false;
+            }
+            result
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     async fn remove(&self, id: &str, force: bool) -> io::Result<()> {
+        self.adopt_pending();
         self.ensure_managed(id)?;
         {
             let mut entries = self.lock();
@@ -2106,8 +2188,8 @@ impl Runtime for Native {
         let id = id.to_string();
         tokio::spawn(async move {
             let result = async {
-                rt.stop(&id, 0).await?;
-                let _ = rt.youki_status(&["delete", "--force", &id]).await;
+                rt.stop_running(&id, 0).await?;
+                rt.delete_instance(&id).await?;
                 rt.net_release(&id).await?;
                 rt.cleanup_dir(&id);
                 let log = rt.log_path(&id);
@@ -2136,6 +2218,9 @@ impl Runtime for Native {
     }
 
     async fn net_forget(&self, key: &str, uid: &str) {
+        if self.pod_cleanup_pending(key, uid) {
+            return;
+        }
         pause::release(&self.inner.root, key, uid);
         if let Some(n) = self.inner.net.clone() {
             let (k, u) = (key.to_string(), uid.to_string());
@@ -3068,7 +3153,7 @@ mod tests {
     #[tokio::test]
     async fn stale_restart_does_not_run_on_a_reused_id() {
         let r = root("stale-restart");
-        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let n = Native::new(&r, net::which("true").unwrap()).unwrap();
         let id = "krab_default_p_c";
         managed(&n, id, "exited");
         let previous = n.lock()[id].epoch;
@@ -3086,7 +3171,7 @@ mod tests {
     #[test]
     fn removal_keeps_the_container_id_unavailable() {
         let r = root("removing");
-        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let n = Native::new(&r, net::which("true").unwrap()).unwrap();
         let id = "krab_default_p_c";
         managed(&n, id, "exited");
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -3278,7 +3363,7 @@ mod tests {
                 fs::create_dir_all(&r).unwrap();
                 fs::canonicalize(&r).unwrap()
             },
-            "/nonexistent/youki".into(),
+            net::which("true").unwrap(),
             None,
             net::which("true").unwrap(),
             None,
@@ -3342,6 +3427,133 @@ mod tests {
             format!("{id}\n{id}\n")
         );
         fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_cleanup_failure_survives_reopen_and_allows_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for recover_with_stop in [true, false] {
+            let r = root("startup-cleanup-failure");
+            fs::create_dir_all(&r).unwrap();
+            let r = fs::canonicalize(r).unwrap();
+            let mut child = Command::new(net::which("sleep").unwrap())
+                .arg("120")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            fs::write(r.join("fixture-pid"), child.id().unwrap().to_string()).unwrap();
+            let shim = r.join("shim");
+            fs::write(
+                &shim,
+                r#"#!/bin/sh
+while [ "$1" != --dir ]; do shift; done
+cat "${0%/*}/fixture-pid" > "$2/pid"
+touch "${0%/*}/instance-live"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+            let youki = r.join("youki-fake");
+            fs::write(
+                &youki,
+                r#"#!/bin/sh
+base=${0%/*}
+printf '%s\n' "$3" >> "$base/calls"
+[ "$3" = delete ] || exit 32
+[ -f "$base/instance-live" ] || exit 0
+if [ -f "$base/reject-delete" ]; then
+    echo "fixture cleanup blocked" >&2
+    exit 31
+fi
+/bin/kill -TERM "$(cat "$base/fixture-pid")" && rm "$base/instance-live"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&youki, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(r.join("reject-delete"), "").unwrap();
+
+            let open = || Native::open(r.clone(), youki.clone(), None, shim.clone(), None).unwrap();
+            let id = "krab_default_p_c";
+            let n = open();
+            managed(&n, id, "created");
+            {
+                let mut entries = n.lock();
+                let labels = &mut entries.get_mut(id).unwrap().meta.labels;
+                labels.insert("krab.io/namespace".into(), "default".into());
+                labels.insert("krab.io/pod".into(), "p".into());
+                labels.insert("krab.io/uid".into(), "original".into());
+            }
+            fs::create_dir_all(n.dir(id)).unwrap();
+            n.persist(&n.meta(id).unwrap()).unwrap();
+            let checkpoint = n.dir(id).join("meta.json");
+            assert!(
+                !fs::read_to_string(&checkpoint)
+                    .unwrap()
+                    .contains("cleanup_pending")
+            );
+            drop(n);
+            let n = open();
+            let meta = n.meta(id).unwrap();
+            assert!(!meta.cleanup_pending);
+            let epoch = n.lock()[id].epoch;
+            let error = n.run_launch(id, &meta, epoch).await.unwrap_err();
+            assert!(error.to_string().contains("fixture cleanup blocked"));
+            drop(n);
+
+            let n = open();
+            let m = n.meta(id).unwrap();
+            assert_eq!((m.state.as_str(), m.exit_code, m.pid), ("exited", 137, 0));
+            assert!(m.cleanup_pending);
+            assert!(n.pod_cleanup_pending("default/p", "original"));
+            assert!(!n.pod_cleanup_pending("default/p", "replacement"));
+            assert!(
+                n.start(id)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture cleanup blocked")
+            );
+            assert!(
+                n.stop(id, 0)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture cleanup blocked")
+            );
+            assert!(
+                n.remove(id, false)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture cleanup blocked")
+            );
+            assert!(checkpoint.exists());
+            assert!(n.dir(id).join("pid").exists());
+            assert!(n.meta(id).unwrap().cleanup_pending);
+            assert!(child.try_wait().unwrap().is_none());
+            assert_eq!(
+                fs::read_to_string(r.join("calls")).unwrap(),
+                "delete\ndelete\ndelete\ndelete\ndelete\n"
+            );
+
+            fs::remove_file(r.join("reject-delete")).unwrap();
+            if recover_with_stop {
+                n.stop(id, 0).await.unwrap();
+                assert!(checkpoint.exists());
+                assert!(!open().meta(id).unwrap().cleanup_pending);
+                assert!(!n.pod_cleanup_pending("default/p", "original"));
+            }
+            n.remove(id, false).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!r.join("instance-live").exists());
+            assert!(!n.dir(id).exists());
+            assert_eq!(n.meta(id).unwrap_err().kind(), io::ErrorKind::NotFound);
+            fs::remove_dir_all(&r).unwrap();
+        }
     }
 
     #[test]
