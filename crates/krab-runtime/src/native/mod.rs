@@ -515,13 +515,15 @@ impl Native {
                 continue;
             }
             let epoch = self.inner.seq.fetch_add(1, Ordering::Relaxed);
-            if m.state == "running"
-                && let Some(x) = shim::read_exit(&d.path())
+            if let Some(x) = shim::read_exit(&d.path())
+                && (m.state == "running" || x.cleanup_pending)
             {
                 m.state = "exited".into();
                 m.exit_code = x.code;
+                m.oom_killed = x.code == 137 && oom_killed(&m.id);
                 m.finished_at = x.finished_at;
                 m.pid = 0;
+                m.cleanup_pending = x.cleanup_pending;
                 let _ = self.persist(&m);
             } else if m.state == "running"
                 && let Some(pid) = self.shim_alive(&d.path())
@@ -680,6 +682,11 @@ impl Native {
     fn clear_cleanup_pending(&self, id: &str) -> io::Result<()> {
         let mut entries = self.lock();
         let entry = entries.get_mut(id).ok_or_else(|| not_found(id))?;
+        if let Err(error) = fs::remove_file(self.dir(id).join("exit"))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
         let mut meta = entry.meta.clone();
         meta.cleanup_pending = false;
         self.persist(&meta)?;
@@ -991,8 +998,12 @@ impl Native {
         let id = id.to_string();
         let _ = self.youki_status(&["delete", "--force", &id]).await;
         let d = self.dir(&id);
-        for f in ["pid", "exit", "shim.pid"] {
-            let _ = fs::remove_file(d.join(f));
+        for f in ["pid", "init.pid", "exit", "shim.pid"] {
+            if let Err(error) = fs::remove_file(d.join(f))
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
         }
         let args = shim::Args {
             youki: self.inner.youki.clone(),
@@ -1016,10 +1027,7 @@ impl Native {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "krab shim timed out"))??;
         let mut pid = 0i64;
-        let mut early = (!st.success()).then(|| shim::Exit {
-            code: -1,
-            finished_at: logfile::now_ts(),
-        });
+        let mut early = (!st.success()).then(|| shim::Exit::new(-1, false));
         for _ in 0..START_TRIES {
             if early.is_some() {
                 break;
@@ -1041,9 +1049,7 @@ impl Native {
             _ => None,
         };
         let Some(shim_pid) = shim_pid else {
-            let (x, cleanup_pending) = if let Some(x) = early.or_else(|| shim::read_exit(&d)) {
-                (x, false)
-            } else {
+            let x = early.or_else(|| shim::read_exit(&d)).unwrap_or_else(|| {
                 if pid <= 0
                     && let Some(sp) = self.shim_alive(&d)
                 {
@@ -1051,14 +1057,13 @@ impl Native {
                         libc::kill(sp, libc::SIGKILL);
                     }
                 }
-                (
-                    shim::Exit {
-                        code: if pid > 0 { 137 } else { -1 },
-                        finished_at: logfile::now_ts(),
-                    },
-                    true,
-                )
-            };
+                let code = if pid > 0 || d.join("init.pid").exists() {
+                    137
+                } else {
+                    -1
+                };
+                shim::Exit::new(code, true)
+            });
             let oom = x.code == 137 && oom_killed(&id);
             {
                 let mut g = self.lock();
@@ -1069,11 +1074,11 @@ impl Native {
                     e.meta.started_at = logfile::now_ts();
                     e.meta.finished_at = x.finished_at;
                     e.meta.pid = 0;
-                    e.meta.cleanup_pending = cleanup_pending;
+                    e.meta.cleanup_pending = x.cleanup_pending;
                     self.persist(&e.meta)?;
                 }
             }
-            if cleanup_pending {
+            if x.cleanup_pending {
                 self.delete_instance(&id).await?;
                 self.clear_cleanup_pending(&id)?;
             }
@@ -1104,10 +1109,7 @@ impl Native {
     async fn watch(self, id: String, epoch: u64, shim_pid: i32) {
         let d = self.dir(&id);
         wait_exit(shim_pid, &d).await;
-        let x = shim::read_exit(&d).unwrap_or_else(|| shim::Exit {
-            code: 137,
-            finished_at: logfile::now_ts(),
-        });
+        let x = shim::read_exit(&d).unwrap_or_else(|| shim::Exit::new(137, false));
         let code = x.code;
         let oom = code == 137 && oom_killed(&id);
         let delay = {
@@ -1120,7 +1122,11 @@ impl Native {
             e.meta.oom_killed = oom;
             e.meta.finished_at = x.finished_at;
             e.meta.pid = 0;
+            e.meta.cleanup_pending = x.cleanup_pending;
             let _ = self.persist(&e.meta);
+            if x.cleanup_pending {
+                return;
+            }
             let restart = !e.stopping && e.meta.restart_after(code);
             if !restart {
                 None
@@ -3450,6 +3456,60 @@ mod tests {
             format!("{id}\n{id}\n")
         );
         fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_oci_start_keeps_cleanup_evidence_when_checkpoint_write_fails() {
+        let r = root("oci-start-failure");
+        fs::create_dir_all(&r).unwrap();
+        let r = fs::canonicalize(r).unwrap();
+        let shim = r.join("shim");
+        fs::write(
+            &shim,
+            r#"#!/bin/sh
+while [ "$1" != --dir ]; do shift; done
+mkdir "$2/meta.tmp"
+printf '%s\n' '{"code":1,"finished_at":"2026-12-11T00:00:01Z","cleanup_pending":true}' > "$2/exit"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+        let youki = r.join("youki-fake");
+        fs::write(
+            &youki,
+            r#"#!/bin/sh
+test "$3" = delete && test -f "${0%/*}/allow-delete"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&youki, fs::Permissions::from_mode(0o700)).unwrap();
+        let open = || Native::open(r.clone(), youki.clone(), None, shim.clone(), None).unwrap();
+        let n = open();
+        let id = "krab_default_p_c";
+        managed(&n, id, "created");
+        fs::create_dir_all(n.dir(id)).unwrap();
+        n.persist(&n.meta(id).unwrap()).unwrap();
+        let meta = n.meta(id).unwrap();
+        let epoch = n.lock()[id].epoch;
+        let error = n.run_launch(id, &meta, epoch).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EISDIR));
+        let checkpoint = n.dir(id).join("meta.json");
+        let persisted: Meta = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
+        assert_eq!(persisted.state, "created");
+        assert!(!persisted.cleanup_pending);
+        drop(n);
+
+        let n = open();
+        let m = n.meta(id).unwrap();
+        assert_eq!((m.state.as_str(), m.exit_code), ("exited", 1));
+        assert!(m.cleanup_pending);
+        assert!(n.stop(id, 0).await.is_err());
+        assert!(n.dir(id).join("exit").exists());
+        fs::remove_dir(n.dir(id).join("meta.tmp")).unwrap();
+        fs::write(r.join("allow-delete"), "").unwrap();
+        n.stop(id, 0).await.unwrap();
+        assert!(!open().meta(id).unwrap().cleanup_pending);
+        fs::remove_dir_all(r).unwrap();
     }
 
     #[tokio::test]

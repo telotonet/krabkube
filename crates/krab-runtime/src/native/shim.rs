@@ -25,6 +25,18 @@ pub struct Args {
 pub struct Exit {
     pub code: i64,
     pub finished_at: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_pending: bool,
+}
+
+impl Exit {
+    pub fn new(code: i64, cleanup_pending: bool) -> Self {
+        Self {
+            code,
+            finished_at: logfile::now_ts(),
+            cleanup_pending,
+        }
+    }
 }
 
 impl Args {
@@ -98,13 +110,13 @@ pub fn read_exit(dir: &Path) -> Option<Exit> {
     serde_json::from_slice(&fs::read(dir.join("exit")).ok()?).ok()
 }
 
-fn write_exit(dir: &Path, code: i64) -> io::Result<()> {
-    let e = Exit {
-        code,
-        finished_at: logfile::now_ts(),
-    };
+fn write_exit(dir: &Path, exit: &Exit) -> io::Result<()> {
+    let data = serde_json::to_vec(exit).map_err(io::Error::other)?;
+    if exit.cleanup_pending {
+        return super::write_atomic(&dir.join("exit"), &data);
+    }
     let tmp = dir.join("exit.tmp");
-    fs::write(&tmp, serde_json::to_vec(&e).map_err(io::Error::other)?)?;
+    fs::write(&tmp, data)?;
     fs::rename(&tmp, dir.join("exit"))
 }
 
@@ -181,7 +193,7 @@ fn reap(pid: i32, code: &mut Option<i64>) {
     }
 }
 
-pub fn run(a: &Args) -> io::Result<i64> {
+fn run(a: &Args) -> io::Result<Exit> {
     let mut log = LogWriter::open(&a.log, a.log_max)?;
     let (or, ow) = io::pipe()?;
     let (er, ew) = io::pipe()?;
@@ -212,20 +224,23 @@ pub fn run(a: &Args) -> io::Result<i64> {
         pump(&mut log, [Some(or), Some(er)], || {
             matches!(child.try_wait(), Ok(Some(_)))
         });
-        return child.wait().map(status_code);
+        return child
+            .wait()
+            .map(|status| Exit::new(status_code(status), false));
     }
+    let init_pidfile = a.dir.join("init.pid");
     let st = youki()
         .arg("create")
         .arg("--bundle")
         .arg(&a.bundle)
         .arg("--pid-file")
-        .arg(&pidfile)
+        .arg(&init_pidfile)
         .arg(&a.id)
         .stdin(stdin)
         .stdout(ow)
         .stderr(ew)
         .status()?;
-    let pid = fs::read_to_string(&pidfile)
+    let pid = fs::read_to_string(&init_pidfile)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
         .filter(|p| *p > 0);
@@ -238,16 +253,21 @@ pub fn run(a: &Args) -> io::Result<i64> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
+            .is_ok_and(|s| s.success())
+        && fs::rename(init_pidfile, pidfile).is_ok();
     let Some(pid) = pid.filter(|_| started) else {
-        let _ = youki()
+        let removed = youki()
             .args(["delete", "--force", &a.id])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+            .is_ok_and(|s| s.success());
         pump(&mut log, [Some(or), Some(er)], || true);
-        return Ok(if st.success() { 1 } else { status_code(st) });
+        return Ok(Exit::new(
+            if st.success() { 1 } else { status_code(st) },
+            !removed,
+        ));
     };
     let mut code = None;
     pump(&mut log, [Some(or), Some(er)], || {
@@ -260,7 +280,7 @@ pub fn run(a: &Args) -> io::Result<i64> {
             code = Some(decode(s));
         }
     }
-    Ok(code.unwrap_or(-1))
+    Ok(Exit::new(code.unwrap_or(-1), false))
 }
 
 #[cfg(target_os = "linux")]
@@ -296,8 +316,8 @@ pub fn main(args: &[String]) -> i32 {
     if fs::write(a.dir.join("shim.pid"), format!("{me} {start}")).is_err() {
         return 1;
     }
-    let code = run(&a).unwrap_or(-1);
-    if write_exit(&a.dir, code).is_err() {
+    let exit = run(&a).unwrap_or_else(|_| Exit::new(-1, true));
+    if write_exit(&a.dir, &exit).is_err() {
         return 1;
     }
     0
@@ -334,6 +354,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn failed_oci_start_keeps_the_pid_private_and_reports_failed_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = std::env::temp_dir().join(format!("krab-shim-fail-{}", std::process::id()));
+        fs::create_dir(&d).unwrap();
+        let fake = d.join("youki");
+        fs::write(
+            &fake,
+            r#"#!/bin/sh
+shift 2
+case "$1" in
+create) printf '42\n' > "$5" ;;
+start)
+    test ! -e "${0%/*}/pid" && touch "${0%/*}/start-failed"
+    exit 1 ;;
+delete) test -e "${0%/*}/allow-delete" ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let args = Args {
+            youki: fake,
+            dir: d.clone(),
+            log: d.join("container.log"),
+            log_max: 4096,
+            id: "krab_default_p_c".into(),
+            ..Default::default()
+        };
+        let exit = run(&args).unwrap();
+        assert_eq!(exit.code, 1);
+        assert!(exit.cleanup_pending);
+        assert!(d.join("start-failed").exists());
+        assert!(!d.join("pid").exists());
+        write_exit(&d, &exit).unwrap();
+        assert_eq!(read_exit(&d), Some(exit));
+
+        fs::write(d.join("allow-delete"), "").unwrap();
+        let exit = run(&args).unwrap();
+        assert_eq!(exit.code, 1);
+        assert!(!exit.cleanup_pending);
+        fs::remove_dir_all(d).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn shim_runs_container_writes_logs_and_exit_code() {
@@ -356,20 +421,23 @@ mod tests {
             dir: d.clone(),
             log: d.join("c.log"),
             log_max: 1 << 20,
-            id: d.join("pid").to_string_lossy().into_owned(),
+            id: d.join("init.pid").to_string_lossy().into_owned(),
             stdin: false,
             tty: false,
         };
         std::process::Command::new("mkfifo")
-            .arg(d.join("pid.go"))
+            .arg(d.join("init.pid.go"))
             .status()
             .unwrap();
-        assert_eq!(run(&a).unwrap(), 7);
+        let exit = run(&a).unwrap();
+        assert_eq!(exit.code, 7);
+        assert!(!exit.cleanup_pending);
+        assert!(d.join("pid").exists());
         let log = fs::read_to_string(d.join("c.log")).unwrap();
         assert!(log.contains(" stdout F hello\n"), "{log}");
         assert!(log.contains(" stderr F oops\n"), "{log}");
-        write_exit(&d, 7).unwrap();
-        assert_eq!(read_exit(&d).unwrap().code, 7);
+        write_exit(&d, &exit).unwrap();
+        assert_eq!(read_exit(&d), Some(exit));
         fs::remove_dir_all(&d).unwrap();
     }
 }

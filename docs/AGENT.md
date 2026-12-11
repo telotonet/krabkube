@@ -270,6 +270,11 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   A subsequent start, stop, or removal retries the cleanup. A replacement
   instance can start after cleanup succeeds. Only one start request at a time
   can retry cleanup and launch the replacement.
+- For containers without a TTY, the shim publishes the PID after OCI start
+  succeeds. If OCI start and the subsequent cleanup both fail, the shim
+  records that cleanup is still needed. After an agent restart, that record
+  keeps the container and its pod network available for a cleanup retry,
+  even if the agent could not update the container checkpoint.
 - ConfigMap and Secret updates reach running pods in 1 to 3 minutes (not `subPath`, not env vars, as in kubelet).
 - With `--service-proxy`, `sessionAffinity: ClientIP` sticks ClusterIP connections to one endpoint for `sessionAffinityConfig.clientIP.timeoutSeconds` (default 10800 s) using kernel sets: the records survive rule reconciles and agent restarts, and reset when the endpoint is removed, the timeout changes or affinity is switched off, like kube-proxy's affinity tables.
 - The native runtime shares memory-backed `emptyDir` volumes across containers in a pod and honors positive `sizeLimit` values, mounted `noexec` with mode `1777` (`2770` and the group with `fsGroup`), like kubelet. Existing pods that use the legacy per-container layout keep it until they are recreated.
