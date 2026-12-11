@@ -367,37 +367,57 @@ pub async fn register(
     runtime: &str,
 ) -> io::Result<Value> {
     let host = host_info();
-    register_with(c, node, &host, |previous| {
-        let raw = pressure();
-        let published = Pressure::published(previous);
-        status(
-            &host,
-            node,
-            (ip, kport),
+    register_with(
+        c,
+        node,
+        &host,
+        RegistrationStatus::Starting {
+            endpoint: (ip, kport),
             runtime,
-            Phase::Starting,
-            Pressure {
-                memory: raw.memory || published.memory,
-                disk: raw.disk || published.disk,
-                pid: raw.pid || published.pid,
-            },
-            previous,
-        )
-    })
+        },
+    )
     .await
+}
+
+enum RegistrationStatus<'a> {
+    Starting {
+        endpoint: (&'a str, u16),
+        runtime: &'a str,
+    },
+    Heartbeat(Value),
 }
 
 async fn register_with(
     c: &Client,
     node: &str,
     host: &HostInfo,
-    make_status: impl FnOnce(&[Value]) -> Value,
+    registration: RegistrationStatus<'_>,
 ) -> io::Result<Value> {
     let (code, existing) = c.get(&node_path(node)).await?;
-    let st = match code {
-        200 => make_status(node_conditions(&existing)),
-        404 => make_status(&[]),
+    let previous = match code {
+        200 => node_conditions(&existing),
+        404 => &[],
         _ => return Err(bad("get node", code, &existing)),
+    };
+    let st = match registration {
+        RegistrationStatus::Starting { endpoint, runtime } => {
+            let raw = pressure();
+            let published = Pressure::published(previous);
+            status(
+                host,
+                node,
+                endpoint,
+                runtime,
+                Phase::Starting,
+                Pressure {
+                    memory: raw.memory || published.memory,
+                    disk: raw.disk || published.disk,
+                    pid: raw.pid || published.pid,
+                },
+                previous,
+            )
+        }
+        RegistrationStatus::Heartbeat(st) => st,
     };
     if code == 404 {
         let body = json!({
@@ -552,7 +572,9 @@ pub async fn run<R: Runtime>(
                     n = 0;
                 }
                 Ok((404, _)) => {
-                    if let Ok(out) = register_with(c, node, &host, |_| st).await {
+                    if let Ok(out) =
+                        register_with(c, node, &host, RegistrationStatus::Heartbeat(st)).await
+                    {
                         node_obj = out;
                         last_phase = phase;
                         last_pressure = pr;
