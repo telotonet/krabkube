@@ -109,6 +109,19 @@ fn read_optional(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+fn check_memory_reduction(dir: &Path, limit: u64, applied: Option<u64>) -> io::Result<()> {
+    if applied.is_none_or(|applied| limit < applied) {
+        let current = fs::read_to_string(dir.join("memory.current"))?;
+        let usage = current.trim().parse::<u64>().map_err(io::Error::other)?;
+        if usage >= limit {
+            return Err(io::Error::other(format!(
+                "attempting to set memory limit ({limit}) below current usage ({usage})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn memory_resize_target(
     dir: &Path,
     memory: &Value,
@@ -126,15 +139,7 @@ fn memory_resize_target(
         None | Some("max") => None,
         Some(value) => Some(value.parse::<u64>().map_err(io::Error::other)?),
     };
-    if applied.is_none_or(|applied| limit < applied) {
-        let current = fs::read_to_string(dir.join("memory.current"))?;
-        let usage = current.trim().parse::<u64>().map_err(io::Error::other)?;
-        if usage >= limit {
-            return Err(io::Error::other(format!(
-                "attempting to set memory limit ({limit}) below current usage ({usage})"
-            )));
-        }
-    }
+    check_memory_reduction(dir, limit, applied)?;
     let swap = read_optional(&dir.join("memory.swap.max"))?
         .map(|_| -> io::Result<String> {
             let current = fs::read_to_string(dir.join("memory.swap.current"))?;
@@ -159,6 +164,15 @@ fn write_value(path: &Path, value: &str) -> io::Result<()> {
         .custom_flags(flags)
         .open(path)?
         .write_all(value.as_bytes())
+}
+
+fn restore_memory_limit(dir: &Path, value: &str) -> io::Result<()> {
+    let path = dir.join("memory.max");
+    if let Ok(limit) = value.trim().parse::<u64>() {
+        let current = fs::read_to_string(&path)?;
+        check_memory_reduction(dir, limit, current.trim().parse().ok())?;
+    }
+    write_value(&path, value)
 }
 
 pub(crate) fn update_resources(
@@ -214,8 +228,13 @@ pub(crate) fn update_resources(
     if let Err(error) = result {
         let mut rollback_error = None;
         for (path, value) in previous.iter().rev() {
-            if let Err(failure) = write_value(path, value) {
-                rollback_error = Some(failure);
+            let restored = if path.ends_with("memory.max") {
+                restore_memory_limit(dir, value)
+            } else {
+                write_value(path, value)
+            };
+            if let Err(failure) = restored {
+                rollback_error.get_or_insert(failure);
             }
         }
         if let Some(failure) = rollback_error {
@@ -269,7 +288,7 @@ pub(crate) fn realign_startup_resources(
                 .parse::<u64>()
                 .is_ok_and(|actual| actual == down || actual == up)
         })? {
-            write_value(&path, &down.to_string())?;
+            restore_memory_limit(dir, &down.to_string())?;
         }
     }
     if let Some(expected) = swap_max(memory) {
@@ -627,6 +646,51 @@ mod tests {
             &with_limit(50 * 1024 * 1024),
             4096
         ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_waits_to_restore_a_memory_limit_below_current_usage() {
+        let dir = std::env::temp_dir().join(format!(
+            "krab-cgroup-memory-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let weight = dir.join("cpu.weight");
+        let memory_max = dir.join("memory.max");
+        let memory_current = dir.join("memory.current");
+        fs::write(&weight, "17\n").unwrap();
+        fs::write(&memory_max, "52428800\n").unwrap();
+        fs::write(&memory_current, "41943040\n").unwrap();
+        let old = serde_json::json!({"cpu": {"shares": 102}, "memory": {"limit": 52428800}});
+        let new = serde_json::json!({"cpu": {"shares": 1024}, "memory": {"limit": 73400320}});
+
+        let error = update_resources(&dir, &new, 4096, false, true, || {
+            assert!(matches_startup_resources(&dir, &new, 4096));
+            fs::write(&memory_current, "62914560\n").unwrap();
+            Err(io::Error::other("metadata disk full"))
+        })
+        .unwrap_err();
+        let refused = "attempting to set memory limit (52428800) below current usage (62914560)";
+        assert_eq!(
+            error.to_string(),
+            format!("metadata disk full; cgroup resource rollback failed: {refused}")
+        );
+        assert_eq!(fs::read_to_string(&weight).unwrap(), "17\n");
+        assert_eq!(fs::read_to_string(&memory_max).unwrap(), "73400320");
+        assert!(!matches_startup_resources(&dir, &old, 4096));
+
+        let error = realign_startup_resources(&dir, &old, 4096).unwrap_err();
+        assert_eq!(error.to_string(), refused);
+        assert_eq!(fs::read_to_string(&memory_max).unwrap(), "73400320");
+
+        fs::write(&memory_current, "41943040\n").unwrap();
+        realign_startup_resources(&dir, &old, 4096).unwrap();
+        assert!(matches_startup_resources(&dir, &old, 4096));
         fs::remove_dir_all(dir).unwrap();
     }
 

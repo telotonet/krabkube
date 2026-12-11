@@ -411,7 +411,10 @@ that publish a nodePort are covered too.
   before publishing the allocation in Pod status, including
   `memory.swap.max` when the kernel exposes it and the container has an
   expected swap limit. If the update fails partway through, the agent rolls
-  back the cgroup values it already changed and reports any rollback error.
+  back the cgroup values it already changed and reports the first rollback
+  error. Both rollback and recovery of committed settings check current
+  memory usage before lowering the limit. The higher limit remains in effect
+  while usage is at or above the previous limit.
   It restores the committed settings if a restart interrupts the resize.
   If restoring the settings of a running regular container fails, the agent
   retries at most once every 10 s and reuses the first failure message.
