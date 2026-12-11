@@ -604,6 +604,36 @@ rollout. These two pairs leave the effect of run order on the slope
 undetermined.
 [Reverse-order churn run and artifacts](https://github.com/telotonet/krabkube/actions/runs/48665173260)
 
+### Resident mappings of the worker binary
+
+A release-first QEMU pair captured `/proc/<pid>/smaps` after the cache drop
+at each snapshot. Both guests ran kernel 6.8.0-147-generic. The installed
+baseline binary matched the published x86_64 v0.2.10 binary by SHA-256.
+The candidate was built from `9c04b39`, which adds only measurement
+code to `2be9ddb`. Values below are in KiB.
+
+- **Idle.** VmRSS was 7000 → 7244 (+244). RssFile was 5956 → 6212 (+256),
+  comprising +172 from the executable mapping and +84 from the second
+  read-only mapping of `/usr/local/bin/krab`.
+- **20 Pods.** VmRSS was 9620 → 9900 (+280). RssFile was 6264 → 6468 (+204),
+  comprising +120 from the executable mapping and +84 from the same
+  read-only mapping.
+- **After 36 rollouts.** VmRSS was 11840 → 12056 (+216). RssFile was
+  6268 → 6468 (+200), comprising +116 from the executable mapping and
+  +84 from the same read-only mapping.
+
+At each snapshot, the sum of `Rss - Anonymous` for the binary's mappings
+equalled the process RssFile. The candidate's executable and second
+read-only ELF segments grew by 47328 and 10608 bytes on disk. The pair
+leaves the contributions of source changes and the build environment
+unresolved.
+
+Both builds met the 10240 KiB idle and 15360 KiB loaded budgets. Each
+series had 36 samples, a stable PID and 20 Running Pods with zero
+restarts. The slopes over rollouts 5–36 were 14.6 → 12.2 KiB/rollout at a
+40 KiB/rollout gate.
+[Paired mapping snapshots and ELF headers](https://github.com/telotonet/krabkube/actions/runs/48678816618)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
