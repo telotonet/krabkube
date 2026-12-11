@@ -19,6 +19,7 @@ cleanup() {
   local status=$?
   if (( status != 0 )); then
     docker exec "$W" journalctl -u krab-agent -u kubelet --no-pager -n 60 >&2 || true
+    docker exec "$W" /usr/local/bin/youki --root /var/lib/krab-agent/native/youki list >&2 || true
     if [[ $CNI == flannel ]]; then
       for n in "$CP" "$W"; do
         for c in $(docker exec "$n" crictl ps -a --name kube-flannel -q 2>/dev/null | head -2); do

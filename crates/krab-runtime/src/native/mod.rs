@@ -563,7 +563,6 @@ impl Native {
         let ids: Vec<(String, bool)> = {
             self.lock()
                 .values()
-                .filter(|e| e.meta.state == "running" || e.starting || e.meta.cleanup_pending)
                 .map(|e| (e.meta.id.clone(), e.meta.state == "running"))
                 .collect()
         };
@@ -575,14 +574,24 @@ impl Native {
             if *running {
                 self.wait_not_running(id, Duration::from_secs(5)).await;
             }
-            let starting = self.lock().get(id).is_some_and(|e| e.starting);
+            let (starting, cleanup_pending) = self
+                .lock()
+                .get(id)
+                .map_or((false, false), |e| (e.starting, e.meta.cleanup_pending));
             let result = if starting {
                 Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     format!("{id} is still starting"),
                 ))
-            } else {
+            } else if *running || cleanup_pending {
                 self.delete_instance(id).await
+            } else {
+                let state = self.inner.root.join("youki").join(id).join("state.json");
+                match state.try_exists() {
+                    Ok(true) => self.delete_instance(id).await,
+                    Ok(false) => Ok(()),
+                    Err(error) => Err(error),
+                }
             };
             if let Err(error) = result {
                 eprintln!("krab: preserving network during teardown: {id}: {error}");
@@ -3672,6 +3681,35 @@ fi
         assert!(n.meta(pending).unwrap().cleanup_pending);
         drop(lock);
         fs::remove_dir_all(r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn teardown_deletes_oci_state_left_by_an_exited_container() {
+        let r = root("teardown-exited-oci");
+        let oci_only = "krab_default_p_init";
+        let already_clean = "krab_default_p_clean";
+        let oci_dir = r.join("youki").join(oci_only);
+        fs::create_dir_all(&oci_dir).unwrap();
+        fs::write(oci_dir.join("state.json"), r#"{"status":"stopped"}"#).unwrap();
+        let youki = r.join("youki-fixture");
+        fs::write(
+            &youki,
+            r#"#!/bin/sh
+set -eu
+[ "$3" = delete ] && [ "$4" = --force ]
+rm "$2/$5/state.json"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&youki, fs::Permissions::from_mode(0o700)).unwrap();
+        let n = Native::new(&r, &youki).unwrap();
+        managed(&n, oci_only, "exited");
+        managed(&n, already_clean, "exited");
+
+        n.try_shutdown().await.unwrap();
+        assert!(!oci_dir.join("state.json").exists());
+        n.try_shutdown().await.unwrap();
+        fs::remove_dir_all(&r).unwrap();
     }
 
     #[tokio::test]

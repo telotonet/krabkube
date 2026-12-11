@@ -99,9 +99,11 @@ restarts kubelet and containerd so you can fix the error and retry.
 If saving IPv6 fails or `ip6tables-save` is missing, the script leaves the IPv6
 iptables rules in place. Automatic and manual rollback stop krab-agent and
 verify that its launch markers and OCI container state are clear before
-cleaning krab's network or starting kubelet. If krab still owns containers
-or has a pending launch, the node stays cordoned and rollback preserves the
-firewall snapshots. Check `journalctl -u krab-agent`, start krab-agent with
+cleaning krab's network or starting kubelet. Teardown removes OCI state left
+by completed containers, including Flannel and Calico init containers. If krab
+still owns containers or has a pending launch, the node stays cordoned and
+rollback preserves the firewall snapshots. Check `journalctl -u krab-agent`,
+start krab-agent with
 `systemctl start krab-agent` to recover the interrupted launch, then retry
 `--rollback`. Rollback restores that migration's snapshots after cleaning krab's rules, including user rules with
 `KUBE-`/`CNI-` marks. Each successful restore consumes its snapshot, so a
