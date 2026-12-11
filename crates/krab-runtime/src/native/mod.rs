@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -39,6 +39,11 @@ const START_TRIES: u32 = 300;
 const START_TRIES: u32 = 4;
 const IMAGE_GC_MIN_AGE: u64 = 600;
 const LAUNCH_MARKER: &str = "launch";
+#[cfg(not(test))]
+const SHIM_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const SHIM_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(200);
+const SHIM_PUBLICATION_RETRY: Duration = Duration::from_secs(1);
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const POD_IP: &str = "127.0.0.1";
 
@@ -201,15 +206,19 @@ async fn wait_shim_publication(dir: &Path) -> io::Result<()> {
     let guard = fs::File::options()
         .write(true)
         .open(dir.join(LAUNCH_MARKER))?;
-    loop {
-        match guard.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(fs::TryLockError::WouldBlock) => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(SHIM_PUBLICATION_TIMEOUT, async {
+        loop {
+            match guard.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error),
             }
-            Err(fs::TryLockError::Error(error)) => return Err(error),
         }
-    }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "krab shim did not publish its PID"))?
 }
 
 fn overlay_whiteout(p: &Path, w: layer::Whiteout) -> io::Result<()> {
@@ -303,10 +312,14 @@ struct Starting<'a> {
     n: &'a Native,
     id: &'a str,
     epoch: u64,
+    recovering: bool,
 }
 
 impl Drop for Starting<'_> {
     fn drop(&mut self) {
+        if self.recovering {
+            return;
+        }
         if let Some(e) = self
             .n
             .lock()
@@ -505,9 +518,11 @@ impl Native {
         );
         for (id, epoch, adopt) in pending {
             match adopt {
-                Adopt::Starting => tokio::spawn(self.clone().recover_launch(id, epoch)),
-                Adopt::Running(pid) => tokio::spawn(self.clone().watch(id, epoch, pid)),
-            };
+                Adopt::Starting => self.spawn_launch_recovery(id, epoch),
+                Adopt::Running(pid) => {
+                    tokio::spawn(self.clone().watch(id, epoch, pid));
+                }
+            }
         }
     }
 
@@ -994,11 +1009,7 @@ impl Native {
         };
         let rt = self.clone();
         tokio::spawn(async move {
-            let _guard = Starting {
-                n: &rt,
-                id: &id,
-                epoch,
-            };
+            let guard = rt.starting(&id, epoch);
             if meta.cleanup_pending {
                 rt.delete_instance(&id).await?;
                 rt.clear_cleanup_pending(&id)?;
@@ -1012,13 +1023,23 @@ impl Native {
                     .await
                     .map_err(io::Error::other)??;
             }
-            rt.run_launch(&id, &meta, epoch).await
+            rt.run_launch(&meta, guard).await
         })
         .await
         .map_err(io::Error::other)?
     }
 
-    async fn run_launch(&self, id: &str, meta: &Meta, epoch: u64) -> io::Result<()> {
+    fn starting<'a>(&'a self, id: &'a str, epoch: u64) -> Starting<'a> {
+        Starting {
+            n: self,
+            id,
+            epoch,
+            recovering: false,
+        }
+    }
+
+    async fn run_launch(&self, meta: &Meta, mut guard: Starting<'_>) -> io::Result<()> {
+        let id = guard.id;
         if let Some(shares) = meta.cpu_shares_override {
             let config = self.read_bundle_config(
                 id,
@@ -1088,8 +1109,12 @@ impl Native {
         };
         let launcher = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
         drop(child);
-        wait_shim_publication(&d).await?;
-        let result = self.finish_launch(id, epoch).await;
+        if let Err(error) = wait_shim_publication(&d).await {
+            guard.recovering = true;
+            self.spawn_launch_recovery(id.into(), guard.epoch);
+            return Err(error);
+        }
+        let result = self.finish_launch(id, guard.epoch).await;
         if launcher.is_err() && result.is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -1099,18 +1124,30 @@ impl Native {
         result
     }
 
-    async fn recover_launch(self, id: String, epoch: u64) {
-        if let Err(error) = wait_shim_publication(&self.dir(&id)).await {
-            eprintln!("krab: recovering launch of {id}: {error}");
-            return;
-        }
-        let _guard = Starting {
-            n: &self,
-            id: &id,
-            epoch,
-        };
-        if let Err(error) = self.finish_launch(&id, epoch).await {
-            eprintln!("krab: recovering launch: {error}");
+    fn spawn_launch_recovery(&self, id: String, epoch: u64) {
+        tokio::spawn(Self::recover_launch(Arc::downgrade(&self.inner), id, epoch));
+    }
+
+    async fn recover_launch(inner: Weak<Inner>, id: String, epoch: u64) {
+        let mut reported = false;
+        while let Some(inner) = inner.upgrade() {
+            let runtime = Self { inner };
+            match wait_shim_publication(&runtime.dir(&id)).await {
+                Ok(()) => {
+                    let _guard = runtime.starting(&id, epoch);
+                    if let Err(error) = runtime.finish_launch(&id, epoch).await {
+                        eprintln!("krab: recovering launch of {id}: {error}");
+                    }
+                    return;
+                }
+                Err(error) if !reported => {
+                    eprintln!("krab: retrying recovery of {id}: {error}");
+                    reported = true;
+                }
+                Err(_) => {}
+            }
+            drop(runtime);
+            tokio::time::sleep(SHIM_PUBLICATION_RETRY).await;
         }
     }
 
@@ -3051,7 +3088,7 @@ mod tests {
 
         let n = Native::open(r.clone(), youki, None, r.join("missing-shim"), None).unwrap();
         let meta = n.meta(id).unwrap();
-        let err = n.run_launch(id, &meta, 0).await.unwrap_err();
+        let err = n.run_launch(&meta, n.starting(id, 0)).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
         assert_eq!(
@@ -3548,7 +3585,15 @@ mod tests {
             n.remove(id, true).await.unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), wait_shim_publication(&d))
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(n.lock()[id].starting);
         assert_eq!(n.meta(id).unwrap().state, "created");
         assert!(d.join(LAUNCH_MARKER).exists());
         fs::write(d.join("init.pid"), "42").unwrap();
@@ -3574,6 +3619,42 @@ mod tests {
         assert!(n.meta(id).unwrap().cleanup_pending);
         n.stop(id, 0).await.unwrap();
         assert!(!n.pod_cleanup_pending("default/p", "original"));
+        fs::remove_dir_all(r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_launch_retries_a_marker_open_error() {
+        let r = root("interrupted-launch-marker-error");
+        let open = || Native::new(&r, net::which("true").unwrap()).unwrap();
+        let id = "krab_default_p_c";
+        let n = open();
+        managed(&n, id, "created");
+        let d = n.dir(id);
+        fs::create_dir_all(&d).unwrap();
+        n.persist(&n.meta(id).unwrap()).unwrap();
+        let marker = d.join(LAUNCH_MARKER);
+        fs::create_dir(&marker).unwrap();
+        drop(n);
+
+        let n = open();
+        n.list().await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            n.remove(id, true).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        fs::remove_dir(&marker).unwrap();
+        drop(launch_guard(&d).unwrap());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while n.lock()[id].starting {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(n.meta(id).unwrap().state, "exited");
+        assert!(!marker.exists());
+        n.remove(id, true).await.unwrap();
         fs::remove_dir_all(r).unwrap();
     }
 
@@ -3683,7 +3764,9 @@ mod tests {
             .build()
             .unwrap();
         let epoch = n.lock()[id].epoch;
-        let err = rt.block_on(n.run_launch(id, &meta, epoch)).unwrap_err();
+        let err = rt
+            .block_on(n.run_launch(&meta, n.starting(id, epoch)))
+            .unwrap_err();
         assert!(err.to_string().contains("failed to start"), "{err}");
         let m = n.meta(id).unwrap();
         assert_eq!((m.state.as_str(), m.exit_code), ("exited", -1));
@@ -3717,7 +3800,9 @@ mod tests {
         managed(&n, id, "created");
         fs::create_dir_all(n.dir(id)).unwrap();
         let epoch = n.lock()[id].epoch;
-        n.run_launch(id, &n.meta(id).unwrap(), epoch).await.unwrap();
+        n.run_launch(&n.meta(id).unwrap(), n.starting(id, epoch))
+            .await
+            .unwrap();
 
         let m = n.meta(id).unwrap();
         assert_eq!((m.state.as_str(), m.exit_code, m.pid), ("exited", 137, 0));
@@ -3767,7 +3852,10 @@ test "$3" = delete && test -f "${0%/*}/allow-delete"
         n.persist(&n.meta(id).unwrap()).unwrap();
         let meta = n.meta(id).unwrap();
         let epoch = n.lock()[id].epoch;
-        let error = n.run_launch(id, &meta, epoch).await.unwrap_err();
+        let error = n
+            .run_launch(&meta, n.starting(id, epoch))
+            .await
+            .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EISDIR));
         let checkpoint = n.dir(id).join("meta.json");
         let persisted: Meta = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
@@ -3860,7 +3948,10 @@ fi
             let meta = n.meta(id).unwrap();
             assert!(!meta.cleanup_pending);
             let epoch = n.lock()[id].epoch;
-            let error = n.run_launch(id, &meta, epoch).await.unwrap_err();
+            let error = n
+                .run_launch(&meta, n.starting(id, epoch))
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("fixture cleanup blocked"));
             drop(n);
 

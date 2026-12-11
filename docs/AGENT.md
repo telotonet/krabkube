@@ -281,8 +281,10 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   even if the agent could not update the container checkpoint.
 - The native runtime checkpoints a launch before starting its shim. After an
   agent restart it keeps the pod network while it waits for the shim to
-  publish its identity. The runtime adopts a live shim or retries OCI cleanup
-  if the shim disappeared before recording an exit.
+  publish its identity. If the launch marker is inaccessible or the shim
+  takes more than ten seconds to publish, the runtime retries while keeping
+  the network reserved. It adopts a live shim or retries OCI cleanup if the
+  shim disappeared before recording an exit.
 - ConfigMap and Secret updates reach running pods in 1 to 3 minutes (not `subPath`, not env vars, as in kubelet).
 - With `--service-proxy`, `sessionAffinity: ClientIP` sticks ClusterIP connections to one endpoint for `sessionAffinityConfig.clientIP.timeoutSeconds` (default 10800 s) using kernel sets: the records survive rule reconciles and agent restarts, and reset when the endpoint is removed, the timeout changes or affinity is switched off, like kube-proxy's affinity tables.
 - The native runtime shares memory-backed `emptyDir` volumes across containers in a pod and honors positive `sizeLimit` values, mounted `noexec` with mode `1777` (`2770` and the group with `fsGroup`), like kubelet. Existing pods that use the legacy per-container layout keep it until they are recreated.
