@@ -84,6 +84,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Keep the OCI start failure fixture at `crates/krab-runtime/tests/fixtures/youki-start-failure.sh` executable. The shim test runs it directly as the OCI runtime.
+The Linux OCI cleanup integration test sets `KRAB_SHIM` in a child test process so the runtime sends shim commands to the built `krab` binary.
 
 ## License
 

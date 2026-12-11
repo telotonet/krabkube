@@ -164,6 +164,20 @@ esac
 
 #[tokio::test]
 async fn recovery_waits_for_an_oci_command_that_outlives_its_shim() {
+    let krab = env!("CARGO_BIN_EXE_krab");
+    if std::env::var_os("KRAB_SHIM").as_deref() != Some(krab.as_ref()) {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "recovery_waits_for_an_oci_command_that_outlives_its_shim",
+            ])
+            .env("KRAB_SHIM", krab)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
     let root = std::env::temp_dir().join(format!("krab-oci-recovery-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     exercise(&root.join("no-tty"), false).await;
