@@ -812,7 +812,7 @@ impl Native {
         sys::mount_overlay(&lower, &d.join("upper"), &d.join("work"), &rootfs)
     }
 
-    fn mount_rootfs_for_create(&self, id: &str, layers: &[String]) -> io::Result<()> {
+    fn mount_rootfs_guarded(&self, id: &str, layers: &[String]) -> io::Result<()> {
         let _gc = self
             .inner
             .image_volume_gc
@@ -913,12 +913,14 @@ impl Native {
             {
                 return Ok(());
             }
-            if e.meta.cleanup_pending {
+            if e.meta.cleanup_pending && expect.is_some() {
                 return Err(io::Error::other(format!(
                     "container {id} still needs cleanup after losing its shim"
                 )));
             }
-            self.mount_rootfs(&id, &e.meta.layers)?;
+            if !e.meta.cleanup_pending {
+                self.mount_rootfs(&id, &e.meta.layers)?;
+            }
             e.starting = true;
             if expect.is_some() {
                 e.meta.restart_count += 1;
@@ -936,6 +938,11 @@ impl Native {
                 id: &id,
                 epoch,
             };
+            if meta.cleanup_pending {
+                rt.delete_instance(&id).await?;
+                rt.clear_cleanup_pending(&id)?;
+                rt.mount_rootfs_guarded(&id, &meta.layers)?;
+            }
             if expect.is_none()
                 && let Some(n) = rt.inner.net.clone()
             {
@@ -1954,7 +1961,7 @@ impl Runtime for Native {
                 fs::create_dir_all(d.join(sub))?;
             }
             fs::set_permissions(d.join("bundle"), fs::Permissions::from_mode(0o700))?;
-            self.mount_rootfs_for_create(&id, &rec.layers)?;
+            self.mount_rootfs_guarded(&id, &rec.layers)?;
             let rootfs = self.rootfs(&id);
             let mut process = oci::merge(spec, &rec.config)?;
             let rd = |p| {
@@ -2114,9 +2121,7 @@ impl Runtime for Native {
     }
 
     async fn start(&self, id: &str) -> io::Result<()> {
-        if self.ensure_managed(id)?.cleanup_pending {
-            self.stop(id, 0).await?;
-        }
+        self.ensure_managed(id)?;
         self.launch(id, None).await
     }
 
@@ -3480,6 +3485,10 @@ base=${0%/*}
 printf '%s\n' "$3" >> "$base/calls"
 [ "$3" = delete ] || exit 32
 [ -f "$base/instance-live" ] || exit 0
+if [ -f "$base/hold-delete" ]; then
+    touch "$base/delete-started"
+    while [ -f "$base/hold-delete" ]; do sleep 0.02; done
+fi
 if [ -f "$base/reject-delete" ]; then
     echo "fixture cleanup blocked" >&2
     exit 31
@@ -3525,13 +3534,25 @@ fi
             assert!(m.cleanup_pending);
             assert!(n.pod_cleanup_pending("default/p", "original"));
             assert!(!n.pod_cleanup_pending("default/p", "replacement"));
-            assert!(
-                n.start(id)
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("fixture cleanup blocked")
-            );
+            let hold_delete = r.join("hold-delete");
+            fs::write(&hold_delete, "").unwrap();
+            let first_start = {
+                let n = n.clone();
+                tokio::spawn(async move { n.start(id).await })
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !r.join("delete-started").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let duplicate = n.start(id).await;
+            fs::remove_file(hold_delete).unwrap();
+            let first_error = first_start.await.unwrap().unwrap_err();
+            duplicate.unwrap();
+            assert!(first_error.to_string().contains("fixture cleanup blocked"));
+            assert!(!n.lock()[id].stopping);
             assert!(
                 n.stop(id, 0)
                     .await
