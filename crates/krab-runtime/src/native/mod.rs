@@ -983,19 +983,27 @@ impl Native {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if early.is_none() && pid == 0 {
-            if let Some(sp) = self.shim_alive(&d) {
-                unsafe {
-                    libc::kill(sp, libc::SIGKILL);
+        let shim_pid = match early {
+            None if pid > 0 => self.shim_alive(&d),
+            _ => None,
+        };
+        let Some(shim_pid) = shim_pid else {
+            let x = if let Some(x) = early.or_else(|| shim::read_exit(&d)) {
+                x
+            } else {
+                if pid <= 0
+                    && let Some(sp) = self.shim_alive(&d)
+                {
+                    unsafe {
+                        libc::kill(sp, libc::SIGKILL);
+                    }
                 }
-            }
-            let _ = self.youki_status(&["delete", "--force", &id]).await;
-            early = Some(shim::Exit {
-                code: -1,
-                finished_at: logfile::now_ts(),
-            });
-        }
-        if let Some(x) = early {
+                let _ = self.youki_status(&["delete", "--force", &id]).await;
+                shim::Exit {
+                    code: if pid > 0 { 137 } else { -1 },
+                    finished_at: logfile::now_ts(),
+                }
+            };
             let oom = x.code == 137 && oom_killed(&id);
             let mut g = self.lock();
             if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
@@ -1014,8 +1022,7 @@ impl Native {
                 "container {id} failed to start (exit code {}), see its logs",
                 x.code
             )));
-        }
-        let shim_pid = self.shim_alive(&d).unwrap_or(0);
+        };
         {
             let mut g = self.lock();
             if let Some(e) = g.get_mut(&id).filter(|e| e.epoch == epoch) {
@@ -1277,14 +1284,11 @@ async fn wait_pidfd(_pid: i32) -> bool {
 }
 
 async fn wait_exit(shim_pid: i32, dir: &Path) {
-    if shim_pid > 0 && wait_pidfd(shim_pid).await {
+    if wait_pidfd(shim_pid).await {
         return;
     }
     loop {
-        if shim::read_exit(dir).is_some() || (shim_pid > 0 && !pid_alive(shim_pid)) {
-            return;
-        }
-        if shim_pid <= 0 && !dir.exists() {
+        if shim::read_exit(dir).is_some() || !pid_alive(shim_pid) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -3293,6 +3297,50 @@ mod tests {
         assert!(err.to_string().contains("failed to start"), "{err}");
         let m = n.meta(id).unwrap();
         assert_eq!((m.state.as_str(), m.exit_code), ("exited", -1));
+        fs::remove_dir_all(&r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_with_pid_but_without_a_shim_records_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let r = root("lost-shim");
+        fs::create_dir_all(&r).unwrap();
+        let r = fs::canonicalize(r).unwrap();
+        let shim = r.join("shim");
+        fs::write(
+            &shim,
+            "#!/bin/sh\nwhile [ \"$1\" != --dir ]; do shift; done\nprintf '42\\n' > \"$2/pid\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+        let delete_log = r.join("delete");
+        let youki = r.join("youki-fake");
+        fs::write(
+            &youki,
+            "#!/bin/sh\n[ \"$3\" = delete ] && printf '%s\\n' \"$5\" >> \"${0%/*}/delete\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&youki, fs::Permissions::from_mode(0o700)).unwrap();
+        let n = Native::open(r.clone(), youki, None, shim, None).unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "created");
+        fs::create_dir_all(n.dir(id)).unwrap();
+        let epoch = n.lock()[id].epoch;
+        n.run_launch(id, &n.meta(id).unwrap(), epoch).await.unwrap();
+
+        let m = n.meta(id).unwrap();
+        assert_eq!((m.state.as_str(), m.exit_code, m.pid), ("exited", 137, 0));
+        let persisted: Meta =
+            serde_json::from_slice(&fs::read(n.dir(id).join("meta.json")).unwrap()).unwrap();
+        assert_eq!(
+            (persisted.state.as_str(), persisted.exit_code),
+            ("exited", 137)
+        );
+        assert_eq!(
+            fs::read_to_string(delete_log).unwrap(),
+            format!("{id}\n{id}\n")
+        );
         fs::remove_dir_all(&r).unwrap();
     }
 

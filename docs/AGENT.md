@@ -262,6 +262,9 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   deleted while the agent is running, the agent recreates it with the current
   readiness and pressure conditions.
 - Unused native images are removed when free disk drops under 15% (down to 25% free); images younger than 10 minutes are kept.
+- If a container has a PID but its shim disappears during native startup,
+  the runtime uses any recorded exit status. Otherwise it attempts to remove
+  the orphaned instance and records exit code 137 so the worker can reconcile it.
 - ConfigMap and Secret updates reach running pods in 1 to 3 minutes (not `subPath`, not env vars, as in kubelet).
 - With `--service-proxy`, `sessionAffinity: ClientIP` sticks ClusterIP connections to one endpoint for `sessionAffinityConfig.clientIP.timeoutSeconds` (default 10800 s) using kernel sets: the records survive rule reconciles and agent restarts, and reset when the endpoint is removed, the timeout changes or affinity is switched off, like kube-proxy's affinity tables.
 - The native runtime shares memory-backed `emptyDir` volumes across containers in a pod and honors positive `sizeLimit` values, mounted `noexec` with mode `1777` (`2770` and the group with `fsGroup`), like kubelet. Existing pods that use the legacy per-container layout keep it until they are recreated.
