@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -193,7 +194,50 @@ fn reap(pid: i32, code: &mut Option<i64>) {
     }
 }
 
-fn run(a: &Args) -> io::Result<Exit> {
+pub(super) const OCI_LOCK: &str = "oci.lock";
+
+fn guarded_oci(a: &Args, operation: &str) -> io::Result<Command> {
+    let guard = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(a.dir.join(OCI_LOCK))?;
+    guard.lock()?;
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .args(["shim", "--wait-oci", &guard.as_raw_fd().to_string()])
+        .arg(&a.youki)
+        .arg("--root")
+        .arg(&a.root)
+        .arg(operation);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(guard.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(command)
+}
+
+fn wait_oci(args: &[String]) -> i32 {
+    let [fd, youki, args @ ..] = args else {
+        return 2;
+    };
+    let Ok(fd) = fd.parse::<RawFd>() else {
+        return 2;
+    };
+    if fd < 3 || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return 2;
+    }
+    Command::new(youki)
+        .args(args)
+        .status()
+        .map_or(1, |status| status_code(status) as i32)
+}
+
+fn run(a: &Args, youki: impl Fn(&str) -> io::Result<Command>) -> io::Result<Exit> {
     let mut log = LogWriter::open(&a.log, a.log_max)?;
     let (or, ow) = io::pipe()?;
     let (er, ew) = io::pipe()?;
@@ -203,15 +247,9 @@ fn run(a: &Args) -> io::Result<Exit> {
     } else {
         (Stdio::null(), None)
     };
-    let youki = || {
-        let mut c = Command::new(&a.youki);
-        c.arg("--root").arg(&a.root);
-        c
-    };
     let pidfile = a.dir.join("pid");
     if a.tty {
-        let mut child = youki()
-            .arg("run")
+        let mut child = youki("run")?
             .arg("--bundle")
             .arg(&a.bundle)
             .arg("--pid-file")
@@ -224,13 +262,12 @@ fn run(a: &Args) -> io::Result<Exit> {
         pump(&mut log, [Some(or), Some(er)], || {
             matches!(child.try_wait(), Ok(Some(_)))
         });
-        return child
-            .wait()
-            .map(|status| Exit::new(status_code(status), false));
+        let status = child.wait()?;
+        let cleanup_pending = !status.success() && !pidfile.try_exists()?;
+        return Ok(Exit::new(status_code(status), cleanup_pending));
     }
     let init_pidfile = a.dir.join("init.pid");
-    let st = youki()
-        .arg("create")
+    let st = youki("create")?
         .arg("--bundle")
         .arg(&a.bundle)
         .arg("--pid-file")
@@ -246,22 +283,27 @@ fn run(a: &Args) -> io::Result<Exit> {
         .filter(|p| *p > 0);
     let started = st.success()
         && pid.is_some()
-        && youki()
-            .arg("start")
-            .arg(&a.id)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+        && youki("start")
+            .and_then(|mut command| {
+                command
+                    .arg(&a.id)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+            })
             .is_ok_and(|s| s.success())
         && fs::rename(init_pidfile, pidfile).is_ok();
     let Some(pid) = pid.filter(|_| started) else {
-        let removed = youki()
-            .args(["delete", "--force", &a.id])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+        let removed = youki("delete")
+            .and_then(|mut command| {
+                command
+                    .args(["--force", &a.id])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+            })
             .is_ok_and(|s| s.success());
         pump(&mut log, [Some(or), Some(er)], || true);
         return Ok(Exit::new(
@@ -294,6 +336,11 @@ fn set_subreaper() {
 fn set_subreaper() {}
 
 pub fn main(args: &[String]) -> i32 {
+    if let Some((flag, rest)) = args.split_first()
+        && flag == "--wait-oci"
+    {
+        return wait_oci(rest);
+    }
     let (args, launch_guard) = match args.split_last() {
         Some((flag, rest)) if flag == "--launch-guard" => (rest, true),
         _ => (args, false),
@@ -329,7 +376,8 @@ pub fn main(args: &[String]) -> i32 {
     {
         return 1;
     }
-    let exit = run(&a).unwrap_or_else(|_| Exit::new(-1, true));
+    let exit =
+        run(&a, |operation| guarded_oci(&a, operation)).unwrap_or_else(|_| Exit::new(-1, true));
     if write_exit(&a.dir, &exit).is_err() {
         return 1;
     }
@@ -382,7 +430,12 @@ mod tests {
             id: "krab_default_p_c".into(),
             ..Default::default()
         };
-        let exit = run(&args).unwrap();
+        let command = |operation: &str| {
+            let mut command = Command::new(&args.youki);
+            command.arg("--root").arg(&args.root).arg(operation);
+            Ok(command)
+        };
+        let exit = run(&args, command).unwrap();
         assert_eq!(exit.code, 1);
         assert!(exit.cleanup_pending);
         assert!(d.join("start-failed").exists());
@@ -391,7 +444,7 @@ mod tests {
         assert_eq!(read_exit(&d), Some(exit));
 
         fs::write(d.join("allow-delete"), "").unwrap();
-        let exit = run(&args).unwrap();
+        let exit = run(&args, command).unwrap();
         assert_eq!(exit.code, 1);
         assert!(!exit.cleanup_pending);
         fs::remove_dir_all(d).unwrap();

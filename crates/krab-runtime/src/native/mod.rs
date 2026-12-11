@@ -221,6 +221,25 @@ async fn wait_shim_publication(dir: &Path) -> io::Result<()> {
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "krab shim did not publish its PID"))?
 }
 
+fn try_cleanup_guard(dir: &Path) -> io::Result<Option<fs::File>> {
+    let guard = match fs::File::options()
+        .write(true)
+        .open(dir.join(shim::OCI_LOCK))
+    {
+        Ok(guard) => guard,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match guard.try_lock() {
+        Ok(()) => Ok(Some(guard)),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "waiting for the shim's OCI command to finish",
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 fn overlay_whiteout(p: &Path, w: layer::Whiteout) -> io::Result<()> {
     match w {
         layer::Whiteout::File => sys::whiteout(p),
@@ -542,8 +561,9 @@ impl Native {
             let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
         }
         for id in &ids {
-            self.wait_not_running(id, Duration::from_secs(5)).await;
-            let _ = self.youki_status(&["delete", "--force", id]).await;
+            if self.wait_not_running(id, Duration::from_secs(5)).await {
+                let _ = self.delete_instance(id).await;
+            }
         }
         if let Some(n) = self.inner.net.clone() {
             let _ = tokio::task::spawn_blocking(move || n.shutdown()).await;
@@ -595,7 +615,9 @@ impl Native {
                 m.finished_at = logfile::now_ts();
                 m.pid = 0;
                 m.cleanup_pending = true;
-                if self.persist(&m).is_ok() {
+                if self.persist(&m).is_ok()
+                    && let Ok(_guard) = try_cleanup_guard(&d.path())
+                {
                     let youki = |args: &[&str]| {
                         std::process::Command::new(&self.inner.youki)
                             .arg("--root")
@@ -732,6 +754,19 @@ impl Native {
     }
 
     async fn delete_instance(&self, id: &str) -> io::Result<()> {
+        let dir = self.dir(id);
+        let _guard = match try_cleanup_guard(&dir) {
+            Ok(guard) => guard,
+            Err(error) => {
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && dir.join("pid").exists()
+                    && self.meta(id).is_ok_and(|meta| meta.tty)
+                {
+                    let _ = self.youki_status(&["kill", id, "SIGKILL"]).await;
+                }
+                return Err(error);
+            }
+        };
         let output = self
             .youki_status(&["delete", "--force", id])
             .await
@@ -1070,8 +1105,11 @@ impl Native {
                 )?;
             }
         }
-        let _ = self.youki_status(&["delete", "--force", id]).await;
         let d = self.dir(id);
+        {
+            let _guard = try_cleanup_guard(&d)?;
+            let _ = self.youki_status(&["delete", "--force", id]).await;
+        }
         for f in ["pid", "init.pid", "exit", "shim.pid"] {
             if let Err(error) = fs::remove_file(d.join(f))
                 && error.kind() != io::ErrorKind::NotFound
@@ -3541,19 +3579,29 @@ mod tests {
         meta.labels.insert("krab.io/uid".into(), "original".into());
         fs::create_dir_all(n.dir(id)).unwrap();
         n.persist(&meta).unwrap();
+        let guard = fs::File::create(n.dir(id).join(shim::OCI_LOCK)).unwrap();
+        guard.lock().unwrap();
         drop(n);
 
-        let n = open("false");
+        let n = open("true");
         let m = n.meta(id).unwrap();
         assert_eq!((m.state.as_str(), m.exit_code, m.pid), ("exited", 137, 0));
         assert!(n.pod_cleanup_pending("default/p", "original"));
-        assert!(n.stop(id, 0).await.is_err());
-        assert!(n.remove(id, false).await.is_err());
+        assert_eq!(
+            n.stop(id, 0).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            n.remove(id, false).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(n.dir(id).join("meta.json").exists());
         drop(n);
 
         let n = open("true");
         assert!(n.meta(id).unwrap().cleanup_pending);
+        assert!(n.pod_cleanup_pending("default/p", "original"));
+        drop(guard);
         n.stop(id, 0).await.unwrap();
         assert!(!n.pod_cleanup_pending("default/p", "original"));
         assert!(!open("false").meta(id).unwrap().cleanup_pending);
