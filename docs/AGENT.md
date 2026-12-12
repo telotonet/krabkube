@@ -460,8 +460,9 @@ that publish a nodePort are covered too.
 The agent rotates a `serviceAccountToken` for each path it provides in a
 projected volume. If a later source supplies the same path, its value takes
 precedence. If that source stops supplying the path, the agent requests a fresh
-token when it refreshes the projection. Rotated token files retain the
-volume's `fsGroup` and group-read access.
+token when it refreshes the projection. Each refresh applies the current source's
+file mode along with its contents. Token files use the projected volume's
+`defaultMode` and retain group-read access for its `fsGroup`.
 
 ## Limitations
 

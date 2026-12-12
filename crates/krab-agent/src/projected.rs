@@ -1,4 +1,5 @@
 use crate::client::Client;
+use krab_controllers::kubelet::spec::{PUBLISHED_PROJECTION, projected_volume_key};
 use krab_controllers::util::{self, name, ns, s, uid};
 use krab_runtime::policy::rel_path_ok;
 use krab_store::MemStore;
@@ -118,28 +119,28 @@ fn encode_bundle(certs: BTreeSet<Vec<u8>>) -> Vec<u8> {
     bundle
 }
 
-fn put_cm(
+fn put_projection(
     store: &MemStore,
-    namespace: &str,
-    cm_name: &str,
+    key: &str,
     data: Map<String, Value>,
     bin: Map<String, Value>,
+    modes: BTreeMap<String, u64>,
 ) {
-    let key = format!("configmaps/{namespace}/{cm_name}");
-    let obj = json!({
-        "apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": cm_name, "namespace": namespace},
-        "data": data, "binaryData": bin
-    });
-    if util::get(store, &key).is_some() {
-        util::update(store, &key, |c| {
-            let changed = c["data"] != obj["data"] || c["binaryData"] != obj["binaryData"];
-            c["data"] = obj["data"].clone();
-            c["binaryData"] = obj["binaryData"].clone();
+    let obj = json!({"data": data, "binaryData": bin, "modes": modes});
+    if util::get(store, key).is_some() {
+        util::update(store, key, |current| {
+            let changed = ["data", "binaryData", "modes"]
+                .iter()
+                .any(|field| current[field] != obj[field]);
+            if changed {
+                for field in ["data", "binaryData", "modes"] {
+                    current[field] = obj[field].clone();
+                }
+            }
             changed
         });
     } else {
-        util::create(store, &key, obj);
+        util::create(store, key, obj);
     }
 }
 
@@ -653,20 +654,19 @@ impl Projector {
                             ));
                         }
                     }
-                    let items: Vec<(String, String)> = match body["items"].as_array() {
+                    let items: Vec<_> = match body["items"].as_array() {
                         Some(items) => items
                             .iter()
-                            .map(|i| (s(i, "/key").to_string(), s(i, "/path").to_string()))
+                            .map(|i| (s(i, "/key"), s(i, "/path"), i["mode"].as_u64()))
                             .collect(),
-                        None => all.iter().map(|(k, _)| (k.clone(), k.clone())).collect(),
+                        None => all
+                            .iter()
+                            .map(|(key, _)| (key.as_str(), key.as_str(), None))
+                            .collect(),
                     };
-                    for (k, p) in items {
-                        if let Some((_, b)) = all.iter().find(|(n, _)| *n == k) {
-                            let mode = body["items"]
-                                .as_array()
-                                .and_then(|a| a.iter().find(|i| s(i, "/key") == k))
-                                .and_then(|i| i["mode"].as_u64());
-                            files.insert(p, Projection::Bytes(b.clone(), mode));
+                    for (key, path, mode) in items {
+                        if let Some((_, bytes)) = all.iter().find(|(name, _)| name == key) {
+                            files.insert(path.to_string(), Projection::Bytes(bytes.clone(), mode));
                         }
                     }
                 } else if let Some(bytes) = bundles.remove(&i) {
@@ -704,9 +704,9 @@ impl Projector {
                 .into_iter()
                 .filter(|path| matches!(files.get(*path), Some(Projection::Bytes(..))))
                 .collect();
-            let cm = format!("krab-proj-{pod_uid}-{vname}");
+            let projection_key = projected_volume_key(&namespace, &pod_uid, &vname);
             let current = if refresh && !deferred {
-                util::get(store, &format!("configmaps/{namespace}/{cm}"))
+                util::get(store, &projection_key)
             } else {
                 None
             };
@@ -776,9 +776,7 @@ impl Projector {
             if missing_token {
                 continue;
             }
-            let data_keys: Vec<String> = data.keys().cloned().collect();
-            let bin_keys: Vec<String> = bin.keys().cloned().collect();
-            put_cm(store, &namespace, &cm, data, bin);
+            put_projection(store, &projection_key, data, bin, modes);
             if !shadowed.is_empty() || !token_states.is_empty() {
                 let mut g = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
                 for path in shadowed {
@@ -789,32 +787,22 @@ impl Projector {
             if refresh && !deferred {
                 continue;
             }
-            let mode = v["projected"]["defaultMode"].clone();
-            let mut src =
-                json!({"name": cm, "defaultMode": if mode.is_null() { json!(420) } else { mode }});
-            if !modes.is_empty() {
-                let keys = data_keys.iter().chain(bin_keys.iter());
-                src["items"] = keys
-                    .map(|k| match modes.get(k) {
-                        Some(m) => json!({"key": k, "path": k, "mode": m}),
-                        None => json!({"key": k, "path": k}),
-                    })
-                    .collect();
-            }
+            let mode = v["projected"]["defaultMode"].as_u64().unwrap_or(0o644);
+            let published = json!({"name": vname, PUBLISHED_PROJECTION: {"defaultMode": mode}});
             if deferred {
                 util::update(store, &pod_key, |p| {
                     uid(p) == pod_uid
                         && p["spec"]["volumes"].as_array_mut().is_some_and(|vs| {
                             vs.iter_mut().any(|x| {
                                 s(x, "/name") == vname && x["projected"].is_object() && {
-                                    *x = json!({"name": vname, "configMap": src.clone()});
+                                    *x = published.clone();
                                     true
                                 }
                             })
                         })
                 });
             } else {
-                *v = json!({"name": vname, "configMap": src});
+                *v = published;
             }
         }
     }
@@ -836,7 +824,7 @@ impl Projector {
         for k in orphaned {
             util::delete(store, &k);
         }
-        let prefix = format!("configmaps/{}/krab-proj-{pod_uid}-", ns(pod));
+        let prefix = projected_volume_key(ns(pod), pod_uid, "");
         for (k, _) in store.list(&prefix).items {
             util::delete(store, &k);
         }
@@ -922,8 +910,8 @@ impl Projector {
                 if write_rotated_token(&dir, &t, &token).is_err() {
                     continue;
                 }
-                let cm = format!("configmaps/{}/krab-proj-{}-{}", t.namespace, t.uid, t.vol);
-                util::update(&store, &cm, |c| {
+                let projection_key = projected_volume_key(&t.namespace, &t.uid, &t.vol);
+                util::update(&store, &projection_key, |c| {
                     c["data"][&t.path] = json!(token);
                     true
                 });
@@ -1211,15 +1199,14 @@ pub(super) mod tests {
         let mut pod = trust_bundle_pod(false);
         pod["spec"]["securityContext"]["fsGroup"] = json!(2000);
         crate::mirror::admit(&store, &proj, pod.clone()).await;
-        let key = "configmaps/d/krab-proj-u1-cfg";
+        let key = "projectedvolumes/d/u1/cfg";
         assert_eq!(
             util::get(&store, key).unwrap()["data"]["certs/root.pem"],
             pem
         );
-        let mounted = util::get(&store, "pods/d/p").unwrap();
         assert_eq!(
-            mounted["spec"]["volumes"][0]["configMap"]["items"][0]["mode"],
-            0o600,
+            util::get(&store, key).unwrap()["modes"]["certs/root.pem"],
+            0o600
         );
 
         api.unavailable.lock().unwrap().push(path.into());
@@ -1249,7 +1236,7 @@ pub(super) mod tests {
         let (dir, client, api) = api_fixture().await;
         let store = MemStore::new(1 << 20, 16);
         let proj = Projector::new(client, dir.path().join("proj"));
-        let key = "configmaps/d/krab-proj-u1-cfg";
+        let key = "projectedvolumes/d/u1/cfg";
         let mut optional = trust_bundle_pod(true);
         proj.prepare(&store, &mut optional).await;
         assert!(util::get(&store, key).is_none());
@@ -1308,7 +1295,7 @@ pub(super) mod tests {
         let store = MemStore::new(1 << 20, 16);
         let proj = Projector::new(client, dir.path().join("proj"));
         let read = || {
-            util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap()["data"]["certs/root.pem"]
+            util::get(&store, "projectedvolumes/d/u1/cfg").unwrap()["data"]["certs/root.pem"]
                 .clone()
         };
         let mut pod = trust_bundle_pod(true);
@@ -1360,7 +1347,7 @@ pub(super) mod tests {
         let reject = krab_controllers::kubelet::spec::PROJECTION_REJECT;
         assert_eq!(volume[reject], "PodCertificate projection is unsupported");
         assert!(volume["projected"].is_object());
-        assert!(util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none());
+        assert!(util::get(&store, "projectedvolumes/d/u1/cfg").is_none());
         assert_eq!(token_posts(&api), 0);
     }
 
@@ -1459,7 +1446,7 @@ pub(super) mod tests {
         ]);
         crate::mirror::admit(&store, &proj, pod).await;
         assert_eq!(token_posts(&api), 2, "each source issues its own token");
-        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").expect("published volume");
+        let cm = util::get(&store, "projectedvolumes/d/u1/cfg").expect("published volume");
         assert_eq!(cm["data"]["first"], "tok-1");
         assert_eq!(cm["data"]["second"], "tok-1");
         {
@@ -1514,9 +1501,11 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn only_visible_projected_tokens_are_rotated() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
         let (dir, client, api) = api_fixture().await;
         let source_key = "/api/v1/namespaces/d/configmaps/overlay";
-        let cm_key = "configmaps/d/krab-proj-u1-cfg";
+        let cm_key = "projectedvolumes/d/u1/cfg";
         api.objects
             .lock()
             .unwrap()
@@ -1524,10 +1513,14 @@ pub(super) mod tests {
         let store = MemStore::new(1 << 20, 16);
         let proj = Projector::new(client, dir.path().join("proj"));
         let mut pod = proj_pod();
+        let gid = dir.path().metadata().unwrap().gid();
+        pod["spec"]["securityContext"]["fsGroup"] = json!(gid);
+        pod["spec"]["volumes"][0]["projected"]["defaultMode"] = json!(0o400);
         pod["spec"]["volumes"][0]["projected"]["sources"] = json!([
             {"serviceAccountToken": {"path": "first"}},
             {"serviceAccountToken": {"path": "second"}},
-            {"configMap": {"name": "overlay", "optional": true}}
+            {"configMap": {"name": "overlay", "optional": true,
+                "items": [{"key": "first", "path": "first", "mode": 0o644}]}}
         ]);
         crate::mirror::admit(&store, &proj, pod).await;
         assert_eq!(
@@ -1537,12 +1530,28 @@ pub(super) mod tests {
         assert!(!proj.tokens.lock().unwrap().contains_key("u1/cfg/first"));
         assert!(proj.tokens.lock().unwrap().contains_key("u1/cfg/second"));
         assert_eq!(token_posts(&api), 1);
+        let mounted = util::get(&store, "pods/d/p").unwrap();
+        let root = dir.path().join("proj");
+        let file = root.join("u1/cfg/first");
+        let assert_mounted = |bytes: &[u8], mode| {
+            krab_controllers::kubelet::spec::prepare_volumes(&store, &mounted, &root, &[], false)
+                .unwrap();
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+            let meta = file.metadata().unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, mode);
+            assert_eq!(meta.gid(), gid);
+        };
+        assert_mounted(b"overlay", 0o644);
 
         let scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
         api.objects.lock().unwrap().remove(source_key);
         proj.convert(&store, &mut scratch.clone(), true).await;
         assert_eq!(util::get(&store, cm_key).unwrap()["data"]["first"], "tok-1");
         assert!(proj.tokens.lock().unwrap().contains_key("u1/cfg/first"));
+        assert_eq!(token_posts(&api), 2);
+        assert_mounted(b"tok-1", 0o440);
+        proj.convert(&store, &mut scratch.clone(), true).await;
+        assert_mounted(b"tok-1", 0o440);
         assert_eq!(token_posts(&api), 2);
 
         api.objects
@@ -1556,6 +1565,7 @@ pub(super) mod tests {
         assert!(!proj.tokens.lock().unwrap().contains_key("u1/cfg/first"));
         assert!(proj.tokens.lock().unwrap().contains_key("u1/cfg/second"));
         assert_eq!(token_posts(&api), 2);
+        assert_mounted(&[0xff], 0o644);
     }
 
     #[tokio::test]
@@ -1591,7 +1601,7 @@ pub(super) mod tests {
         let proj = Projector::new(client, dir.path().join("proj"));
         crate::mirror::admit(&store, &proj, proj_pod()).await;
         assert!(
-            util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none(),
+            util::get(&store, "projectedvolumes/d/u1/cfg").is_none(),
             "an unresolved projection must not publish a synthetic ConfigMap"
         );
         let stored = util::get(&store, "pods/d/p").unwrap();
@@ -1603,27 +1613,21 @@ pub(super) mod tests {
             .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
         let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
         proj.convert(&store, &mut scratch, true).await;
-        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        let cm = util::get(&store, "projectedvolumes/d/u1/cfg").unwrap();
         assert_eq!(cm["data"]["k"], "v");
         assert_eq!(cm["data"]["token"], "tok-1");
         assert_eq!(token_posts(&api), 1);
         let stored = util::get(&store, "pods/d/p").unwrap();
         let vol = &stored["spec"]["volumes"][0];
-        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
-        let item = vol["configMap"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|i| i["key"] == "k")
-            .unwrap();
-        assert_eq!(item["mode"], 384);
+        assert!(vol[PUBLISHED_PROJECTION].is_object());
+        assert_eq!(cm["modes"]["k"], 0o600);
         api.objects
             .lock()
             .unwrap()
             .remove("/api/v1/namespaces/d/configmaps/late");
         let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
         proj.convert(&store, &mut scratch, true).await;
-        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        let cm = util::get(&store, "projectedvolumes/d/u1/cfg").unwrap();
         assert_eq!(cm["data"]["k"], "v");
         assert_eq!(cm["data"]["token"], "tok-1");
         assert_eq!(token_posts(&api), 1);
@@ -1643,7 +1647,7 @@ pub(super) mod tests {
         let proj = Projector::new(client, dir.path().join("proj"));
         crate::mirror::admit(&store, &proj, proj_pod()).await;
         assert!(
-            util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none(),
+            util::get(&store, "projectedvolumes/d/u1/cfg").is_none(),
             "a failed token request must not publish a ConfigMap without the credential"
         );
         let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
@@ -1658,8 +1662,7 @@ pub(super) mod tests {
         *api.disconnect.lock().unwrap() = None;
         let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
         proj.convert(&store, &mut scratch, true).await;
-        let cm =
-            util::get(&store, "configmaps/d/krab-proj-u1-cfg").expect("published after recovery");
+        let cm = util::get(&store, "projectedvolumes/d/u1/cfg").expect("published after recovery");
         assert_eq!(cm["data"]["token"], "tok-1");
         assert_eq!(cm["data"]["k"], "v");
         assert_eq!(
@@ -1668,7 +1671,7 @@ pub(super) mod tests {
             "a deferred volume issues its token on retry"
         );
         let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
-        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        assert!(vol[PUBLISHED_PROJECTION].is_object());
         assert!(
             proj.tokens.lock().unwrap().contains_key("u1/cfg/token"),
             "the issued token must be tracked for rotation"
@@ -1685,7 +1688,7 @@ pub(super) mod tests {
         let store = MemStore::new(1 << 20, 16);
         let proj = Projector::new(client, dir.path().join("proj"));
         crate::mirror::admit(&store, &proj, proj_pod()).await;
-        let key = "configmaps/d/krab-proj-u1-cfg";
+        let key = "projectedvolumes/d/u1/cfg";
         assert_eq!(util::get(&store, key).unwrap()["data"]["token"], "tok-1");
         util::delete(&store, key);
         let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
@@ -1724,7 +1727,7 @@ pub(super) mod tests {
         let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
         proj.convert(&store, &mut scratch, true).await;
         let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
-        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        assert!(vol[PUBLISHED_PROJECTION].is_object());
         assert!(
             vol.get(reject).is_none(),
             "a resolved projection must drop the rejection"
@@ -1751,7 +1754,7 @@ pub(super) mod tests {
             vol.get(reject).is_none(),
             "a transient failure must not claim the source is missing"
         );
-        assert!(util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none());
+        assert!(util::get(&store, "projectedvolumes/d/u1/cfg").is_none());
         assert_eq!(token_posts(&api), 0, "the deferred volume issues no token");
         api.unavailable.lock().unwrap().clear();
         api.objects
@@ -1761,7 +1764,7 @@ pub(super) mod tests {
         let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
         proj.convert(&store, &mut scratch, true).await;
         let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
-        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        assert!(vol[PUBLISHED_PROJECTION].is_object());
     }
 
     #[tokio::test]
@@ -1786,7 +1789,7 @@ pub(super) mod tests {
             "a missing item key must fail the volume with the reason the kubelet reports"
         );
         assert!(
-            util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none(),
+            util::get(&store, "projectedvolumes/d/u1/cfg").is_none(),
             "a rejected projection must not publish a synthetic ConfigMap"
         );
         api.objects.lock().unwrap().insert(
@@ -1796,9 +1799,9 @@ pub(super) mod tests {
         let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
         proj.convert(&store, &mut scratch, true).await;
         let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
-        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        assert!(vol[PUBLISHED_PROJECTION].is_object());
         assert!(vol.get(reject).is_none());
-        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        let cm = util::get(&store, "projectedvolumes/d/u1/cfg").unwrap();
         assert_eq!(cm["data"]["a"], "x");
     }
 
@@ -1863,9 +1866,9 @@ pub(super) mod tests {
         ]);
         crate::mirror::admit(&store, &proj, pod).await;
         let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
-        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
+        assert!(vol[PUBLISHED_PROJECTION].is_object());
         assert!(vol.get(reject).is_none());
-        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        let cm = util::get(&store, "projectedvolumes/d/u1/cfg").unwrap();
         assert_eq!(cm["data"]["k"], "v");
         assert!(cm["data"].get("g").is_none());
     }
@@ -1886,8 +1889,8 @@ pub(super) mod tests {
             json!([{"configMap": {"name": "late", "items": [{"key": "b", "path": "b"}]}}]);
         crate::mirror::admit(&store, &proj, pod).await;
         let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
-        assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
-        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").unwrap();
+        assert!(vol[PUBLISHED_PROJECTION].is_object());
+        let cm = util::get(&store, "projectedvolumes/d/u1/cfg").unwrap();
         assert_eq!(cm["binaryData"]["b"], encode_b64(&raw));
     }
 
@@ -1908,7 +1911,7 @@ pub(super) mod tests {
             json!("unsupported fieldPath: spec.podIP"),
             "an unknown field path must fail the volume with the kubelet's message"
         );
-        assert!(util::get(&store, "configmaps/d/krab-proj-u1-cfg").is_none());
+        assert!(util::get(&store, "projectedvolumes/d/u1/cfg").is_none());
         let store = MemStore::new(1 << 20, 16);
         let proj = Projector::new(client, dir.path().join("proj2"));
         let mut pod = proj_pod();
@@ -1939,7 +1942,7 @@ pub(super) mod tests {
             ]}}
         ]);
         crate::mirror::admit(&store, &proj, pod).await;
-        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").expect("published");
+        let cm = util::get(&store, "projectedvolumes/d/u1/cfg").expect("published");
         assert_eq!(cm["data"]["app"], "prod");
         assert_eq!(
             cm["data"]["none"], "",
@@ -1958,23 +1961,34 @@ pub(super) mod tests {
             {"downwardAPI": {"items": [{"path": "ns", "fieldRef": {"fieldPath": "metadata.namespace"}}]}}
         ]);
         crate::mirror::admit(&store, &proj, pod).await;
-        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").expect("published");
+        let cm = util::get(&store, "projectedvolumes/d/u1/cfg").expect("published");
         assert_eq!(cm["data"]["ns"], "d");
         assert!(cm["data"].get("x").is_none());
         let stored = util::get(&store, "pods/d/p").unwrap();
-        assert!(stored["spec"]["volumes"][0]["configMap"].is_object());
+        assert!(stored["spec"]["volumes"][0][PUBLISHED_PROJECTION].is_object());
         assert_eq!(token_posts(&api), 0);
     }
 
     #[test]
-    fn local_configmap_roundtrip() {
+    fn local_projection_roundtrip() {
         let st = MemStore::new(1 << 20, 16);
         let mut d = Map::new();
         d.insert("token".into(), json!("t1"));
-        put_cm(&st, "d", "krab-proj-u-v", d.clone(), Map::new());
+        let key = projected_volume_key("d", "u", "v");
+        let modes = BTreeMap::from([("token".into(), 0o600)]);
+        put_projection(&st, &key, d.clone(), Map::new(), modes);
         d.insert("token".into(), json!("t2"));
-        put_cm(&st, "d", "krab-proj-u-v", d, Map::new());
-        let c = util::get(&st, "configmaps/d/krab-proj-u-v").unwrap();
+        put_projection(&st, &key, d.clone(), Map::new(), BTreeMap::new());
+        let c = util::get(&st, &key).unwrap();
         assert_eq!(c["data"]["token"], "t2");
+        assert!(c["modes"]["token"].is_null());
+        put_projection(
+            &st,
+            &key,
+            d,
+            Map::new(),
+            BTreeMap::from([("token".into(), 0o400)]),
+        );
+        assert_eq!(util::get(&st, &key).unwrap()["modes"]["token"], 0o400);
     }
 }

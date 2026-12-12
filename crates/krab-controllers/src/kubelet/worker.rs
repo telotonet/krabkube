@@ -1,8 +1,9 @@
 use super::probe::{self, Kind};
 use super::spec::{
-    Ctx, SPEC_HASH, VolSrc, container_oom_score_adj, container_spec_with_volume_paths, cpu_shares,
-    default_pull_policy, forbidden_sysctl, has_pod_certificate, memory_limit, nano_cpu_limit,
-    prepare_volume_sources, pull_credentials, real_dir, spec_hash, uid_ok,
+    Ctx, PUBLISHED_PROJECTION, SPEC_HASH, VolSrc, container_oom_score_adj,
+    container_spec_with_volume_paths, cpu_shares, default_pull_policy, forbidden_sysctl,
+    has_pod_certificate, memory_limit, nano_cpu_limit, prepare_volume_sources, pull_credentials,
+    real_dir, spec_hash, uid_ok,
 };
 use super::{PodGateRequest, RunningRegular, Shared, critical_pod};
 use crate::util::{self, name, ns, quantity, s, set_condition, terminating, uid};
@@ -1251,8 +1252,11 @@ impl<R: Runtime> Worker<R> {
         }
         self.vols_synced = Instant::now();
         let has = self.pod["spec"]["volumes"].as_array().is_some_and(|v| {
-            v.iter()
-                .any(|x| x["configMap"].is_object() || x["secret"].is_object())
+            v.iter().any(|x| {
+                x["configMap"].is_object()
+                    || x["secret"].is_object()
+                    || x[PUBLISHED_PROJECTION].is_object()
+            })
         });
         let mem_lost = self.shared_tmpfs
             && krab_runtime::subpath::systemd_empty_dir()

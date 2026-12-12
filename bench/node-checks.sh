@@ -49,6 +49,7 @@ until [[ "$(kc get namespace $NS -o jsonpath='{.status.phase}' 2>/dev/null)" == 
 done
 kc -n $NS create configmap cm1 --from-literal=k=cmval --from-literal=a=aval >/dev/null
 kc -n $NS create secret generic sec1 --from-literal=k=secval --from-literal=pw=s3cret >/dev/null
+kc -n $NS create configmap token-overlay --from-literal=first=overlay >/dev/null
 
 pod() {
   local name=$1 policy=$2 extra=$3 cmd=$4 more=${5:-}
@@ -117,13 +118,24 @@ pod p-token-group Never '  automountServiceAccountToken: false
       defaultMode: 0400
       sources:
       - serviceAccountToken: {path: first, audience: first}
-      - serviceAccountToken: {path: second, audience: second}' '["sh","-ec"]' '    args:
+      - serviceAccountToken: {path: second, audience: second}
+      - configMap: {name: token-overlay, optional: true, items: [{key: first, path: first, mode: 0644}]}' '["sh","-ec"]' '    args:
     - |
+      test "$(cat /tokens/first)" = overlay
+      test "$(stat -c %g:%a /tokens/first)" = 2000:644
+      echo overlay-ready
+      for _ in $(seq 180); do
+        if [ "$(stat -c %g:%a /tokens/first 2>/dev/null)" = 2000:440 ]; then
+          break
+        fi
+        sleep 1
+      done
       for path in /tokens/first /tokens/second; do
         test -s "$path"
         test "$(stat -c %g:%a "$path")" = 2000:440
         cat "$path" >/dev/null
       done
+      ! grep -qx overlay /tokens/first
     volumeMounts:
     - {name: tokens, mountPath: /tokens}'
 pod p-tmpfs Never '  volumes:
@@ -153,6 +165,12 @@ pod p-ignore Always '  terminationGracePeriodSeconds: 4' '["sh","-c","trap \"\" 
 
 sleep 14
 EARLY_READY=$(jp p-ready-http '{.status.containerStatuses[0].ready}')
+release_token_overlay() {
+  until_true 90 logs_have p-token-group overlay-ready &&
+    kc -n "$NS" delete configmap token-overlay >/dev/null &&
+    until_true 120 phase_is p-token-group Succeeded
+}
+check "projected token replaces an optional source and preserves fsGroup access" with_pod_diagnostics p-token-group release_token_overlay
 check "exit 0 container reaches Succeeded with Completed" with_pod_diagnostics p-ok bash -c "
   for _ in \$(seq 45); do [[ \"\$($KC -n $NS get pod p-ok -o jsonpath='{.status.phase}')\" == Succeeded ]] && break; sleep 2; done
   [[ \"\$($KC -n $NS get pod p-ok -o jsonpath='{.status.containerStatuses[0].state.terminated.reason}')\" == Completed ]] && $KC -n $NS logs p-ok | grep -q hi-ok"
@@ -185,7 +203,6 @@ check "configMap items mode from defaultMode 0400" bash -c "grep -q '^400' <<<'$
 check "secret volume" bash -c "grep -q '^s3cret' <<<'$VOL'"
 check "downwardAPI volume name and labels" bash -c "grep -q '^p-vol' <<<'$VOL' && grep -q 'app=\"p-vol\"' <<<'$VOL'"
 check "projected configMap and secret" bash -c "grep -q 'cmval' <<<'$VOL'"
-check "two projected service account tokens are readable through fsGroup" with_pod_diagnostics p-token-group until_true 90 phase_is p-token-group Succeeded
 check "readOnly mount rejects writes" bash -c "grep -q 'ro-ok' <<<'$VOL'"
 check "subPath mount of a single configMap file" bash -c "[ \$(grep -c '^aval' <<<'$VOL') -ge 2 ]"
 until_true 90 phase_is p-tmpfs Succeeded

@@ -50,11 +50,15 @@ fn data_of(
     obj: &str,
 ) -> Option<BTreeMap<String, Vec<u8>>> {
     let v = util::get(store, &format!("{kind}/{namespace}/{obj}"))?;
+    volume_data(&v, kind == "secrets")
+}
+
+fn volume_data(v: &Value, secret: bool) -> Option<BTreeMap<String, Vec<u8>>> {
     let mut out = BTreeMap::new();
     if let Some(m) = v["data"].as_object() {
         for (k, val) in m {
             let raw = val.as_str().unwrap_or("");
-            let bytes = if kind == "secrets" {
+            let bytes = if secret {
                 base64_decode(raw)?
             } else {
                 raw.as_bytes().to_vec()
@@ -62,7 +66,7 @@ fn data_of(
             out.insert(k.clone(), bytes);
         }
     }
-    if let Some(m) = v["stringData"].as_object().filter(|_| kind == "secrets") {
+    if let Some(m) = v["stringData"].as_object().filter(|_| secret) {
         for (k, val) in m {
             out.insert(k.clone(), val.as_str().unwrap_or("").as_bytes().to_vec());
         }
@@ -106,7 +110,14 @@ pub fn pull_credentials(store: &MemStore, pod: &Value, image: &str) -> Option<Cr
     None
 }
 
-fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), String> {
+fn write_file(
+    dir: &Path,
+    rel: &str,
+    data: &[u8],
+    mode: u32,
+    gid: Option<u32>,
+) -> Result<(), String> {
+    let mode = if gid.is_some() { mode | 0o040 } else { mode };
     if !rel_path_ok(rel) {
         return Err(format!("invalid file path {rel:?}"));
     }
@@ -136,8 +147,8 @@ fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Strin
         && {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                m.permissions().mode() & 0o777 == mode
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                m.permissions().mode() & 0o777 == mode && gid.is_none_or(|gid| m.gid() == gid)
             }
             #[cfg(not(unix))]
             {
@@ -153,7 +164,7 @@ fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Strin
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.mode(mode);
+        o.mode(if gid.is_some() { 0o600 } else { mode });
     }
     let tmp = cur.with_file_name(format!(
         ".{}.krab-tmp",
@@ -161,14 +172,22 @@ fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Strin
     ));
     let _ = fs::remove_file(&tmp);
     let mut f = o.open(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(data).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(fs::Permissions::from_mode(mode))
-            .map_err(|e| e.to_string())?;
+    let result = (|| {
+        f.write_all(data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, fchown};
+            if let Some(gid) = gid {
+                fchown(&f, None, Some(gid))?;
+            }
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        fs::rename(&tmp, &cur)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, &cur).map_err(|e| e.to_string())
+    result.map_err(|e| e.to_string())
 }
 
 pub(super) fn real_dir(dir: &Path) -> Result<(), String> {
@@ -289,6 +308,11 @@ fn host_path_check(real: &Path, path: &str, kind: &str) -> Result<(), String> {
 }
 
 pub const PROJECTION_REJECT: &str = "krabReject";
+pub const PUBLISHED_PROJECTION: &str = "krabProjection";
+
+pub fn projected_volume_key(namespace: &str, pod_uid: &str, volume: &str) -> String {
+    format!("projectedvolumes/{namespace}/{pod_uid}/{volume}")
+}
 
 pub fn has_pod_certificate(volume: &Value) -> bool {
     volume["projected"]["sources"]
@@ -419,6 +443,24 @@ pub(super) fn prepare_volume_sources(
                 other => return Err(format!("unknown hostPath type {other:?}")),
             }
             VolSrc::Bind(real.to_string_lossy().into_owned())
+        } else if let Some(projection) = v.get(PUBLISHED_PROJECTION).filter(|p| p.is_object()) {
+            let key = projected_volume_key(namespace, uid(pod), &vname);
+            let obj = util::get(store, &key)
+                .ok_or_else(|| format!("volume {vname}: projected source is not available yet"))?;
+            let data = volume_data(&obj, false)
+                .ok_or_else(|| format!("volume {vname}: invalid projected data"))?;
+            let dir = pod_dir.join(&vname);
+            real_dir(&dir)?;
+            let default_mode = projection["defaultMode"].as_u64().unwrap_or(0o644);
+            let mut keep = std::collections::HashSet::new();
+            let gid = fs_group(pod);
+            for (path, bytes) in &data {
+                let mode = obj["modes"][path].as_u64().unwrap_or(default_mode) as u32 & 0o777;
+                write_file(&dir, path, bytes, mode, gid)?;
+                keep.insert(path.split('/').next().unwrap_or_default().to_string());
+            }
+            prune(&dir, &keep);
+            VolSrc::ReadOnly(dir.to_string_lossy().into_owned())
         } else if v["configMap"].is_object() || v["secret"].is_object() {
             let secret = v["secret"].is_object();
             let (kind, src, obj) = if secret {
@@ -451,7 +493,7 @@ pub(super) fn prepare_volume_sources(
                     for (k, rel, mode) in items {
                         if let Some(bytes) = data.get(&k) {
                             keep.insert(rel.split('/').next().unwrap_or_default().to_string());
-                            write_file(&dir, &rel, bytes, mode)?;
+                            write_file(&dir, &rel, bytes, mode, None)?;
                             if let Some(g) = fs_group(pod) {
                                 share_with_group(&dir.join(&rel), g, mode);
                             }

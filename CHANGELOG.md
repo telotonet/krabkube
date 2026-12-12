@@ -54,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Projected volumes rotate each active `serviceAccountToken` path before expiry,
-  preserve `fsGroup` access, and honor later sources that replace the same path.
+  preserve `fsGroup` access, and apply the current source's mode when a path
+  changes source.
 - A replacement pod with `shareProcessNamespace` waits for the previous
   pod UID's PID namespace to be released, including with `hostNetwork`.
 - DNS replies keep the question section for exactly-253-character query
