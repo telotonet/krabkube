@@ -106,11 +106,24 @@ restore the writable agent configuration and rerun `--rollback`. If krab
 still owns containers or has a pending launch, the node stays cordoned and
 rollback preserves the firewall snapshots. Check `journalctl -u krab-agent`
 for the teardown error and any task failure that caused the agent to stop.
-Start krab-agent with
-`systemctl start krab-agent` to recover the interrupted launch, then retry
-`--rollback`. Rollback restores that migration's snapshots after cleaning krab's rules, including user rules with
-`KUBE-`/`CNI-` marks. Each successful restore consumes its snapshot, so a
-later rollback preserves rules added after the restore. If either restore
+Start krab-agent with `systemctl start krab-agent` to recover an interrupted
+launch, then retry `--rollback`. If rollback still reports OCI containers,
+inspect the dedicated runtime root on the worker:
+
+```sh
+sudo /usr/local/bin/youki --root /var/lib/krab-agent/native/youki list
+```
+
+For each remaining ID, check the runtime status and its checkpoint at
+`/var/lib/krab-agent/native/containers/<id>/meta.json`. Agent teardown uses
+these checkpoints to identify containers. A missing checkpoint requires
+manual reconciliation. Verify the container's ownership and process status
+before using youki to remove the instance. Keep the node cordoned and retry
+`--rollback` once the list is empty.
+
+Rollback cleans krab's rules before restoring that migration's snapshots,
+including user rules with `KUBE-`/`CNI-` marks. Each successful restore consumes
+its snapshot, so a later rollback preserves rules added after the restore. If either restore
 fails, resolve the reported error and rerun `--rollback` before migrating
 again. The script uses `flock` to serialize migration and rollback.
 For workers migrated with the previous snapshot layout, rollback imports the

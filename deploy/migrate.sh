@@ -118,7 +118,7 @@ stop_krab() {
         containers=$(/usr/local/bin/youki --root "$NATIVE/youki" list --quiet) ||
             die "could not inspect krab OCI state, retry with --rollback"
         [ -z "$containers" ] ||
-            die "krab still owns OCI containers; recover krab-agent and retry with --rollback"
+            die "OCI containers remain; run '/usr/local/bin/youki --root $NATIVE/youki list' to inspect them, then resolve the remaining state and retry with --rollback"
     fi
     if [ -d "$NATIVE/net" ]; then
         /usr/local/bin/krab net-clean --native-root "$NATIVE" ||
