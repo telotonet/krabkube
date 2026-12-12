@@ -516,6 +516,8 @@ to compare the two binaries' memory growth under rollouts.
 
 The scheduled churn soak builds the checked-out main revision and measures its
 RSS over 12 rollouts. Find the samples in the `worker-krab` artifact.
+The workflow installs its build and QEMU packages from the runner's Ubuntu APT
+sources so a third-party package repository outage cannot block the setup.
 
 To run 36 rollouts on both the released worker and main in the same job:
 

@@ -69,7 +69,9 @@ jobs:
       - name: Build krab candidate
         if: github.event_name == 'schedule' || inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle
         run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" update
+          sudo apt-get "${apt_sources[@]}" install -y musl-tools
           cargo build --locked --release -p krabkube --target x86_64-unknown-linux-musl
           echo "KRAB=$PWD/target/x86_64-unknown-linux-musl/release/krab" >> "$GITHUB_ENV"
       - name: Build the selected baseline commit
@@ -87,7 +89,10 @@ jobs:
       - name: Prepare QEMU
         timeout-minutes: 8
         run: |
-          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          apt_options=(
+            -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
+          )
           sudo apt-get "${apt_options[@]}" update
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
             qemu-system-x86 qemu-utils seabios ipxe-qemu cloud-image-utils genisoimage
