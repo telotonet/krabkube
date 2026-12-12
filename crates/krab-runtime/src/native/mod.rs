@@ -3489,6 +3489,7 @@ mod tests {
 
         let error = n.remove(id, true).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        guard.unlock().unwrap();
         drop(guard);
 
         n.launch(id, Some(epoch)).await.unwrap();
@@ -3774,6 +3775,7 @@ rm "$2/$5/state.json"
         let n = open("true");
         assert!(n.meta(id).unwrap().cleanup_pending);
         assert!(n.pod_cleanup_pending("default/p", "original"));
+        guard.unlock().unwrap();
         drop(guard);
         n.stop(id, 0).await.unwrap();
         assert!(!n.pod_cleanup_pending("default/p", "original"));
