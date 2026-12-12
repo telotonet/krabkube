@@ -112,6 +112,13 @@ struct Entry {
     removing: bool,
 }
 
+impl Entry {
+    fn advance_restart_backoff(&mut self) -> Duration {
+        self.backoff_ms = (self.backoff_ms * 2).clamp(100, 60_000);
+        Duration::from_millis(self.backoff_ms)
+    }
+}
+
 struct ExecState {
     code: Option<i64>,
 }
@@ -1049,17 +1056,18 @@ impl Native {
         let _ = fs::remove_dir_all(self.dir(id));
     }
 
-    fn launch(
+    fn launch<'a>(
         &self,
         id: &str,
-        expect: Option<u64>,
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'static>> {
+        expected_epoch: Option<&'a mut u64>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         let me = self.clone();
         let id = id.to_string();
-        Box::pin(async move { me.launch_inner(id, expect).await })
+        Box::pin(async move { me.launch_inner(id, expected_epoch).await })
     }
 
-    async fn launch_inner(&self, id: String, expect: Option<u64>) -> io::Result<()> {
+    async fn launch_inner(&self, id: String, expected_epoch: Option<&mut u64>) -> io::Result<()> {
+        let automatic = expected_epoch.is_some();
         let (meta, epoch) = {
             // The restart mount must not overlap the image GC's window between its
             // in-use snapshot and the layer deletions: a GC that snapshotted before
@@ -1074,7 +1082,7 @@ impl Native {
                 .unwrap_or_else(PoisonError::into_inner);
             let mut g = self.lock();
             let e = g.get_mut(&id).ok_or_else(|| not_found(&id))?;
-            if e.removing && expect.is_none() {
+            if e.removing && !automatic {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "container is being removed",
@@ -1083,11 +1091,13 @@ impl Native {
             if e.removing
                 || e.starting
                 || e.meta.state == "running"
-                || expect.is_some_and(|ep| ep != e.epoch || e.stopping)
+                || expected_epoch
+                    .as_deref()
+                    .is_some_and(|&epoch| epoch != e.epoch || e.stopping)
             {
                 return Ok(());
             }
-            if e.meta.cleanup_pending && expect.is_some() {
+            if e.meta.cleanup_pending && automatic {
                 return Err(io::Error::other(format!(
                     "container {id} still needs cleanup after losing its shim"
                 )));
@@ -1096,12 +1106,13 @@ impl Native {
                 self.mount_rootfs(&id, &e.meta.layers)?;
             }
             e.starting = true;
-            if expect.is_some() {
+            e.epoch = self.inner.seq.fetch_add(1, Ordering::Relaxed);
+            if let Some(expected_epoch) = expected_epoch {
+                *expected_epoch = e.epoch;
                 e.meta.restart_count += 1;
             } else {
                 e.stopping = false;
             }
-            e.epoch = self.inner.seq.fetch_add(1, Ordering::Relaxed);
             e.launched = Some(Instant::now());
             (e.meta.clone(), e.epoch)
         };
@@ -1113,9 +1124,7 @@ impl Native {
                 rt.clear_cleanup_pending(&id)?;
                 rt.mount_rootfs_guarded(&id, &meta.layers)?;
             }
-            if expect.is_none()
-                && let Some(n) = rt.inner.net.clone()
-            {
+            if !automatic && let Some(n) = rt.inner.net.clone() {
                 let key = id.clone();
                 tokio::task::spawn_blocking(move || n.resume(&key))
                     .await
@@ -1352,7 +1361,7 @@ impl Native {
         Ok(())
     }
 
-    async fn watch(self, id: String, epoch: u64, shim_pid: i32) {
+    async fn watch(self, id: String, mut epoch: u64, shim_pid: i32) {
         let d = self.dir(&id);
         wait_exit(shim_pid, &d).await;
         let x = shim::read_exit(&d).unwrap_or_else(|| shim::Exit::new(137, true));
@@ -1382,11 +1391,10 @@ impl Native {
                 {
                     e.backoff_ms = 0;
                 }
-                e.backoff_ms = (e.backoff_ms * 2).clamp(100, 60_000);
-                Some(e.backoff_ms)
+                Some(e.advance_restart_backoff())
             }
         };
-        let Some(delay) = delay else {
+        let Some(mut delay) = delay else {
             if let Some(n) = self.inner.net.clone() {
                 let _ = tokio::task::spawn_blocking(move || {
                     n.suspend_when(&id, || {
@@ -1399,8 +1407,36 @@ impl Native {
             }
             return;
         };
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        let _ = self.launch(&id, Some(epoch)).await;
+        let inner = Arc::downgrade(&self.inner);
+        drop(self);
+        let mut reported = false;
+        loop {
+            tokio::time::sleep(delay).await;
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let runtime = Self { inner };
+            let Err(error) = runtime.launch(&id, Some(&mut epoch)).await else {
+                return;
+            };
+            {
+                let mut entries = runtime.lock();
+                let Some(entry) = entries.get_mut(&id).filter(|entry| {
+                    entry.epoch == epoch
+                        && !entry.stopping
+                        && !entry.removing
+                        && !entry.starting
+                        && !entry.meta.cleanup_pending
+                }) else {
+                    return;
+                };
+                delay = entry.advance_restart_backoff();
+            }
+            if !reported {
+                eprintln!("krab: retrying restart of {id}: {error}");
+                reported = true;
+            }
+        }
     }
 
     async fn wait_not_running(&self, id: &str, limit: Duration) -> bool {
@@ -2944,7 +2980,8 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let _ = tx.send(rt.block_on(restarter.launch(id, Some(0))));
+            let mut expected_epoch = 0;
+            let _ = tx.send(rt.block_on(restarter.launch(id, Some(&mut expected_epoch))));
         });
         assert!(
             rx.recv_timeout(std::time::Duration::from_millis(1000))
@@ -3393,9 +3430,11 @@ mod tests {
             n.launch(id, None).await.unwrap();
             assert_eq!(n.lock()[id].epoch, epoch);
             n.lock().get_mut(id).unwrap().starting = false;
-            n.launch(id, Some(epoch.wrapping_add(1))).await.unwrap();
+            let mut stale_epoch = epoch.wrapping_add(1);
+            n.launch(id, Some(&mut stale_epoch)).await.unwrap();
             n.lock().get_mut(id).unwrap().stopping = true;
-            n.launch(id, Some(epoch)).await.unwrap();
+            let mut expected_epoch = epoch;
+            n.launch(id, Some(&mut expected_epoch)).await.unwrap();
             let got = {
                 let g = n.lock();
                 (g[id].epoch, g[id].meta.restart_count)
@@ -3436,13 +3475,13 @@ mod tests {
         let n = Native::new(&r, net::which("true").unwrap()).unwrap();
         let id = "krab_default_p_c";
         managed(&n, id, "exited");
-        let previous = n.lock()[id].epoch;
+        let mut previous = n.lock()[id].epoch;
         n.remove(id, true).await.unwrap();
         managed(&n, id, "exited");
         let replacement = n.lock()[id].epoch;
 
         assert_ne!(previous, replacement);
-        n.launch(id, Some(previous)).await.unwrap();
+        n.launch(id, Some(&mut previous)).await.unwrap();
         assert_eq!(n.lock()[id].epoch, replacement);
         assert_eq!(n.meta(id).unwrap().restart_count, 0);
         fs::remove_dir_all(&r).unwrap();
@@ -3482,7 +3521,7 @@ mod tests {
         let n = Native::new(&r, net::which("true").unwrap()).unwrap();
         let id = "krab_default_p_c";
         managed(&n, id, "exited");
-        let epoch = n.lock()[id].epoch;
+        let mut expected_epoch = n.lock()[id].epoch;
         let dir = n.dir(id);
         fs::create_dir_all(&dir).unwrap();
         let guard = try_oci_guard(&dir).unwrap();
@@ -3492,7 +3531,7 @@ mod tests {
         guard.unlock().unwrap();
         drop(guard);
 
-        n.launch(id, Some(epoch)).await.unwrap();
+        n.launch(id, Some(&mut expected_epoch)).await.unwrap();
         let meta = n.meta(id).unwrap();
         assert_eq!((meta.state.as_str(), meta.restart_count), ("exited", 0));
 
@@ -4031,6 +4070,45 @@ exit 1
         assert!(n.wait_not_running(id, Duration::from_secs(5)).await);
         assert!(!n.meta(id).unwrap().cleanup_pending);
         fs::remove_dir_all(r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_retries_failed_restart_until_stopped() {
+        let r = root("watch-restart-failure");
+        let n = Native::new(&r, net::which("true").unwrap()).unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "running");
+        let dir = n.dir(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("exit"),
+            br#"{"code":1,"finished_at":"2026-12-11T00:00:01Z"}"#,
+        )
+        .unwrap();
+        let epoch = n.lock()[id].epoch;
+        let watch = tokio::spawn(n.clone().watch(id.into(), epoch, 0));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert!(!watch.is_finished(), "watch stopped after a failed launch");
+                if n.lock()[id].backoff_ms >= 400 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        n.stop(id, 1).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), watch)
+            .await
+            .unwrap()
+            .unwrap();
+        let entry = &n.lock()[id];
+        assert_eq!(entry.epoch, epoch);
+        assert_eq!(entry.meta.state, "exited");
+        assert_eq!(entry.meta.restart_count, 0);
+        fs::remove_dir_all(&r).unwrap();
     }
 
     #[tokio::test]

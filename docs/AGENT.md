@@ -298,6 +298,11 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   saving that state. A subsequent start, stop, or removal retries cleanup.
 - Removing a native container cancels any restart scheduled by the runtime.
   If cleanup fails, the removal can be retried after the reported error is resolved.
+- When a native container managed outside the kubelet worker fails to launch
+  during an automatic restart, the runtime retries with a delay of up to
+  60 seconds. Stopping or removing the container cancels the retries.
+  If OCI cleanup is pending, the container needs a cleanup retry before it
+  can start again.
 - For containers without a TTY, the shim publishes the PID after OCI start
   succeeds. If OCI start and the subsequent cleanup both fail, the shim
   records that cleanup is still needed. After an agent restart, that record
