@@ -56,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Projected volumes rotate each active `serviceAccountToken` path before expiry,
   preserve `fsGroup` access, and apply the current source's mode when a path
   changes source.
+- Native container launches can wait for image garbage collection without
+  blocking other tasks on the same executor thread.
 - A replacement pod with `shareProcessNamespace` waits for the previous
   pod UID's PID namespace to be released, including with `hostNetwork`.
 - DNS replies keep the question section for exactly-253-character query
