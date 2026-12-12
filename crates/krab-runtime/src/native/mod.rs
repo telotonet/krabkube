@@ -336,6 +336,7 @@ struct Starting<'a> {
     n: &'a Native,
     id: &'a str,
     epoch: u64,
+    automatic: bool,
     recovering: bool,
 }
 
@@ -542,7 +543,7 @@ impl Native {
         );
         for (id, epoch, adopt) in pending {
             match adopt {
-                Adopt::Starting => self.spawn_launch_recovery(id, epoch),
+                Adopt::Starting => self.spawn_launch_recovery(id, epoch, false),
                 Adopt::Running(pid) => {
                     tokio::spawn(self.clone().watch(id, epoch, pid));
                 }
@@ -1118,7 +1119,8 @@ impl Native {
         };
         let rt = self.clone();
         tokio::spawn(async move {
-            let guard = rt.starting(&id, epoch);
+            let mut guard = rt.starting(&id, epoch);
+            guard.automatic = automatic;
             if meta.cleanup_pending {
                 rt.delete_instance(&id).await?;
                 rt.clear_cleanup_pending(&id)?;
@@ -1141,11 +1143,12 @@ impl Native {
             n: self,
             id,
             epoch,
+            automatic: false,
             recovering: false,
         }
     }
 
-    async fn run_launch(&self, meta: &Meta, mut guard: Starting<'_>) -> io::Result<()> {
+    async fn run_launch(&self, meta: &Meta, guard: Starting<'_>) -> io::Result<()> {
         let id = guard.id;
         if let Some(shares) = meta.cpu_shares_override {
             let config = self.read_bundle_config(
@@ -1218,13 +1221,27 @@ impl Native {
         };
         let launcher = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
         drop(child);
+        self.finish_or_recover_launch(guard, launcher.is_err())
+            .await
+    }
+
+    async fn finish_or_recover_launch(
+        &self,
+        mut guard: Starting<'_>,
+        launcher_timed_out: bool,
+    ) -> io::Result<()> {
+        let id = guard.id;
+        let d = self.dir(id);
         if let Err(error) = wait_shim_publication(&d).await {
             guard.recovering = true;
-            self.spawn_launch_recovery(id.into(), guard.epoch);
+            self.spawn_launch_recovery(id.into(), guard.epoch, guard.automatic);
+            if guard.automatic {
+                return Ok(());
+            }
             return Err(error);
         }
         let result = self.finish_launch(id, guard.epoch).await;
-        if launcher.is_err() && result.is_err() {
+        if launcher_timed_out && result.is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "krab shim timed out",
@@ -1233,19 +1250,31 @@ impl Native {
         result
     }
 
-    fn spawn_launch_recovery(&self, id: String, epoch: u64) {
-        tokio::spawn(Self::recover_launch(Arc::downgrade(&self.inner), id, epoch));
+    fn spawn_launch_recovery(&self, id: String, epoch: u64, automatic: bool) {
+        tokio::spawn(Self::recover_launch(
+            Arc::downgrade(&self.inner),
+            id,
+            epoch,
+            automatic,
+        ));
     }
 
-    async fn recover_launch(inner: Weak<Inner>, id: String, epoch: u64) {
+    async fn recover_launch(inner: Weak<Inner>, id: String, epoch: u64, automatic: bool) {
         let mut reported = false;
-        while let Some(inner) = inner.upgrade() {
-            let runtime = Self { inner };
+        while let Some(strong) = inner.upgrade() {
+            let runtime = Self { inner: strong };
             match wait_shim_publication(&runtime.dir(&id)).await {
                 Ok(()) => {
-                    let _guard = runtime.starting(&id, epoch);
-                    if let Err(error) = runtime.finish_launch(&id, epoch).await {
+                    let result = {
+                        let _guard = runtime.starting(&id, epoch);
+                        runtime.finish_launch(&id, epoch).await
+                    };
+                    if let Err(error) = result {
                         eprintln!("krab: recovering launch of {id}: {error}");
+                        if automatic && let Some(delay) = runtime.next_restart_delay(&id, epoch) {
+                            drop(runtime);
+                            Self::retry_launch(inner, id, epoch, delay).await;
+                        }
                     }
                     return;
                 }
@@ -1361,7 +1390,7 @@ impl Native {
         Ok(())
     }
 
-    async fn watch(self, id: String, mut epoch: u64, shim_pid: i32) {
+    async fn watch(self, id: String, epoch: u64, shim_pid: i32) {
         let d = self.dir(&id);
         wait_exit(shim_pid, &d).await;
         let x = shim::read_exit(&d).unwrap_or_else(|| shim::Exit::new(137, true));
@@ -1394,7 +1423,7 @@ impl Native {
                 Some(e.advance_restart_backoff())
             }
         };
-        let Some(mut delay) = delay else {
+        let Some(delay) = delay else {
             if let Some(n) = self.inner.net.clone() {
                 let _ = tokio::task::spawn_blocking(move || {
                     n.suspend_when(&id, || {
@@ -1409,6 +1438,22 @@ impl Native {
         };
         let inner = Arc::downgrade(&self.inner);
         drop(self);
+        Self::retry_launch(inner, id, epoch, delay).await;
+    }
+
+    fn next_restart_delay(&self, id: &str, epoch: u64) -> Option<Duration> {
+        let mut entries = self.lock();
+        let entry = entries.get_mut(id).filter(|entry| {
+            entry.epoch == epoch
+                && !entry.stopping
+                && !entry.removing
+                && !entry.starting
+                && !entry.meta.cleanup_pending
+        })?;
+        Some(entry.advance_restart_backoff())
+    }
+
+    async fn retry_launch(inner: Weak<Inner>, id: String, mut epoch: u64, mut delay: Duration) {
         let mut reported = false;
         loop {
             tokio::time::sleep(delay).await;
@@ -1419,19 +1464,10 @@ impl Native {
             let Err(error) = runtime.launch(&id, Some(&mut epoch)).await else {
                 return;
             };
-            {
-                let mut entries = runtime.lock();
-                let Some(entry) = entries.get_mut(&id).filter(|entry| {
-                    entry.epoch == epoch
-                        && !entry.stopping
-                        && !entry.removing
-                        && !entry.starting
-                        && !entry.meta.cleanup_pending
-                }) else {
-                    return;
-                };
-                delay = entry.advance_restart_backoff();
-            }
+            let Some(next_delay) = runtime.next_restart_delay(&id, epoch) else {
+                return;
+            };
+            delay = next_delay;
             if !reported {
                 eprintln!("krab: retrying restart of {id}: {error}");
                 reported = true;
@@ -4070,6 +4106,45 @@ exit 1
         assert!(n.wait_not_running(id, Duration::from_secs(5)).await);
         assert!(!n.meta(id).unwrap().cleanup_pending);
         fs::remove_dir_all(r).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_retries_an_automatic_launch() {
+        let r = root("automatic-launch-recovery");
+        let n = Native::new(&r, net::which("true").unwrap()).unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "exited");
+        let epoch = {
+            let mut entries = n.lock();
+            let entry = entries.get_mut(id).unwrap();
+            entry.starting = true;
+            entry.backoff_ms = 100;
+            entry.epoch
+        };
+        let dir = n.dir(id);
+        fs::create_dir_all(&dir).unwrap();
+        let publication = launch_guard(&dir).unwrap();
+        let mut starting = n.starting(id, epoch);
+        starting.automatic = true;
+        n.finish_or_recover_launch(starting, false).await.unwrap();
+        assert!(n.lock()[id].starting);
+        assert_eq!(n.lock()[id].backoff_ms, 100);
+
+        publication.unlock().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while n.lock()[id].backoff_ms < 400 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        n.stop(id, 1).await.unwrap();
+        let entry = &n.lock()[id];
+        assert!(!entry.starting);
+        assert_eq!(entry.epoch, epoch);
+        assert_eq!(entry.meta.exit_code, -1);
+        assert!(!dir.join(LAUNCH_MARKER).exists());
+        fs::remove_dir_all(&r).unwrap();
     }
 
     #[tokio::test]
