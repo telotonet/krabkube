@@ -587,7 +587,7 @@ impl Projector {
                     bin.insert(path.to_string(), json!(encode_b64(e.as_bytes())));
                 }
             };
-            let mut token_state = None;
+            let mut token_states: Vec<Token> = Vec::new();
             let mut modes: BTreeMap<String, u64> = BTreeMap::new();
             let mut token_paths: Vec<String> = Vec::new();
             for (i, src) in sources.iter().enumerate() {
@@ -629,7 +629,7 @@ impl Projector {
                         put(&tok.path, token.into_bytes());
                         tok.issued = Instant::now();
                         tok.refresh = refresh;
-                        token_state = Some(tok);
+                        token_states.push(tok);
                     }
                 } else if src["configMap"].is_object() || src["secret"].is_object() {
                     let secret = src["secret"].is_object();
@@ -743,11 +743,11 @@ impl Projector {
             }
             put_cm(store, &namespace, &cm, data, bin);
             if refresh && !deferred {
-                if let Some(t) = token_state {
-                    self.tokens
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(format!("{pod_uid}/{vname}"), t);
+                if !token_states.is_empty() {
+                    let mut g = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+                    for t in token_states {
+                        g.insert(format!("{pod_uid}/{vname}/{}", t.path), t);
+                    }
                 }
                 continue;
             }
@@ -778,11 +778,11 @@ impl Projector {
             } else {
                 *v = json!({"name": vname, "configMap": src});
             }
-            if let Some(t) = token_state {
-                self.tokens
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(format!("{pod_uid}/{vname}"), t);
+            if !token_states.is_empty() {
+                let mut g = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+                for t in token_states {
+                    g.insert(format!("{pod_uid}/{vname}/{}", t.path), t);
+                }
             }
         }
     }
@@ -1395,7 +1395,7 @@ pub(super) mod tests {
         proj.tokens
             .lock()
             .unwrap()
-            .get_mut("u1/cfg")
+            .get_mut("u1/cfg/token")
             .unwrap()
             .refresh = Duration::ZERO;
         tokio::spawn(proj.clone().refresh_loop(store.clone()));
@@ -1409,6 +1409,62 @@ pub(super) mod tests {
             token_posts(&api) >= 2,
             "an entry past its refresh deadline must be reissued"
         );
+    }
+
+    #[tokio::test]
+    async fn every_service_account_token_in_a_volume_rotates() {
+        let (dir, client, api) = api_fixture().await;
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] = json!([
+            {"serviceAccountToken": {"path": "first", "expirationSeconds": 3600, "audience": "a"}},
+            {"serviceAccountToken": {"path": "second", "expirationSeconds": 3600, "audience": "b"}}
+        ]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        assert_eq!(token_posts(&api), 2, "each source issues its own token");
+        let cm = util::get(&store, "configmaps/d/krab-proj-u1-cfg").expect("published volume");
+        assert_eq!(cm["data"]["first"], "tok-1");
+        assert_eq!(cm["data"]["second"], "tok-1");
+        {
+            let mut g = proj.tokens.lock().unwrap();
+            assert_eq!(
+                g.get("u1/cfg/first").map(|t| t.path.as_str()),
+                Some("first"),
+                "the first token must be tracked for rotation"
+            );
+            assert_eq!(
+                g.get("u1/cfg/second").map(|t| t.path.as_str()),
+                Some("second"),
+                "the second token must be tracked for rotation"
+            );
+            assert_eq!(
+                g.get("u1/cfg/first").map(|t| t.audiences.as_slice()),
+                Some(["a".to_string()].as_slice())
+            );
+            assert_eq!(
+                g.get("u1/cfg/second").map(|t| t.audiences.as_slice()),
+                Some(["b".to_string()].as_slice())
+            );
+            for t in g.values_mut() {
+                t.refresh = Duration::ZERO;
+            }
+        }
+        let mount = dir.path().join("proj/u1/cfg");
+        std::fs::create_dir_all(&mount).unwrap();
+        for p in ["first", "second"] {
+            std::fs::write(mount.join(p), "stale").unwrap();
+        }
+        tokio::spawn(proj.clone().refresh_loop(store));
+        let rotated = |p: &str| std::fs::read_to_string(mount.join(p)).is_ok_and(|c| c == "tok-1");
+        for _ in 0..200 {
+            if rotated("first") && rotated("second") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(rotated("first"), "the first token file must be rotated");
+        assert!(rotated("second"), "the second token file must be rotated");
     }
 
     #[tokio::test]
@@ -1426,7 +1482,7 @@ pub(super) mod tests {
             .tokens
             .lock()
             .unwrap()
-            .get("u1/cfg")
+            .get("u1/cfg/token")
             .map(|t| (t.issued.elapsed(), t.refresh))
             .expect("issued token tracked");
         assert!(age < Duration::from_secs(30));
@@ -1523,7 +1579,7 @@ pub(super) mod tests {
         let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
         assert_eq!(vol["configMap"]["name"], "krab-proj-u1-cfg");
         assert!(
-            proj.tokens.lock().unwrap().contains_key("u1/cfg"),
+            proj.tokens.lock().unwrap().contains_key("u1/cfg/token"),
             "the issued token must be tracked for rotation"
         );
     }
