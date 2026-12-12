@@ -462,7 +462,9 @@ projected volume. If a later source supplies the same path, its value takes
 precedence. If that source stops supplying the path, the agent requests a fresh
 token when it refreshes the projection. Each refresh applies the current source's
 file mode along with its contents. Token files use the projected volume's
-`defaultMode` and retain group-read access for its `fsGroup`.
+`defaultMode` and retain group-read access for its `fsGroup`. Every refresh also
+drops files the sources stopped supplying, at any depth, and replaces a path that
+switches between a file and a directory.
 
 ## Limitations
 

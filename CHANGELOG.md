@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A volume refresh removes files its sources stopped supplying at any depth,
+  for projected, ConfigMap and Secret volumes alike, and a path that switches
+  between being a file and a directory updates instead of blocking the refresh.
 - Projected volumes rotate each active `serviceAccountToken` path before expiry,
   preserve `fsGroup` access, and apply the current source's mode when a path
   changes source.

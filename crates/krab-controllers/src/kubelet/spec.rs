@@ -251,19 +251,26 @@ fn claim_volume(
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-fn prune(dir: &Path, keep: &std::collections::HashSet<String>) {
+fn prune(dir: &Path, prefix: &str, keep: &std::collections::HashSet<String>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if keep.contains(&name) {
-            continue;
-        }
-        let p = e.path();
-        let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
-            fs::remove_dir_all(&p)
+        let rel = if prefix.is_empty() {
+            name.clone()
         } else {
-            fs::remove_file(&p)
+            format!("{prefix}/{name}")
         };
+        let p = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            let nested = format!("{rel}/");
+            if !keep.iter().any(|k| k.starts_with(&nested)) {
+                let _ = fs::remove_dir_all(&p);
+                continue;
+            }
+            prune(&p, &rel, keep);
+        } else if !keep.contains(&rel) {
+            let _ = fs::remove_file(&p);
+        }
     }
 }
 
@@ -453,13 +460,18 @@ pub(super) fn prepare_volume_sources(
             real_dir(&dir)?;
             let default_mode = projection["defaultMode"].as_u64().unwrap_or(0o644);
             let mut keep = std::collections::HashSet::new();
+            for path in data.keys() {
+                if !rel_path_ok(path) {
+                    return Err(format!("volume {vname}: invalid file path {path:?}"));
+                }
+                keep.insert(path.clone());
+            }
+            prune(&dir, "", &keep);
             let gid = fs_group(pod);
             for (path, bytes) in &data {
                 let mode = obj["modes"][path].as_u64().unwrap_or(default_mode) as u32 & 0o777;
                 write_file(&dir, path, bytes, mode, gid)?;
-                keep.insert(path.split('/').next().unwrap_or_default().to_string());
             }
-            prune(&dir, &keep);
             VolSrc::ReadOnly(dir.to_string_lossy().into_owned())
         } else if v["configMap"].is_object() || v["secret"].is_object() {
             let secret = v["secret"].is_object();
@@ -492,14 +504,14 @@ pub(super) fn prepare_volume_sources(
                     let mut keep = std::collections::HashSet::new();
                     for (k, rel, mode) in items {
                         if let Some(bytes) = data.get(&k) {
-                            keep.insert(rel.split('/').next().unwrap_or_default().to_string());
+                            keep.insert(rel.clone());
                             write_file(&dir, &rel, bytes, mode, None)?;
                             if let Some(g) = fs_group(pod) {
                                 share_with_group(&dir.join(&rel), g, mode);
                             }
                         }
                     }
-                    prune(&dir, &keep);
+                    prune(&dir, "", &keep);
                     VolSrc::ReadOnly(dir.to_string_lossy().into_owned())
                 }
             }
@@ -2129,19 +2141,60 @@ mod tests {
         );
         let root = std::env::temp_dir().join(format!("krab-test-{}", util::rand_suffix(8)));
         let pod = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u3"}, "spec": {"volumes": [
-            {"name": "c", "configMap": {"name": "cfg", "optional": true}}
+            {"name": "c", "configMap": {"name": "cfg", "optional": true, "items": [
+                {"key": "a", "path": "a"},
+                {"key": "b", "path": "deep/b.conf"}
+            ]}}
         ]}});
         prepare_volumes(&st, &pod, &root, &[], false).unwrap();
-        assert!(root.join("u3/c/b").exists());
+        assert!(root.join("u3/c/a").exists() && root.join("u3/c/deep/b.conf").exists());
         util::update(&st, "configmaps/default/cfg", |c| {
             c["data"] = json!({"a": "1"});
             true
         });
         prepare_volumes(&st, &pod, &root, &[], false).unwrap();
-        assert!(root.join("u3/c/a").exists() && !root.join("u3/c/b").exists());
+        assert!(root.join("u3/c/a").exists() && !root.join("u3/c/deep/b.conf").exists());
         util::delete(&st, "configmaps/default/cfg");
         prepare_volumes(&st, &pod, &root, &[], false).unwrap();
         assert!(!root.join("u3/c/a").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn projected_volume_prunes_stale_nested_and_conflicting_paths() {
+        let st = MemStore::new(1 << 20, 16);
+        let key = "projectedvolumes/default/u7/cfg";
+        util::create(
+            &st,
+            key,
+            json!({"data": {"a": "1", "sub/b": "2", "sub/gone": "3"}}),
+        );
+        let root = std::env::temp_dir().join(format!("krab-test-{}", util::rand_suffix(8)));
+        let pod = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u7"}, "spec": {"volumes": [
+            {"name": "cfg", PUBLISHED_PROJECTION: {}}
+        ]}});
+        prepare_volumes(&st, &pod, &root, &[], false).unwrap();
+        assert_eq!(fs::read(root.join("u7/cfg/sub/gone")).unwrap(), b"3");
+        util::update(&st, key, |o| {
+            o["data"] = json!({"a": "10", "sub/b": "2"});
+            true
+        });
+        prepare_volumes(&st, &pod, &root, &[], false).unwrap();
+        assert_eq!(fs::read(root.join("u7/cfg/a")).unwrap(), b"10");
+        assert_eq!(fs::read(root.join("u7/cfg/sub/b")).unwrap(), b"2");
+        assert!(!root.join("u7/cfg/sub/gone").exists());
+        util::update(&st, key, |o| {
+            o["data"] = json!({"a/x": "f"});
+            true
+        });
+        prepare_volumes(&st, &pod, &root, &[], false).unwrap();
+        assert_eq!(fs::read(root.join("u7/cfg/a/x")).unwrap(), b"f");
+        util::update(&st, key, |o| {
+            o["data"] = json!({"a": "back"});
+            true
+        });
+        prepare_volumes(&st, &pod, &root, &[], false).unwrap();
+        assert_eq!(fs::read(root.join("u7/cfg/a")).unwrap(), b"back");
         fs::remove_dir_all(&root).unwrap();
     }
 
