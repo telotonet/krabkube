@@ -1068,74 +1068,108 @@ impl Native {
     }
 
     async fn launch_inner(&self, id: String, expected_epoch: Option<&mut u64>) -> io::Result<()> {
-        let automatic = expected_epoch.is_some();
-        let (meta, epoch) = {
-            // The restart mount must not overlap the image GC's window between its
-            // in-use snapshot and the layer deletions: a GC that snapshotted before
-            // this entry reached the map could otherwise remove the layers of a rootfs
-            // this mount is about to establish. The GC re-checks under this lock in the
-            // opposite direction (gc -> state), so taking it before the state lock
-            // keeps the one legal order.
-            let _gc = self
-                .inner
-                .image_volume_gc
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut g = self.lock();
-            let e = g.get_mut(&id).ok_or_else(|| not_found(&id))?;
-            if e.removing && !automatic {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "container is being removed",
-                ));
-            }
-            if e.removing
-                || e.starting
-                || e.meta.state == "running"
-                || expected_epoch
-                    .as_deref()
-                    .is_some_and(|&epoch| epoch != e.epoch || e.stopping)
-            {
-                return Ok(());
-            }
-            if e.meta.cleanup_pending && automatic {
-                return Err(io::Error::other(format!(
-                    "container {id} still needs cleanup after losing its shim"
-                )));
-            }
-            if !e.meta.cleanup_pending {
-                self.mount_rootfs(&id, &e.meta.layers)?;
-            }
-            e.starting = true;
-            e.epoch = self.inner.seq.fetch_add(1, Ordering::Relaxed);
-            if let Some(expected_epoch) = expected_epoch {
-                *expected_epoch = e.epoch;
-                e.meta.restart_count += 1;
-            } else {
-                e.stopping = false;
-            }
-            e.launched = Some(Instant::now());
-            (e.meta.clone(), e.epoch)
-        };
+        let expected = expected_epoch.as_deref().copied();
         let rt = self.clone();
-        tokio::spawn(async move {
-            let mut guard = rt.starting(&id, epoch);
-            guard.automatic = automatic;
-            if meta.cleanup_pending {
-                rt.delete_instance(&id).await?;
-                rt.clear_cleanup_pending(&id)?;
-                rt.mount_rootfs_guarded(&id, &meta.layers)?;
-            }
-            if !automatic && let Some(n) = rt.inner.net.clone() {
-                let key = id.clone();
-                tokio::task::spawn_blocking(move || n.resume(&key))
+        let (epoch, result) = tokio::spawn(async move {
+            let prepare = rt.clone();
+            let prepare_id = id.clone();
+            let Some((meta, epoch)) =
+                tokio::task::spawn_blocking(move || prepare.prepare_launch(&prepare_id, expected))
                     .await
-                    .map_err(io::Error::other)??;
-            }
-            rt.run_launch(&meta, guard).await
+                    .map_err(io::Error::other)??
+            else {
+                return Ok::<_, io::Error>((None, Ok(())));
+            };
+            let result = rt
+                .launch_prepared(&id, &meta, epoch, expected.is_some())
+                .await;
+            Ok((Some(epoch), result))
         })
         .await
-        .map_err(io::Error::other)?
+        .map_err(io::Error::other)??;
+        if let (Some(expected_epoch), Some(epoch)) = (expected_epoch, epoch) {
+            *expected_epoch = epoch;
+        }
+        result
+    }
+
+    fn prepare_launch(
+        &self,
+        id: &str,
+        expected_epoch: Option<u64>,
+    ) -> io::Result<Option<(Meta, u64)>> {
+        let automatic = expected_epoch.is_some();
+        // The restart mount must not overlap the image GC's window between its
+        // in-use snapshot and the layer deletions: a GC that snapshotted before
+        // this entry reached the map could otherwise remove the layers of a rootfs
+        // this mount is about to establish. The GC re-checks under this lock in the
+        // opposite direction (gc -> state), so taking it before the state lock
+        // keeps the one legal order.
+        let _gc = self
+            .inner
+            .image_volume_gc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.lock();
+        let e = g.get_mut(id).ok_or_else(|| not_found(id))?;
+        if e.removing && !automatic {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "container is being removed",
+            ));
+        }
+        if e.removing
+            || e.starting
+            || e.meta.state == "running"
+            || expected_epoch.is_some_and(|epoch| epoch != e.epoch || e.stopping)
+        {
+            return Ok(None);
+        }
+        if e.meta.cleanup_pending && automatic {
+            return Err(io::Error::other(format!(
+                "container {id} still needs cleanup after losing its shim"
+            )));
+        }
+        if !e.meta.cleanup_pending {
+            self.mount_rootfs(id, &e.meta.layers)?;
+        }
+        e.starting = true;
+        e.epoch = self.inner.seq.fetch_add(1, Ordering::Relaxed);
+        if automatic {
+            e.meta.restart_count += 1;
+        } else {
+            e.stopping = false;
+        }
+        e.launched = Some(Instant::now());
+        Ok(Some((e.meta.clone(), e.epoch)))
+    }
+
+    async fn launch_prepared(
+        &self,
+        id: &str,
+        meta: &Meta,
+        epoch: u64,
+        automatic: bool,
+    ) -> io::Result<()> {
+        let mut guard = self.starting(id, epoch);
+        guard.automatic = automatic;
+        if meta.cleanup_pending {
+            self.delete_instance(id).await?;
+            self.clear_cleanup_pending(id)?;
+            let rt = self.clone();
+            let id = id.to_owned();
+            let layers = meta.layers.clone();
+            tokio::task::spawn_blocking(move || rt.mount_rootfs_guarded(&id, &layers))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        if !automatic && let Some(n) = self.inner.net.clone() {
+            let key = id.to_owned();
+            tokio::task::spawn_blocking(move || n.resume(&key))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        self.run_launch(meta, guard).await
     }
 
     fn starting<'a>(&'a self, id: &'a str, epoch: u64) -> Starting<'a> {
@@ -3009,28 +3043,41 @@ mod tests {
             },
         );
         let gc = runtime.inner.image_volume_gc.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (polled, progress) = std::sync::mpsc::channel();
+        let (result, completed) = std::sync::mpsc::channel();
         let restarter = runtime.clone();
-        std::thread::spawn(move || {
+        let restart = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             let mut expected_epoch = 0;
-            let _ = tx.send(rt.block_on(restarter.launch(id, Some(&mut expected_epoch))));
+            let outcome = rt.block_on(async {
+                let mut launch = restarter.launch(id, Some(&mut expected_epoch));
+                tokio::select! {
+                    biased;
+                    outcome = &mut launch => outcome,
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {
+                        polled.send(()).unwrap();
+                        launch.await
+                    }
+                }
+            });
+            result.send(outcome).unwrap();
         });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(1000))
-                .is_err(),
-            "restart mounted the rootfs while image GC held the lock"
-        );
+        let progressed = progress.recv_timeout(Duration::from_secs(5)).is_ok();
+        let blocked = progressed
+            && matches!(
+                completed.recv_timeout(Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
         drop(gc);
-        let result = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("restart must resume once image GC releases the lock");
+        restart.join().unwrap();
         let _ = fs::remove_dir_all(dir);
+        assert!(progressed, "restart blocked the async executor");
+        assert!(blocked, "restart bypassed the image GC lock");
         assert!(
-            result.is_err(),
+            completed.recv().unwrap().is_err(),
             "the overlay mount must fail without privileges"
         );
     }

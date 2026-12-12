@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Starting or restarting a native container can wait for image garbage
+  collection without blocking a Tokio worker thread.
 - A replacement pod with `shareProcessNamespace` waits for the previous
   pod UID's PID namespace to be released, including with `hostNetwork`.
 - DNS replies keep the question section for exactly-253-character query
