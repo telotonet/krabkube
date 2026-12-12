@@ -99,7 +99,8 @@ stop_krab() {
         die "could not inspect krab-agent.service"
     if [ "$unit" != not-found ]; then
         if systemctl is-active --quiet krab-agent; then
-            sed -Ei '/^KRAB_ARGS=/ { /(^KRAB_ARGS=|[[:space:]])--teardown-on-exit([[:space:]]|$)/! s/$/ --teardown-on-exit/; }' /etc/krab/agent.env
+            sed -Ei '/^KRAB_ARGS=/ { /(^KRAB_ARGS=|[[:space:]])--teardown-on-exit([[:space:]]|$)/! s/$/ --teardown-on-exit/; }' /etc/krab/agent.env ||
+                die "could not configure krab-agent teardown; restore writable /etc/krab/agent.env and retry with --rollback"
             systemctl restart krab-agent || die "could not restart krab-agent for teardown"
             sleep 10
         fi

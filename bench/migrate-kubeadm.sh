@@ -470,6 +470,26 @@ echo "Passed migration to krab"
 
 drain
 if [[ $CNI == ptp ]]; then
+  docker exec "$W" systemctl is-active --quiet krab-agent
+  docker exec "$W" mv /etc/krab/agent.env /etc/krab/agent.env.saved
+  rollback_status=0
+  rollback=$(docker exec "$W" sh /opt/deploy/migrate.sh --rollback 2>&1) || rollback_status=$?
+  docker exec "$W" mv /etc/krab/agent.env.saved /etc/krab/agent.env
+  if [[ $rollback_status == 0 || "$rollback" != *"restore writable /etc/krab/agent.env and retry with --rollback"* ]]; then
+    printf 'Expected rollback to report the missing agent.env, got:\n%s\n' "$rollback" >&2
+    exit 1
+  fi
+  docker exec "$W" sh -ec '
+    systemctl is-active --quiet krab-agent
+    if systemctl is-active --quiet kubelet || systemctl is-active --quiet containerd; then
+      echo "Rollback started the old runtime without configuring krab teardown" >&2
+      exit 1
+    fi
+    ip link show krab0
+    test -s /etc/krab/migrate/iptables/iptables.v4
+  '
+  echo "Passed rollback refusal without agent.env"
+
   docker exec "$W" systemctl stop krab-agent
   docker exec "$W" ip link show krab0
   marker=/var/lib/krab-agent/native/containers/krab_default_pending_app/launch

@@ -101,6 +101,8 @@ iptables rules in place. Automatic and manual rollback stop krab-agent and
 verify that its launch markers and OCI container state are clear before
 cleaning krab's network or starting kubelet. Teardown removes OCI state left
 by completed containers, including Flannel and Calico init containers. If krab
+is running and rollback cannot update `/etc/krab/agent.env` to enable teardown,
+restore the writable agent configuration and rerun `--rollback`. If krab
 still owns containers or has a pending launch, the node stays cordoned and
 rollback preserves the firewall snapshots. Check `journalctl -u krab-agent`,
 start krab-agent with
