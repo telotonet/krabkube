@@ -514,6 +514,9 @@ The release was measured at idle and with 20 Pods in this pair. Its
 to compare the two binaries' memory growth under rollouts.
 [Paired RSS and candidate churn run](https://github.com/telotonet/krabkube/actions/runs/48477040610)
 
+The scheduled churn soak builds the checked-out main revision and measures its
+RSS over 12 rollouts. Find the samples in the `worker-krab` artifact.
+
 To run 36 rollouts on both the released worker and main in the same job:
 
 ```sh
