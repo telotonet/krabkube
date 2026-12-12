@@ -53,9 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Every `serviceAccountToken` source in one projected volume is tracked for
-  rotation, not just the last: each token state is keyed by the source path,
-  so a volume with two token paths rotates both before they expire.
+- Projected volumes rotate each active `serviceAccountToken` path before expiry
+  and honor later sources that replace a token at the same path.
 - A replacement pod with `shareProcessNamespace` waits for the previous
   pod UID's PID namespace to be released, including with `hostNetwork`.
 - DNS replies keep the question section for exactly-253-character query
