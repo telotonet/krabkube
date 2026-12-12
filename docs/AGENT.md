@@ -455,6 +455,13 @@ with no endpoint to serve gets no rule and the kernel refuses the
 connection, as an unprogrammed kube-proxy chain does. Headless Services
 that publish a nodePort are covered too.
 
+## Projected service account tokens
+
+The agent rotates a `serviceAccountToken` for each path it provides in a
+projected volume. If a later source supplies the same path, its value takes
+precedence. If that source stops supplying the path, the agent requests a fresh
+token when it refreshes the projection.
+
 ## Limitations
 
 - PodCertificate projection on the native Linux worker uses the v1

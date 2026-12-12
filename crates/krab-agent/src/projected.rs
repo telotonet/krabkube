@@ -30,6 +30,11 @@ struct Token {
     refresh: Duration,
 }
 
+enum Projection<'a> {
+    Bytes(Vec<u8>, Option<u64>),
+    Token(&'a Value),
+}
+
 enum Fetched<T = Value> {
     Found(T),
     NotFound,
@@ -577,60 +582,13 @@ impl Projector {
             if unavailable {
                 continue;
             }
-            let mut data: Map<String, Value> = Map::new();
-            let mut bin: Map<String, Value> = Map::new();
-            let mut put = |path: &str, bytes: Vec<u8>| match String::from_utf8(bytes) {
-                Ok(t) => {
-                    data.insert(path.to_string(), json!(t));
-                }
-                Err(e) => {
-                    bin.insert(path.to_string(), json!(encode_b64(e.as_bytes())));
-                }
-            };
-            let mut token_states: Vec<Token> = Vec::new();
-            let mut modes: BTreeMap<String, u64> = BTreeMap::new();
-            let mut token_paths: Vec<String> = Vec::new();
+            let mut files = BTreeMap::new();
+            let mut token_paths = Vec::new();
             for (i, src) in sources.iter().enumerate() {
-                if src["serviceAccountToken"].is_object() {
-                    let t = &src["serviceAccountToken"];
-                    token_paths.push(s(t, "/path").to_string());
-                    if refresh
-                        && !deferred
-                        && util::get(
-                            store,
-                            &format!("configmaps/{namespace}/krab-proj-{pod_uid}-{vname}"),
-                        )
-                        .is_some_and(|cur| cur["data"].get(s(t, "/path")).is_some())
-                    {
-                        continue;
-                    }
-                    let mut tok = Token {
-                        sa: sa.clone(),
-                        pod: name(&snapshot).to_string(),
-                        namespace: namespace.clone(),
-                        uid: pod_uid.clone(),
-                        vol: vname.clone(),
-                        path: s(t, "/path").to_string(),
-                        audiences: t["audience"]
-                            .as_str()
-                            .filter(|a| !a.is_empty())
-                            .map(|a| vec![a.to_string()])
-                            .unwrap_or_default(),
-                        seconds: t["expirationSeconds"]
-                            .as_u64()
-                            .unwrap_or(DEFAULT_SECONDS)
-                            .max(MIN_SECONDS),
-                        mode: v["projected"]["defaultMode"].as_u64().unwrap_or(0o644) as u32
-                            & 0o777,
-                        issued: Instant::now(),
-                        refresh: Duration::from_secs(DEFAULT_SECONDS * 4 / 5),
-                    };
-                    if let Some((token, refresh)) = self.token(&tok).await {
-                        put(&tok.path, token.into_bytes());
-                        tok.issued = Instant::now();
-                        tok.refresh = refresh;
-                        token_states.push(tok);
-                    }
+                if let Some(token) = src.get("serviceAccountToken").filter(|t| t.is_object()) {
+                    let path = s(token, "/path");
+                    token_paths.push(path);
+                    files.insert(path.to_string(), Projection::Token(token));
                 } else if src["configMap"].is_object() || src["secret"].is_object() {
                     let secret = src["secret"].is_object();
                     let body = if secret {
@@ -672,30 +630,24 @@ impl Projector {
                     };
                     for (k, p) in items {
                         if let Some((_, b)) = all.iter().find(|(n, _)| *n == k) {
-                            put(&p, b.clone());
-                            if let Some(m) = body["items"]
+                            let mode = body["items"]
                                 .as_array()
                                 .and_then(|a| a.iter().find(|i| s(i, "/key") == k))
-                                .and_then(|i| i["mode"].as_u64())
-                            {
-                                modes.insert(p.clone(), m);
-                            }
+                                .and_then(|i| i["mode"].as_u64());
+                            files.insert(p, Projection::Bytes(b.clone(), mode));
                         }
                     }
                 } else if let Some(bytes) = bundles.remove(&i) {
                     let path = s(src, "/clusterTrustBundle/path");
-                    put(path, bytes);
-                    if snapshot["spec"]["securityContext"]["fsGroup"].is_i64() {
-                        modes.insert(path.to_string(), 0o600);
-                    }
+                    let mode = snapshot["spec"]["securityContext"]["fsGroup"]
+                        .is_i64()
+                        .then_some(0o600);
+                    files.insert(path.to_string(), Projection::Bytes(bytes, mode));
                 } else if src["downwardAPI"].is_object() {
                     for i in src["downwardAPI"]["items"].as_array().into_iter().flatten() {
                         let field = s(i, "/fieldRef/fieldPath");
-                        if !field.is_empty() {
-                            put(
-                                s(i, "/path"),
-                                downward(&snapshot, field).unwrap_or_default().into_bytes(),
-                            );
+                        let value = if !field.is_empty() {
+                            downward(&snapshot, field).unwrap_or_default()
                         } else if i["resourceFieldRef"].is_object() {
                             let want = s(i, "/resourceFieldRef/containerName");
                             let found = ["containers", "initContainers"]
@@ -703,52 +655,103 @@ impl Projector {
                                 .filter_map(|f| snapshot["spec"][*f].as_array())
                                 .flatten()
                                 .find(|c| want.is_empty() || s(c, "/name") == want);
-                            if let Some(c) = found {
-                                let val = krab_controllers::kubelet::spec::resource_ref(
-                                    c,
-                                    &i["resourceFieldRef"],
-                                )
-                                .unwrap_or_default();
-                                put(s(i, "/path"), val.into_bytes());
-                            }
+                            let Some(c) = found else { continue };
+                            krab_controllers::kubelet::spec::resource_ref(c, &i["resourceFieldRef"])
+                                .unwrap_or_default()
                         } else {
                             continue;
+                        };
+                        files.insert(
+                            s(i, "/path").to_string(),
+                            Projection::Bytes(value.into_bytes(), i["mode"].as_u64()),
+                        );
+                    }
+                }
+            }
+            let shadowed: Vec<_> = token_paths
+                .into_iter()
+                .filter(|path| matches!(files.get(*path), Some(Projection::Bytes(..))))
+                .collect();
+            let cm = format!("krab-proj-{pod_uid}-{vname}");
+            let current = if refresh && !deferred {
+                util::get(store, &format!("configmaps/{namespace}/{cm}"))
+            } else {
+                None
+            };
+            let mut data = Map::new();
+            let mut bin = Map::new();
+            let mut modes = BTreeMap::new();
+            let mut token_states = Vec::new();
+            let mut missing_token = false;
+            for (path, file) in files {
+                match file {
+                    Projection::Bytes(bytes, mode) => {
+                        if let Some(mode) = mode {
+                            modes.insert(path.clone(), mode);
                         }
-                        if let Some(m) = i["mode"].as_u64() {
-                            modes.insert(s(i, "/path").to_string(), m);
+                        match String::from_utf8(bytes) {
+                            Ok(text) => data.insert(path, json!(text)),
+                            Err(e) => bin.insert(path, json!(encode_b64(e.as_bytes()))),
+                        };
+                    }
+                    Projection::Token(source) => {
+                        let key = format!("{pod_uid}/{vname}/{path}");
+                        if let Some(value) = current.as_ref().and_then(|c| c["data"].get(&path))
+                            && self
+                                .tokens
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains_key(&key)
+                        {
+                            data.insert(path, value.clone());
+                            continue;
+                        }
+                        let mut token = Token {
+                            sa: sa.clone(),
+                            pod: name(&snapshot).to_string(),
+                            namespace: namespace.clone(),
+                            uid: pod_uid.clone(),
+                            vol: vname.clone(),
+                            path: path.clone(),
+                            audiences: source["audience"]
+                                .as_str()
+                                .filter(|a| !a.is_empty())
+                                .map(|a| vec![a.to_string()])
+                                .unwrap_or_default(),
+                            seconds: source["expirationSeconds"]
+                                .as_u64()
+                                .unwrap_or(DEFAULT_SECONDS)
+                                .max(MIN_SECONDS),
+                            mode: v["projected"]["defaultMode"].as_u64().unwrap_or(0o644) as u32
+                                & 0o777,
+                            issued: Instant::now(),
+                            refresh: Duration::from_secs(DEFAULT_SECONDS * 4 / 5),
+                        };
+                        if let Some((value, refresh)) = self.token(&token).await {
+                            token.issued = Instant::now();
+                            token.refresh = refresh;
+                            data.insert(path, json!(value));
+                            token_states.push((key, token));
+                        } else {
+                            missing_token = true;
                         }
                     }
                 }
             }
-            let cm = format!("krab-proj-{pod_uid}-{vname}");
-            if refresh
-                && !deferred
-                && let Some(cur) = util::get(store, &format!("configmaps/{namespace}/{cm}"))
-            {
-                for p in &token_paths {
-                    if !data.contains_key(p.as_str())
-                        && let Some(tok) = cur["data"].get(p)
-                    {
-                        data.insert(p.clone(), tok.clone());
-                    }
-                }
+            if missing_token {
+                continue;
             }
             let data_keys: Vec<String> = data.keys().cloned().collect();
             let bin_keys: Vec<String> = bin.keys().cloned().collect();
-            if token_paths
-                .iter()
-                .any(|path| !data.contains_key(path.as_str()))
-            {
-                continue;
-            }
             put_cm(store, &namespace, &cm, data, bin);
-            if refresh && !deferred {
-                if !token_states.is_empty() {
-                    let mut g = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-                    for t in token_states {
-                        g.insert(format!("{pod_uid}/{vname}/{}", t.path), t);
-                    }
+            if !shadowed.is_empty() || !token_states.is_empty() {
+                let mut g = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+                for path in shadowed {
+                    g.remove(&format!("{pod_uid}/{vname}/{path}"));
                 }
+                g.extend(token_states);
+            }
+            if refresh && !deferred {
                 continue;
             }
             let mode = v["projected"]["defaultMode"].clone();
@@ -777,12 +780,6 @@ impl Projector {
                 });
             } else {
                 *v = json!({"name": vname, "configMap": src});
-            }
-            if !token_states.is_empty() {
-                let mut g = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-                for t in token_states {
-                    g.insert(format!("{pod_uid}/{vname}/{}", t.path), t);
-                }
             }
         }
     }
@@ -1465,6 +1462,52 @@ pub(super) mod tests {
         }
         assert!(rotated("first"), "the first token file must be rotated");
         assert!(rotated("second"), "the second token file must be rotated");
+    }
+
+    #[tokio::test]
+    async fn only_visible_projected_tokens_are_rotated() {
+        let (dir, client, api) = api_fixture().await;
+        let source_key = "/api/v1/namespaces/d/configmaps/overlay";
+        let cm_key = "configmaps/d/krab-proj-u1-cfg";
+        api.objects
+            .lock()
+            .unwrap()
+            .insert(source_key.into(), json!({"data": {"first": "overlay"}}));
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        let mut pod = proj_pod();
+        pod["spec"]["volumes"][0]["projected"]["sources"] = json!([
+            {"serviceAccountToken": {"path": "first"}},
+            {"serviceAccountToken": {"path": "second"}},
+            {"configMap": {"name": "overlay", "optional": true}}
+        ]);
+        crate::mirror::admit(&store, &proj, pod).await;
+        assert_eq!(
+            util::get(&store, cm_key).unwrap()["data"]["first"],
+            "overlay"
+        );
+        assert!(!proj.tokens.lock().unwrap().contains_key("u1/cfg/first"));
+        assert!(proj.tokens.lock().unwrap().contains_key("u1/cfg/second"));
+        assert_eq!(token_posts(&api), 1);
+
+        let scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        api.objects.lock().unwrap().remove(source_key);
+        proj.convert(&store, &mut scratch.clone(), true).await;
+        assert_eq!(util::get(&store, cm_key).unwrap()["data"]["first"], "tok-1");
+        assert!(proj.tokens.lock().unwrap().contains_key("u1/cfg/first"));
+        assert_eq!(token_posts(&api), 2);
+
+        api.objects
+            .lock()
+            .unwrap()
+            .insert(source_key.into(), json!({"binaryData": {"first": "/w=="}}));
+        proj.convert(&store, &mut scratch.clone(), true).await;
+        let cm = util::get(&store, cm_key).unwrap();
+        assert_eq!(cm["binaryData"]["first"], "/w==");
+        assert!(cm["data"].get("first").is_none());
+        assert!(!proj.tokens.lock().unwrap().contains_key("u1/cfg/first"));
+        assert!(proj.tokens.lock().unwrap().contains_key("u1/cfg/second"));
+        assert_eq!(token_posts(&api), 2);
     }
 
     #[tokio::test]
