@@ -448,9 +448,10 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
     if !opts.teardown_on_exit {
         return res;
     }
-    rt.try_shutdown()
-        .await
-        .map_err(|e| format!("runtime teardown: {e}"))?;
+    rt.try_shutdown().await.map_err(|e| match &res {
+        Ok(()) => format!("runtime teardown: {e}"),
+        Err(cause) => format!("runtime teardown: {e}; agent stopped because {cause}"),
+    })?;
     if let Some(cl) = &opts.cluster {
         if let Some(w) = &cl.wireguard {
             wg::teardown(&w.iface, &opts.serving_dir).await;

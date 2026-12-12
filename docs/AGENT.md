@@ -104,8 +104,9 @@ by completed containers, including Flannel and Calico init containers. If krab
 is running and rollback cannot update `/etc/krab/agent.env` to enable teardown,
 restore the writable agent configuration and rerun `--rollback`. If krab
 still owns containers or has a pending launch, the node stays cordoned and
-rollback preserves the firewall snapshots. Check `journalctl -u krab-agent`,
-start krab-agent with
+rollback preserves the firewall snapshots. Check `journalctl -u krab-agent`
+for the teardown error and any task failure that caused the agent to stop.
+Start krab-agent with
 `systemctl start krab-agent` to recover the interrupted launch, then retry
 `--rollback`. Rollback restores that migration's snapshots after cleaning krab's rules, including user rules with
 `KUBE-`/`CNI-` marks. Each successful restore consumes its snapshot, so a
