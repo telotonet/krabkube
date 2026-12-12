@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   current move on rollback. A failed restore can be retried. User rules with
   `KUBE-`/`CNI-` marks come back after rollback, and later rollbacks preserve
   rules added after the restore.
+- `deploy/migrate.sh` keeps kubelet stopped and preserves the network and
+  firewall snapshots if container cleanup is incomplete during rollback.
+  The agent removes completed OCI containers during shutdown so their
+  state no longer blocks rollback.
 
 ## [0.2.10] - 2026-12-08
 
