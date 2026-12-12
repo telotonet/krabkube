@@ -5,7 +5,10 @@ use krab_store::MemStore;
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,8 +29,37 @@ struct Token {
     audiences: Vec<String>,
     seconds: u64,
     mode: u32,
+    gid: Option<u32>,
     issued: Instant,
     refresh: Duration,
+}
+
+fn write_rotated_token(dir: &Path, t: &Token, value: &str) -> io::Result<()> {
+    let id = ring::rand::generate::<[u8; 16]>(&ring::rand::SystemRandom::new())
+        .map_err(|_| io::Error::other("could not generate token staging name"))?;
+    let tmp = dir.join(format!(
+        ".krab-token-{:032x}",
+        u128::from_be_bytes(id.expose())
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(value.as_bytes())?;
+        let mut mode = t.mode;
+        if let Some(gid) = t.gid {
+            fchown(&file, None, Some(gid))?;
+            mode |= 0o040;
+        }
+        file.set_permissions(Permissions::from_mode(mode))?;
+        fs::rename(&tmp, dir.join(&t.path))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 enum Projection<'a> {
@@ -724,6 +756,9 @@ impl Projector {
                                 .max(MIN_SECONDS),
                             mode: v["projected"]["defaultMode"].as_u64().unwrap_or(0o644) as u32
                                 & 0o777,
+                            gid: snapshot["spec"]["securityContext"]["fsGroup"]
+                                .as_u64()
+                                .and_then(|gid| u32::try_from(gid).ok()),
                             issued: Instant::now(),
                             refresh: Duration::from_secs(DEFAULT_SECONDS * 4 / 5),
                         };
@@ -871,6 +906,7 @@ impl Projector {
                         audiences: t.audiences.clone(),
                         seconds: t.seconds,
                         mode: t.mode,
+                        gid: t.gid,
                         issued: t.issued,
                         refresh: t.refresh,
                     })
@@ -883,28 +919,19 @@ impl Projector {
                     continue;
                 }
                 let dir = self.root.join(&t.uid).join(&t.vol);
-                let target = dir.join(&t.path);
-                let tmp = dir.join(format!(".{}.tmp", t.path.replace('/', "_")));
-                let ok = std::fs::write(&tmp, token.as_bytes())
-                    .and_then(|_| {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(t.mode))
-                    })
-                    .and_then(|_| std::fs::rename(&tmp, &target))
-                    .is_ok();
-                if ok {
-                    let cm = format!("configmaps/{}/krab-proj-{}-{}", t.namespace, t.uid, t.vol);
-                    util::update(&store, &cm, |c| {
-                        c["data"][&t.path] = json!(token);
-                        true
-                    });
+                if write_rotated_token(&dir, &t, &token).is_err() {
+                    continue;
                 }
-                if ok
-                    && let Some(e) = self
-                        .tokens
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_mut(&key)
+                let cm = format!("configmaps/{}/krab-proj-{}-{}", t.namespace, t.uid, t.vol);
+                util::update(&store, &cm, |c| {
+                    c["data"][&t.path] = json!(token);
+                    true
+                });
+                if let Some(e) = self
+                    .tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&key)
                 {
                     e.issued = Instant::now();
                     e.refresh = refresh;
@@ -1410,10 +1437,22 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn every_service_account_token_in_a_volume_rotates() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
         let (dir, client, api) = api_fixture().await;
+        let default_gid = dir.path().metadata().unwrap().gid();
+        let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+        assert!(groups.status.success());
+        let gid = String::from_utf8_lossy(&groups.stdout)
+            .split_whitespace()
+            .filter_map(|group| group.parse::<u32>().ok())
+            .find(|&gid| gid != default_gid)
+            .unwrap_or(default_gid);
         let store = MemStore::new(1 << 20, 16);
         let proj = Projector::new(client, dir.path().join("proj"));
         let mut pod = proj_pod();
+        pod["spec"]["securityContext"]["fsGroup"] = json!(gid);
+        pod["spec"]["volumes"][0]["projected"]["defaultMode"] = json!(0o400);
         pod["spec"]["volumes"][0]["projected"]["sources"] = json!([
             {"serviceAccountToken": {"path": "first", "expirationSeconds": 3600, "audience": "a"}},
             {"serviceAccountToken": {"path": "second", "expirationSeconds": 3600, "audience": "b"}}
@@ -1450,9 +1489,12 @@ pub(super) mod tests {
         let mount = dir.path().join("proj/u1/cfg");
         std::fs::create_dir_all(&mount).unwrap();
         for p in ["first", "second"] {
-            std::fs::write(mount.join(p), "stale").unwrap();
+            let path = mount.join(p);
+            std::fs::write(&path, "stale").unwrap();
+            std::os::unix::fs::chown(&path, None, Some(gid)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o440)).unwrap();
         }
-        tokio::spawn(proj.clone().refresh_loop(store));
+        let refresh = tokio::spawn(proj.clone().refresh_loop(store));
         let rotated = |p: &str| std::fs::read_to_string(mount.join(p)).is_ok_and(|c| c == "tok-1");
         for _ in 0..200 {
             if rotated("first") && rotated("second") {
@@ -1462,6 +1504,12 @@ pub(super) mod tests {
         }
         assert!(rotated("first"), "the first token file must be rotated");
         assert!(rotated("second"), "the second token file must be rotated");
+        refresh.abort();
+        for p in ["first", "second"] {
+            let metadata = mount.join(p).metadata().unwrap();
+            assert_eq!(metadata.gid(), gid, "{p} keeps fsGroup");
+            assert_eq!(metadata.mode() & 0o777, 0o440, "{p} stays group-readable");
+        }
     }
 
     #[tokio::test]

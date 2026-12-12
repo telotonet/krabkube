@@ -109,6 +109,23 @@ pod p-vol Never '  volumes:
     - {name: secv, mountPath: /sec}
     - {name: dw, mountPath: /dw}
     - {name: pj, mountPath: /pj}'
+pod p-token-group Never '  automountServiceAccountToken: false
+  securityContext: {runAsUser: 1234, runAsGroup: 1234, fsGroup: 2000}
+  volumes:
+  - name: tokens
+    projected:
+      defaultMode: 0400
+      sources:
+      - serviceAccountToken: {path: first, audience: first}
+      - serviceAccountToken: {path: second, audience: second}' '["sh","-ec"]' '    args:
+    - |
+      for path in /tokens/first /tokens/second; do
+        test -s "$path"
+        test "$(stat -c %g:%a "$path")" = 2000:440
+        cat "$path" >/dev/null
+      done
+    volumeMounts:
+    - {name: tokens, mountPath: /tokens}'
 pod p-tmpfs Never '  volumes:
   - {name: mem, emptyDir: {medium: Memory, sizeLimit: 16Mi}}' '["sh","-c","grep /mem /proc/mounts"]' '    volumeMounts: [{name: mem, mountPath: /mem}]'
 pod p-init Never '  volumes: [{name: sh, emptyDir: {}}]
@@ -168,6 +185,7 @@ check "configMap items mode from defaultMode 0400" bash -c "grep -q '^400' <<<'$
 check "secret volume" bash -c "grep -q '^s3cret' <<<'$VOL'"
 check "downwardAPI volume name and labels" bash -c "grep -q '^p-vol' <<<'$VOL' && grep -q 'app=\"p-vol\"' <<<'$VOL'"
 check "projected configMap and secret" bash -c "grep -q 'cmval' <<<'$VOL'"
+check "two projected service account tokens are readable through fsGroup" with_pod_diagnostics p-token-group until_true 90 phase_is p-token-group Succeeded
 check "readOnly mount rejects writes" bash -c "grep -q 'ro-ok' <<<'$VOL'"
 check "subPath mount of a single configMap file" bash -c "[ \$(grep -c '^aval' <<<'$VOL') -ge 2 ]"
 until_true 90 phase_is p-tmpfs Succeeded
