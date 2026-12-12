@@ -3476,6 +3476,31 @@ mod tests {
         fs::remove_dir_all(&r).unwrap();
     }
 
+    #[tokio::test]
+    async fn failed_removal_cancels_a_scheduled_restart() {
+        let r = root("failed-removal-restart");
+        let n = Native::new(&r, net::which("true").unwrap()).unwrap();
+        let id = "krab_default_p_c";
+        managed(&n, id, "exited");
+        let epoch = n.lock()[id].epoch;
+        let dir = n.dir(id);
+        fs::create_dir_all(&dir).unwrap();
+        let guard = try_oci_guard(&dir).unwrap();
+
+        let error = n.remove(id, true).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        drop(guard);
+
+        n.launch(id, Some(epoch)).await.unwrap();
+        let meta = n.meta(id).unwrap();
+        assert_eq!((meta.state.as_str(), meta.restart_count), ("exited", 0));
+
+        n.remove(id, true).await.unwrap();
+        assert!(!n.lock().contains_key(id));
+        assert!(!dir.exists());
+        fs::remove_dir_all(&r).unwrap();
+    }
+
     #[test]
     fn empty_dir_is_world_writable() {
         let r = root("vol");

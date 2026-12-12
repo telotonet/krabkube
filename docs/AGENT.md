@@ -296,6 +296,8 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   status, the runtime records exit code 137 and keeps the pod network while
   OCI cleanup is pending. During agent startup it attempts cleanup after
   saving that state. A subsequent start, stop, or removal retries cleanup.
+- Removing a native container cancels any restart scheduled by the runtime.
+  If cleanup fails, the removal can be retried after the reported error is resolved.
 - For containers without a TTY, the shim publishes the PID after OCI start
   succeeds. If OCI start and the subsequent cleanup both fail, the shim
   records that cleanup is still needed. After an agent restart, that record
