@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,7 @@ const SOURCE_PTR: &str = "/metadata/annotations/krab.io~1source";
 const HASH_PTR: &str = "/metadata/annotations/krab.io~1static-hash";
 const PATH_PTR: &str = "/metadata/annotations/krab.io~1static-path";
 const SCAN_EVERY: Duration = Duration::from_secs(2);
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct StaticPod {
@@ -54,7 +56,22 @@ fn uuid_from(h: u128) -> String {
 }
 
 fn parse_manifest(path: &Path) -> Result<(Value, Vec<u8>), String> {
-    let raw = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
+    let file = fs::File::open(path).map_err(|e| format!("read failed: {e}"))?;
+    let size = file
+        .metadata()
+        .map_err(|e| format!("read failed: {e}"))?
+        .len();
+    let too_large = || format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes");
+    if size > MAX_MANIFEST_BYTES {
+        return Err(too_large());
+    }
+    let mut raw = Vec::with_capacity(size as usize + 1);
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if raw.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(too_large());
+    }
     let is_json = path.extension().map(|e| e == "json").unwrap_or(false);
     let pod = if is_json {
         serde_json::from_slice(&raw).map_err(|e| format!("invalid JSON: {e}"))
@@ -476,6 +493,37 @@ mod tests {
         let (pods, _) = load_static_pods(&d, "node-a");
         assert_ne!(h1, pods[0].hash);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn oversized_manifest_preserves_the_last_valid_pod_without_blocking_others() {
+        let d = tmp("manifest-limit");
+        let mut body = serde_json::to_string(&good_pod("a")).unwrap();
+        body.extend(std::iter::repeat_n(
+            ' ',
+            MAX_MANIFEST_BYTES as usize - body.len(),
+        ));
+        let path = write(&d, "a.json", &body);
+        let store = MemStore::new(1 << 22, 1024);
+        assert!(sync_store(&store, &d, "node-a").is_empty());
+        let previous = util::get(&store, "pods/default/a").unwrap();
+
+        body.push(' ');
+        fs::write(&path, &body).unwrap();
+        write(&d, "b.json", &good_pod("b").to_string());
+        let errors = sync_store(&store, &d, "node-a");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].path, path);
+        assert_eq!(errors[0].message, "manifest exceeds 1048576 bytes");
+        assert_eq!(util::get(&store, "pods/default/a"), Some(previous.clone()));
+        assert!(util::get(&store, "pods/default/b").is_some());
+
+        fs::write(&path, good_pod("a").to_string()).unwrap();
+        assert!(sync_store(&store, &d, "node-a").is_empty());
+        let recovered = util::get(&store, "pods/default/a").unwrap();
+        assert_eq!(util::uid(&recovered), util::uid(&previous));
+        assert_ne!(static_hash(&recovered), static_hash(&previous));
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

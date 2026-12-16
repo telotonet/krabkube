@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Static Pod scans limit each manifest to 1 MiB. An oversized edit keeps the
+  last valid manifest and other files continue to load.
 - A volume refresh removes files its sources stopped supplying at any depth,
   for projected, ConfigMap and Secret volumes alike, and a path that switches
   between being a file and a directory updates instead of blocking the refresh.
