@@ -471,7 +471,9 @@ that publish a nodePort are covered too.
 ## Projected service account tokens
 
 The agent rotates a `serviceAccountToken` for each path it provides in a
-projected volume. If a later source supplies the same path, its value takes
+projected volume. If the API fails to issue a replacement, the agent keeps
+the current token file and waits at least 60 seconds before retrying rotation
+for that path. If a later source supplies the same path, its value takes
 precedence. If that source stops supplying the path, the agent requests a fresh
 token when it refreshes the projection. Each refresh applies the current source's
 file mode along with its contents. Token files use the projected volume's

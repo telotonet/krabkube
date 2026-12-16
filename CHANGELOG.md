@@ -67,7 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   between being a file and a directory updates instead of blocking the refresh.
 - Projected volumes rotate each active `serviceAccountToken` path before expiry,
   preserve `fsGroup` access, and apply the current source's mode when a path
-  changes source.
+  changes source. A failed rotation request keeps the existing token file and
+  waits at least 60 seconds before retrying.
 - Native container launches can wait for image garbage collection without
   blocking other tasks on the same executor thread. Network setup and removal
   of stale container directories leave the image mount lock available.

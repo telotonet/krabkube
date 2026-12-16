@@ -15,11 +15,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_SECONDS: u64 = 3607;
 const MIN_SECONDS: u64 = 600;
+const TOKEN_ROTATION_RETRY: Duration = Duration::from_secs(60);
 
 const CTB_VERSIONS: [&str; 3] = ["v1", "v1beta1", "v1alpha1"];
 
 type RefKey = (&'static str, String, String);
 
+#[derive(Clone)]
 struct Token {
     sa: String,
     pod: String,
@@ -31,7 +33,7 @@ struct Token {
     seconds: u64,
     mode: u32,
     gid: Option<u32>,
-    issued: Instant,
+    refresh_scheduled_at: Instant,
     refresh: Duration,
 }
 
@@ -759,11 +761,11 @@ impl Projector {
                             gid: snapshot["spec"]["securityContext"]["fsGroup"]
                                 .as_u64()
                                 .and_then(|gid| u32::try_from(gid).ok()),
-                            issued: Instant::now(),
+                            refresh_scheduled_at: Instant::now(),
                             refresh: Duration::from_secs(DEFAULT_SECONDS * 4 / 5),
                         };
                         if let Some((value, refresh)) = self.token(&token).await {
-                            token.issued = Instant::now();
+                            token.refresh_scheduled_at = Instant::now();
                             token.refresh = refresh;
                             data.insert(path, json!(value));
                             token_states.push((key, token));
@@ -873,57 +875,53 @@ impl Projector {
                     self.convert(&store, &mut scratch, true).await;
                 }
             }
-            let due: Vec<String> = self
+            self.rotate_due_tokens(&store, Instant::now()).await;
+        }
+    }
+
+    async fn rotate_due_tokens(&self, store: &MemStore, now: Instant) {
+        let due: Vec<String> = self
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, t)| now.saturating_duration_since(t.refresh_scheduled_at) >= t.refresh)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in due {
+            let snapshot = self
                 .tokens
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .filter(|(_, t)| t.issued.elapsed() >= t.refresh)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in due {
-                let snapshot = {
-                    let g = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-                    g.get(&key).map(|t| Token {
-                        sa: t.sa.clone(),
-                        pod: t.pod.clone(),
-                        namespace: t.namespace.clone(),
-                        uid: t.uid.clone(),
-                        vol: t.vol.clone(),
-                        path: t.path.clone(),
-                        audiences: t.audiences.clone(),
-                        seconds: t.seconds,
-                        mode: t.mode,
-                        gid: t.gid,
-                        issued: t.issued,
-                        refresh: t.refresh,
-                    })
-                };
-                let Some(t) = snapshot else { continue };
-                let Some((token, refresh)) = self.token(&t).await else {
-                    continue;
-                };
-                if !rel_path_ok(&t.path) {
-                    continue;
-                }
+                .get(&key)
+                .cloned();
+            let Some(t) = snapshot else { continue };
+            if !rel_path_ok(&t.path) {
+                continue;
+            }
+            let refresh = if let Some((token, refresh)) = self.token(&t).await {
                 let dir = self.root.join(&t.uid).join(&t.vol);
                 if write_rotated_token(&dir, &t, &token).is_err() {
                     continue;
                 }
                 let projection_key = projected_volume_key(&t.namespace, &t.uid, &t.vol);
-                util::update(&store, &projection_key, |c| {
+                util::update(store, &projection_key, |c| {
                     c["data"][&t.path] = json!(token);
                     true
                 });
-                if let Some(e) = self
-                    .tokens
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&key)
-                {
-                    e.issued = Instant::now();
-                    e.refresh = refresh;
-                }
+                refresh
+            } else {
+                TOKEN_ROTATION_RETRY
+            };
+            if let Some(entry) = self
+                .tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&key)
+                .filter(|entry| entry.refresh_scheduled_at == t.refresh_scheduled_at)
+            {
+                entry.refresh_scheduled_at = Instant::now();
+                entry.refresh = refresh;
             }
         }
     }
@@ -1043,6 +1041,12 @@ pub(super) mod tests {
         if method == hyper::Method::POST && path.ends_with("/token") {
             api.token_posts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if api.unavailable.lock().unwrap().contains(&path) {
+                return Ok(json_response(503, &json!({"kind": "Status", "code": 503})));
+            }
+            if let Some(response) = api.objects.lock().unwrap().get(&path) {
+                return Ok(json_response(201, response));
+            }
             let mut status = json!({"token": "tok-1"});
             if let Some(exp) = api.token_expiry.lock().unwrap().clone() {
                 status["expirationTimestamp"] = json!(exp);
@@ -1423,6 +1427,62 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn failed_rotation_retains_the_token_until_its_scheduled_retry() {
+        let (dir, client, api) = api_fixture().await;
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        let store = MemStore::new(1 << 20, 16);
+        let root = dir.path().join("proj");
+        let proj = Projector::new(client, root.clone());
+        crate::mirror::admit(&store, &proj, proj_pod()).await;
+        let pod = util::get(&store, "pods/d/p").unwrap();
+        krab_controllers::kubelet::spec::prepare_volumes(&store, &pod, &root, &[], false).unwrap();
+        let file = root.join("u1/cfg/token");
+        let projection = || util::get(&store, "projectedvolumes/d/u1/cfg").unwrap();
+        assert_eq!(token_posts(&api), 1);
+
+        let key = "u1/cfg/token";
+        let api_path = "/api/v1/namespaces/d/serviceaccounts/default/token";
+        proj.tokens.lock().unwrap().get_mut(key).unwrap().refresh = Duration::ZERO;
+        api.unavailable.lock().unwrap().push(api_path.into());
+        proj.rotate_due_tokens(&store, Instant::now()).await;
+        assert_eq!(token_posts(&api), 2);
+        assert_eq!(projection()["data"]["token"], "tok-1");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "tok-1");
+
+        let attempted = proj.tokens.lock().unwrap()[key].refresh_scheduled_at;
+        proj.rotate_due_tokens(&store, attempted + Duration::from_secs(59))
+            .await;
+        assert_eq!(
+            token_posts(&api),
+            2,
+            "the failed token must wait a full minute before retrying"
+        );
+
+        api.unavailable.lock().unwrap().clear();
+        api.objects
+            .lock()
+            .unwrap()
+            .insert(api_path.into(), json!({"status": {"token": "tok-2"}}));
+        proj.rotate_due_tokens(&store, attempted + Duration::from_secs(60))
+            .await;
+        assert_eq!(token_posts(&api), 3);
+        assert_eq!(projection()["data"]["token"], "tok-2");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "tok-2");
+
+        let rotated = proj.tokens.lock().unwrap()[key].refresh_scheduled_at;
+        proj.rotate_due_tokens(&store, rotated + Duration::from_secs(60))
+            .await;
+        assert_eq!(
+            token_posts(&api),
+            3,
+            "success restores the normal refresh schedule"
+        );
+    }
+
+    #[tokio::test]
     async fn every_service_account_token_in_a_volume_rotates() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -1584,7 +1644,7 @@ pub(super) mod tests {
             .lock()
             .unwrap()
             .get("u1/cfg/token")
-            .map(|t| (t.issued.elapsed(), t.refresh))
+            .map(|t| (t.refresh_scheduled_at.elapsed(), t.refresh))
             .expect("issued token tracked");
         assert!(age < Duration::from_secs(30));
         assert!(
