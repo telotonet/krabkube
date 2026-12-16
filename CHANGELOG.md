@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The standalone `krab serve` node controller publishes the host addresses
+  with the Node it registers: `status.addresses` carries the internal IPv4
+  and IPv6 at creation and backfills nodes whose list is empty, so pod
+  `status.hostIP` and `status.hostIPs` are no longer empty forever.
 - A WireGuard peer whose announced pod CIDR falls outside the cluster
   supernet or overlaps this node's own subnet is now named once in the agent
   log instead of being dropped silently, so a misconfigured `podCIDR`

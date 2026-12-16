@@ -2,6 +2,7 @@ use crate::util::{self, now_micro, now_rfc, now_secs, parse_rfc3339, s};
 use krab_runtime::Runtime;
 use krab_store::MemStore;
 use serde_json::{Value, json};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,11 +45,48 @@ fn ready_cond(ready: bool, now: &str) -> Value {
     })
 }
 
-pub fn update_node(store: &MemStore, node: &str, ready: bool) {
+fn outbound_ip(probe: &str) -> Option<String> {
+    let probe = probe.parse::<SocketAddr>().ok()?;
+    let sock = UdpSocket::bind(if probe.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    })
+    .ok()?;
+    sock.connect(probe).ok()?;
+    match sock.local_addr().ok()? {
+        SocketAddr::V4(a) if !a.ip().is_loopback() => Some(a.ip().to_string()),
+        SocketAddr::V6(a) if !a.ip().is_loopback() => Some(a.ip().to_string()),
+        _ => None,
+    }
+}
+
+fn host_ips() -> Vec<String> {
+    ["8.8.8.8:80", "[2001:4860:4860::8888]:80"]
+        .iter()
+        .filter_map(|p| outbound_ip(p))
+        .collect()
+}
+
+pub fn update_node(store: &MemStore, node: &str, ready: bool, ips: &[String]) {
     let key = format!("nodes/{node}");
     let now = now_rfc();
     let st = if ready { "True" } else { "False" };
+    let addrs = json!(
+        ips.iter()
+            .map(|ip| json!({"type": "InternalIP", "address": ip}))
+            .collect::<Vec<_>>()
+    );
     let res = util::update(store, &key, |n| {
+        let mut changed = false;
+        if !ips.is_empty()
+            && n["status"]["addresses"]
+                .as_array()
+                .is_none_or(|a| a.is_empty())
+        {
+            n["status"]["addresses"] = addrs.clone();
+            changed = true;
+        }
         if !n["status"]["conditions"].is_array() {
             n["status"]["conditions"] = json!([]);
         }
@@ -56,24 +94,24 @@ pub fn update_node(store: &MemStore, node: &str, ready: bool) {
         match conds.iter_mut().find(|c| c["type"] == "Ready") {
             None => {
                 conds.push(ready_cond(ready, &now));
-                true
+                changed = true;
             }
             Some(c) => {
                 let fresh = parse_rfc3339(s(c, "/lastHeartbeatTime"))
                     .is_some_and(|t| now_secs() - t < HEARTBEAT);
-                if c["status"] == st && fresh {
-                    return false;
+                if c["status"] != st || !fresh {
+                    let since = if c["status"] == st {
+                        c["lastTransitionTime"].clone()
+                    } else {
+                        json!(now)
+                    };
+                    *c = ready_cond(ready, &now);
+                    c["lastTransitionTime"] = since;
+                    changed = true;
                 }
-                let since = if c["status"] == st {
-                    c["lastTransitionTime"].clone()
-                } else {
-                    json!(now)
-                };
-                *c = ready_cond(ready, &now);
-                c["lastTransitionTime"] = since;
-                true
             }
         }
+        changed
     });
     if res.is_none() && store.get(&key).is_none() {
         util::create(
@@ -84,20 +122,21 @@ pub fn update_node(store: &MemStore, node: &str, ready: bool) {
                 "kind": "Node",
                 "metadata": {"name": node, "labels": {"kubernetes.io/hostname": node, "kubernetes.io/os": "linux"}},
                 "spec": {},
-                "status": {"conditions": [ready_cond(ready, &now)]}
+                "status": {"addresses": addrs, "conditions": [ready_cond(ready, &now)]}
             }),
         );
     }
 }
 
 pub async fn run<R: Runtime>(store: Arc<MemStore>, rt: Arc<R>, node: String) {
+    let ips = host_ips();
     let mut tick = tokio::time::interval(Duration::from_secs(10));
     loop {
         tick.tick().await;
         let ready = tokio::time::timeout(Duration::from_secs(8), rt.list())
             .await
             .is_ok_and(|r| r.is_ok());
-        update_node(&store, &node, ready);
+        update_node(&store, &node, ready, &ips);
         renew_lease(&store, &node);
     }
 }
@@ -114,13 +153,57 @@ mod tests {
         renew_lease(&st, "n1");
         let l2 = util::get(&st, "leases/kube-node-lease/n1").unwrap();
         assert_eq!(l1["metadata"]["uid"], l2["metadata"]["uid"]);
-        update_node(&st, "n1", true);
+        update_node(&st, "n1", true, &[]);
         let rv = st.rev();
-        update_node(&st, "n1", true);
+        update_node(&st, "n1", true, &[]);
         assert_eq!(st.rev(), rv);
-        update_node(&st, "n1", false);
+        update_node(&st, "n1", false, &[]);
         let n = util::get(&st, "nodes/n1").unwrap();
         assert_eq!(util::condition(&n, "Ready").unwrap()["status"], "False");
+    }
+
+    #[test]
+    fn addresses_are_published_once_and_never_replaced() {
+        let st = MemStore::new(1 << 20, 16);
+        let ips = ["10.0.0.5".to_string(), "fd00::5".to_string()];
+        update_node(&st, "n1", true, &ips);
+        let n = util::get(&st, "nodes/n1").unwrap();
+        assert_eq!(
+            n["status"]["addresses"],
+            json!([
+                {"type": "InternalIP", "address": "10.0.0.5"},
+                {"type": "InternalIP", "address": "fd00::5"}
+            ])
+        );
+        let rv = st.rev();
+        update_node(&st, "n1", true, &ips);
+        assert_eq!(st.rev(), rv);
+        util::create(
+            &st,
+            "nodes/n2",
+            json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n2"},
+                   "status": {"addresses": [{"type": "InternalIP", "address": "1.2.3.4"}]}}),
+        );
+        update_node(&st, "n2", true, &ips);
+        let n = util::get(&st, "nodes/n2").unwrap();
+        assert_eq!(n["status"]["addresses"][0]["address"], "1.2.3.4");
+        util::create(
+            &st,
+            "nodes/n3",
+            json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n3"},
+                   "status": {"conditions": [ready_cond(true, "2026-01-01T00:00:00Z")]}}),
+        );
+        update_node(&st, "n3", true, &ips);
+        let n = util::get(&st, "nodes/n3").unwrap();
+        assert_eq!(n["status"]["addresses"], addrs_of(&ips));
+    }
+
+    fn addrs_of(ips: &[String]) -> Value {
+        json!(
+            ips.iter()
+                .map(|ip| json!({"type": "InternalIP", "address": ip}))
+                .collect::<Vec<_>>()
+        )
     }
 
     #[tokio::test(start_paused = true)]
