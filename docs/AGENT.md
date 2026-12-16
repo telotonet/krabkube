@@ -345,6 +345,11 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
 - The native runtime shares memory-backed `emptyDir` volumes across containers in a pod and honors positive `sizeLimit` values, mounted `noexec` with mode `1777` (`2770` and the group with `fsGroup`), like kubelet. Existing pods that use the legacy per-container layout keep it until they are recreated.
 - The shipped systemd unit uses transient tmpfs mount units to keep these volumes available across service restarts with `PrivateTmp=yes`. This uses the system D-Bus, the systemd command-line utilities and GNU `timeout`. Keep the volume root on a filesystem that propagates host mounts into the service namespace, such as the default `/var/lib/krab-agent/volumes` on a standard systemd host.
 - The kubelet API accepts at most 16 connections per IP and 64 in total.
+- The kubelet API remembers a definitive `TokenReview` denial for two minutes,
+  like kubelet's webhook cache. Replaying a rejected bearer token answers 401
+  from the cache instead of posting a new review, so a token flood cannot
+  amplify onto the control plane. Transient review failures are not cached:
+  the next request reviews again.
 - The kubelet-serving certificate is renewed at 80% of its lifetime with a new CSR that an admin must approve again.
 
 ## Private images

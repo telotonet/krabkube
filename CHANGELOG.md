@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An agent started with `--kubelet-listen off` posts a `KubeletAPIDisabled`
   event on its node object. Use `kubectl describe node` to diagnose
   missing metrics and connection failures from `kubectl logs` and `exec`.
+- The kubelet API caches a definitive `TokenReview` denial for two minutes,
+  as kubelet's webhook token cache does. A replayed rejected bearer token gets
+  401 without a new review, so token floods no longer amplify into TokenReview
+  requests on the control plane. Transient review failures stay uncached.
 - `krab agent --native-ingress-iface NAME` (repeatable) accepts pod traffic
   into the pod subnet from another interface, such as `flannel.1`, beside the
   WireGuard tunnel.

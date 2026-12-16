@@ -24,6 +24,7 @@ use tokio_rustls::TlsAcceptor;
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const CACHE_MAX: usize = 256;
+const DENIAL_TTL: Duration = Duration::from_secs(120);
 const REVIEWS: usize = 8;
 const REVIEW_WAIT: Duration = Duration::from_secs(5);
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -45,6 +46,7 @@ struct Ctx<R> {
     bind: SocketAddr,
     cache: Mutex<HashMap<String, (Instant, bool)>>,
     tokens: Mutex<HashMap<String, (Instant, Option<Identity>)>>,
+    denials: Denials,
     reviews: tokio::sync::Semaphore,
 }
 
@@ -122,6 +124,36 @@ fn token_key(token: &str) -> String {
         .collect()
 }
 
+/// Definitive TokenReview denials, keyed like the identity cache. Kept in
+/// its own table so replayed bad tokens cannot evict authenticated ones.
+/// Upstream kubelet caches webhook denials for the same duration as its
+/// successes (`--authentication-token-webhook-cache-ttl`, default 2m).
+/// Transient failures are never recorded here: only a 200/201 review that
+/// answered `authenticated: false`.
+#[derive(Default)]
+struct Denials {
+    entries: Mutex<HashMap<String, Instant>>,
+}
+
+impl Denials {
+    fn denied(&self, key: &str, now: Instant) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|seen| {
+                now.checked_duration_since(*seen)
+                    .is_some_and(|d| d < DENIAL_TTL)
+            })
+    }
+
+    fn deny(&self, key: String, now: Instant) {
+        let mut m = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        bounded(&mut m);
+        m.insert(key, now);
+    }
+}
+
 impl<R: Runtime + Clone> Ctx<R> {
     async fn review_permit(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         tokio::time::timeout(REVIEW_WAIT, self.reviews.acquire())
@@ -140,6 +172,9 @@ impl<R: Runtime + Clone> Ctx<R> {
             && t.elapsed() < CACHE_TTL
         {
             return v.clone();
+        }
+        if self.denials.denied(&key, Instant::now()) {
+            return None;
         }
         let _permit = self.review_permit().await?;
         let body = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": token}});
@@ -160,12 +195,14 @@ impl<R: Runtime + Clone> Ctx<R> {
                 .filter_map(|g| g.as_str().map(str::to_string))
                 .collect(),
         });
-        if id.is_some() {
-            let mut m = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-            bounded(&mut m);
-            m.insert(key, (Instant::now(), id.clone()));
-        }
-        id
+        let Some(id) = id else {
+            self.denials.deny(key, Instant::now());
+            return None;
+        };
+        let mut m = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        bounded(&mut m);
+        m.insert(key, (Instant::now(), Some(id.clone())));
+        Some(id)
     }
 
     async fn allowed(&self, id: &Identity, verb: &str, sub: &str) -> bool {
@@ -761,6 +798,7 @@ pub async fn run<R: Runtime + Clone>(
         bind,
         cache: Mutex::new(HashMap::new()),
         tokens: Mutex::new(HashMap::new()),
+        denials: Denials::default(),
         reviews: tokio::sync::Semaphore::new(REVIEWS),
     });
     let permits = Arc::new(tokio::sync::Semaphore::new(64));
@@ -850,6 +888,11 @@ impl Drop for IpSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use krab_api::{Config, new_store};
+    use krab_runtime::{ContainerInfo, LogOpts, Runtime};
+    use std::io;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
 
     #[test]
     fn per_ip_slots_are_limited_and_released() {
@@ -969,6 +1012,226 @@ mod tests {
         assert_eq!(token_key("a").len(), 64);
         assert_ne!(token_key("a"), token_key("b"));
         assert!(token_key("x").bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[derive(Clone)]
+    struct Rt;
+
+    impl Runtime for Rt {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        async fn list(&self) -> io::Result<Vec<ContainerInfo>> {
+            Ok(Vec::new())
+        }
+        async fn inspect(&self, _info: &mut ContainerInfo) -> io::Result<()> {
+            Ok(())
+        }
+        async fn logs(
+            &self,
+            _info: &ContainerInfo,
+            _opts: &LogOpts,
+        ) -> io::Result<mpsc::Receiver<bytes::Bytes>> {
+            Err(io::Error::other("unsupported"))
+        }
+    }
+
+    #[derive(Clone)]
+    struct Api {
+        posts: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+    }
+
+    fn json_response(
+        code: u16,
+        body: &Value,
+    ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+        hyper::Response::builder()
+            .status(code)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                body.to_string(),
+            )))
+            .unwrap()
+    }
+
+    async fn handle_token_api(
+        api: Api,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> std::io::Result<hyper::Response<http_body_util::Full<bytes::Bytes>>> {
+        use http_body_util::BodyExt;
+        let mut body = Vec::new();
+        if let Ok(collected) = req.into_body().collect().await {
+            use bytes::Buf;
+            let mut buf = collected.aggregate();
+            body.resize(buf.remaining(), 0);
+            buf.copy_to_slice(&mut body);
+        }
+        api.posts.fetch_add(1, Ordering::SeqCst);
+        if api.fail.load(Ordering::SeqCst) {
+            return Ok(json_response(503, &json!({"kind": "Status", "code": 503})));
+        }
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let out = if body["spec"]["token"] == "good" {
+            json!({"status": {"authenticated": true, "user": {"username": "alice", "groups": ["dev"]}}})
+        } else {
+            json!({"status": {"authenticated": false}})
+        };
+        Ok(json_response(201, &out))
+    }
+
+    async fn serve_token_api(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        api: Api,
+    ) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acc, api) = (acceptor.clone(), api.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls);
+                let svc = hyper::service::service_fn(move |req| {
+                    let api = api.clone();
+                    async move { handle_token_api(api, req).await }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    }
+
+    async fn ctx() -> (tempfile::TempDir, Arc<Ctx<Rt>>, Api) {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let acceptor = krab_tls::tls::acceptor(&pki).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api = Api {
+            posts: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(AtomicBool::new(false)),
+        };
+        tokio::spawn(serve_token_api(listener, acceptor, api.clone()));
+        std::fs::write(dir.path().join("ca-test.pem"), pki.ca_cert_pem.as_bytes()).unwrap();
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority: ca-test.pem\n    server: https://127.0.0.1:{}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            port
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
+        let cfg = Config::default();
+        let store = new_store(&cfg);
+        let app = App::new(cfg, Rt, store.clone());
+        let cx = Arc::new(Ctx {
+            app,
+            rt: Rt,
+            store,
+            client,
+            node: "n1".into(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            cache: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(HashMap::new()),
+            denials: Denials::default(),
+            reviews: tokio::sync::Semaphore::new(REVIEWS),
+        });
+        (dir, cx, api)
+    }
+
+    #[test]
+    fn denials_expire_after_the_denial_ttl() {
+        let d = Denials::default();
+        let key = token_key("bad");
+        let base = Instant::now();
+        assert!(!d.denied(&key, base));
+        d.deny(key.clone(), base);
+        assert!(d.denied(&key, base + Duration::from_secs(119)));
+        assert!(!d.denied(&key, base + DENIAL_TTL));
+        assert!(!d.denied(&token_key("other"), base + Duration::from_secs(119)));
+    }
+
+    #[tokio::test]
+    async fn a_denied_token_is_reviewed_once_within_the_denial_window() {
+        let (_dir, cx, api) = ctx().await;
+        assert_eq!(cx.token_identity("bad").await, None);
+        assert_eq!(api.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(cx.token_identity("bad").await, None);
+        assert_eq!(cx.token_identity("bad").await, None);
+        assert_eq!(
+            api.posts.load(Ordering::SeqCst),
+            1,
+            "a definitive denial serves the cache, not a new TokenReview"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_review_is_not_remembered() {
+        let (_dir, cx, api) = ctx().await;
+        api.fail.store(true, Ordering::SeqCst);
+        assert_eq!(cx.token_identity("good").await, None);
+        assert_eq!(api.posts.load(Ordering::SeqCst), 1);
+        api.fail.store(false, Ordering::SeqCst);
+        assert_eq!(
+            cx.token_identity("good").await.map(|i| i.user),
+            Some("alice".into())
+        );
+        assert_eq!(
+            api.posts.load(Ordering::SeqCst),
+            2,
+            "a transient failure must not turn into a cached denial"
+        );
+    }
+
+    #[tokio::test]
+    async fn replayed_denials_cannot_evict_a_cached_identity() {
+        let (_dir, cx, _api) = ctx().await;
+        let id = Identity {
+            user: "alice".into(),
+            groups: vec!["dev".into()],
+        };
+        cx.tokens
+            .lock()
+            .unwrap()
+            .insert(token_key("good"), (Instant::now(), Some(id.clone())));
+        for i in 0..=CACHE_MAX {
+            cx.denials.deny(format!("replay-{i}"), Instant::now());
+        }
+        assert_eq!(
+            cx.tokens
+                .lock()
+                .unwrap()
+                .get(&token_key("good"))
+                .map(|(_, v)| v.clone()),
+            Some(Some(id.clone())),
+            "a denial flood must not clear the identity cache"
+        );
+        assert_eq!(cx.token_identity("good").await, Some(id));
+        assert!(
+            cx.denials
+                .denied(&format!("replay-{CACHE_MAX}"), Instant::now())
+        );
+        assert!(
+            !cx.denials.denied("replay-0", Instant::now()),
+            "the denial table bounds its own memory, not the identity cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_token_keeps_its_cached_identity() {
+        let (_dir, cx, api) = ctx().await;
+        assert_eq!(
+            cx.token_identity("good").await.map(|i| i.user),
+            Some("alice".into())
+        );
+        assert_eq!(
+            cx.token_identity("good").await.map(|i| i.user),
+            Some("alice".into())
+        );
+        assert_eq!(api.posts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
