@@ -284,6 +284,10 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   deleted while the agent is running, the agent recreates it with the current
   readiness and pressure conditions.
 - Unused native images are removed when free disk drops under 15% (down to 25% free); images younger than 10 minutes are kept.
+  A container mount can wait for image cleanup while other agent tasks continue.
+  Pod network setup, removal of stale container directories and preliminary disk
+  checks leave the image mount lock available. A failed create reserves the
+  container name until its network cleanup finishes.
 - If a container has a PID but its shim disappears during native startup,
   the runtime uses any recorded exit status. Otherwise it attempts to remove
   the orphaned instance and records exit code 137 so the worker can reconcile it.

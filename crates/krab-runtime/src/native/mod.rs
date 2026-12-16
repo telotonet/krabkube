@@ -135,8 +135,8 @@ struct Inner {
     adopt: Mutex<Vec<(String, u64, Adopt)>>,
     state: Mutex<HashMap<String, Entry>>,
     execs: Mutex<HashMap<String, ExecState>>,
-    pull_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
-    image_volume_gc: Mutex<()>,
+    key_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    image_volume_gc: tokio::sync::Mutex<()>,
     seq: AtomicU64,
     net: Option<Arc<net::Net>>,
     seccomp: Option<oci::Profile>,
@@ -356,6 +356,30 @@ impl Drop for Starting<'_> {
     }
 }
 
+struct PendingAttachment {
+    net: Option<(Arc<net::Net>, tokio::runtime::Handle)>,
+    id: String,
+    creation: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl PendingAttachment {
+    fn release(&mut self) -> Option<tokio::task::JoinHandle<io::Result<()>>> {
+        let (net, executor) = self.net.take()?;
+        let id = std::mem::take(&mut self.id);
+        let creation = self.creation.take();
+        Some(executor.spawn_blocking(move || {
+            let _creation = creation;
+            net.release(&id)
+        }))
+    }
+}
+
+impl Drop for PendingAttachment {
+    fn drop(&mut self) {
+        drop(self.release());
+    }
+}
+
 fn pod_key(labels: &BTreeMap<String, String>) -> io::Result<String> {
     let get = |k: &str| labels.get(k).map(String::as_str).unwrap_or("");
     let (ns, pod) = (get("krab.io/namespace"), get("krab.io/pod"));
@@ -453,8 +477,8 @@ impl Native {
                 adopt: Mutex::new(Vec::new()),
                 state: Mutex::new(HashMap::new()),
                 execs: Mutex::new(HashMap::new()),
-                pull_locks: Mutex::new(HashMap::new()),
-                image_volume_gc: Mutex::new(()),
+                key_locks: Mutex::new(HashMap::new()),
+                image_volume_gc: tokio::sync::Mutex::new(()),
                 seq: AtomicU64::new(0),
                 net,
                 seccomp: profile,
@@ -936,12 +960,8 @@ impl Native {
         Ok(rec)
     }
 
-    fn save_image_record(&self, record: &ImageRecord) -> io::Result<()> {
-        let _gc = self
-            .inner
-            .image_volume_gc
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    async fn save_image_record(&self, record: &ImageRecord) -> io::Result<()> {
+        let _gc = self.inner.image_volume_gc.lock().await;
         let path = self.image_path(&record.image);
         match fs::read(&path) {
             Ok(previous)
@@ -969,7 +989,7 @@ impl Native {
     fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut m = self
             .inner
-            .pull_locks
+            .key_locks
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(l) = m.get(key).and_then(std::sync::Weak::upgrade) {
@@ -994,12 +1014,8 @@ impl Native {
         sys::mount_overlay(&lower, &d.join("upper"), &d.join("work"), &rootfs)
     }
 
-    fn mount_rootfs_guarded(&self, id: &str, layers: &[String]) -> io::Result<()> {
-        let _gc = self
-            .inner
-            .image_volume_gc
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    async fn mount_rootfs_guarded(&self, id: &str, layers: &[String]) -> io::Result<()> {
+        let _gc = self.inner.image_volume_gc.lock().await;
         self.mount_rootfs(id, layers)
     }
 
@@ -1076,11 +1092,7 @@ impl Native {
             // this mount is about to establish. The GC re-checks under this lock in the
             // opposite direction (gc -> state), so taking it before the state lock
             // keeps the one legal order.
-            let _gc = self
-                .inner
-                .image_volume_gc
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let _gc = self.inner.image_volume_gc.lock().await;
             let mut g = self.lock();
             let e = g.get_mut(&id).ok_or_else(|| not_found(&id))?;
             if e.removing && !automatic {
@@ -1124,7 +1136,7 @@ impl Native {
             if meta.cleanup_pending {
                 rt.delete_instance(&id).await?;
                 rt.clear_cleanup_pending(&id)?;
-                rt.mount_rootfs_guarded(&id, &meta.layers)?;
+                rt.mount_rootfs_guarded(&id, &meta.layers).await?;
             }
             if !automatic && let Some(n) = rt.inner.net.clone() {
                 let key = id.clone();
@@ -1566,7 +1578,7 @@ impl Native {
             layers: hexes,
             config: cfg,
         };
-        self.save_image_record(&rec)
+        self.save_image_record(&rec).await
     }
 
     fn exec_cmd(&self, m: &Meta, cmd: &[String], tty: bool) -> io::Result<Command> {
@@ -1735,12 +1747,8 @@ fn mounted_image_layers(mountinfo: &str) -> impl Iterator<Item = Vec<String>> + 
 }
 
 impl Native {
-    fn mount_cached_image_volume(&self, image: &str, target: &Path) -> io::Result<()> {
-        let _gc = self
-            .inner
-            .image_volume_gc
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    async fn mount_cached_image_volume(&self, image: &str, target: &Path) -> io::Result<()> {
+        let _gc = self.inner.image_volume_gc.lock().await;
         if sys::is_mounted(target) {
             return Ok(());
         }
@@ -1764,11 +1772,7 @@ impl Native {
         if free().is_none_or(|f| f >= low) {
             return Ok(0);
         }
-        let _volumes = self
-            .inner
-            .image_volume_gc
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _volumes = self.inner.image_volume_gc.blocking_lock();
         let (used_imgs, in_use): (_, BTreeSet<Vec<String>>) = {
             let g = self.lock();
             (
@@ -2218,7 +2222,7 @@ impl Runtime for Native {
             return Ok(());
         }
         if policy != ImageVolumePull::Always {
-            match self.mount_cached_image_volume(image, target) {
+            match self.mount_cached_image_volume(image, target).await {
                 Err(error)
                     if policy == ImageVolumePull::IfNotPresent
                         && error.kind() == io::ErrorKind::NotFound => {}
@@ -2226,7 +2230,7 @@ impl Runtime for Native {
             }
         }
         self.pull_image(image, credentials).await?;
-        self.mount_cached_image_volume(image, target)
+        self.mount_cached_image_volume(image, target).await
     }
 
     async fn create_container(&self, spec: &ContainerSpec) -> io::Result<String> {
@@ -2246,18 +2250,17 @@ impl Runtime for Native {
                 format!("bad container name {id:?}"),
             ));
         }
+        let creation = self.key_lock(&id).lock_owned().await;
         if self.lock().contains_key(&id) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("container {id} already exists"),
             ));
         }
-        let rec = self.load_image(&spec.image)?;
         let cg = format!(
             "/{}",
             crate::cgroup::native_cgroup_path(&id).unwrap_or_default()
         );
-        self.cleanup_dir(&id);
         let pod_net = self
             .inner
             .net
@@ -2267,25 +2270,39 @@ impl Runtime for Native {
             .then(|| pod_key(&spec.labels))
             .transpose()?;
         let uid = spec.labels.get("krab.io/uid").cloned().unwrap_or_default();
-        let attach = match (pod_net, &pod_key) {
+        self.load_image(&spec.image)?;
+        let pending = PendingAttachment {
+            net: None,
+            id: id.clone(),
+            creation: Some(creation),
+        };
+        let (attach, mut pending) = match (pod_net, &pod_key) {
             (Some(n), Some(key)) => {
                 let (k, u) = (key.clone(), uid.clone());
-                let (aid, ports) = (id.clone(), spec.ports.clone());
-                Some(
-                    tokio::task::spawn_blocking(move || n.attach(&k, &aid, &u, &ports))
-                        .await
-                        .map_err(io::Error::other)??,
-                )
+                let ports = spec.ports.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut pending = pending;
+                    let attach = n.attach(&k, &pending.id, &u, &ports)?;
+                    pending.net = Some((n, tokio::runtime::Handle::current()));
+                    Ok::<_, io::Error>((Some(attach), pending))
+                })
+                .await
+                .map_err(io::Error::other)??
             }
-            _ => None,
+            _ => (None, pending),
         };
         let d = self.dir(&id);
-        let res = (|| -> io::Result<Meta> {
+        self.cleanup_dir(&id);
+        let gc = self.inner.image_volume_gc.lock().await;
+        let rec = self.load_image(&spec.image);
+        let clean_on_error = rec.is_ok();
+        let res = rec.and_then(|rec| {
             for sub in ["bundle/rootfs", "upper", "work"] {
                 fs::create_dir_all(d.join(sub))?;
             }
             fs::set_permissions(d.join("bundle"), fs::Permissions::from_mode(0o700))?;
-            self.mount_rootfs_guarded(&id, &rec.layers)?;
+            self.mount_rootfs(&id, &rec.layers)?;
+            drop(gc);
             let rootfs = self.rootfs(&id);
             let mut process = oci::merge(spec, &rec.config)?;
             let rd = |p| {
@@ -2419,12 +2436,23 @@ impl Runtime for Native {
             };
             self.persist(&m)?;
             Ok(m)
-        })();
+        });
         let m = match res {
             Ok(m) => m,
             Err(e) => {
-                self.cleanup_dir(&id);
-                let _ = self.net_release(&id).await;
+                if clean_on_error {
+                    self.cleanup_dir(&id);
+                    if pending.net.is_none() {
+                        pending.net = self
+                            .inner
+                            .net
+                            .clone()
+                            .map(|net| (net, tokio::runtime::Handle::current()));
+                    }
+                }
+                if let Some(release) = pending.release() {
+                    let _ = release.await;
+                }
                 return Err(e);
             }
         };
@@ -2440,6 +2468,7 @@ impl Runtime for Native {
                 removing: false,
             },
         );
+        pending.net = None;
         self.rewrite_hosts();
         Ok(id)
     }
@@ -2894,8 +2923,8 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn retagged_image_layers_remain_collectable_after_the_last_mount() {
+    #[tokio::test]
+    async fn retagged_image_layers_remain_collectable_after_the_last_mount() {
         let dir = root("image-gc-retag");
         let runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
         let old_layer = "a".repeat(64);
@@ -2909,9 +2938,9 @@ mod tests {
             layers: vec![old_layer.clone()],
             ..Default::default()
         };
-        runtime.save_image_record(&record).unwrap();
+        runtime.save_image_record(&record).await.unwrap();
         record.layers = vec![new_layer];
-        runtime.save_image_record(&record).unwrap();
+        runtime.save_image_record(&record).await.unwrap();
         assert_eq!(runtime.load_image(&record.image).unwrap(), record);
         let retired = fs::read_dir(dir.join("images"))
             .unwrap()
@@ -2938,7 +2967,262 @@ mod tests {
     }
 
     #[test]
-    fn rootfs_creation_mount_waits_for_the_image_gc_lock() {
+    fn queued_image_gc_leaves_the_mount_lock_available() {
+        let dir = root("image-gc-queued");
+        let runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        executor.block_on(async {
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+            running.await.unwrap();
+            let mut gc = std::pin::pin!(runtime.gc_images(0, 0));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(gc.as_mut().poll(&mut cx).is_pending());
+            assert!(runtime.inner.image_volume_gc.try_lock().is_ok());
+            drop(release);
+            blocker.await.unwrap();
+            assert_eq!(gc.await.unwrap(), 0);
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_running_image_gc_keeps_the_mount_lock_until_cleanup_finishes() {
+        let dir = root("image-gc-cancel");
+        let runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let locked = runtime.clone();
+        let blocker = std::thread::spawn(move || {
+            let _state = locked.lock();
+            let _ = started.send(());
+            let _ = wait.recv();
+        });
+        running.await.unwrap();
+        let mut gc = Box::pin(runtime.gc_images(101, 101));
+        let entered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut gc => panic!("image GC finished before reading state: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {
+                        if runtime.inner.image_volume_gc.try_lock().is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }).await;
+        assert!(entered.is_ok(), "image GC must acquire the mount lock");
+        drop(gc);
+        assert!(runtime.inner.image_volume_gc.try_lock().is_err());
+        drop(release);
+        blocker.join().unwrap();
+        let _guard =
+            tokio::time::timeout(Duration::from_secs(5), runtime.inner.image_volume_gc.lock())
+                .await
+                .expect("image GC must release the mount lock after completing");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn network_with_reserved_member(dir: &Path, id: &str) -> Arc<net::Net> {
+        let net_dir = dir.join("net");
+        fs::create_dir(&net_dir).unwrap();
+        let state = serde_json::json!({
+            "subnet": "10.20.0.0/24",
+            "pods": {
+                "default/pending": {"ip": "10.20.0.2", "uid": "previous", "members": [id]}
+            }
+        });
+        fs::write(net_dir.join("ipam.json"), state.to_string()).unwrap();
+        let cfg = net::NetConfig::new("krab0", "10.20.0.0/24").unwrap();
+        Arc::new(
+            net::Net::open_with_tools(
+                &net_dir,
+                cfg,
+                "/nonexistent/ip".into(),
+                "/nonexistent/nft".into(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn queued_network_attachment_does_not_delay_an_unrelated_restart() {
+        let dir = root("image-gc-network");
+        let mut runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
+        let id = "krab_default_pending_c";
+        let net = network_with_reserved_member(&dir, id);
+        Arc::get_mut(&mut runtime.inner).unwrap().net = Some(net);
+        let unrelated = "krab_default_unrelated_c";
+        runtime.lock().insert(
+            unrelated.into(),
+            Entry {
+                meta: Meta {
+                    id: unrelated.into(),
+                    state: "exited".into(),
+                    layers: vec!["a".repeat(64)],
+                    ..Default::default()
+                },
+                stopping: false,
+                epoch: 0,
+                backoff_ms: 0,
+                launched: None,
+                starting: false,
+                removing: false,
+            },
+        );
+        let spec = ContainerSpec {
+            name: id.into(),
+            image: "fixture:latest".into(),
+            labels: [
+                (MANAGED_LABEL.into(), "true".into()),
+                ("krab.io/namespace".into(), "default".into()),
+                ("krab.io/pod".into(), "pending".into()),
+                ("krab.io/uid".into(), "replacement".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        executor.block_on(async {
+            runtime
+                .save_image_record(&ImageRecord {
+                    image: spec.image.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+            running.await.unwrap();
+            let mut create = std::pin::pin!(runtime.create_container(&spec));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(create.as_mut().poll(&mut cx).is_pending());
+            let mut epoch = 0;
+            let restart = tokio::time::timeout(
+                Duration::from_secs(2),
+                runtime.launch(unrelated, Some(&mut epoch)),
+            )
+            .await
+            .expect("an unrelated restart must reach its mount while networking is queued");
+            assert!(restart.is_err(), "the fixture has no rootfs");
+            drop(release);
+            blocker.await.unwrap();
+            let error = create.await.unwrap_err();
+            assert!(error.to_string().contains("previous pod still owns"));
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_attachment_releases_the_member_before_reusing_the_name() {
+        let dir = root("image-gc-network-cancel");
+        let runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
+        let id = "krab_default_pending_c";
+        let name_lock = runtime.key_lock(id);
+        let attachment = PendingAttachment {
+            net: Some((
+                network_with_reserved_member(&dir, id),
+                tokio::runtime::Handle::current(),
+            )),
+            id: id.into(),
+            creation: Some(Arc::clone(&name_lock).lock_owned().await),
+        };
+        drop(attachment);
+        let _creation = tokio::time::timeout(Duration::from_secs(5), name_lock.lock())
+            .await
+            .expect("the cleanup must release the name lock");
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("net/ipam.json")).unwrap()).unwrap();
+        assert_eq!(
+            state["pods"]["default/pending"]["members"],
+            serde_json::json!([])
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_failed_host_network_creation_keeps_the_name_until_network_cleanup() {
+        let dir = root("image-gc-host-network-cancel");
+        let mut runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
+        let id = "krab_default_pending_c";
+        let net = network_with_reserved_member(&dir, id);
+        Arc::get_mut(&mut runtime.inner).unwrap().net = Some(net);
+        let spec = ContainerSpec {
+            name: id.into(),
+            image: "fixture:latest".into(),
+            host_network: Some("192.0.2.1".into()),
+            labels: [(MANAGED_LABEL.into(), "true".into())].into(),
+            ..Default::default()
+        };
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        executor.block_on(async {
+            runtime
+                .save_image_record(&ImageRecord {
+                    image: spec.image.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+            running.await.unwrap();
+            let mut create = Box::pin(runtime.create_container(&spec));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let waiting_for_cleanup = create.as_mut().poll(&mut cx).is_pending();
+            drop(create);
+            let name_lock = runtime.key_lock(id);
+            let name_reserved = name_lock.try_lock().is_err();
+            drop(release);
+            blocker.await.unwrap();
+            let _creation = tokio::time::timeout(Duration::from_secs(5), name_lock.lock())
+                .await
+                .expect("network cleanup must release the name lock");
+
+            assert!(
+                waiting_for_cleanup,
+                "failed creation must queue network cleanup"
+            );
+            assert!(
+                name_reserved,
+                "network cleanup must keep the name after cancellation"
+            );
+            let state: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("net/ipam.json")).unwrap()).unwrap();
+            assert_eq!(
+                state["pods"]["default/pending"]["members"],
+                serde_json::json!([])
+            );
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_cleanup_precedes_the_image_gc_lock_for_mounting() {
         let dir = root("image-gc-mount-lock");
         let runtime = Native::new(&dir, "/nonexistent/youki").unwrap();
         fs::create_dir(dir.join("layers").join("a".repeat(64).as_str())).unwrap();
@@ -2948,31 +3232,33 @@ mod tests {
                 layers: vec!["a".repeat(64)],
                 ..Default::default()
             })
+            .await
             .unwrap();
-        let gc = runtime.inner.image_volume_gc.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let creator = runtime.clone();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let spec = ContainerSpec {
-                name: "krab_default_p_c".into(),
-                image: "fixture:latest".into(),
-                labels: [(MANAGED_LABEL.into(), "true".into())].into(),
-                ..Default::default()
-            };
-            let _ = tx.send(rt.block_on(creator.create_container(&spec)));
-        });
+        let gc = runtime.inner.image_volume_gc.lock().await;
+        let spec = ContainerSpec {
+            name: "krab_default_p_c".into(),
+            image: "fixture:latest".into(),
+            labels: [(MANAGED_LABEL.into(), "true".into())].into(),
+            ..Default::default()
+        };
+        let stale = runtime.dir(&spec.name).join("upper/old-file");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, "old payload").unwrap();
+        let mut create = std::pin::pin!(runtime.create_container(&spec));
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(1000))
+            tokio::time::timeout(Duration::from_millis(100), create.as_mut())
+                .await
                 .is_err(),
             "create_container mounted the rootfs while image GC held the lock"
         );
+        assert!(
+            !stale.exists(),
+            "stale container cleanup must finish before waiting for image GC"
+        );
+        assert!(runtime.key_lock(&spec.name).try_lock().is_err());
         drop(gc);
-        let result = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
+        let result = tokio::time::timeout(Duration::from_secs(10), create)
+            .await
             .expect("create_container must resume once image GC releases the lock");
         let _ = fs::remove_dir_all(dir);
         assert!(
@@ -3008,29 +3294,42 @@ mod tests {
                 removing: false,
             },
         );
-        let gc = runtime.inner.image_volume_gc.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let gc = runtime.inner.image_volume_gc.blocking_lock();
+        let (polled, progress) = std::sync::mpsc::channel();
+        let (result, completed) = std::sync::mpsc::channel();
         let restarter = runtime.clone();
-        std::thread::spawn(move || {
+        let restart = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             let mut expected_epoch = 0;
-            let _ = tx.send(rt.block_on(restarter.launch(id, Some(&mut expected_epoch))));
+            let outcome = rt.block_on(async {
+                let mut launch = restarter.launch(id, Some(&mut expected_epoch));
+                tokio::select! {
+                    biased;
+                    outcome = &mut launch => outcome,
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {
+                        polled.send(()).unwrap();
+                        launch.await
+                    }
+                }
+            });
+            result.send(outcome).unwrap();
         });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(1000))
-                .is_err(),
-            "restart mounted the rootfs while image GC held the lock"
-        );
+        let progressed = progress.recv_timeout(Duration::from_secs(5)).is_ok();
+        let blocked = progressed
+            && matches!(
+                completed.recv_timeout(Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
         drop(gc);
-        let result = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("restart must resume once image GC releases the lock");
+        restart.join().unwrap();
         let _ = fs::remove_dir_all(dir);
+        assert!(progressed, "restart blocked the async executor");
+        assert!(blocked, "restart bypassed the image GC lock");
         assert!(
-            result.is_err(),
+            completed.recv().unwrap().is_err(),
             "the overlay mount must fail without privileges"
         );
     }
@@ -3593,7 +3892,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_locks_are_per_key() {
+    fn key_locks_are_per_key() {
         let r = root("locks");
         let n = Native::new(&r, "/nonexistent/youki").unwrap();
         let a = n.key_lock("image:a");
@@ -3605,7 +3904,7 @@ mod tests {
         assert!(n.key_lock("image:a").try_lock().is_err());
         drop(b);
         n.key_lock("image:c");
-        assert!(!n.inner.pull_locks.lock().unwrap().contains_key("image:b"));
+        assert!(!n.inner.key_locks.lock().unwrap().contains_key("image:b"));
         fs::remove_dir_all(&r).unwrap();
     }
 
