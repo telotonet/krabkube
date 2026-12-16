@@ -18,6 +18,7 @@ pub struct State {
     pub create_fail: Option<(io::ErrorKind, String)>,
     pub stop_timeouts: Vec<(String, u64)>,
     pub stop_gate: Option<Arc<tokio::sync::Semaphore>>,
+    pub list_gate: Option<Arc<tokio::sync::Semaphore>>,
     pub networks: Vec<String>,
     pub aliases: HashMap<String, Vec<String>>,
     pub pod6: Option<String>,
@@ -76,6 +77,10 @@ impl Fake {
         self.st.lock().unwrap().create_fail = Some((kind, msg.into()));
     }
 
+    pub fn set_list_gate(&self, gate: Option<Arc<tokio::sync::Semaphore>>) {
+        self.st.lock().unwrap().list_gate = gate;
+    }
+
     pub fn set_ip6(&self, name: &str, ip6: &str) {
         let mut st = self.st.lock().unwrap();
         let container = st.containers.values_mut().find(|c| c.name == name).unwrap();
@@ -115,6 +120,10 @@ impl Runtime for Fake {
     }
 
     async fn list(&self) -> io::Result<Vec<ContainerInfo>> {
+        let gate = self.st.lock().unwrap().list_gate.clone();
+        if let Some(permits) = gate {
+            let _ = permits.acquire().await;
+        }
         Ok(self
             .st
             .lock()

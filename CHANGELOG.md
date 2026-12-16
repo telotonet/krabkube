@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The standalone `krab serve` node heartbeat bounds its container-runtime
+  list to eight seconds: a hung runtime now makes the node `Ready=False`
+  and recovers on a later tick when the runtime answers, instead of freezing
+  with the last status forever.
 - The node-address watcher drops cached warnings when nodes or their
   unsupported internal addresses disappear from the API.
 - Recurring Kubernetes Events are published again with the current count and

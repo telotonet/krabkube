@@ -52,7 +52,9 @@ pub async fn run<R: Runtime>(app: Arc<App<R>>) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let listed = app.rt.list().await;
+        let listed = tokio::time::timeout(Duration::from_secs(8), app.rt.list())
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("container list timed out")));
         let ready = listed.is_ok();
         if node_ready != Some(ready) {
             node_ready = Some(ready);
@@ -301,4 +303,89 @@ fn sample<R: Runtime>(
     }
     let (total, avail) = krab_runtime::host::meminfo();
     m.node_mem_bytes = total.saturating_sub(avail) * 1024;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, new_store};
+    use krab_runtime::LogOpts;
+    use std::sync::Mutex;
+    use tokio::sync::Semaphore;
+
+    #[derive(Clone)]
+    struct Hang {
+        gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
+    }
+
+    impl Runtime for Hang {
+        fn name(&self) -> &str {
+            "hang"
+        }
+        async fn list(&self) -> std::io::Result<Vec<ContainerInfo>> {
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(gate) = gate {
+                let _ = gate.acquire().await;
+            }
+            Ok(Vec::new())
+        }
+        async fn inspect(&self, _: &mut ContainerInfo) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn logs(
+            &self,
+            _: &ContainerInfo,
+            _: &LogOpts,
+        ) -> std::io::Result<tokio::sync::mpsc::Receiver<Bytes>> {
+            Err(std::io::Error::other("unused"))
+        }
+    }
+
+    fn published_ready(store: &krab_store::MemStore) -> Option<String> {
+        let (_, obj) = store.list("nodes/").items.into_iter().next()?;
+        let v: serde_json::Value = serde_json::from_slice(&obj).ok()?;
+        v["status"]["conditions"]
+            .as_array()?
+            .iter()
+            .find(|c| c["type"] == "Ready")
+            .and_then(|c| c["status"].as_str())
+            .map(str::to_string)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_list_marks_node_not_ready_and_recovery_flips_it_back() {
+        let cfg = Config {
+            poll_interval: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let store = new_store(&cfg);
+        let hang = Hang {
+            gate: Arc::new(Mutex::new(Some(Arc::new(Semaphore::new(0))))),
+        };
+        let app = App::new(cfg, hang.clone(), store.clone());
+        tokio::spawn(run(app));
+        for _ in 0..400 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if published_ready(&store).as_deref() == Some("False") {
+                break;
+            }
+        }
+        assert_eq!(
+            published_ready(&store).as_deref(),
+            Some("False"),
+            "a hung list() never marked the node NotReady"
+        );
+        *hang.gate.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        for _ in 0..800 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if published_ready(&store).as_deref() == Some("True") {
+                return;
+            }
+        }
+        panic!("the sync loop stayed frozen after the runtime answered again");
+    }
 }

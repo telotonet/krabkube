@@ -94,7 +94,9 @@ pub async fn run<R: Runtime>(store: Arc<MemStore>, rt: Arc<R>, node: String) {
     let mut tick = tokio::time::interval(Duration::from_secs(10));
     loop {
         tick.tick().await;
-        let ready = rt.list().await.is_ok();
+        let ready = tokio::time::timeout(Duration::from_secs(8), rt.list())
+            .await
+            .is_ok_and(|r| r.is_ok());
         update_node(&store, &node, ready);
         renew_lease(&store, &node);
     }
@@ -119,5 +121,37 @@ mod tests {
         update_node(&st, "n1", false);
         let n = util::get(&st, "nodes/n1").unwrap();
         assert_eq!(util::condition(&n, "Ready").unwrap()["status"], "False");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_list_marks_node_not_ready_and_recovery_flips_it_back() {
+        use crate::fake::Fake;
+        use tokio::sync::Semaphore;
+        let store = MemStore::new(1 << 20, 16);
+        let rt = Arc::new(Fake::default());
+        rt.set_list_gate(Some(Arc::new(Semaphore::new(0))));
+        tokio::spawn(run(store.clone(), rt.clone(), "n1".into()));
+        let ready = |want: &str| {
+            util::get(&store, "nodes/n1")
+                .is_some_and(|n| util::condition(&n, "Ready").is_some_and(|c| c["status"] == want))
+        };
+        for _ in 0..400 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if ready("False") {
+                break;
+            }
+        }
+        assert!(
+            ready("False"),
+            "a hung list() never marked the node NotReady"
+        );
+        rt.set_list_gate(None);
+        for _ in 0..800 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if ready("True") {
+                return;
+            }
+        }
+        panic!("the heartbeat loop stayed frozen after the runtime answered again");
     }
 }

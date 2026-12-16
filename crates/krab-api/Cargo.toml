@@ -29,5 +29,5 @@ sha1 = "0.10"
 base64 = "0.22"
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { version = "0.30", features = ["connect"] }
