@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Recurring Kubernetes Events are published again with the current count and
+  timestamp after the API server expires their previous record.
 - A transient failure while generating the kubelet-serving certificate request
   is retried after a minute instead of ending the renewal task forever, so the
   node keeps renewing its serving certificate past a self-signed expiry.

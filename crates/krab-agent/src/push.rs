@@ -168,13 +168,19 @@ async fn push_pod(
 
 async fn push_event(c: &Client, ev: &Value, node: &str, posted: &mut HashSet<String>) -> bool {
     let namespace = ns(ev);
-    if posted.contains(&format!("{namespace}/{}", name(ev))) {
-        let path = format!("/api/v1/namespaces/{namespace}/events/{}", name(ev));
+    let event_name = name(ev);
+    let key = format!("{namespace}/{event_name}");
+    let path = format!("/api/v1/namespaces/{namespace}/events");
+    if posted.contains(&key) {
+        let item = format!("{path}/{event_name}");
         let body = json!({"count": ev["count"], "lastTimestamp": ev["lastTimestamp"]});
-        return matches!(
-            c.patch(&path, "application/merge-patch+json", &body).await,
-            Ok((200, _)) | Ok((404, _))
-        );
+        match c.patch(&item, "application/merge-patch+json", &body).await {
+            Ok((200, _)) => return true,
+            Ok((404, _)) => {
+                posted.remove(&key);
+            }
+            _ => return false,
+        }
     }
     let mut body = ev.clone();
     if let Some(m) = body["metadata"].as_object_mut() {
@@ -182,10 +188,9 @@ async fn push_event(c: &Client, ev: &Value, node: &str, posted: &mut HashSet<Str
         m.remove("resourceVersion");
     }
     body["source"]["host"] = json!(node);
-    let path = format!("/api/v1/namespaces/{namespace}/events");
     match c.post(&path, &body).await {
         Ok((200 | 201 | 409, _)) => {
-            posted.insert(format!("{namespace}/{}", name(ev)));
+            posted.insert(key);
             true
         }
         Ok((code, out)) => {
@@ -859,6 +864,7 @@ mod tests {
         conflicts: usize,
         created_after: Option<f64>,
         status_patched: bool,
+        event_requests: Vec<(String, String, Value)>,
     }
 
     impl RecreateState {
@@ -921,6 +927,11 @@ mod tests {
             }
         }
         let mut st = api.state.lock().unwrap();
+        if path.starts_with("/api/v1/namespaces/default/events") {
+            let code = [201, 404, 503, 201, 200][st.event_requests.len()];
+            st.event_requests.push((method, path, body));
+            return Ok(json_response(code, &json!({"code": code})));
+        }
         st.settle();
         match (method.as_str(), path.as_str()) {
             ("GET", "/api/v1/pods") => {
@@ -1011,6 +1022,7 @@ mod tests {
                 conflicts: 0,
                 created_after: None,
                 status_patched: false,
+                event_requests: Vec::new(),
             })),
         };
         tokio::spawn(serve_api(listener, acceptor, api.clone()));
@@ -1022,6 +1034,54 @@ mod tests {
         std::fs::write(dir.path().join("kc"), kc).unwrap();
         let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
         (dir, client, api)
+    }
+
+    #[tokio::test]
+    async fn republishes_an_expired_event_and_retries_a_failed_create() {
+        let (_dir, client, api) = recreate_fixture().await;
+        let mut posted = HashSet::new();
+        let mut event = json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"namespace": "default", "name": "p1.event", "uid": "local", "resourceVersion": "7"},
+            "source": {"component": "krab"}, "reason": "FailedMount",
+            "count": 1, "lastTimestamp": "2026-12-16T00:00:00Z"
+        });
+        assert!(push_event(&client, &event, "n1", &mut posted).await);
+
+        event["count"] = json!(2);
+        event["lastTimestamp"] = json!("2026-12-16T01:00:00Z");
+        assert!(!push_event(&client, &event, "n1", &mut posted).await);
+        assert!(push_event(&client, &event, "n1", &mut posted).await);
+
+        event["count"] = json!(3);
+        assert!(push_event(&client, &event, "n1", &mut posted).await);
+
+        let state = api.state.lock().unwrap();
+        let collection = "/api/v1/namespaces/default/events";
+        let item = "/api/v1/namespaces/default/events/p1.event";
+        let requests: Vec<_> = state
+            .event_requests
+            .iter()
+            .map(|(method, path, _)| (method.as_str(), path.as_str()))
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                ("POST", collection),
+                ("PATCH", item),
+                ("POST", collection),
+                ("POST", collection),
+                ("PATCH", item)
+            ]
+        );
+        let republished = &state.event_requests[3].2;
+        assert_eq!(republished["count"], 2);
+        assert_eq!(republished["lastTimestamp"], event["lastTimestamp"]);
+        assert_eq!(republished["reason"], "FailedMount");
+        assert_eq!(republished["source"]["host"], "n1");
+        assert!(republished["metadata"].get("uid").is_none());
+        assert!(republished["metadata"].get("resourceVersion").is_none());
+        assert_eq!(state.event_requests[4].2["count"], 3);
     }
 
     // A recreated manifest (new uid) collides with its terminating stale mirror:

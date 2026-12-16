@@ -287,6 +287,8 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
 `/var/lib/krab-agent` contain node credentials and can be reused for a reinstall.
 
 ## Behaviour worth knowing
+- If the API server expires a Kubernetes Event, the agent recreates it with
+  the current count and last recorded timestamp when the event recurs.
 - Node conditions MemoryPressure (under 100 MiB available), DiskPressure (under 10% free) and PIDPressure (over 90% of threads) are real; the control plane stops scheduling. Under memory pressure the agent evicts one pod per 30 s: BestEffort first, then Burstable, newest first; Guaranteed, `kube-system` and `system-*` priority are spared.
   Active node pressure conditions survive agent restarts. Each clears after
   30 consecutive healthy samples in the node status loop. If the Node is
