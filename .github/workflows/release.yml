@@ -19,7 +19,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Install linkers
-        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+        run: |
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" update
+          sudo apt-get "${apt_sources[@]}" install -y musl-tools gcc-aarch64-linux-gnu
       - name: Cross toolchain for aarch64
         if: matrix.target == 'aarch64-unknown-linux-musl'
         run: |
