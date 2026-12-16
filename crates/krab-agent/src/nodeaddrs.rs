@@ -21,6 +21,7 @@ pub fn internal_ips(
     reported: &mut BTreeSet<String>,
 ) -> BTreeSet<Ipv4Addr> {
     let mut out = BTreeSet::new();
+    let previously_reported = std::mem::take(reported);
     for (n, node) in nodes {
         for a in node["status"]["addresses"]
             .as_array()
@@ -37,7 +38,8 @@ pub fn internal_ips(
                 }
                 Ok(IpAddr::V6(_)) | Err(_) => {
                     let key = format!("{n} {text}");
-                    if reported.insert(key) {
+                    let is_new = !previously_reported.contains(&key);
+                    if reported.insert(key) && is_new {
                         eprintln!(
                             "krab-agent: node sources: node {n} reports InternalIP {text:?}, \
                              only IPv4 addresses cross the forward chain"
@@ -100,7 +102,7 @@ mod tests {
 
     #[test]
     fn internal_v4_addresses_are_collected() {
-        let nodes: BTreeMap<String, Value> = [
+        let mut nodes: BTreeMap<String, Value> = [
             (
                 "cp".to_string(),
                 json!({"metadata": {"name": "cp"}, "status": {"addresses": [
@@ -138,10 +140,19 @@ mod tests {
             reported,
             ["worker fd00::5".to_string(), "broken not-an-ip".to_string()].into()
         );
-        let mut again = BTreeSet::new();
-        again.insert("worker fd00::5".to_string());
-        internal_ips(&nodes, &mut again);
-        assert!(again.contains("broken not-an-ip"));
-        assert_eq!(again.len(), 2);
+        nodes.remove("broken");
+        nodes.get_mut("worker").unwrap()["status"]["addresses"][1]["address"] = json!("fd00::6");
+        assert_eq!(
+            internal_ips(&nodes, &mut reported),
+            ["172.32.89.2", "172.32.89.5"]
+                .into_iter()
+                .map(|a| a.parse().unwrap())
+                .collect()
+        );
+        assert_eq!(reported, ["worker fd00::6".to_string()].into());
+
+        nodes.clear();
+        assert!(internal_ips(&nodes, &mut reported).is_empty());
+        assert!(reported.is_empty());
     }
 }

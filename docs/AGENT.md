@@ -455,8 +455,9 @@ IPv4, as before. `--cluster-cidr6` is refused without `--wireguard`, and an
 IPv6 worker in a WireGuard mesh is refused without it, so a mesh never
 silently drops the second family. Connections that a node itself opens to a
 pod's IPv6 address are still not routed: the node-address watcher tracks IPv4
-only, like before. IPv6-only nodes and IPv6 hostPort are not
-supported (ADR 0011).
+only. The watcher logs each IPv6 or malformed `InternalIP` once while it
+remains in the node's reported addresses. IPv6-only nodes and IPv6 hostPort
+are not supported (ADR 0011).
 
 The `dual6` agent compatibility check verifies that ingress isolation blocks
 cross-node TCP and UDP over IPv6 while both listeners still answer from inside

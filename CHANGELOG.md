@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The node-address watcher drops cached warnings when nodes or their
+  unsupported internal addresses disappear from the API.
 - Recurring Kubernetes Events are published again with the current count and
   timestamp after the API server expires their previous record.
 - A transient failure while generating the kubelet-serving certificate request
