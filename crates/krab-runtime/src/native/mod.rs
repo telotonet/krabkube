@@ -82,7 +82,7 @@ struct Meta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpu_quota_override: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    memory_limit_override: Option<u64>,
+    memory_limit_override: Option<crate::MemoryLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pidns_key: Option<String>,
 }
@@ -776,7 +776,7 @@ impl Native {
         id: &str,
         shares: Option<u64>,
         quota: Option<i64>,
-        memory_limit: Option<u64>,
+        memory_limit: Option<crate::MemoryLimit>,
     ) -> io::Result<Value> {
         let mut config: Value =
             serde_json::from_slice(&fs::read(self.bundle_config(id))?).map_err(io::Error::other)?;
@@ -801,15 +801,25 @@ impl Native {
             cpu.insert("period".into(), crate::cgroup::CPU_PERIOD_US.into());
         }
         let have_shares = cpu.contains_key("shares");
-        if let Some(limit) = memory_limit {
-            resources.insert(
-                "memory".into(),
-                serde_json::json!({"limit": limit, "swap": limit}),
-            );
-        } else if have_shares {
-            resources
-                .entry("memory")
-                .or_insert_with(|| serde_json::json!({"limit": -1, "swap": -1}));
+        match memory_limit {
+            Some(crate::MemoryLimit::Bytes(limit)) => {
+                resources.insert(
+                    "memory".into(),
+                    serde_json::json!({"limit": limit, "swap": limit}),
+                );
+            }
+            Some(crate::MemoryLimit::Unlimited) => {
+                resources.insert(
+                    "memory".into(),
+                    serde_json::json!({"limit": -1, "swap": -1}),
+                );
+            }
+            None if have_shares => {
+                resources
+                    .entry("memory")
+                    .or_insert_with(|| serde_json::json!({"limit": -1, "swap": -1}));
+            }
+            None => {}
         }
         Ok(config)
     }
@@ -3562,7 +3572,7 @@ mod tests {
             state: "exited".into(),
             cpu_shares_override: Some(2048),
             cpu_quota_override: Some(75000),
-            memory_limit_override: Some(52428800),
+            memory_limit_override: Some(crate::MemoryLimit::Bytes(52428800)),
             ..Default::default()
         })
         .unwrap();

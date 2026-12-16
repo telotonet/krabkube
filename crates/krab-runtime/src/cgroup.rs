@@ -127,6 +127,10 @@ fn memory_resize_target(
     memory: &Value,
     page_size: u64,
 ) -> io::Result<(String, Option<String>)> {
+    if memory["limit"].as_i64() == Some(-1) {
+        let swap = read_optional(&dir.join("memory.swap.max"))?.map(|_| "max".to_string());
+        return Ok(("max".to_string(), swap));
+    }
     let limit = memory["limit"]
         .as_u64()
         .filter(|&value| page_size > 0 && value >= page_size)
@@ -482,6 +486,71 @@ mod tests {
         update_resources(&dir, &new, 4096, true, false, || Ok(())).unwrap();
         update_resources(&dir, &old, 4096, true, false, || Ok(())).unwrap();
         assert!(matches_startup_resources(&dir, &old, 4096));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_a_memory_limit_raises_it_to_unlimited() {
+        let dir = std::env::temp_dir().join(format!(
+            "krab-cgroup-memory-clear-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("cpu.weight"), "80\n").unwrap();
+        fs::write(dir.join("memory.current"), "4096\n").unwrap();
+        fs::write(dir.join("memory.max"), "16777216\n").unwrap();
+        fs::write(dir.join("memory.swap.current"), "0\n").unwrap();
+        fs::write(dir.join("memory.swap.max"), "0\n").unwrap();
+        let old = serde_json::json!({"cpu": {"shares": 768}, "memory": {
+            "limit": 16 * 1024 * 1024 + 128, "swap": 16 * 1024 * 1024 + 128
+        }});
+        let cleared =
+            serde_json::json!({"cpu": {"shares": 768}, "memory": {"limit": -1, "swap": -1}});
+        assert!(
+            update_resources(&dir, &cleared, 4096, false, true, || {
+                assert!(matches_startup_resources(&dir, &cleared, 4096));
+                Err(io::Error::other("metadata disk full"))
+            })
+            .is_err()
+        );
+        assert!(matches_startup_resources(&dir, &old, 4096));
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.max")).unwrap().trim(),
+            "16777216"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.swap.max"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+
+        update_resources(&dir, &cleared, 4096, false, true, || Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.max")).unwrap().trim(),
+            "max"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.swap.max"))
+                .unwrap()
+                .trim(),
+            "max"
+        );
+        assert!(matches_startup_resources(&dir, &cleared, 4096));
+
+        fs::remove_file(dir.join("memory.swap.max")).unwrap();
+        fs::write(dir.join("memory.max"), "52428800\n").unwrap();
+        update_resources(&dir, &cleared, 4096, false, true, || Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.max")).unwrap().trim(),
+            "max"
+        );
+        assert!(!dir.join("memory.swap.max").exists());
+        assert!(matches_startup_resources(&dir, &cleared, 4096));
         fs::remove_dir_all(dir).unwrap();
     }
 

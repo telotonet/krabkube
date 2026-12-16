@@ -208,9 +208,25 @@ pub const CONTAINER_SPEC_HASH_LABEL: &str = "krab.io/spec-hash";
 pub struct ContainerResourceUpdate {
     pub shares: u64,
     pub cpu_quota: Option<i64>,
-    pub memory_limit: Option<u64>,
+    pub memory_limit: Option<MemoryLimit>,
     pub resources: String,
     pub spec_hash: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum MemoryLimit {
+    Bytes(u64),
+    Unlimited,
+}
+
+impl std::fmt::Debug for MemoryLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes(bytes) => write!(f, "{bytes}"),
+            Self::Unlimited => f.write_str("max"),
+        }
+    }
 }
 pub const NAME_PREFIX: &str = "krab_";
 

@@ -492,7 +492,9 @@ switches between a file and a directory.
   Applying or rolling back a resize clears only that container's error and
   retry delay. A regular init container also clears them when it completes
   successfully.
-  Removing a memory limit still restarts it. The agent verifies the cgroup
+  Removing a memory limit raises it to unlimited in place without restarting
+  the container and restores `memory.swap.max` to `max` when the kernel
+  exposes it. The agent verifies the cgroup
   before publishing the allocation in Pod status, including
   `memory.swap.max` when the kernel exposes it and the container has an
   expected swap limit. If the update fails partway through, the agent rolls

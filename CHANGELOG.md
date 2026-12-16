@@ -45,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Removing a container's memory limit through in-place Pod resize now raises
+  `memory.max` to `max` without restarting the container, as upstream does.
+  Before, removing the limit was refused for in-place resize and replaced the
+  container. Swap returns to `memory.swap.max` `max` when the kernel exposes
+  the file.
 - A Pod with `shareProcessNamespace: true` now runs: its containers (init and
   ephemeral included) share one PID namespace, held open by a small `krab
   pause` holder process that is PID 1 of the namespace, the role the pause

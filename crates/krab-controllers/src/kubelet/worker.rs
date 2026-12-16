@@ -10,8 +10,8 @@ use crate::util::{self, name, ns, quantity, s, set_condition, terminating, uid};
 use krab_runtime::policy::dns_label;
 use krab_runtime::subpath::MEMORY_EMPTY_DIR;
 use krab_runtime::{
-    ContainerInfo, ContainerResourceUpdate, ContainerSpec, ImageVolumePull, LogOpts, RestartPolicy,
-    Runtime, STARTUP_RESOURCES_LABEL as STARTUP_RESOURCES, is_managed,
+    ContainerInfo, ContainerResourceUpdate, ContainerSpec, ImageVolumePull, LogOpts, MemoryLimit,
+    RestartPolicy, Runtime, STARTUP_RESOURCES_LABEL as STARTUP_RESOURCES, is_managed,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -199,8 +199,9 @@ fn can_resize_in_place(current: &Value, desired: &Value) -> bool {
             || (old_limits["cpu"].is_null() || configured_cpu_quota(current).is_some())
                 && configured_cpu_quota(desired).is_some())
         && (old_limits["memory"] == new_limits["memory"]
-            || configured_memory_limit(desired).is_some()
-                && (old_limits["memory"].is_null() || configured_memory_limit(current).is_some()))
+            || (new_limits["memory"].is_null() && configured_memory_limit(current).is_some())
+            || (configured_memory_limit(desired).is_some()
+                && (old_limits["memory"].is_null() || configured_memory_limit(current).is_some())))
         && with_resize_values(current, &Value::Null, new_limits)
             .is_some_and(|definition| definition == with_requests(desired, &Value::Null))
         && !desired["resizePolicy"]
@@ -2128,7 +2129,13 @@ impl<R: Runtime> Worker<R> {
                         .then(|| configured_cpu_quota(&desired))
                         .flatten(),
                     memory_limit: (old_limits["memory"] != new_limits["memory"])
-                        .then(|| configured_memory_limit(&desired))
+                        .then(|| {
+                            configured_memory_limit(&desired)
+                                .map(MemoryLimit::Bytes)
+                                .or(new_limits["memory"]
+                                    .is_null()
+                                    .then_some(MemoryLimit::Unlimited))
+                        })
                         .flatten(),
                     resources: Value::Object(resources).to_string(),
                     spec_hash: spec_hash(&desired),
@@ -4612,16 +4619,19 @@ mod tests {
         lowered["resources"]["limits"]["memory"] = json!("40Mi");
         assert!(can_resize_in_place(&desired, &lowered));
         let mut removed = desired.clone();
-        removed["resources"]["limits"]
+        removed["resources"]
             .as_object_mut()
             .unwrap()
-            .remove("memory");
-        assert!(!can_resize_in_place(&desired, &removed));
-        let mut restart = current.clone();
+            .remove("limits");
+        assert!(can_resize_in_place(&desired, &removed));
+        let mut restart = desired.clone();
         restart["resizePolicy"] =
             json!([{"resourceName":"memory","restartPolicy":"RestartContainer"}]);
-        let mut resize = desired.clone();
-        resize["resizePolicy"] = restart["resizePolicy"].clone();
+        let mut resize = restart.clone();
+        resize["resources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("limits");
         assert!(!can_resize_in_place(&restart, &resize));
 
         rt.st
@@ -4712,6 +4722,66 @@ mod tests {
         assert_eq!(status["resources"], current["resources"]);
         assert_eq!(status["containerID"], "native://c1");
         assert_eq!(status["restartCount"], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removing_a_memory_limit_keeps_the_container() {
+        let (rt, sh) = sidecar_shared();
+        let current = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"memory":"32Mi"}, "limits":{"memory":"50Mi"}
+        }});
+        let removed = json!({"name":"app", "image":"app:1", "resources":{
+            "requests":{"memory":"32Mi"}
+        }});
+        let info = ContainerInfo {
+            id: "c1".into(),
+            name: "krab_default_p_app".into(),
+            state: "running".into(),
+            labels: [
+                ("krab.io/managed".into(), "true".into()),
+                ("krab.io/uid".into(), "u1".into()),
+                ("krab.io/container".into(), "app".into()),
+                (SPEC_HASH.into(), spec_hash(&current)),
+                (STARTUP_RESOURCES.into(), current["resources"].to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert!(can_resize_in_place(&current, &removed));
+        assert_eq!(
+            applied_before_resize(&info, &removed),
+            Some(current.clone())
+        );
+
+        rt.st.lock().unwrap().startup_resources_verified = true;
+        rt.st
+            .lock()
+            .unwrap()
+            .containers
+            .insert(info.id.clone(), info);
+        let pod = json!({"metadata":{"uid":"u1"}, "spec":{"containers":[removed.clone()]}});
+        let mut worker = Worker::new(sh, "pods/default/p".into(), pod);
+        worker.cid_scheme = "native".into();
+
+        assert!(worker.adopt().await);
+        assert!(worker.reconcile_spec(Role::Main, 0).await);
+        assert_eq!(worker.main[0].spec, removed);
+        assert_eq!(
+            rt.count("update_container_resources 2 quota None memory Some(max)"),
+            1
+        );
+        assert_eq!(worker.main[0].id.as_deref(), Some("c1"));
+        assert_eq!(rt.count("stop"), 0);
+        assert_eq!(rt.count("create"), 0);
+        let status =
+            Worker::<crate::fake::Fake>::container_status(&worker.main[0], "native", Role::Main);
+        assert_eq!(status["resources"], removed["resources"]);
+        assert_eq!(status["containerID"], "native://c1");
+        assert_eq!(status["restartCount"], 0);
+        let snapshot: Value =
+            serde_json::from_str(&rt.st.lock().unwrap().containers["c1"].labels[STARTUP_RESOURCES])
+                .unwrap();
+        assert!(snapshot["limits"]["memory"].is_null());
     }
 
     #[tokio::test]
