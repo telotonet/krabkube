@@ -705,3 +705,67 @@ async fn docker_readonly_gc_and_namespace_cascade() {
         404
     );
 }
+
+#[tokio::test]
+async fn ephemeral_container_names_must_be_dns_labels() {
+    let addr = start(1 << 20).await;
+    let (c, _) = call(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        J,
+        r#"{"metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}"#,
+    )
+    .await;
+    assert_eq!(c, 201);
+    let sub = "/api/v1/namespaces/default/pods/p/ephemeralcontainers";
+    let (c, v) = call(
+        addr,
+        "PUT",
+        sub,
+        J,
+        r#"{"ephemeralContainers":[{"name":"dbg","image":"busybox"}]}"#,
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert_eq!(v["spec"]["ephemeralContainers"][0]["name"], "dbg");
+    for bad in ["Bad_Name", "a b", "../evil"] {
+        let body = json!({"ephemeralContainers": [
+            {"name": "dbg", "image": "busybox"},
+            {"name": bad, "image": "busybox"}
+        ]})
+        .to_string();
+        let (c, v) = call(addr, "PUT", sub, J, &body).await;
+        assert_eq!((c, v["reason"].as_str()), (422, Some("Invalid")), "{bad}");
+        let (_, p) = call(addr, "GET", "/api/v1/namespaces/default/pods/p", "", "").await;
+        assert_eq!(
+            p["spec"]["ephemeralContainers"].as_array().unwrap().len(),
+            1,
+            "invalid name {bad} was stored"
+        );
+    }
+    let (c, v) = call(
+        addr,
+        "PUT",
+        sub,
+        J,
+        r#"{"ephemeralContainers":[{"name":"dbg","image":"busybox"},{"name":"dbg2","image":"busybox"}]}"#,
+    )
+    .await;
+    assert_eq!(
+        (
+            c,
+            v["spec"]["ephemeralContainers"].as_array().unwrap().len()
+        ),
+        (200, 2)
+    );
+    let (c, v) = call(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        J,
+        r#"{"metadata":{"name":"p2"},"spec":{"containers":[{"name":"c","image":"nginx"}],"ephemeralContainers":[{"name":"Bad Name","image":"busybox"}]}}"#,
+    )
+    .await;
+    assert_eq!((c, v["reason"].as_str()), (422, Some("Invalid")));
+}

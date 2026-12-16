@@ -64,6 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Static Pod scans limit each manifest to 1 MiB. An oversized edit keeps the
   last valid manifest and other files continue to load.
+- The API rejects ephemeral container names that are not lowercase RFC 1123
+  labels with `Invalid`, on the `pods/ephemeralcontainers` subresource and in
+  Pod specs alike, as kube-apiserver does. Such names used to be stored even
+  though no worker could ever run or attach to that container.
 - A volume refresh removes files its sources stopped supplying at any depth,
   for projected, ConfigMap and Secret volumes alike, and a path that switches
   between being a file and a directory updates instead of blocking the refresh.

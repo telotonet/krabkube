@@ -387,7 +387,7 @@ fn check_containers(
     names: &HashSet<String>,
     out: &mut Vec<(String, String)>,
 ) {
-    for list in ["containers", "initContainers"] {
+    for list in ["containers", "initContainers", "ephemeralContainers"] {
         for (i, c) in spec
             .get(list)
             .and_then(Value::as_array)
@@ -693,6 +693,16 @@ mod tests {
         assert!(
             errs.iter().any(|(f, _)| f == "spec.initContainers[0].name"),
             "invalid initContainer name accepted: {errs:?}"
+        );
+        let pod = json!({"spec": {
+            "containers": [{"name": "c-1", "image": "x"}],
+            "ephemeralContainers": [{"name": "Bad Name", "image": "y"}]
+        }});
+        let errs = validate("Pod", &pod);
+        assert!(
+            errs.iter()
+                .any(|(f, m)| f == "spec.ephemeralContainers[0].name" && m.contains("RFC 1123")),
+            "invalid ephemeralContainers name accepted: {errs:?}"
         );
         let pod = json!({"spec": {"containers": [{"name": "c-1", "image": "x"}]}});
         assert!(validate("Pod", &pod).is_empty());
