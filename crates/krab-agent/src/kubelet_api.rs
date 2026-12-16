@@ -1284,8 +1284,8 @@ mod tests {
 
     #[derive(Clone)]
     struct CsrApi {
-        posts: Arc<AtomicUsize>,
-        deletes: Arc<AtomicUsize>,
+        posts: tokio::sync::watch::Sender<usize>,
+        deletes: tokio::sync::watch::Sender<usize>,
         cert_pem: Arc<String>,
     }
 
@@ -1299,7 +1299,7 @@ mod tests {
         let _ = req.into_body().collect().await;
         let base = "/apis/certificates.k8s.io/v1/certificatesigningrequests";
         if method == Method::POST && path == base {
-            api.posts.fetch_add(1, Ordering::SeqCst);
+            api.posts.send_modify(|n| *n += 1);
             return Ok(json_response(201, &json!({})));
         }
         if path.starts_with(&format!("{base}/")) {
@@ -1310,7 +1310,7 @@ mod tests {
                 ));
             }
             if method == Method::DELETE {
-                api.deletes.fetch_add(1, Ordering::SeqCst);
+                api.deletes.send_modify(|n| *n += 1);
                 return Ok(json_response(200, &json!({})));
             }
         }
@@ -1343,7 +1343,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn serving_cert_retries_after_failed_request_generation() {
         let dir = tempfile::tempdir().unwrap();
         let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
@@ -1365,8 +1365,8 @@ mod tests {
             .unwrap()
             .pem();
         let api = CsrApi {
-            posts: Arc::new(AtomicUsize::new(0)),
-            deletes: Arc::new(AtomicUsize::new(0)),
+            posts: tokio::sync::watch::channel(0).0,
+            deletes: tokio::sync::watch::channel(0).0,
             cert_pem: Arc::new(cert_pem),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1405,17 +1405,45 @@ mod tests {
                 })
             },
         ));
-        for _ in 0..200 {
-            if api.deletes.load(Ordering::SeqCst) >= 1 {
+        while tries.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let mut posts = api.posts.subscribe();
+        let mut deletes = api.deletes.subscribe();
+        let mut got_post = false;
+        for _ in 0..20 {
+            if *posts.borrow_and_update() >= 1 {
+                got_post = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::advance(Duration::from_secs(3)).await;
+        }
+        let mut installed = false;
+        for _ in 0..20 {
+            if serving.join("serving.crt").try_exists().unwrap() {
+                installed = true;
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(3)).await;
+        }
+        for _ in 0..20 {
+            if *deletes.borrow_and_update() >= 1 {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(3)).await;
         }
         task.abort();
         assert!(
-            api.posts.load(Ordering::SeqCst) >= 1,
+            got_post,
             "a failed request generation must be retried, not end the renewal task"
         );
+        assert!(
+            installed,
+            "the retried request must install the approved certificate"
+        );
+        assert!(*api.deletes.subscribe().borrow() >= 1);
         assert!(tries.load(Ordering::SeqCst) >= 2);
         assert_eq!(
             std::fs::read_to_string(serving.join("serving.crt")).unwrap(),
