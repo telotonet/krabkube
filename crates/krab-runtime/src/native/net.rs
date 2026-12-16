@@ -1228,8 +1228,15 @@ impl Net {
                 )
             })
         };
-        let ip_bin = need("ip")?;
-        let nft_bin = need("nft")?;
+        Self::open_with_tools(dir, cfg, need("ip")?, need("nft")?)
+    }
+
+    pub(super) fn open_with_tools(
+        dir: &Path,
+        cfg: NetConfig,
+        ip_bin: PathBuf,
+        nft_bin: PathBuf,
+    ) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let lock = lock_dir(dir)?;
         let state_path = dir.join("ipam.json");
