@@ -1387,7 +1387,8 @@ mod tests {
         std::fs::create_dir(&serving).unwrap();
         let parts = Arc::new((key.serialize_pem(), csr_pem));
         let tries = Arc::new(AtomicUsize::new(0));
-        let (want, tries2) = (parts.clone(), tries.clone());
+        let first_failure = Arc::new(tokio::sync::Notify::new());
+        let (want, tries2, failed) = (parts.clone(), tries.clone(), first_failure.clone());
         let task = tokio::spawn(serving_cert_with(
             client,
             serving.clone(),
@@ -1397,6 +1398,7 @@ mod tests {
             Arc::new(Mutex::new(krab_tls::tls::acceptor(&pki).unwrap())),
             move |_node, _sans| {
                 if tries2.fetch_add(1, Ordering::SeqCst) == 0 {
+                    failed.notify_one();
                     return Err(krab_tls::Error::Token("injected generation failure"));
                 }
                 Ok(csr::ServingRequest {
@@ -1405,46 +1407,25 @@ mod tests {
                 })
             },
         ));
-        while tries.load(Ordering::SeqCst) < 1 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), first_failure.notified())
+            .await
+            .expect("the first request generation must fail");
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(61)).await;
-        let mut posts = api.posts.subscribe();
+        tokio::time::resume();
+
         let mut deletes = api.deletes.subscribe();
-        let mut got_post = false;
-        for _ in 0..20 {
-            if *posts.borrow_and_update() >= 1 {
-                got_post = true;
-                break;
-            }
-            tokio::time::advance(Duration::from_secs(3)).await;
-        }
-        let mut installed = false;
-        for _ in 0..20 {
-            if serving.join("serving.crt").try_exists().unwrap() {
-                installed = true;
-                break;
-            }
-            tokio::time::advance(Duration::from_secs(3)).await;
-        }
-        for _ in 0..20 {
-            if *deletes.borrow_and_update() >= 1 {
-                break;
-            }
-            tokio::time::advance(Duration::from_secs(3)).await;
-        }
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            deletes.wait_for(|count| *count > 0),
+        )
+        .await
+        .expect("the retried request must install the approved certificate and delete the CSR")
+        .unwrap();
         task.abort();
-        assert!(
-            got_post,
-            "a failed request generation must be retried, not end the renewal task"
-        );
-        assert!(
-            installed,
-            "the retried request must install the approved certificate"
-        );
-        assert!(*api.deletes.subscribe().borrow() >= 1);
-        assert!(tries.load(Ordering::SeqCst) >= 2);
+
+        assert_eq!(*api.posts.subscribe().borrow(), 1);
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
         assert_eq!(
             std::fs::read_to_string(serving.join("serving.crt")).unwrap(),
             *api.cert_pem
