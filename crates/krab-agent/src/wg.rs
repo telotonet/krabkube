@@ -470,6 +470,32 @@ fn split_valid(want: &[Peer]) -> (Vec<&Peer>, Vec<&Peer>) {
         .partition(|p| key_ok(&p.key) && endpoint_ok(&p.endpoint) && cidr_ok(&p.cidr))
 }
 
+/// A peer whose pod CIDR sits outside the cluster supernet or overlaps this
+/// node's own subnet stays unrouted, so pods there are unreachable from here.
+/// Report each such peer once, until its node annotation turns routable.
+fn keep_routable(
+    want: Vec<Peer>,
+    cluster: Subnet,
+    local: Subnet,
+    reported: &mut BTreeSet<String>,
+) -> Vec<Peer> {
+    let mut out = Vec::new();
+    for p in want {
+        if peer_cidr_ok(&p.cidr, cluster, local) {
+            reported.remove(&p.key);
+            out.push(p);
+        } else if reported.insert(p.key.clone()) {
+            eprintln!(
+                "krab-agent: wireguard: peer {} publishes pod CIDR {:?} outside the cluster \
+                 mesh or overlapping this node, it stays unrouted until the node annotation \
+                 is fixed",
+                p.key, p.cidr
+            );
+        }
+    }
+    out
+}
+
 pub async fn reconcile(
     iface: &str,
     want: &[Peer],
@@ -582,6 +608,7 @@ async fn mesh(
     let pins_path = o.dir.join("wg-pins.json");
     let mut pins = load_pins(&pins_path);
     let mut warned: BTreeSet<String> = BTreeSet::new();
+    let mut unroutable: BTreeSet<String> = BTreeSet::new();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -618,8 +645,12 @@ async fn mesh(
         {
             let _ = crate::kubelet_api::write_private(&pins_path, &text);
         }
-        let mut peers = peers_from_nodes(&nodes, &o.node, o.port);
-        peers.retain(|p| peer_cidr_ok(&p.cidr, o.cluster_subnet, o.local_subnet));
+        let mut peers = keep_routable(
+            peers_from_nodes(&nodes, &o.node, o.port),
+            o.cluster_subnet,
+            o.local_subnet,
+            &mut unroutable,
+        );
         gate_v6(&mut peers, o.cluster6, o.local6);
         if let Err(e) = reconcile(&o.iface, &peers, &mut warned).await {
             eprintln!("krab-agent: wireguard: {e}");
@@ -851,6 +882,40 @@ mod tests {
         ] {
             assert!(!peer_cidr6_ok(prefix, cluster, local), "{prefix}");
         }
+    }
+
+    #[test]
+    fn unroutable_peers_are_reported_until_their_cidr_is_fixed() {
+        let cluster = Subnet::parse_pod("10.42.0.0/16").unwrap();
+        let local = Subnet::parse_pod("10.42.7.0/24").unwrap();
+        let mk = |key: &str, cidr: &str| Peer {
+            key: key.into(),
+            endpoint: "10.0.0.2:51820".into(),
+            cidr: cidr.into(),
+            cidr6: String::new(),
+            src: "10.0.0.2".into(),
+        };
+        let want = vec![
+            mk("good", "10.42.9.0/24"),
+            mk("outside", "10.99.0.0/24"),
+            mk("overlap", "10.42.7.128/25"),
+        ];
+        let mut reported = BTreeSet::new();
+        let kept = keep_routable(want, cluster, local, &mut reported);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].cidr, "10.42.9.0/24");
+        assert_eq!(
+            reported,
+            ["outside".to_string(), "overlap".to_string()].into()
+        );
+        let kept = keep_routable(
+            vec![mk("good", "10.42.9.0/24"), mk("outside", "10.42.8.0/24")],
+            cluster,
+            local,
+            &mut reported,
+        );
+        assert_eq!(kept.len(), 2);
+        assert_eq!(reported, ["overlap".to_string()].into());
     }
 
     #[test]

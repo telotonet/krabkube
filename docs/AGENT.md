@@ -289,6 +289,10 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
 ## Behaviour worth knowing
 - If the API server expires a Kubernetes Event, the agent recreates it with
   the current count and last recorded timestamp when the event recurs.
+- The WireGuard mesh routes a peer's `Node.spec.podCIDR` only while it sits
+  inside the cluster pod supernet and does not overlap this node's own subnet.
+  A peer outside it (or overlapping) is named once in the agent log and stays
+  unrouted until the annotation is fixed.
 - Node conditions MemoryPressure (under 100 MiB available), DiskPressure (under 10% free) and PIDPressure (over 90% of threads) are real; the control plane stops scheduling. Under memory pressure the agent evicts one pod per 30 s: BestEffort first, then Burstable, newest first; Guaranteed, `kube-system` and `system-*` priority are spared.
   Active node pressure conditions survive agent restarts. Each clears after
   30 consecutive healthy samples in the node status loop. If the Node is
