@@ -226,10 +226,10 @@ pub fn int_or_percent(v: &Value, total: i64, round_up: bool, default: &str) -> i
     let s = v.as_str().unwrap_or("0");
     match s.strip_suffix('%').and_then(|p| p.parse::<f64>().ok()) {
         Some(p) => {
-            let x = p * total as f64 / 100.0;
+            let x = p.max(0.0) * total as f64 / 100.0;
             (if round_up { x.ceil() } else { x.floor() }) as i64
         }
-        None => s.parse().unwrap_or(0),
+        None => s.parse().unwrap_or(0).max(0),
     }
 }
 
@@ -707,6 +707,18 @@ mod tests {
             json!(st.rev().to_string())
         );
         assert!(update(&st, "deployments/d/x", |_| false).is_none());
+    }
+
+    #[test]
+    fn int_or_percent_clamps_negative_requests_to_zero() {
+        assert_eq!(int_or_percent(&json!("-30%"), 10, true, "25%"), 0);
+        assert_eq!(int_or_percent(&json!("-30%"), 10, false, "25%"), 0);
+        assert_eq!(int_or_percent(&json!("-0.5%"), 10, true, "25%"), 0);
+        assert_eq!(int_or_percent(&json!("-5"), 10, false, "25%"), 0);
+        assert_eq!(int_or_percent(&json!(-5), 10, false, "25%"), 0);
+        assert_eq!(int_or_percent(&json!("25%"), 10, true, "25%"), 3);
+        assert_eq!(int_or_percent(&json!("25%"), 10, false, "25%"), 2);
+        assert_eq!(int_or_percent(&json!("3"), 10, true, "25%"), 3);
     }
 
     #[test]

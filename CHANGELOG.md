@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The standalone deployment controller clamps a negative `maxSurge` or
+  `maxUnavailable` percentage to zero, as it already did for plain integers.
+  A negative surge no longer pushes the rollout ceiling below the replica
+  count and stalls the update.
 - Projected service account tokens granted a shorter lifetime than requested
   rotate near the end of that lifetime, avoiding repeated TokenRequests on
   every refresh tick.
