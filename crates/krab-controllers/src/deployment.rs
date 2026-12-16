@@ -330,7 +330,7 @@ fn sync_one(store: &MemStore, rec: &Recorder, key: &str, d: &Value, rss: &[(Stri
                 format!("ReplicaSet \"{new_name}\" is progressing."),
             )
         };
-        let prog = !paused;
+        let prog = !paused && !complete;
         changed |= set_condition(v, "Progressing", prog, reason, &msg);
         changed
     });
@@ -413,6 +413,9 @@ mod tests {
         let d = util::get(&st, "deployments/default/web").unwrap();
         assert_eq!(d["status"]["availableReplicas"], 4);
         assert_eq!(d["metadata"]["annotations"][REV], "1");
+        let prog = util::condition(&d, "Progressing").unwrap();
+        assert_eq!(prog["status"], "False");
+        assert_eq!(prog["reason"], "NewReplicaSetAvailable");
         assert!(
             rs_list(&st)[0]["metadata"]["labels"][HASH]
                 .as_str()
@@ -426,6 +429,10 @@ mod tests {
         });
         sync_all(&st, &rec);
         assert_eq!(specs(&st), vec![4, 1]);
+        let d = util::get(&st, "deployments/default/web").unwrap();
+        let prog = util::condition(&d, "Progressing").unwrap();
+        assert_eq!(prog["status"], "True");
+        assert_eq!(prog["reason"], "ReplicaSetUpdated");
         let mut seen_max = 0;
         for _ in 0..20 {
             step(&st, &rec);
@@ -443,6 +450,7 @@ mod tests {
         assert_eq!(d["status"]["updatedReplicas"], 4);
         assert_eq!(d["status"]["observedGeneration"], 2);
         let prog = util::condition(&d, "Progressing").unwrap();
+        assert_eq!(prog["status"], "False");
         assert_eq!(prog["reason"], "NewReplicaSetAvailable");
         assert_eq!(util::condition(&d, "Available").unwrap()["status"], "True");
     }

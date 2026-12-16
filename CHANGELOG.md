@@ -66,6 +66,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The standalone deployment controller now settles the `Progressing`
+  condition to `False` with reason `NewReplicaSetAvailable` once the rollout
+  has fully progressed, as upstream does. It stays `True` only while the
+  deployment is actually progressing or, with `False` and reason
+  `DeploymentPaused`, while paused.
 - The standalone deployment controller clamps a negative `maxSurge` or
   `maxUnavailable` percentage to zero, as it already did for plain integers.
   A negative surge no longer pushes the rollout ceiling below the replica
