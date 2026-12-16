@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Projected service account tokens granted a shorter lifetime than requested
+  rotate near the end of that lifetime, avoiding repeated TokenRequests on
+  every refresh tick.
 - Keep a pod's local memory-pressure eviction decision across updates from
   the API server while the pod UID stays the same.
 - The agent skips redundant deletes when a stale static Pod mirror is already

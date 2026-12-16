@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const DEFAULT_SECONDS: u64 = 3607;
 const MIN_SECONDS: u64 = 600;
@@ -413,16 +413,13 @@ impl Projector {
     }
 
     fn refresh_delay(out: &Value, seconds: u64) -> Duration {
-        let tail = seconds * 20 / 100;
         match util::parse_rfc3339(s(out, "/status/expirationTimestamp")) {
             Some(exp) => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                Duration::from_secs((exp - now).saturating_sub(tail as i64 + 10).max(0) as u64)
+                let remaining = (exp - util::now_secs()).max(0) as u64;
+                let tail = seconds.min(remaining) / 5 + 10;
+                Duration::from_secs(remaining.saturating_sub(tail))
             }
-            None => Duration::from_secs(seconds.saturating_sub(tail)),
+            None => Duration::from_secs(seconds - seconds / 5),
         }
     }
 
@@ -1372,22 +1369,23 @@ pub(super) mod tests {
                 "expirationTimestamp": util::rfc3339(util::now_secs() + grant)
             }})
         };
-        let capped = Projector::refresh_delay(&out(900), 3607);
+        let capped = Projector::refresh_delay(&out(600), 3607);
         assert!(
-            (140..=180).contains(&capped.as_secs()),
-            "a 900 s grant against 3607 requested must refresh right after two minutes: {capped:?}"
+            (460..=470).contains(&capped.as_secs()),
+            "a 600 s grant must refresh near the start of its final fifth: {capped:?}"
         );
         let full = Projector::refresh_delay(&out(3607), 3607);
         assert!(
             (2866..=2886).contains(&full.as_secs()),
             "a full grant must refresh in the final fifth, like the kubelet: {full:?}"
         );
-        let gone = Projector::refresh_delay(&out(100), 3607);
-        assert_eq!(
-            gone,
-            Duration::ZERO,
-            "a grant inside the refresh tail is due now"
+        let extended = Projector::refresh_delay(&out(7200), 3607);
+        assert!(
+            (6459..=6469).contains(&extended.as_secs()),
+            "an extended grant keeps the requested lifetime's refresh margin: {extended:?}"
         );
+        let gone = Projector::refresh_delay(&out(-1), 3607);
+        assert_eq!(gone, Duration::ZERO, "an expired grant is due now");
         let missing = json!({"status": {"token": "t"}});
         assert_eq!(
             Projector::refresh_delay(&missing, 3607).as_secs(),
@@ -1631,27 +1629,36 @@ pub(super) mod tests {
     #[tokio::test]
     async fn capped_grant_refreshes_before_it_expires() {
         let (dir, client, api) = api_fixture().await;
-        *api.token_expiry.lock().unwrap() = Some(util::rfc3339(util::now_secs() + 900));
+        *api.token_expiry.lock().unwrap() = Some(util::rfc3339(util::now_secs() + 600));
         api.objects
             .lock()
             .unwrap()
             .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
         let store = MemStore::new(1 << 20, 16);
-        let proj = Projector::new(client, dir.path().join("proj"));
+        let root = dir.path().join("proj");
+        let proj = Projector::new(client, root.clone());
         crate::mirror::admit(&store, &proj, proj_pod()).await;
-        let (age, refresh) = proj
-            .tokens
-            .lock()
-            .unwrap()
-            .get("u1/cfg/token")
-            .map(|t| (t.refresh_scheduled_at.elapsed(), t.refresh))
-            .expect("issued token tracked");
-        assert!(age < Duration::from_secs(30));
-        assert!(
-            (140..=180).contains(&refresh.as_secs()),
-            "the API server capped the 3600 s request to 900 s: {}",
-            refresh.as_secs()
+        let pod = util::get(&store, "pods/d/p").unwrap();
+        krab_controllers::kubelet::spec::prepare_volumes(&store, &pod, &root, &[], false).unwrap();
+        let file = root.join("u1/cfg/token");
+        let scheduled_at = proj.tokens.lock().unwrap()["u1/cfg/token"].refresh_scheduled_at;
+        assert_eq!(token_posts(&api), 1);
+        proj.rotate_due_tokens(&store, scheduled_at + Duration::from_secs(15))
+            .await;
+        assert_eq!(token_posts(&api), 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "tok-1");
+
+        api.objects.lock().unwrap().insert(
+            "/api/v1/namespaces/d/serviceaccounts/default/token".into(),
+            json!({"status": {
+                "token": "tok-2",
+                "expirationTimestamp": util::rfc3339(util::now_secs() + 600)
+            }}),
         );
+        proj.rotate_due_tokens(&store, scheduled_at + Duration::from_secs(480))
+            .await;
+        assert_eq!(token_posts(&api), 2);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "tok-2");
     }
 
     #[tokio::test]
