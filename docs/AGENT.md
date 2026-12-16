@@ -289,6 +289,8 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
 ## Behaviour worth knowing
 - If the API server expires a Kubernetes Event, the agent recreates it with
   the current count and last recorded timestamp when the event recurs.
+  If the server already has the Event when the agent tries to create it,
+  the agent updates its count and timestamp on the next retry.
 - The WireGuard mesh routes a peer's `Node.spec.podCIDR` only while it sits
   inside the cluster pod supernet and does not overlap this node's own subnet.
   A peer outside it (or overlapping) is named once in the agent log and stays

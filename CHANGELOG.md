@@ -81,7 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The node-address watcher drops cached warnings when nodes or their
   unsupported internal addresses disappear from the API.
 - Recurring Kubernetes Events are published again with the current count and
-  timestamp after the API server expires their previous record.
+  timestamp after the API server expires their previous record. A create
+  conflict schedules an update to the existing Event.
 - A transient failure while generating the kubelet-serving certificate request
   is retried after a minute instead of ending the renewal task forever, so the
   node keeps renewing its serving certificate past a self-signed expiry.

@@ -189,9 +189,9 @@ async fn push_event(c: &Client, ev: &Value, node: &str, posted: &mut HashSet<Str
     }
     body["source"]["host"] = json!(node);
     match c.post(&path, &body).await {
-        Ok((200 | 201 | 409, _)) => {
+        Ok((code @ (200 | 201 | 409), _)) => {
             posted.insert(key);
-            true
+            code != 409
         }
         Ok((code, out)) => {
             eprintln!("krab-agent: event: HTTP {code} {}", s(&out, "/message"));
@@ -864,6 +864,7 @@ mod tests {
         conflicts: usize,
         created_after: Option<f64>,
         status_patched: bool,
+        event_codes: &'static [u16],
         event_requests: Vec<(String, String, Value)>,
     }
 
@@ -928,7 +929,7 @@ mod tests {
         }
         let mut st = api.state.lock().unwrap();
         if path.starts_with("/api/v1/namespaces/default/events") {
-            let code = [201, 404, 503, 201, 200][st.event_requests.len()];
+            let code = st.event_codes[st.event_requests.len()];
             st.event_requests.push((method, path, body));
             return Ok(json_response(code, &json!({"code": code})));
         }
@@ -1007,7 +1008,9 @@ mod tests {
         }
     }
 
-    async fn recreate_fixture() -> (tempfile::TempDir, Arc<Client>, Recreate) {
+    async fn recreate_fixture(
+        event_codes: &'static [u16],
+    ) -> (tempfile::TempDir, Arc<Client>, Recreate) {
         let dir = tempfile::TempDir::new().unwrap();
         let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
         let acceptor = krab_tls::tls::acceptor(&pki).unwrap();
@@ -1022,6 +1025,7 @@ mod tests {
                 conflicts: 0,
                 created_after: None,
                 status_patched: false,
+                event_codes,
                 event_requests: Vec::new(),
             })),
         };
@@ -1038,7 +1042,7 @@ mod tests {
 
     #[tokio::test]
     async fn republishes_an_expired_event_and_retries_a_failed_create() {
-        let (_dir, client, api) = recreate_fixture().await;
+        let (_dir, client, api) = recreate_fixture(&[201, 404, 503, 201, 200]).await;
         let mut posted = HashSet::new();
         let mut event = json!({
             "apiVersion": "v1", "kind": "Event",
@@ -1084,13 +1088,45 @@ mod tests {
         assert_eq!(state.event_requests[4].2["count"], 3);
     }
 
+    #[tokio::test]
+    async fn retries_a_conflicting_event_create_as_an_update() {
+        let (_dir, client, api) = recreate_fixture(&[409, 503, 200]).await;
+        let mut posted = HashSet::new();
+        let mut event = json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"namespace": "default", "name": "p1.event"},
+            "count": 2, "lastTimestamp": "2026-12-16T00:00:00Z"
+        });
+        assert!(!push_event(&client, &event, "n1", &mut posted).await);
+        assert!(!push_event(&client, &event, "n1", &mut posted).await);
+
+        event["count"] = json!(3);
+        event["lastTimestamp"] = json!("2026-12-16T00:00:06Z");
+        assert!(push_event(&client, &event, "n1", &mut posted).await);
+
+        let state = api.state.lock().unwrap();
+        let requests = &state.event_requests;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].0, "POST");
+        assert_eq!(requests[0].1, "/api/v1/namespaces/default/events");
+        for request in &requests[1..] {
+            assert_eq!(request.0, "PATCH");
+            assert_eq!(request.1, "/api/v1/namespaces/default/events/p1.event");
+        }
+        assert_eq!(requests[1].2["count"], 2);
+        assert_eq!(
+            requests[2].2,
+            json!({"count": event["count"], "lastTimestamp": event["lastTimestamp"]})
+        );
+    }
+
     // A recreated manifest (new uid) collides with its terminating stale mirror:
     // the first create conflicts, the reclaim delete takes time to finalize, and
     // the retake must land on the next 300 ms retry, not on the 15 s periodic
     // ensure. The Pod status must then ride the mirror.
     #[tokio::test]
     async fn a_mirror_conflicting_with_a_stale_object_is_retaken_on_the_next_tick() {
-        let (_dir, client, api) = recreate_fixture().await;
+        let (_dir, client, api) = recreate_fixture(&[]).await;
         let store = MemStore::new(1 << 20, 16);
         store.put("nodes/n1", |_| {
             bytes::Bytes::from_static(br#"{"metadata": {"uid": "node-uid"}}"#)
