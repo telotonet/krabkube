@@ -286,6 +286,14 @@ async fn post_mirror(c: &Client, collection: &str, body: &Value) -> Result<Optio
     }
 }
 
+fn waiting_for_finalizers(pod: &Value) -> bool {
+    util::terminating(pod)
+        && pod["metadata"]["deletionGracePeriodSeconds"].as_u64() == Some(0)
+        && pod["metadata"]["finalizers"]
+            .as_array()
+            .is_some_and(|finalizers| !finalizers.is_empty())
+}
+
 async fn ensure_mirror(
     c: &Client,
     pod: &Value,
@@ -324,6 +332,9 @@ async fn ensure_mirror(
         && s(&cur, static_pods::MIRROR_HASH_PTR) == static_pods::static_hash(pod)
     {
         return Ok(Some(uid(&cur).to_string()));
+    }
+    if waiting_for_finalizers(&cur) {
+        return Ok(None);
     }
     let reclaim = format!(
         "static Pod {}/{}: API pod uid {} does not mirror this manifest, reclaiming",
@@ -409,7 +420,10 @@ async fn sync_mirrors(
     };
     let (owns, doomed) = classify_mirrors(&live, &items, node);
     let mut conflict = false;
-    for it in doomed {
+    for it in doomed
+        .into_iter()
+        .filter(|pod| !waiting_for_finalizers(pod))
+    {
         eprintln!(
             "krab-agent: static mirror sync: reclaiming API pod {}/{} uid {}",
             ns(&it),
@@ -1211,6 +1225,62 @@ mod tests {
         assert!(st.status_patched, "status must ride the retaken mirror");
         assert!(got.0 && got.1);
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stale_mirror_waiting_for_finalizers_is_not_deleted_again() {
+        let (_dir, client, api) = recreate_fixture(&[]).await;
+        {
+            let mut st = api.state.lock().unwrap();
+            st.old["metadata"]["deletionTimestamp"] = json!("2026-12-17T00:00:00Z");
+            st.old["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+            st.old["metadata"]["finalizers"] = json!(["example.com/cleanup"]);
+        }
+        let store = MemStore::new(1 << 20, 16);
+        store.put("nodes/n1", |_| {
+            bytes::Bytes::from_static(br#"{"metadata":{"uid":"node-uid"}}"#)
+        });
+        store.put("pods/default/p1", |_| {
+            bytes::Bytes::from(manifest_p1().to_string())
+        });
+        let (mut mirrors, mut deleted, mut pending_del, mut logged) = Default::default();
+        for expected_conflicts in 1..=2 {
+            assert!(
+                sync_mirrors(
+                    &client,
+                    &store,
+                    "n1",
+                    &mut mirrors,
+                    &mut deleted,
+                    &mut pending_del,
+                    &mut logged,
+                )
+                .await
+            );
+            let st = api.state.lock().unwrap();
+            assert!(st.terminating.is_none(), "must not send another DELETE");
+            assert!(deleted.is_empty(), "must not queue another DELETE");
+            assert!(mirrors.is_empty());
+            assert_eq!(st.conflicts, expected_conflicts);
+        }
+
+        api.state.lock().unwrap().gone = true;
+        assert!(
+            !sync_mirrors(
+                &client,
+                &store,
+                "n1",
+                &mut mirrors,
+                &mut deleted,
+                &mut pending_del,
+                &mut logged,
+            )
+            .await
+        );
+        assert_eq!(
+            mirrors["pods/default/p1"],
+            ("new-uid".into(), "api-new".into())
+        );
     }
 
     #[test]

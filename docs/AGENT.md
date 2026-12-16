@@ -430,11 +430,13 @@ the agent recreates it within 15 s — while deleting the file stops the Pod and
 removes the mirror. If the agent misses the removal notification, it uses the
 API UID saved with the mirror's last published status. This limits the
 deletion request to that instance. An API Pod wearing a manifest's name is
-reclaimed. The agent credentials must allow creating Pods bound to this node:
-the upstream node authorizer already grants that, and on the native control
-plane the agent holds the admin kubeconfig. A mirror the API server refuses
-(for example `hostNetwork` on the native control plane) is logged and retried
-while the Pod keeps running.
+reclaimed. If deletion is already pending with zero grace and blocked by
+finalizers, the agent retries mirror creation with backoff while the
+finalizers run. The agent credentials must allow creating Pods bound to this
+node. The upstream node authorizer already grants that, and on the native
+control plane the agent holds the admin kubeconfig. A mirror the API server
+refuses (for example `hostNetwork` on the native control plane) is logged and
+retried while the Pod keeps running.
 
 ## Dual-stack (opt-in)
 

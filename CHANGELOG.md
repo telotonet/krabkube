@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The agent skips redundant deletes when a stale static Pod mirror is already
+  terminating with zero grace and waiting for finalizers.
 - When the agent misses a static Pod removal notification, cleanup uses the
   mirror's API UID as the deletion precondition.
 - The standalone `krab serve` node controller publishes the host addresses
