@@ -650,6 +650,18 @@ async fn serving_cert(
     ca: Arc<Mutex<String>>,
     slot: Arc<Mutex<TlsAcceptor>>,
 ) {
+    serving_cert_with(client, dir, node, sans, ca, slot, csr::serving_request).await;
+}
+
+async fn serving_cert_with(
+    client: Arc<Client>,
+    dir: PathBuf,
+    node: String,
+    sans: Vec<String>,
+    ca: Arc<Mutex<String>>,
+    slot: Arc<Mutex<TlsAcceptor>>,
+    request: impl Fn(&str, &[String]) -> Result<csr::ServingRequest, krab_tls::Error> + Send,
+) {
     let (crt, key) = (dir.join("serving.crt"), dir.join("serving.key"));
     let install = |cert: &str, key_pem: &str| {
         let ca = ca.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -677,8 +689,13 @@ async fn serving_cert(
             continue 'renew;
         }
         loop {
-            let Ok(req) = csr::serving_request(&node, &sans) else {
-                return;
+            let req = match (request)(&node, &sans) {
+                Ok(req) => req,
+                Err(e) => {
+                    eprintln!("krab-agent: kubelet-serving request generation: {e}, retrying");
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
+                }
             };
             let name = format!("csr-krab-{node}-{:08x}", util::rand_u64() as u32);
             let body = json!({
@@ -1262,6 +1279,151 @@ mod tests {
         assert_eq!(
             v["inodes"].as_u64().unwrap(),
             v["inodesFree"].as_u64().unwrap() + v["inodesUsed"].as_u64().unwrap()
+        );
+    }
+
+    #[derive(Clone)]
+    struct CsrApi {
+        posts: Arc<AtomicUsize>,
+        deletes: Arc<AtomicUsize>,
+        cert_pem: Arc<String>,
+    }
+
+    async fn handle_csr_api(
+        api: CsrApi,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> std::io::Result<hyper::Response<http_body_util::Full<bytes::Bytes>>> {
+        use http_body_util::BodyExt;
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let _ = req.into_body().collect().await;
+        let base = "/apis/certificates.k8s.io/v1/certificatesigningrequests";
+        if method == Method::POST && path == base {
+            api.posts.fetch_add(1, Ordering::SeqCst);
+            return Ok(json_response(201, &json!({})));
+        }
+        if path.starts_with(&format!("{base}/")) {
+            if method == Method::GET {
+                return Ok(json_response(
+                    200,
+                    &json!({"status": {"certificate": b64::encode_std(api.cert_pem.as_bytes())}}),
+                ));
+            }
+            if method == Method::DELETE {
+                api.deletes.fetch_add(1, Ordering::SeqCst);
+                return Ok(json_response(200, &json!({})));
+            }
+        }
+        Ok(json_response(404, &json!({"kind": "Status"})))
+    }
+
+    async fn serve_csr_api(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        api: CsrApi,
+    ) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acc, api) = (acceptor.clone(), api.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls);
+                let svc = hyper::service::service_fn(move |req| {
+                    let api = api.clone();
+                    async move { handle_csr_api(api, req).await }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serving_cert_retries_after_failed_request_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec!["10.0.0.5".to_string(), "n1".to_string()]).unwrap();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, "system:node:n1");
+        dn.push(rcgen::DnType::OrganizationName, "system:nodes");
+        params.distinguished_name = dn;
+        let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
+        let ca_key =
+            rcgen::KeyPair::from_pem(&std::fs::read_to_string(dir.path().join("ca.key")).unwrap())
+                .unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let cert_pem = params
+            .signed_by(&key, &rcgen::Issuer::new(ca_params, ca_key))
+            .unwrap()
+            .pem();
+        let api = CsrApi {
+            posts: Arc::new(AtomicUsize::new(0)),
+            deletes: Arc::new(AtomicUsize::new(0)),
+            cert_pem: Arc::new(cert_pem),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_csr_api(
+            listener,
+            krab_tls::tls::acceptor(&pki).unwrap(),
+            api.clone(),
+        ));
+        std::fs::write(dir.path().join("ca-test.pem"), pki.ca_cert_pem.as_bytes()).unwrap();
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority: ca-test.pem\n    server: https://127.0.0.1:{}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n",
+            port
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Arc::new(Client::from_kubeconfig(&dir.path().join("kc")).unwrap());
+        let serving = dir.path().join("serving");
+        std::fs::create_dir(&serving).unwrap();
+        let parts = Arc::new((key.serialize_pem(), csr_pem));
+        let tries = Arc::new(AtomicUsize::new(0));
+        let (want, tries2) = (parts.clone(), tries.clone());
+        let task = tokio::spawn(serving_cert_with(
+            client,
+            serving.clone(),
+            "n1".into(),
+            vec!["10.0.0.5".into(), "n1".into()],
+            Arc::new(Mutex::new(pki.ca_cert_pem.clone())),
+            Arc::new(Mutex::new(krab_tls::tls::acceptor(&pki).unwrap())),
+            move |_node, _sans| {
+                if tries2.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(krab_tls::Error::Token("injected generation failure"));
+                }
+                Ok(csr::ServingRequest {
+                    key_pem: want.0.clone(),
+                    csr_pem: want.1.clone(),
+                })
+            },
+        ));
+        for _ in 0..200 {
+            if api.deletes.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        task.abort();
+        assert!(
+            api.posts.load(Ordering::SeqCst) >= 1,
+            "a failed request generation must be retried, not end the renewal task"
+        );
+        assert!(tries.load(Ordering::SeqCst) >= 2);
+        assert_eq!(
+            std::fs::read_to_string(serving.join("serving.crt")).unwrap(),
+            *api.cert_pem
+        );
+        assert_eq!(
+            std::fs::read_to_string(serving.join("serving.key")).unwrap(),
+            parts.0
         );
     }
 }

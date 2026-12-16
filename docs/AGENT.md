@@ -350,7 +350,7 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   from the cache instead of posting a new review, so a token flood cannot
   amplify onto the control plane. Transient review failures are not cached:
   the next request reviews again.
-- The kubelet-serving certificate is renewed at 80% of its lifetime with a new CSR that an admin must approve again.
+- The kubelet-serving certificate is renewed at 80% of its lifetime with a new CSR that an admin must approve again. A failure while generating the request is retried after a minute; the node keeps serving with its current certificate meanwhile.
 
 ## Private images
 

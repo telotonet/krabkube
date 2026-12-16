@@ -598,6 +598,7 @@ dependencies = [
  "krab-store",
  "krab-tls",
  "libc",
+ "rcgen",
  "ring",
  "rustls",
  "rustls-pki-types",

@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A transient failure while generating the kubelet-serving certificate request
+  is retried after a minute instead of ending the renewal task forever, so the
+  node keeps renewing its serving certificate past a self-signed expiry.
 - Static Pod scans limit each manifest to 1 MiB. An oversized edit keeps the
   last valid manifest and other files continue to load.
 - The API rejects ephemeral container names that are not lowercase RFC 1123
