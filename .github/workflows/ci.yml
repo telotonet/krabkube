@@ -56,9 +56,15 @@ jobs:
         run: bash bench/debug-ephemeral.sh target/x86_64-unknown-linux-musl/release/krab
       - name: Static Pods with a k3s control plane
         env:
-          K3S_IMAGE: rancher/k3s:v1.34.1-k3s1
+          K3S_IMAGE: rancher/k3s:v1.34.1-k3s1@sha256:5e0707cfd1239b358ef73f3254bc3eadc027dd30cd5ec6ca41e29e47652a1b8c
           KRAB: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/krab
-        run: bash bench/static-pods.sh
+        run: |
+          if docker pull "mirror.gcr.io/$K3S_IMAGE"; then
+            export K3S_IMAGE="mirror.gcr.io/$K3S_IMAGE"
+          else
+            docker pull "$K3S_IMAGE"
+          fi
+          bash bench/static-pods.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:

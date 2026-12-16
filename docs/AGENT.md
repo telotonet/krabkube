@@ -440,6 +440,9 @@ control plane the agent holds the admin kubeconfig. A mirror the API server
 refuses (for example `hostNetwork` on the native control plane) is logged and
 retried while the Pod keeps running.
 
+The Linux CI static Pod smoke test pulls its pinned k3s control-plane image
+from `mirror.gcr.io`, with Docker Hub as a fallback for the same digest.
+
 ## Dual-stack (opt-in)
 
 Pass `--native-pod6-cidr CIDR` or `--native-pod6-cidr auto` to the agent
