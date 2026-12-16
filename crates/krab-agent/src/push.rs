@@ -449,6 +449,29 @@ async fn sync_mirrors(
     conflict
 }
 
+fn recover_deletions(
+    store: &MemStore,
+    last: &mut HashMap<String, (Value, String, String)>,
+    deleted: &mut Vec<Queued>,
+) {
+    let live: HashSet<String> = util::list(store, "pods/")
+        .iter()
+        .map(|(_, p)| uid(p).to_string())
+        .collect();
+    last.retain(|local_uid, (_, key, api_uid)| {
+        if live.contains(local_uid) {
+            return true;
+        }
+        if let Some((namespace, pod_name)) = key.split_once('/') {
+            queue_deleted(
+                deleted,
+                json!({"metadata": {"uid": api_uid, "namespace": namespace, "name": pod_name}}),
+            );
+        }
+        false
+    });
+}
+
 pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bool) {
     let mut rx = util::subscribe(&store);
     let mut dirty: HashSet<String> = HashSet::new();
@@ -506,22 +529,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                     for p in ["pods/", "events/"] {
                         dirty.extend(store.list(p).items.into_iter().map(|(k, _)| k.to_string()));
                     }
-                    let live: HashSet<String> = util::list(&store, "pods/")
-                        .iter()
-                        .map(|(_, p)| uid(p).to_string())
-                        .collect();
-                    last.retain(|u, (_, key, _)| {
-                        if live.contains(u) {
-                            return true;
-                        }
-                        if let Some((n, p)) = key.split_once('/') {
-                            queue_deleted(
-                                &mut deleted,
-                                json!({"metadata": {"uid": u, "namespace": n, "name": p}}),
-                            );
-                        }
-                        false
-                    });
+                    recover_deletions(&store, &mut last, &mut deleted);
                     sync_now = statics;
                 }
                 Err(RecvError::Closed) => return,
@@ -644,6 +652,46 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lagged_recovery_uses_the_mirrors_api_uid_for_deletion() {
+        let store = MemStore::new(1 << 20, 16);
+        store.put("pods/default/mirror", |_| {
+            bytes::Bytes::from_static(br#"{"metadata":{"uid":"live-local"}}"#)
+        });
+        let mut last = [
+            ("gone-local", "default/mirror", "gone-api"),
+            ("gone-ordinary", "default/ordinary", "gone-ordinary"),
+            ("live-local", "default/mirror", "live-api"),
+        ]
+        .into_iter()
+        .map(|(local_uid, key, api_uid)| {
+            (
+                local_uid.to_string(),
+                (Value::Null, key.to_string(), api_uid.to_string()),
+            )
+        })
+        .collect();
+        let mut deleted = Vec::new();
+
+        recover_deletions(&store, &mut last, &mut deleted);
+
+        assert_eq!(last.len(), 1);
+        assert!(last.contains_key("live-local"));
+        let preconditions: BTreeMap<_, _> = deleted
+            .iter()
+            .map(|entry| {
+                assert_eq!(ns(&entry.pod), "default");
+                (name(&entry.pod), delete_body(uid(&entry.pod)))
+            })
+            .collect();
+        assert_eq!(preconditions["mirror"]["preconditions"]["uid"], "gone-api");
+        assert_eq!(
+            preconditions["ordinary"]["preconditions"]["uid"],
+            "gone-ordinary"
+        );
+        assert_eq!(deleted.len(), 2);
+    }
 
     #[test]
     fn publishes_terminal_phase_only_for_disrupted_terminating_pods() {

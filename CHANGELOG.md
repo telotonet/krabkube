@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When the agent misses a static Pod removal notification, cleanup uses the
+  mirror's API UID as the deletion precondition.
 - The standalone `krab serve` node controller publishes the host addresses
   with the Node it registers: `status.addresses` carries the internal IPv4
   and IPv6 at creation and backfills nodes whose list is empty, so pod
