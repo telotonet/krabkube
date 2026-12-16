@@ -1129,12 +1129,17 @@ EOY
   wait_until v6_tcp
   echo "Passed the NetworkPolicy enforcement of pod IPv6 traffic: deny cut the cross-node path, allow restored it"
   WBIP=$(kc get pod web -o jsonpath='{.status.podIP}')
-  if [[ "$(kc exec client -- wget -qO- -T 5 "http://$WBIP:8080/hostname")" != web ]]; then
+  v4_web() { [[ "$(kc exec client -- wget -qO- -T 5 "http://$WBIP:8080/hostname")" == web ]]; }
+  if ! wait_until v4_web; then
     echo "The cross-node IPv4 Pod path regressed next to the IPv6 mesh" >&2
+    kc get pod web client -o wide >&2
+    kc logs web --tail=30 >&2
     exit 1
   fi
-  if [[ "$(docker exec "${NODE}-a" wget -qO- -T 5 "http://$WBIP:8080/hostname" 2>/dev/null)" != web ]]; then
+  node_v4_web() { [[ "$(docker exec "${NODE}-a" wget -qO- -T 5 "http://$WBIP:8080/hostname" 2>/dev/null)" == web ]]; }
+  if ! wait_until node_v4_web; then
     echo "The node-to-pod IPv4 path regressed next to the IPv6 mesh" >&2
+    kc get pod web -o wide >&2
     exit 1
   fi
   echo "Passed the IPv4 path next to the pod IPv6 mesh"
