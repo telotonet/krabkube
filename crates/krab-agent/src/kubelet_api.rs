@@ -250,6 +250,9 @@ async fn handle<R: Runtime + Clone>(
             "text/plain; version=0.0.4",
             resource_metrics(&cx, segs.len() == 2).await,
         ),
+        (Method::GET, ["metrics", "cadvisor"]) => {
+            reply("text/plain; version=0.0.4", cadvisor_metrics(&cx).await)
+        }
         (Method::GET, ["configz"]) => reply(
             "application/json",
             json!({"kubeletconfig": {
@@ -281,6 +284,7 @@ async fn handle<R: Runtime + Clone>(
 }
 
 struct Sample {
+    id: String,
     ns: String,
     pod: String,
     uid: String,
@@ -301,6 +305,7 @@ async fn samples<R: Runtime + Clone>(cx: &Ctx<R>) -> Vec<Sample> {
             let u = container_usage(CGROUP_ROOT, &c.id)?;
             let l = |k: &str| c.labels.get(k).cloned().unwrap_or_default();
             Some(Sample {
+                id: c.id.clone(),
                 ns: l("krab.io/namespace"),
                 pod: l("krab.io/pod"),
                 uid: l("krab.io/uid"),
@@ -391,6 +396,84 @@ async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>, with_timestamps: bool
     out
 }
 
+fn node_fs_stats() -> Option<FsStats> {
+    ["/var/lib", "/"].iter().find_map(|p| fs_stats(p))
+}
+
+fn cadvisor_text(
+    list: &[Sample],
+    machine_cpus: u64,
+    machine_mem: u64,
+    fs: Option<&FsStats>,
+) -> String {
+    let mut out = format!(
+        "# TYPE machine_cpu_cores gauge\nmachine_cpu_cores {machine_cpus}\n# TYPE machine_memory_bytes gauge\nmachine_memory_bytes {machine_mem}\n"
+    );
+    out.push_str("# TYPE container_cpu_usage_seconds_total counter\n");
+    for c in list {
+        out.push_str(&format!(
+            "container_cpu_usage_seconds_total{{container=\"{}\",id=\"{}\",namespace=\"{}\",pod=\"{}\"}} {}\n",
+            esc(&c.container),
+            esc(&c.id),
+            esc(&c.ns),
+            esc(&c.pod),
+            c.cpu_usec as f64 / 1e6
+        ));
+    }
+    out.push_str("# TYPE container_memory_working_set_bytes gauge\n");
+    for c in list {
+        out.push_str(&format!(
+            "container_memory_working_set_bytes{{container=\"{}\",id=\"{}\",namespace=\"{}\",pod=\"{}\"}} {}\n",
+            esc(&c.container),
+            esc(&c.id),
+            esc(&c.ns),
+            esc(&c.pod),
+            c.mem
+        ));
+    }
+    out.push_str("# TYPE container_memory_usage_bytes gauge\n");
+    for c in list {
+        out.push_str(&format!(
+            "container_memory_usage_bytes{{container=\"{}\",id=\"{}\",namespace=\"{}\",pod=\"{}\"}} {}\n",
+            esc(&c.container),
+            esc(&c.id),
+            esc(&c.ns),
+            esc(&c.pod),
+            c.mem
+        ));
+    }
+    out.push_str("# TYPE container_start_time_seconds gauge\n");
+    for c in list {
+        out.push_str(&format!(
+            "container_start_time_seconds{{container=\"{}\",id=\"{}\",namespace=\"{}\",pod=\"{}\"}} {}\n",
+            esc(&c.container),
+            esc(&c.id),
+            esc(&c.ns),
+            esc(&c.pod),
+            c.started
+        ));
+    }
+    if let Some(st) = fs {
+        out.push_str(&format!(
+            "# TYPE container_fs_usage_bytes gauge\ncontainer_fs_usage_bytes{{id=\"/\"}} {}\n# TYPE container_fs_limit_bytes gauge\ncontainer_fs_limit_bytes{{id=\"/\"}} {}\n# TYPE container_fs_inodes_total gauge\ncontainer_fs_inodes_total{{id=\"/\"}} {}\n# TYPE container_fs_inodes_free gauge\ncontainer_fs_inodes_free{{id=\"/\"}} {}\n",
+            st.used_bytes, st.capacity_bytes, st.inodes, st.inodes_free
+        ));
+    }
+    out.push_str("# TYPE scrape_error gauge\nscrape_error 0\n");
+    out
+}
+
+async fn cadvisor_metrics<R: Runtime + Clone>(cx: &Ctx<R>) -> String {
+    let list = samples(cx).await;
+    let info = krab_runtime::host::host_info();
+    cadvisor_text(
+        &list,
+        info.cpus,
+        info.mem_total_kib * 1024,
+        node_fs_stats().as_ref(),
+    )
+}
+
 fn fs_value(time: &str, st: &FsStats) -> Value {
     json!({
         "time": time,
@@ -404,10 +487,7 @@ fn fs_value(time: &str, st: &FsStats) -> Value {
 }
 
 fn node_fs(time: &str) -> Option<Value> {
-    ["/var/lib", "/"]
-        .iter()
-        .find_map(|p| fs_stats(p))
-        .map(|st| fs_value(time, &st))
+    node_fs_stats().map(|st| fs_value(time, &st))
 }
 
 async fn stats_summary<R: Runtime + Clone>(cx: &Ctx<R>) -> Value {
@@ -812,9 +892,71 @@ mod tests {
 
     #[test]
     fn metrics_endpoints_use_nodes_metrics() {
-        for path in ["/metrics", "/metrics/resource"] {
+        for path in ["/metrics", "/metrics/resource", "/metrics/cadvisor"] {
             assert_eq!(request_attributes(path, &Method::GET), ("get", "metrics"));
         }
+    }
+
+    fn sample(id: &str, cpu_usec: u64, mem: u64) -> Sample {
+        Sample {
+            id: id.to_string(),
+            ns: "default".into(),
+            pod: "web-1".into(),
+            uid: "u1".into(),
+            container: "app".into(),
+            cpu_usec,
+            mem,
+            started: 1700000000,
+        }
+    }
+
+    #[test]
+    fn cadvisor_text_reports_machine_containers_and_node_fs() {
+        let list = vec![sample("c1", 2_500_000, 4096), sample("c2", 1_000_000, 1024)];
+        let fs = FsStats {
+            capacity_bytes: 1000,
+            available_bytes: 300,
+            used_bytes: 500,
+            inodes: 40,
+            inodes_free: 15,
+        };
+        let body = cadvisor_text(&list, 8, 34_359_738_368, Some(&fs));
+        assert!(body.contains("machine_cpu_cores 8\n"));
+        assert!(body.contains("machine_memory_bytes 34359738368\n"));
+        assert!(body.contains(
+            "container_cpu_usage_seconds_total{container=\"app\",id=\"c1\",namespace=\"default\",pod=\"web-1\"} 2.5\n"
+        ));
+        assert!(body.contains(
+            "container_memory_working_set_bytes{container=\"app\",id=\"c2\",namespace=\"default\",pod=\"web-1\"} 1024\n"
+        ));
+        assert!(body.contains(
+            "container_memory_usage_bytes{container=\"app\",id=\"c1\",namespace=\"default\",pod=\"web-1\"} 4096\n"
+        ));
+        assert!(body.contains(
+            "container_start_time_seconds{container=\"app\",id=\"c1\",namespace=\"default\",pod=\"web-1\"} 1700000000\n"
+        ));
+        assert!(body.contains("container_fs_usage_bytes{id=\"/\"} 500\n"));
+        assert!(body.contains("container_fs_limit_bytes{id=\"/\"} 1000\n"));
+        assert!(body.contains("container_fs_inodes_total{id=\"/\"} 40\n"));
+        assert!(body.contains("container_fs_inodes_free{id=\"/\"} 15\n"));
+        assert!(body.ends_with("# TYPE scrape_error gauge\nscrape_error 0\n"));
+    }
+
+    #[test]
+    fn cadvisor_text_without_containers_or_fs_stays_valid() {
+        let body = cadvisor_text(&[], 2, 2048, None);
+        assert!(body.contains("machine_cpu_cores 2\n"));
+        assert!(!body.contains("container_cpu_usage_seconds_total{"));
+        assert!(!body.contains("container_fs_"));
+        assert!(body.ends_with("scrape_error 0\n"));
+    }
+
+    #[test]
+    fn cadvisor_text_escapes_label_values() {
+        let mut s = sample("id\"1", 0, 0);
+        s.pod = "p\\1".into();
+        let body = cadvisor_text(&[s], 1, 1, None);
+        assert!(body.contains("id=\"id\\\"1\",namespace=\"default\",pod=\"p\\\\1\""));
     }
 
     #[test]

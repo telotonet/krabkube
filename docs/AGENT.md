@@ -228,6 +228,15 @@ on the `nodes/metrics` subresource and use a service account token for
 authentication. The endpoint reports node, pod and container CPU and memory
 metrics in Prometheus text format. It collects them on each scrape.
 
+`GET https://NODE_INTERNAL_IP:10250/metrics/cadvisor`, same authorization,
+answers in the cAdvisor metric names that Grafana and Lens dashboards query:
+`machine_cpu_cores`, `machine_memory_bytes`, per-container
+`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`,
+`container_memory_usage_bytes`, `container_start_time_seconds` and node
+filesystem counters under `id="/"` (cgroup v2 reports one counter, so both
+memory series carry it). Network and disk-throughput counters and
+`container_spec_*` are not reported yet.
+
 ### Node summary
 
 `GET https://NODE_INTERNAL_IP:10250/stats/summary`, same authorization,
