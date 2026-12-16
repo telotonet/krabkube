@@ -304,8 +304,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `kubectl port-forward` to Pods works end-to-end through the API server:
   the kubelet `portforward` subresource now accepts the WebSocket upgrade
-  with the `portforward.k8s.io` v4 channel protocol that current kubectl
-  negotiates (SPDY/3.1 keeps working), takes the forwarded port from the
+  that current kubectl negotiates, offered as the `v4.channel.k8s.io` or
+  `v4.base64.channel.k8s.io` subprotocol (SPDY/3.1 keeps working under its
+  own `portforward.k8s.io` protocol), takes the forwarded port from the
   `port` parameter the API server sends per stream (kubectl's own `ports=`
   still parses), no longer requires the target to be a declared
   `containerPort` — the kubelet does not either — and dials the port from
