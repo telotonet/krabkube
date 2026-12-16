@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep a pod's local memory-pressure eviction decision across updates from
+  the API server while the pod UID stays the same.
 - The agent skips redundant deletes when a stale static Pod mirror is already
   terminating with zero grace and waiting for finalizers.
 - When the agent misses a static Pod removal notification, cleanup uses the

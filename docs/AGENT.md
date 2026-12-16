@@ -296,6 +296,8 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   A peer outside it (or overlapping) is named once in the agent log and stays
   unrouted until the annotation is fixed.
 - Node conditions MemoryPressure (under 100 MiB available), DiskPressure (under 10% free) and PIDPressure (over 90% of threads) are real; the control plane stops scheduling. Under memory pressure the agent evicts one pod per 30 s: BestEffort first, then Burstable, newest first; Guaranteed, `kube-system` and `system-*` priority are spared.
+  The agent keeps its local eviction decision for the same pod UID across
+  updates from the API server.
   Active node pressure conditions survive agent restarts. Each clears after
   30 consecutive healthy samples in the node status loop. If the Node is
   deleted while the agent is running, the agent recreates it with the current

@@ -1,4 +1,5 @@
 use crate::client::Client;
+use crate::evict::EVICT_ANNOTATION;
 use crate::projected::Projector;
 use krab_controllers::kubelet::static_pods;
 use krab_controllers::util::{self, name, ns, s, uid};
@@ -27,6 +28,9 @@ fn key(pod: &Value) -> String {
 pub fn sanitize(pod: &mut Value) {
     if let Some(m) = pod["metadata"].as_object_mut() {
         m.remove("managedFields");
+        if let Some(annotations) = m.get_mut("annotations").and_then(Value::as_object_mut) {
+            annotations.remove(EVICT_ANNOTATION);
+        }
     }
 }
 
@@ -122,7 +126,12 @@ pub fn apply(store: &MemStore, mut pod: Value) {
                     p["spec"]["volumes"] = volumes;
                 }
                 p["metadata"]["labels"] = labels.clone();
+                let eviction = p["metadata"]["annotations"].get(EVICT_ANNOTATION).cloned();
                 p["metadata"]["annotations"] = annotations.clone();
+                if let Some(eviction) = eviction {
+                    util::fix_object(p, "/metadata/annotations");
+                    p["metadata"]["annotations"][EVICT_ANNOTATION] = eviction;
+                }
                 p["metadata"]["deletionTimestamp"] = dts.clone();
                 p["metadata"]["deletionGracePeriodSeconds"] = dgs.clone();
                 if !generation.is_null() {
@@ -329,6 +338,71 @@ mod tests {
         let mut p = pod("u1", "a");
         sanitize(&mut p);
         assert!(p["metadata"]["managedFields"].is_null());
+    }
+
+    #[test]
+    fn mirror_preserves_local_eviction_for_the_same_uid() {
+        let store = MemStore::new(1 << 20, 16);
+        let mut remote = pod("u1", "a");
+        let k = key(&remote);
+        remote["metadata"]["annotations"] = json!({"removed": "old"});
+        apply(&store, remote.clone());
+        util::update(&store, &k, |p| {
+            p["metadata"]["annotations"][EVICT_ANNOTATION] = json!("memory pressure");
+            true
+        })
+        .unwrap();
+
+        remote["metadata"]["annotations"] = json!({"added": "new"});
+        apply(&store, remote.clone());
+        let local = util::get(&store, &k).unwrap();
+        assert_eq!(
+            local["metadata"]["annotations"],
+            json!({"added": "new", EVICT_ANNOTATION: "memory pressure"})
+        );
+
+        remote["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("annotations");
+        apply(&store, remote);
+        let local = util::get(&store, &k).unwrap();
+        assert_eq!(
+            local["metadata"]["annotations"],
+            json!({EVICT_ANNOTATION: "memory pressure"})
+        );
+    }
+
+    #[test]
+    fn mirror_ignores_eviction_from_the_api_and_does_not_inherit_the_old_uid_mark() {
+        let store = MemStore::new(1 << 20, 16);
+        let mut remote = pod("u1", "a");
+        let k = key(&remote);
+        remote["metadata"]["annotations"] = json!({EVICT_ANNOTATION: "api"});
+        apply(&store, remote.clone());
+        assert!(
+            util::get(&store, &k).unwrap()["metadata"]["annotations"]
+                .get(EVICT_ANNOTATION)
+                .is_none()
+        );
+        util::update(&store, &k, |p| {
+            p["metadata"]["annotations"][EVICT_ANNOTATION] = json!("local");
+            true
+        })
+        .unwrap();
+
+        apply(&store, remote.clone());
+        let local = util::get(&store, &k).unwrap();
+        assert_eq!(local["metadata"]["annotations"][EVICT_ANNOTATION], "local");
+        remote["metadata"]["uid"] = json!("u2");
+        apply(&store, remote);
+        let replacement = util::get(&store, &k).unwrap();
+        assert_eq!(uid(&replacement), "u2");
+        assert!(
+            replacement["metadata"]["annotations"]
+                .get(EVICT_ANNOTATION)
+                .is_none()
+        );
     }
 
     #[test]
