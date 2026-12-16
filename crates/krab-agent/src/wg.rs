@@ -472,19 +472,20 @@ fn split_valid(want: &[Peer]) -> (Vec<&Peer>, Vec<&Peer>) {
 
 /// A peer whose pod CIDR sits outside the cluster supernet or overlaps this
 /// node's own subnet stays unrouted, so pods there are unreachable from here.
-/// Report each such peer once, until its node annotation turns routable.
+/// Report each such peer once, until its node annotation turns routable or
+/// the peer leaves the mesh.
 fn keep_routable(
     want: Vec<Peer>,
     cluster: Subnet,
     local: Subnet,
     reported: &mut BTreeSet<String>,
 ) -> Vec<Peer> {
+    let previously = std::mem::take(reported);
     let mut out = Vec::new();
     for p in want {
         if peer_cidr_ok(&p.cidr, cluster, local) {
-            reported.remove(&p.key);
             out.push(p);
-        } else if reported.insert(p.key.clone()) {
+        } else if reported.insert(p.key.clone()) && !previously.contains(&p.key) {
             eprintln!(
                 "krab-agent: wireguard: peer {} publishes pod CIDR {:?} outside the cluster \
                  mesh or overlapping this node, it stays unrouted until the node annotation \
@@ -503,10 +504,11 @@ pub async fn reconcile(
 ) -> io::Result<()> {
     let (have_peers, have_routes, have_routes6) = current(iface).await?;
     let (want, bad) = split_valid(want);
-    for p in want.iter() {
-        warned.remove(&p.key);
-    }
-    for p in bad.iter().filter(|p| warned.insert(p.key.clone())) {
+    let previously = std::mem::take(warned);
+    for p in bad
+        .iter()
+        .filter(|p| warned.insert(p.key.clone()) && !previously.contains(&p.key))
+    {
         eprintln!(
             "krab-agent: wireguard: peer {} has an unusable endpoint {:?} or pod CIDR {:?}, \
              ignoring it until the node annotation is fixed",
@@ -909,13 +911,55 @@ mod tests {
             ["outside".to_string(), "overlap".to_string()].into()
         );
         let kept = keep_routable(
-            vec![mk("good", "10.42.9.0/24"), mk("outside", "10.42.8.0/24")],
+            vec![
+                mk("good", "10.42.9.0/24"),
+                mk("outside", "10.42.8.0/24"),
+                mk("overlap", "10.42.7.128/25"),
+            ],
             cluster,
             local,
             &mut reported,
         );
         assert_eq!(kept.len(), 2);
         assert_eq!(reported, ["overlap".to_string()].into());
+    }
+
+    #[test]
+    fn warning_records_drop_peers_that_left_the_mesh() {
+        let cluster = Subnet::parse_pod("10.42.0.0/16").unwrap();
+        let local = Subnet::parse_pod("10.42.7.0/24").unwrap();
+        let mk = |key: &str, cidr: &str| Peer {
+            key: key.into(),
+            endpoint: "10.0.0.2:51820".into(),
+            cidr: cidr.into(),
+            cidr6: String::new(),
+            src: "10.0.0.2".into(),
+        };
+        let mut reported = BTreeSet::new();
+        let kept = keep_routable(
+            vec![mk("gone", "10.99.0.0/24")],
+            cluster,
+            local,
+            &mut reported,
+        );
+        assert!(kept.is_empty());
+        assert_eq!(reported, ["gone".to_string()].into());
+        let kept = keep_routable(
+            vec![mk("good", "10.42.9.0/24")],
+            cluster,
+            local,
+            &mut reported,
+        );
+        assert_eq!(kept.len(), 1);
+        assert!(reported.is_empty());
+        let kept = keep_routable(
+            vec![mk("gone", "10.99.0.0/24")],
+            cluster,
+            local,
+            &mut reported,
+        );
+        assert!(kept.is_empty());
+        assert_eq!(reported, ["gone".to_string()].into());
     }
 
     #[test]
@@ -1453,6 +1497,29 @@ exit 0
     fn stale_tunnel(dir: &Path) {
         fs::write(dir.join("routes4"), format!("10.42.9.0/24 dev {IFACE}\n")).unwrap();
         fs::write(dir.join("peers"), format!("{K2}\n")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_warning_record_drops_when_the_misformed_peer_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        fake_bin(dir.path());
+        let _path = FakePath::new(dir.path());
+        let mut warned: BTreeSet<String> = BTreeSet::new();
+        let broken = Peer {
+            key: K.into(),
+            endpoint: "unresolved-host:51820".into(),
+            cidr: "10.42.1.0/24".into(),
+            cidr6: String::new(),
+            src: "10.0.0.2".into(),
+        };
+        reconcile(IFACE, std::slice::from_ref(&broken), &mut warned)
+            .await
+            .expect("a misformed peer is skipped, not failed");
+        assert_eq!(warned, [K.to_string()].into());
+        reconcile(IFACE, &[], &mut warned)
+            .await
+            .expect("an empty mesh converges");
+        assert!(warned.is_empty());
     }
 
     #[tokio::test]
