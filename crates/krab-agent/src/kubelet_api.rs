@@ -956,7 +956,8 @@ mod tests {
         let mut s = sample("id\"1", 0, 0);
         s.pod = "p\\1".into();
         let body = cadvisor_text(&[s], 1, 1, None);
-        assert!(body.contains("id=\"id\\\"1\",namespace=\"default\",pod=\"p\\\\1\""));
+        let needle = "id=\"id\\\"1\",namespace=\"default\",pod=\"p\\\\1\"";
+        assert_eq!(body.matches(needle).count(), 4);
     }
 
     #[test]

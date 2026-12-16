@@ -31,6 +31,21 @@ YAML
   [[ $(curl -sS --max-time 10 --cacert "$config/ca.crt" -H "@$config/header" -o /dev/null -w '%{http_code}' "https://$node_ip:10250/stats/summary") == 403 ]]
   echo "Passed unauthenticated scrape and metrics-only RBAC checks"
 
+  [[ $(curl -sS --max-time 10 --cacert "$config/ca.crt" -o /dev/null -w '%{http_code}' "https://$node_ip:10250/metrics/cadvisor") == 401 ]]
+  cad=$(curl -sS --max-time 10 --cacert "$config/ca.crt" -H "@$config/header" -w '\n%{http_code}' "https://$node_ip:10250/metrics/cadvisor")
+  [[ "${cad##*$'\n'}" == 200 ]] || { echo "cadvisor scrape was not 200 for the metrics-only token"; exit 1; }
+  cad="${cad%$'\n'*}"
+  echo "$cad" | grep -Eq '^machine_cpu_cores [1-9][0-9]*$' || { echo "cadvisor metrics have no machine_cpu_cores"; exit 1; }
+  echo "$cad" | grep -Eq '^machine_memory_bytes [1-9]' || { echo "cadvisor metrics have no machine_memory_bytes"; exit 1; }
+  echo "$cad" | grep -Eq '^container_cpu_usage_seconds_total\{container="c",id="[^"]+",namespace="default",pod="client"\} [0-9.]+$' || { echo "cadvisor metrics have no container cpu series"; exit 1; }
+  echo "$cad" | grep -Eq '^container_memory_working_set_bytes\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9]' || { echo "cadvisor metrics have no container working set series"; exit 1; }
+  echo "$cad" | grep -Eq '^container_memory_usage_bytes\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9]' || { echo "cadvisor metrics have no container memory usage series"; exit 1; }
+  echo "$cad" | grep -Eq '^container_start_time_seconds\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9][0-9]*$' || { echo "cadvisor metrics have no container start time series"; exit 1; }
+  echo "$cad" | grep -Eq '^container_fs_usage_bytes\{id="/"\} [1-9]' || { echo "cadvisor metrics have no node filesystem usage"; exit 1; }
+  echo "$cad" | grep -Eq '^container_fs_limit_bytes\{id="/"\} [1-9]' || { echo "cadvisor metrics have no node filesystem limit"; exit 1; }
+  echo "$cad" | grep -Eq '^container_fs_inodes_total\{id="/"\} [1-9]' || { echo "cadvisor metrics have no node filesystem inodes"; exit 1; }
+  echo "Passed the cAdvisor metrics scrape: machine, per-container and node filesystem series on the live node"
+
   cat > "$config/prometheus.yml" <<YAML
 global:
   scrape_interval: 5s
