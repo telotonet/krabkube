@@ -7,6 +7,7 @@ use crate::patch;
 use crate::registry::ResDef;
 use crate::status::{self, ApiError};
 use bytes::Bytes;
+use krab_runtime::policy::dns_label;
 use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -791,6 +792,11 @@ fn compose(
                 if taken.iter().any(|t| t == cn) {
                     return Err(bad(format!(
                         "Invalid value: \"{cn}\": container name conflicts with an existing container in this pod"
+                    )));
+                }
+                if !dns_label(cn) {
+                    return Err(bad(format!(
+                        "Invalid value: \"{cn}\": must be a lowercase RFC 1123 label"
                     )));
                 }
                 taken.push(cn.to_string());
