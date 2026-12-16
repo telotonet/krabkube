@@ -277,4 +277,18 @@ mod tests {
             .unwrap();
         assert!(b.verify(&t).is_err());
     }
+
+    #[test]
+    fn rejects_oversized_credentials_before_parsing() {
+        let (_d, s) = signer();
+        let t = s
+            .sign("ns", "a", "u", &[], Duration::from_secs(600))
+            .unwrap();
+        assert!(t.len() <= MAX_TOKEN_LEN);
+        assert!(s.verify(&t).is_ok());
+        let over = format!("{t}.{}", "a".repeat(MAX_TOKEN_LEN));
+        assert!(matches!(s.verify(&over), Err(Error::Token("too long"))));
+        let junk = "b".repeat(MAX_TOKEN_LEN + 1);
+        assert!(matches!(s.verify(&junk), Err(Error::Token("too long"))));
+    }
 }

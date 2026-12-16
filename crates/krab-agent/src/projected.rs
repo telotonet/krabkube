@@ -986,6 +986,24 @@ pub(super) mod tests {
         assert_eq!(downward(&pod, "nope"), None);
     }
 
+    #[test]
+    fn trust_anchors_requires_every_pem_block_to_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem = krab_tls::pki::ensure(dir.path(), "agent", &[])
+            .unwrap()
+            .ca_cert_pem;
+        assert_eq!(trust_anchors(&pem).unwrap().len(), 1);
+        assert_eq!(trust_anchors(&format!("{pem}{pem}")).unwrap().len(), 1);
+        assert!(trust_anchors("").is_none());
+        assert!(trust_anchors("not a certificate").is_none());
+        assert!(
+            trust_anchors(&format!(
+                "{pem}-----BEGIN CERTIFICATE-----\nbogus\n-----END CERTIFICATE-----\n"
+            ))
+            .is_none()
+        );
+    }
+
     #[derive(Clone)]
     pub(crate) struct FakeApi {
         pub(crate) objects: Arc<std::sync::Mutex<HashMap<String, Value>>>,
