@@ -193,7 +193,17 @@ pub fn sync_all(store: &MemStore, rec: &Recorder, root: &Path) {
         else {
             continue;
         };
-        if !s(pvc, "/spec/volumeName").is_empty() {
+        let requested = s(pvc, "/spec/volumeName");
+        if !requested.is_empty() {
+            rec.event(
+                store,
+                pvc,
+                "ProvisioningSkipped",
+                &format!(
+                    "{requested} is already set in spec.volumeName: clear the field to let krab provision a local-path volume"
+                ),
+                true,
+            );
             continue;
         }
         let dir = match provision(root, pns, pname, puid) {
@@ -436,6 +446,63 @@ mod tests {
             s(&util::get(&st, &lpv).unwrap(), "/status/phase"),
             "Released"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_prebound_claim_warns_once_and_binds_after_a_clear() {
+        let st = MemStore::new(1 << 22, 1024);
+        let rec = Recorder::default();
+        let root = std::env::temp_dir().join(format!("krab-pvcpre-{}", util::rand_suffix(6)));
+        ensure_default_class(&st);
+        util::create(
+            &st,
+            "persistentvolumeclaims/default/claim",
+            pvc("claim", None),
+        );
+        util::update(&st, "persistentvolumeclaims/default/claim", |o| {
+            o["spec"]["volumeName"] = json!("manual");
+            true
+        });
+        sync_all(&st, &rec, &root);
+        let c = util::get(&st, "persistentvolumeclaims/default/claim").unwrap();
+        assert_eq!(s(&c, "/status/phase"), "Pending");
+        assert!(util::list(&st, "persistentvolumes/").is_empty());
+        sync_all(&st, &rec, &root);
+        let skip: Vec<(i64, String, String)> = util::list(&st, "events/")
+            .into_iter()
+            .filter(|(_, e)| s(e, "/reason") == "ProvisioningSkipped")
+            .map(|(_, e)| {
+                (
+                    e["count"].as_i64().unwrap(),
+                    s(&e, "/type").to_string(),
+                    s(&e, "/message").to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(skip.len(), 1);
+        assert_eq!(skip[0].0, 2);
+        assert_eq!(skip[0].1, "Warning");
+        assert!(
+            skip[0]
+                .2
+                .starts_with("manual is already set in spec.volumeName")
+        );
+        assert_eq!(
+            util::list(&st, "events/")
+                .into_iter()
+                .filter(|(_, e)| s(e, "/reason") == "ProvisioningFailed")
+                .count(),
+            0,
+        );
+        util::update(&st, "persistentvolumeclaims/default/claim", |o| {
+            o["spec"].as_object_mut().unwrap().remove("volumeName");
+            true
+        });
+        sync_all(&st, &rec, &root);
+        let c = util::get(&st, "persistentvolumeclaims/default/claim").unwrap();
+        assert_eq!(s(&c, "/status/phase"), "Bound");
+        assert_eq!(s(&c, "/spec/volumeName"), format!("pvc-{}", uid(&c)));
         fs::remove_dir_all(&root).unwrap();
     }
 

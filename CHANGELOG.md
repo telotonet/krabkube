@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A standalone claim with `spec.volumeName` set by hand now posts one
+  `ProvisioningSkipped` warning event per value instead of staying `Pending`
+  in silence: krab binds only volumes it provisions itself. Clearing the
+  field lets the provisioner bind the claim on the next pass.
 - Controller and agent object updates now merge over the stored object
   atomically: a concurrent `kubectl` or controller write can no longer be
   silently overwritten by a status update that read the object earlier. The
