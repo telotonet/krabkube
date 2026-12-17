@@ -372,6 +372,7 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   amplify onto the control plane. Transient review failures are not cached:
   the next request reviews again.
 - The kubelet-serving certificate is renewed at 80% of its lifetime with a new CSR that an admin must approve again. A failure while generating the request is retried after a minute; the node keeps serving with its current certificate meanwhile.
+- Termination message files live under `<volume-root>/<pod-uid>/termlog/<container-name>` and are bind-mounted read-write into the container's `terminationMessagePath` (default `/dev/termination-log`). The agent creates them mode 0666 on purpose: the writing side is the container process, which may run as any UID, and the agent reads the file back into the terminated container's `message`. Anyone who can traverse the volume root on the node can therefore read those messages. A container name that is not a valid DNS label gets no file and no mount, and the message falls back to the container log tail.
 
 ## Private images
 
