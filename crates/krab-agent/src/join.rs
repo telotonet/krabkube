@@ -512,4 +512,45 @@ mod tests {
                 .contains("tokenFile: /t")
         );
     }
+
+    #[test]
+    fn ca_hash_accepts_the_kubeadm_print_join_command_pin() {
+        // Operators paste the --discovery-token-ca-cert-hash value from
+        // `kubeadm token create --print-join-command` into --ca-hash. kubeadm
+        // pins the SHA-256 of the DER-encoded Subject Public Key Info
+        // (cmd/kubeadm/app/util/pubkeypin, RFC 7469), not of the whole
+        // certificate. Both digests below come from the openssl commands in the
+        // kubeadm join docs, run independently against this fixture.
+        let pem = "-----BEGIN CERTIFICATE-----
+MIIDIzCCAgugAwIBAgIUF+6/ZgDY6akAH5PEfF3t0nmRUb0wDQYJKoZIhvcNAQEL
+BQAwIDEeMBwGA1UEAwwVa3JhYiBqb2luIHBpbiB0ZXN0IENBMCAXDTI2MTIxNzE0
+MjE0N1oYDzIxMjYxMTIzMTQyMTQ3WjAgMR4wHAYDVQQDDBVrcmFiIGpvaW4gcGlu
+IHRlc3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC90W+H9R9G
+Nu9WxXayT8NDOPv7ma4T3oS87mX6MZLIddGCFW5wQxx0OKGeR+ZjrCfAg4NwF9XV
+EDFnKLPX4ngxlhAcCK77MH8UPYvLuq1XYVneIQcQun+mvk5HAehxN/Fz9VNhDKS8
+y52Yzg7Z7wmxFoKo5UWxlltHy0Kq7lFl6u7g1Rp51kEhxxobtSVsWa10lXPvPN0t
+4LSIyb+AFZOFDbE/cgpfWy9usPCLvO13RQBt+0jYopxm3mr7YshmKfmgvTTiEI3j
+X64HVtb2Ebx+gn2T+3HqT9O+dNBGMXWZfeH9gRp7JHZKhpo37DK9Qo3wRdhibFmq
+EX5bgTa19RK5AgMBAAGjUzBRMB0GA1UdDgQWBBTIC1zQebrzVkl2+hStLZXvk8uE
+fzAfBgNVHSMEGDAWgBTIC1zQebrzVkl2+hStLZXvk8uEfzAPBgNVHRMBAf8EBTAD
+AQH/MA0GCSqGSIb3DQEBCwUAA4IBAQBFiwv7eDQVAh10hfp+5Pimw7dqpi0i1vnp
+7qmP9McTfYf8b1lgwjJV352U6cLovTY00hncbNaurzdK/IAQTgaYSyiUt15vipAC
+YbCrUmTl90z+//tAClaKf3Mp/g+iC0Y/cKsG9gxZUvejUQAky53jNezy3C6e7sZC
+Pupj9BxnpjNmyl0t4hA9RFOO6nPkkJfGD7mllncQ2YAmdSItUTmj6nXlizdDKivy
+MMs+yUzTDQVwZtSgISTzI2IruLXlru34zQ1jJx7cBATybC1TmbSApFwJWe34uMms
+Cj1MYSoLruF8QBB0pHWswnbkY4YvEpqDv0A9p9uaZASzGmgpJgXK
+-----END CERTIFICATE-----
+";
+        let spki_pin = "cfc06e43c639063f8d86f0a95de47585c222bd55bea47fe968434d335138d8b7";
+        let full_cert_pin = "e195bc14eaa070134634a733098f5d115ed42caf8e5259d5d1647a1139446cad";
+        let ders = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(spki_hash(ders[0].as_ref()).as_deref(), Some(spki_pin));
+        let full = hex(digest::digest(&digest::SHA256, ders[0].as_ref()).as_ref());
+        assert_eq!(full, full_cert_pin);
+        assert_ne!(spki_pin, full);
+        assert!(pick_ca(pem.as_bytes(), spki_pin).is_some());
+        assert!(pick_ca(pem.as_bytes(), full_cert_pin).is_none());
+    }
 }
