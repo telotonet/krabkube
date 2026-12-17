@@ -573,8 +573,12 @@ mod tests {
             ..Default::default()
         };
         let command = |operation: &str| {
-            let mut command = Command::new(&args.youki);
-            command.arg("--root").arg(&args.root).arg(operation);
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg(&args.youki)
+                .arg("--root")
+                .arg(&args.root)
+                .arg(operation);
             Ok(command)
         };
         let exit = run(&args, command).unwrap();
