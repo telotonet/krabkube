@@ -76,12 +76,22 @@ enum Fetched<T = Value> {
     Unavailable,
 }
 
+enum Issuance {
+    Issued(String, Duration),
+    /// The API server refused the request itself (HTTP 4xx): repeating it
+    /// before the request itself changes cannot help.
+    Rejected,
+    /// Transport or server-side failure: the next round may succeed.
+    Transient,
+}
+
 pub struct Projector {
     client: Arc<Client>,
     root: PathBuf,
     tokens: Mutex<HashMap<String, Token>>,
     mirrored: Mutex<BTreeMap<RefKey, BTreeSet<String>>>,
     specs: Mutex<HashMap<String, Value>>,
+    issuance_retries: Mutex<BTreeMap<String, Instant>>,
 }
 
 fn release(m: &mut BTreeMap<RefKey, BTreeSet<String>>, pod_uid: &str) -> Vec<String> {
@@ -270,6 +280,7 @@ impl Projector {
             tokens: Mutex::new(HashMap::new()),
             mirrored: Mutex::new(BTreeMap::new()),
             specs: Mutex::new(HashMap::new()),
+            issuance_retries: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -423,7 +434,7 @@ impl Projector {
         }
     }
 
-    async fn token(&self, t: &Token) -> Option<(String, Duration)> {
+    async fn token(&self, t: &Token) -> Issuance {
         let mut spec = json!({
             "expirationSeconds": t.seconds,
             "boundObjectRef": {"apiVersion": "v1", "kind": "Pod", "name": t.pod, "uid": t.uid}
@@ -441,9 +452,18 @@ impl Projector {
             Ok((200 | 201, out)) => {
                 let tok = s(&out, "/status/token").to_string();
                 if tok.is_empty() {
-                    return None;
+                    return Issuance::Transient;
                 }
-                Some((tok, Self::refresh_delay(&out, t.seconds)))
+                Issuance::Issued(tok, Self::refresh_delay(&out, t.seconds))
+            }
+            Ok((code @ 400..=499, out)) => {
+                eprintln!(
+                    "krab-agent: token request {}/{}: HTTP {code} {}",
+                    t.namespace,
+                    t.sa,
+                    s(&out, "/message")
+                );
+                Issuance::Rejected
             }
             Ok((code, out)) => {
                 eprintln!(
@@ -452,13 +472,31 @@ impl Projector {
                     t.sa,
                     s(&out, "/message")
                 );
-                None
+                Issuance::Transient
             }
             Err(e) => {
                 eprintln!("krab-agent: token request {}/{}: {e}", t.namespace, t.sa);
-                None
+                Issuance::Transient
             }
         }
+    }
+
+    fn issuance_held(&self, key: &str) -> bool {
+        self.issuance_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|until| *until > Instant::now())
+    }
+
+    fn hold_issuance(&self, key: &str) {
+        let now = Instant::now();
+        let mut retries = self
+            .issuance_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        retries.retain(|_, until| *until > now);
+        retries.insert(key.to_string(), now + TOKEN_ROTATION_RETRY);
     }
 
     async fn hydrate(&self, store: &MemStore, pod: &Value, want: BTreeSet<(&'static str, String)>) {
@@ -737,6 +775,10 @@ impl Projector {
                             data.insert(path, value.clone());
                             continue;
                         }
+                        if self.issuance_held(&key) {
+                            missing_token = true;
+                            continue;
+                        }
                         let mut token = Token {
                             sa: sa.clone(),
                             pod: name(&snapshot).to_string(),
@@ -761,13 +803,22 @@ impl Projector {
                             refresh_scheduled_at: Instant::now(),
                             refresh: Duration::from_secs(DEFAULT_SECONDS * 4 / 5),
                         };
-                        if let Some((value, refresh)) = self.token(&token).await {
-                            token.refresh_scheduled_at = Instant::now();
-                            token.refresh = refresh;
-                            data.insert(path, json!(value));
-                            token_states.push((key, token));
-                        } else {
-                            missing_token = true;
+                        match self.token(&token).await {
+                            Issuance::Issued(value, refresh) => {
+                                token.refresh_scheduled_at = Instant::now();
+                                token.refresh = refresh;
+                                data.insert(path, json!(value));
+                                self.issuance_retries
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&key);
+                                token_states.push((key, token));
+                            }
+                            Issuance::Rejected => {
+                                self.hold_issuance(&key);
+                                missing_token = true;
+                            }
+                            Issuance::Transient => missing_token = true,
                         }
                     }
                 }
@@ -813,6 +864,10 @@ impl Projector {
             .unwrap_or_else(|e| e.into_inner())
             .remove(pod_uid);
         self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| !k.starts_with(&format!("{pod_uid}/")));
+        self.issuance_retries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k, _| !k.starts_with(&format!("{pod_uid}/")));
@@ -896,19 +951,20 @@ impl Projector {
             if !rel_path_ok(&t.path) {
                 continue;
             }
-            let refresh = if let Some((token, refresh)) = self.token(&t).await {
-                let dir = self.root.join(&t.uid).join(&t.vol);
-                if write_rotated_token(&dir, &t, &token).is_err() {
-                    continue;
+            let refresh = match self.token(&t).await {
+                Issuance::Issued(token, refresh) => {
+                    let dir = self.root.join(&t.uid).join(&t.vol);
+                    if write_rotated_token(&dir, &t, &token).is_err() {
+                        continue;
+                    }
+                    let projection_key = projected_volume_key(&t.namespace, &t.uid, &t.vol);
+                    util::update(store, &projection_key, |c| {
+                        c["data"][&t.path] = json!(token);
+                        true
+                    });
+                    refresh
                 }
-                let projection_key = projected_volume_key(&t.namespace, &t.uid, &t.vol);
-                util::update(store, &projection_key, |c| {
-                    c["data"][&t.path] = json!(token);
-                    true
-                });
-                refresh
-            } else {
-                TOKEN_ROTATION_RETRY
+                _ => TOKEN_ROTATION_RETRY,
             };
             if let Some(entry) = self
                 .tokens
@@ -1012,6 +1068,7 @@ pub(super) mod tests {
         pub(crate) pcr_posts: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) deny_created_pcrs: Arc<std::sync::atomic::AtomicUsize>,
         token_posts: Arc<std::sync::atomic::AtomicUsize>,
+        reject_token_posts: Arc<std::sync::atomic::AtomicUsize>,
         token_expiry: Arc<std::sync::Mutex<Option<String>>>,
     }
 
@@ -1056,6 +1113,18 @@ pub(super) mod tests {
         if method == hyper::Method::POST && path.ends_with("/token") {
             api.token_posts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if api
+                .reject_token_posts
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                api.reject_token_posts
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(json_response(
+                    400,
+                    &json!({"kind": "Status", "code": 400, "message": "audiences[0]: Invalid value: \"nope\""}),
+                ));
+            }
             if api.unavailable.lock().unwrap().contains(&path) {
                 return Ok(json_response(503, &json!({"kind": "Status", "code": 503})));
             }
@@ -1170,6 +1239,7 @@ pub(super) mod tests {
             pcr_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             deny_created_pcrs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             token_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            reject_token_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             token_expiry: Arc::new(std::sync::Mutex::new(None)),
         };
         tokio::spawn(serve_api(listener, acceptor, api.clone()));
@@ -1760,6 +1830,60 @@ pub(super) mod tests {
         assert!(
             proj.tokens.lock().unwrap().contains_key("u1/cfg/token"),
             "the issued token must be tracked for rotation"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_request_waits_the_retry_window_before_issuing_again() {
+        let (dir, client, api) = api_fixture().await;
+        api.objects
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/d/configmaps/late".into(), late_cm());
+        api.reject_token_posts
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let store = MemStore::new(1 << 20, 16);
+        let proj = Projector::new(client, dir.path().join("proj"));
+        crate::mirror::admit(&store, &proj, proj_pod()).await;
+        assert_eq!(token_posts(&api), 1, "the first attempt issues");
+        assert!(util::get(&store, "projectedvolumes/d/u1/cfg").is_none());
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert!(
+            vol["projected"].is_object(),
+            "a rejected token must keep the volume projected"
+        );
+        let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        proj.convert(&store, &mut scratch, true).await;
+        assert_eq!(
+            token_posts(&api),
+            1,
+            "a request the API server rejected must wait out the retry window, not be reposted every round"
+        );
+        assert!(
+            proj.issuance_retries
+                .lock()
+                .unwrap()
+                .contains_key("u1/cfg/token")
+        );
+        for until in proj.issuance_retries.lock().unwrap().values_mut() {
+            *until = Instant::now() - Duration::from_secs(1);
+        }
+        let mut scratch = proj.specs.lock().unwrap().get("u1").cloned().unwrap();
+        proj.convert(&store, &mut scratch, true).await;
+        assert_eq!(
+            token_posts(&api),
+            2,
+            "after the window the token request is issued again"
+        );
+        let cm =
+            util::get(&store, "projectedvolumes/d/u1/cfg").expect("published after the window");
+        assert_eq!(cm["data"]["token"], "tok-1");
+        assert_eq!(cm["data"]["k"], "v");
+        let vol = util::get(&store, "pods/d/p").unwrap()["spec"]["volumes"][0].clone();
+        assert!(vol[PUBLISHED_PROJECTION].is_object());
+        assert!(
+            proj.issuance_retries.lock().unwrap().is_empty(),
+            "a successful issuance clears the retry window"
         );
     }
 

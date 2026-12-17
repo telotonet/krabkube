@@ -524,7 +524,9 @@ refresh margin on the time remaining at issuance. A 600-second grant
 is due for rotation about 470 seconds after receipt, before it expires.
 If the API fails to issue a replacement, the agent keeps
 the current token file and waits at least 60 seconds before retrying rotation
-for that path. If a later source supplies the same path, its value takes
+for that path. A request the API server itself rejects (HTTP 4xx, such as a
+disallowed audience) waits the same minute instead of being reposted on every
+projection refresh. If a later source supplies the same path, its value takes
 precedence. If that source stops supplying the path, the agent requests a fresh
 token when it refreshes the projection. Each refresh applies the current source's
 file mode along with its contents. Token files use the projected volume's

@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A ServiceAccount token request the API server rejects (HTTP 4xx, for
+  example an audience the server does not allow) no longer repeats on every
+  projection refresh. The agent waits the same minute it uses for failed
+  token rotations, then issues again; a successful request clears the wait.
 - When two static Pod manifest files claim the same namespace and name, the
   last file in sorted file-name order now owns the Pod and the superseded
   file is reported, as under kubelet's file source; before, the first file
