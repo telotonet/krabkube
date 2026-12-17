@@ -326,13 +326,32 @@ fn stamp(sp: &StaticPod) -> Value {
     pod
 }
 
+/// True when the manifest's own metadata (labels, annotations outside the
+/// krab.io namespace) differs from what the store object carries. The stamps
+/// under krab.io are agent-owned bookkeeping, not manifest metadata.
+fn manifest_metadata_edited(cur: &Value, sp: &StaticPod) -> bool {
+    let map = |v: &Value| match v {
+        Value::Object(m) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if map(&cur["metadata"]["labels"]) != map(&sp.pod["metadata"]["labels"]) {
+        return true;
+    }
+    let mut mine = map(&cur["metadata"]["annotations"]);
+    mine.retain(|k, _| !k.starts_with("krab.io/"));
+    let mut theirs = map(&sp.pod["metadata"]["annotations"]);
+    theirs.retain(|k, _| !k.starts_with("krab.io/"));
+    mine != theirs
+}
+
 /// Reconcile the manifest directory into the local store. Static Pods own
 /// their store key: a manifest replaces an API Pod of the same namespace and
 /// name, as kubelet rejects colliding API Pods. A manifest that exists but
 /// does not parse keeps its last valid object; removing the file deletes it,
-/// while a directory that merely cannot be scanned changes nothing. An edit
-/// to a manifest of a Pod that already reached a terminal phase recreates the
-/// store object, so the next worker starts fresh like under kubelet.
+/// while a directory that merely cannot be scanned changes nothing. A spec
+/// edit to a manifest of a Pod that already reached a terminal phase
+/// recreates the store object, so the next worker starts fresh like under
+/// kubelet; a labels or annotations edit follows into the object in place.
 pub fn sync_store(store: &MemStore, dir: &Path, node_name: &str) -> Vec<LoadError> {
     let files = match list_manifests(dir) {
         Ok(files) => files,
@@ -398,20 +417,46 @@ pub fn sync_store(store: &MemStore, dir: &Path, node_name: &str) -> Vec<LoadErro
         let hash = format!("{:032x}", sp.hash);
         match util::get(store, &key) {
             Some(cur) if is_static(&cur) && util::uid(&cur) == sp.uid => {
-                if util::s(&cur, HASH_PTR) == hash {
+                let spec_edited = util::s(&cur, HASH_PTR) != hash;
+                if !spec_edited && !manifest_metadata_edited(&cur, sp) {
                     continue;
                 }
-                if matches!(util::s(&cur, "/status/phase"), "Failed" | "Succeeded") {
+                if spec_edited && matches!(util::s(&cur, "/status/phase"), "Failed" | "Succeeded") {
                     util::delete(store, &key);
                     util::create(store, &key, stamp(sp));
                     continue;
                 }
+                // kubelet counts a labels or annotations edit as a new config
+                // and restarts the Pod; krab keeps the containers and lets the
+                // object's manifest-owned metadata follow the file in place.
                 let manifest = stamp(sp);
                 util::update(store, &key, |p| {
+                    if util::uid(p) != sp.uid {
+                        return false;
+                    }
+                    let edited_spec = util::s(p, HASH_PTR) != hash;
                     let before = p.clone();
-                    p["spec"] = manifest["spec"].clone();
+                    if edited_spec {
+                        p["spec"] = manifest["spec"].clone();
+                    }
                     p["metadata"]["labels"] = manifest["metadata"]["labels"].clone();
-                    p["metadata"]["annotations"] = manifest["metadata"]["annotations"].clone();
+                    let mut annotations = manifest["metadata"]["annotations"]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
+                    if !edited_spec {
+                        // A metadata-only edit leaves the stored hashes alone:
+                        // the raw-file hash is what keeps a mirror an older
+                        // agent published adopted (ADR 0029).
+                        if let Some(current) = p["metadata"]["annotations"].as_object() {
+                            for (key, value) in current {
+                                if key.starts_with("krab.io/") {
+                                    annotations.insert(key.clone(), value.clone());
+                                }
+                            }
+                        }
+                    }
+                    p["metadata"]["annotations"] = Value::Object(annotations);
                     *p != before
                 });
             }
@@ -637,6 +682,54 @@ mod tests {
         assert_ne!(
             util::s(&after, HASH_RAW_PTR),
             util::s(&before, HASH_RAW_PTR)
+        );
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    // kubelet counts a labels or annotations edit as a new config and restarts
+    // the Pod; krab lets the manifest-owned metadata follow the file in place,
+    // keeps the status and the agent's own annotations, and leaves the stored
+    // raw hash alone so legacy mirror adoption survives (ADR 0029).
+    #[test]
+    fn a_metadata_only_edit_follows_the_manifest_in_place() {
+        let d = tmp("meta-edit");
+        let mut pod = good_pod("a");
+        pod["metadata"]["labels"] = json!({"tier": "old"});
+        pod["metadata"]["annotations"] = json!({"example.com/dropped": "1"});
+        write(&d, "a.yaml", &serde_norway::to_string(&pod).unwrap());
+        let store = MemStore::new(1 << 22, 1024);
+        assert!(sync_store(&store, &d, "node-a").is_empty());
+        let before = util::get(&store, "pods/default/a").unwrap();
+        util::update(&store, "pods/default/a", |p| {
+            p["status"]["phase"] = json!("Running");
+            p["metadata"]["annotations"]["krab.io/evict"] = json!("pressure");
+            true
+        });
+
+        pod["metadata"]["labels"] = json!({"tier": "new"});
+        pod["metadata"]["annotations"] = json!({"example.com/added": "2"});
+        write(&d, "a.yaml", &serde_norway::to_string(&pod).unwrap());
+        assert!(sync_store(&store, &d, "node-a").is_empty());
+        let after = util::get(&store, "pods/default/a").unwrap();
+        assert_eq!(util::uid(&after), util::uid(&before), "same uid");
+        assert_eq!(static_hash(&after), static_hash(&before));
+        assert_eq!(
+            util::s(&after, HASH_RAW_PTR),
+            util::s(&before, HASH_RAW_PTR),
+            "the stored raw hash stays: it keeps a mirror an older agent published adopted"
+        );
+        assert_eq!(after["status"]["phase"], "Running", "status survives");
+        assert_eq!(after["spec"], before["spec"], "spec survives");
+        assert_eq!(after["metadata"]["labels"]["tier"], "new");
+        let anns = &after["metadata"]["annotations"];
+        assert!(
+            anns.get("example.com/dropped").is_none(),
+            "the manifest owns its annotations both ways"
+        );
+        assert_eq!(anns["example.com/added"], "2");
+        assert_eq!(
+            anns["krab.io/evict"], "pressure",
+            "agent annotations survive"
         );
         fs::remove_dir_all(d).unwrap();
     }

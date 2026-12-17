@@ -424,14 +424,18 @@ Run `krab agent --static-pods DIR`: every `*.yaml`, `*.yml` or `*.json` file in
 the directory holds one `v1/Pod` manifest, and the Pod runs on this node without
 the API server being involved, like kubelet static Pods. Editing the Pod spec in
 a file recreates the Pod; comments, key order, whitespace and the manifest's own
-status block do not, because the config hash covers the spec, as kubelet's does.
+status block do not, because the config hash covers the spec.
 A mirror published with the older whole-file hash is adopted unchanged and
 switches to the spec hash at its first real spec edit. Deleting the file stops
 the Pod. Manifests may be up to 1 MiB. An oversized or malformed file is reported
 without blocking other manifests, and an existing Pod keeps its last valid
 manifest. The uid is derived from the node name, the namespace/name and the
 file path, so restarts adopt the running containers. `restartPolicy: Never` is
-rejected, as kubelet rejects it.
+rejected, as kubelet rejects it. An edit to the manifest's labels or
+annotations does not restart the Pod, unlike under kubelet, whose config hash
+covers the whole manifest: krab lets the labels and annotations follow the
+file in place and republishes the mirror copy in the API, so selectors and
+readers see the change without waiting for a spec edit.
 
 While the API is reachable each static Pod appears as a mirror Pod: the same
 namespace and name, `kubernetes.io/config.source=file`,

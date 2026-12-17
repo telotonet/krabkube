@@ -72,8 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The static Pod config hash now covers the Pod spec, like kubelet's
-  `hashConfig`, instead of the raw manifest bytes. Editing a comment, the key
+- The static Pod config hash now covers the Pod spec instead of the raw
+  manifest bytes. Editing a comment, the key
   order, the whitespace, the file format or the manifest's own status block
   no longer recreates the Pod and no longer resets its published status.
   Mirrors published with the older whole-file hash are adopted unchanged and
@@ -155,6 +155,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conditions like `Initialized` or the `PodResizeInProgress` retraction reach
   the API before the Pod reaches its first phase instead of waiting for one.
   A status with no phase and no conditions stays unpublished, as before.
+- An edit to a static Pod manifest's labels or annotations now follows into
+  the store and into the API mirror Pod: the agent republishes the mirror
+  copy, so label selectors and readers see the change at once instead of
+  waiting for a spec edit. kubelet counts such an edit as a new config and
+  restarts the Pod; krab keeps the containers running and replaces only the
+  API-side copy.
 - A transient failure while generating the kubelet-serving certificate request
   is retried after a minute instead of ending the renewal task forever, so the
   node keeps renewing its serving certificate past a self-signed expiry.

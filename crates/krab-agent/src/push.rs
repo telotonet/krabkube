@@ -332,6 +332,36 @@ fn mirror_body(pod: &Value, node: &str, node_uid: &str) -> Value {
     })
 }
 
+/// True when an adopted mirror's manifest-owned metadata drifted from the
+/// manifest: the labels or the manifest's own annotations. The
+/// `kubernetes.io/config.*` trio stays out — the source and mirror uid are
+/// adoption invariants, and the published hash may still be the raw-byte one
+/// an older agent issued (ADR 0029). kubelet folds such an edit into the
+/// config hash and restarts the Pod; krab keeps the containers and
+/// republishes the API copy at the current metadata instead.
+fn mirror_metadata_stale(api: &Value, pod: &Value) -> bool {
+    let object = |v: &Value| match v {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if object(&api["metadata"]["labels"]) != object(&pod["metadata"]["labels"]) {
+        return true;
+    }
+    let mut published = object(&api["metadata"]["annotations"]);
+    for key in [
+        "kubernetes.io/config.source",
+        "kubernetes.io/config.mirror",
+        "kubernetes.io/config.hash",
+    ] {
+        published.remove(key);
+    }
+    let wanted = object(&pod["metadata"]["annotations"])
+        .into_iter()
+        .filter(|(key, _)| !key.starts_with("krab.io/"))
+        .collect::<serde_json::Map<String, Value>>();
+    published != wanted
+}
+
 /// Match the API Pods of this node against the live static Pods: mirrors of
 /// our own manifests at the current content hash are adopted by store key,
 /// everything else wearing the mirror annotation or taking a manifest's name
@@ -474,8 +504,9 @@ fn note_report(logged: &mut HashMap<String, String>, key: &str, msg: String) {
 
 /// Bring the API in sync with the manifest directory: adopt our mirrors,
 /// create the missing ones, reclaim mirrors orphaned by a removed file,
-/// Pods whose manifest changed identity and API Pods wearing a manifest's
-/// name. Also flushes deletions queued before the mirror uid was known.
+/// Pods whose manifest changed identity or metadata and API Pods wearing a
+/// manifest's name. Also flushes deletions queued before the mirror uid was
+/// known.
 /// Returns true when a mirror is still blocked by a conflicting API object:
 /// the caller retries on the next tick instead of waiting for the periodic
 /// ensure, so a recreate never leaves the Pod without a mirror for a resync
@@ -489,7 +520,7 @@ async fn sync_mirrors(
     deleted: &mut Vec<Queued>,
     pending_del: &mut Vec<(String, String, String)>,
     logged: &mut HashMap<String, String>,
-    owner_reports: &mut HashMap<String, String>,
+    mirror_repairs: &mut HashMap<String, String>,
 ) -> bool {
     let live: BTreeMap<String, Value> = util::list(store, "pods/")
         .into_iter()
@@ -557,23 +588,55 @@ async fn sync_mirrors(
                             eprintln!(
                                 "krab-agent: static mirror {key}: the owner node object was recreated, repointing it to uid {node_uid}"
                             );
-                            owner_reports.remove(key);
+                            mirror_repairs.remove(key);
                         }
                         Ok((code, _)) => note_report(
-                            owner_reports,
+                            mirror_repairs,
                             key,
                             format!(
                                 "repointing the owner of {key} to node uid {node_uid} got HTTP {code}"
                             ),
                         ),
                         Err(e) => note_report(
-                            owner_reports,
+                            mirror_repairs,
                             key,
                             format!("repointing the owner of {key} to node uid {node_uid}: {e}"),
                         ),
                     }
                 } else {
-                    owner_reports.remove(key);
+                    mirror_repairs.remove(key);
+                }
+                if !util::terminating(api) && mirror_metadata_stale(api, pod) {
+                    let collection = format!("/api/v1/namespaces/{}/pods", ns(api));
+                    let item = format!("{collection}/{}", name(api));
+                    let body = mirror_body(pod, node, &node_uid);
+                    let republished = match c.delete(&item, &delete_body(uid(api))).await {
+                        Ok((code, _)) if code < 500 && code != 429 => {
+                            post_mirror(c, &collection, &body).await.ok().flatten()
+                        }
+                        _ => None,
+                    };
+                    match republished {
+                        Some(api_uid) => {
+                            eprintln!(
+                                "krab-agent: static mirror {key}: the manifest metadata changed, the API copy was republished"
+                            );
+                            mirror_repairs.remove(key);
+                            mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid));
+                            logged.remove(key);
+                            continue;
+                        }
+                        None => {
+                            note_report(
+                                mirror_repairs,
+                                key,
+                                format!(
+                                    "republishing {key} after a manifest metadata edit is blocked"
+                                ),
+                            );
+                            conflict = true;
+                        }
+                    }
                 }
                 let api_uid = uid(api).to_string();
                 mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid));
@@ -583,6 +646,7 @@ async fn sync_mirrors(
                 Ok(Some(api_uid)) => {
                     mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid));
                     logged.remove(key);
+                    mirror_repairs.remove(key);
                 }
                 Ok(None) => conflict = true,
                 Err(msg) => note_report(logged, key, msg),
@@ -626,7 +690,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
     let mut mirrors: HashMap<String, (String, String)> = HashMap::new();
     let mut pending_del: Vec<(String, String, String)> = Vec::new();
     let mut logged: HashMap<String, String> = HashMap::new();
-    let mut owner_reports: HashMap<String, String> = HashMap::new();
+    let mut mirror_repairs: HashMap<String, String> = HashMap::new();
     let mut sync_now = statics;
     let mut conflict_attempts = 0u32;
     let mut conflict_due: Option<Instant> = None;
@@ -770,7 +834,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                         &mut deleted,
                         &mut pending_del,
                         &mut logged,
-                        &mut owner_reports,
+                        &mut mirror_repairs,
                     )
                     .await
                     {
@@ -1179,6 +1243,7 @@ mod tests {
         terminating: Option<std::time::Instant>,
         gone: bool,
         conflicts: usize,
+        deletes: usize,
         created_after: Option<f64>,
         status_patched: bool,
         status_codes: &'static [u16],
@@ -1296,8 +1361,11 @@ mod tests {
                 if st.gone {
                     return Ok(json_response(404, &json!({"kind": "Status", "code": 404})));
                 }
+                st.deletes += 1;
                 if st.terminating.is_none() {
                     st.terminating = Some(std::time::Instant::now());
+                    st.old["metadata"]["deletionTimestamp"] = json!("2026-12-17T00:00:00Z");
+                    st.old["metadata"]["deletionGracePeriodSeconds"] = json!(0);
                 }
                 Ok(json_response(200, &st.old.clone()))
             }
@@ -1373,6 +1441,7 @@ mod tests {
                 terminating: None,
                 gone: false,
                 conflicts: 0,
+                deletes: 0,
                 created_after: None,
                 status_patched: false,
                 status_codes,
@@ -1603,7 +1672,7 @@ mod tests {
         store.put("pods/default/p1", |_| {
             bytes::Bytes::from(manifest_p1().to_string())
         });
-        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut owner_reports) =
+        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut mirror_repairs) =
             Default::default();
         for expected_conflicts in 1..=2 {
             assert!(
@@ -1615,7 +1684,7 @@ mod tests {
                     &mut deleted,
                     &mut pending_del,
                     &mut logged,
-                    &mut owner_reports,
+                    &mut mirror_repairs,
                 )
                 .await
             );
@@ -1636,7 +1705,7 @@ mod tests {
                 &mut deleted,
                 &mut pending_del,
                 &mut logged,
-                &mut owner_reports,
+                &mut mirror_repairs,
             )
             .await
         );
@@ -1667,7 +1736,7 @@ mod tests {
         store.put("pods/default/p1", |_| {
             bytes::Bytes::from(manifest_p1().to_string())
         });
-        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut owner_reports) =
+        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut mirror_repairs) =
             Default::default();
         for _ in 0..2 {
             assert!(
@@ -1679,7 +1748,7 @@ mod tests {
                     &mut deleted,
                     &mut pending_del,
                     &mut logged,
-                    &mut owner_reports,
+                    &mut mirror_repairs,
                 )
                 .await
             );
@@ -1734,7 +1803,7 @@ mod tests {
         store.put("pods/default/p1", |_| {
             bytes::Bytes::from(manifest_p1().to_string())
         });
-        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut owner_reports) =
+        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut mirror_repairs) =
             Default::default();
         for round in 1..=2 {
             assert!(
@@ -1746,11 +1815,11 @@ mod tests {
                     &mut deleted,
                     &mut pending_del,
                     &mut logged,
-                    &mut owner_reports,
+                    &mut mirror_repairs,
                 )
                 .await
             );
-            let report = owner_reports
+            let report = mirror_repairs
                 .get("pods/default/p1")
                 .expect("a refused repair is reported on its first round");
             assert!(
@@ -1791,12 +1860,12 @@ mod tests {
                 &mut deleted,
                 &mut pending_del,
                 &mut logged,
-                &mut owner_reports,
+                &mut mirror_repairs,
             )
             .await
         );
         assert!(
-            owner_reports.is_empty(),
+            mirror_repairs.is_empty(),
             "a repair that landed clears the report"
         );
         let st = api.state.lock().unwrap();
@@ -1806,6 +1875,138 @@ mod tests {
             "the success is the third attempt"
         );
         assert_eq!(st.old["metadata"]["ownerReferences"][0]["uid"], "node-live");
+    }
+
+    // kubelet folds a labels or annotations edit into the config hash and
+    // restarts the Pod. krab keeps the containers: sync_mirrors must notice
+    // the adopted copy's manifest-owned metadata drifting and republish it.
+    #[tokio::test]
+    async fn an_adopted_mirror_with_stale_manifest_metadata_is_republished() {
+        let (_dir, client, api) = recreate_fixture(&[], &[]).await;
+        {
+            let mut st = api.state.lock().unwrap();
+            st.old = json!({"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "p1", "namespace": "default", "uid": "api-own",
+                    "labels": {"tier": "old"},
+                    "annotations": {"kubernetes.io/config.mirror": "new-uid",
+                        "kubernetes.io/config.source": "file",
+                        "kubernetes.io/config.hash": "h1",
+                        "example.com/dropped": "1"},
+                    "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": "n1",
+                        "uid": "node-uid", "controller": true}]},
+                "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "busybox"}]},
+                "status": {"phase": "Running"}});
+        }
+        let store = MemStore::new(1 << 20, 16);
+        store.put("nodes/n1", |_| {
+            bytes::Bytes::from_static(br#"{"metadata":{"uid":"node-uid"}}"#)
+        });
+        let mut manifest = manifest_p1();
+        manifest["metadata"]["labels"] = json!({"tier": "new"});
+        store.put("pods/default/p1", |_| {
+            bytes::Bytes::from(manifest.to_string())
+        });
+        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut mirror_repairs) =
+            Default::default();
+        let mut republished = false;
+        for _ in 0..100 {
+            let _ = sync_mirrors(
+                &client,
+                &store,
+                "n1",
+                &mut mirrors,
+                &mut deleted,
+                &mut pending_del,
+                &mut logged,
+                &mut mirror_repairs,
+            )
+            .await;
+            if mirrors["pods/default/p1"].1 != "api-own" {
+                republished = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            republished,
+            "the drifted copy must be republished, not left stale"
+        );
+        assert_eq!(
+            mirrors["pods/default/p1"],
+            ("new-uid".into(), "api-new".into())
+        );
+        assert!(
+            deleted.is_empty(),
+            "a republished copy is replaced in place, not queued as doomed"
+        );
+        assert!(logged.is_empty(), "a republish is not a create failure");
+        assert!(
+            mirror_repairs.is_empty(),
+            "a repair that landed clears its report"
+        );
+        {
+            let st = api.state.lock().unwrap();
+            assert_eq!(
+                st.deletes, 1,
+                "the stale copy is deleted once, then the terminating object is waited for"
+            );
+            assert_eq!(
+                st.conflicts, 1,
+                "the create conflicts once with the live copy"
+            );
+            assert_eq!(st.old["metadata"]["labels"]["tier"], "new");
+            assert!(
+                st.old["metadata"]["annotations"]
+                    .get("example.com/dropped")
+                    .is_none(),
+                "an annotation removed from the manifest is gone with the new copy"
+            );
+            assert_eq!(
+                st.old["metadata"]["annotations"]["kubernetes.io/config.hash"], "h1",
+                "the republished copy carries the manifest's spec hash"
+            );
+            assert_eq!(
+                st.old["metadata"]["annotations"]["kubernetes.io/config.source"],
+                "file"
+            );
+            assert_eq!(st.old["spec"]["nodeName"], "n1");
+            assert_eq!(st.old["metadata"]["ownerReferences"][0]["uid"], "node-uid");
+        }
+        for _ in 0..2 {
+            assert!(
+                !sync_mirrors(
+                    &client,
+                    &store,
+                    "n1",
+                    &mut mirrors,
+                    &mut deleted,
+                    &mut pending_del,
+                    &mut logged,
+                    &mut mirror_repairs,
+                )
+                .await
+            );
+        }
+        let st = api.state.lock().unwrap();
+        assert_eq!(st.deletes, 1, "a current mirror is never republished");
+    }
+
+    // A mirror published under the raw-byte hash an older agent issued is
+    // adopted with that hash and not republished for it: the config hash is
+    // agent bookkeeping, not manifest metadata (ADR 0029).
+    #[test]
+    fn the_legacy_config_hash_is_not_metadata_drift() {
+        let mut manifest = manifest_p1();
+        manifest["metadata"]["labels"] = json!({"tier": "new"});
+        let api = json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p1", "namespace": "default", "uid": "api-own",
+                "labels": {"tier": "new"},
+                "annotations": {"kubernetes.io/config.mirror": "new-uid",
+                    "kubernetes.io/config.source": "file",
+                    "kubernetes.io/config.hash": "legacy-raw-hash"}}});
+        assert!(!mirror_metadata_stale(&api, &manifest));
+        manifest["metadata"]["labels"] = json!({});
+        assert!(mirror_metadata_stale(&api, &manifest));
     }
 
     #[test]
