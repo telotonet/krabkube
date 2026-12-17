@@ -500,9 +500,23 @@ impl Default for Cadence {
     }
 }
 
+/// The local copy of the node object keeps the UID that static mirror owners
+/// are bound to. A re-registration after the API deleted the node replaces it.
+fn adopt_node(store: &MemStore, node: &str, obj: &Value) {
+    let key = format!("nodes/{node}");
+    util::update(store, &key, |cur| {
+        if s(cur, "/metadata/uid") == s(obj, "/metadata/uid") {
+            return false;
+        }
+        *cur = obj.clone();
+        true
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run<R: Runtime>(
     c: &Client,
+    store: &MemStore,
     node: &str,
     mut addr: watch::Receiver<String>,
     kport: u16,
@@ -566,6 +580,7 @@ pub async fn run<R: Runtime>(
             {
                 Ok((200, out)) => {
                     node_obj = out;
+                    adopt_node(store, node, &node_obj);
                     last_phase = phase;
                     last_pressure = pr;
                     last_addr = ip;
@@ -576,6 +591,7 @@ pub async fn run<R: Runtime>(
                         register_with(c, node, &host, RegistrationStatus::Heartbeat(st)).await
                     {
                         node_obj = out;
+                        adopt_node(store, node, &node_obj);
                         last_phase = phase;
                         last_pressure = pr;
                         last_addr = ip;
@@ -1048,8 +1064,10 @@ mod registration_tests {
             let rt = Rt {
                 down: AtomicBool::new(false),
             };
+            let store = MemStore::new(1 << 20, 16);
             run(
                 &client,
+                &store,
                 "n1",
                 rx,
                 0,
@@ -1148,6 +1166,8 @@ mod registration_tests {
             down: AtomicBool::new(true),
         });
         let node_obj = json!({"metadata": {"name": "n1", "uid": "u1"}});
+        let store = MemStore::new(1 << 20, 16);
+        util::create(&store, "nodes/n1", node_obj.clone());
         let (_tx, rx) = watch::channel("10.0.0.1".to_string());
         let cadence = Cadence {
             heartbeat: Duration::from_millis(50),
@@ -1156,7 +1176,21 @@ mod registration_tests {
         let task = tokio::spawn({
             let client = client.clone();
             let rt = rt.clone();
-            async move { run(&client, "n1", rx, 0, rt.as_ref(), node_obj, None, cadence).await }
+            let store = store.clone();
+            async move {
+                run(
+                    &client,
+                    &store,
+                    "n1",
+                    rx,
+                    0,
+                    rt.as_ref(),
+                    node_obj,
+                    None,
+                    cadence,
+                )
+                .await
+            }
         });
         let first = poll_until(&api, |calls| calls.iter().find(|c| c.0 == "PATCH").cloned())
             .await
@@ -1175,6 +1209,17 @@ mod registration_tests {
         assert_eq!(
             re_ready["lastTransitionTime"],
             first_ready["lastTransitionTime"]
+        );
+        for _ in 0..150 {
+            if s(&util::get(&store, "nodes/n1").unwrap(), "/metadata/uid") == "u2" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            s(&util::get(&store, "nodes/n1").unwrap(), "/metadata/uid"),
+            "u2",
+            "static mirror owners bind to the local node uid, so the store copy must follow re-registration"
         );
 
         let post_at = api
@@ -1218,7 +1263,20 @@ mod registration_tests {
         };
         let task = tokio::spawn({
             let rt = rt.clone();
-            async move { run(&client, "n1", rx, 0, rt.as_ref(), node_obj, None, cadence).await }
+            async move {
+                run(
+                    &client,
+                    &MemStore::new(1 << 20, 16),
+                    "n1",
+                    rx,
+                    0,
+                    rt.as_ref(),
+                    node_obj,
+                    None,
+                    cadence,
+                )
+                .await
+            }
         });
         let first = poll_until(&api, |calls| {
             calls
@@ -1300,7 +1358,18 @@ mod registration_tests {
             status_every: 3,
         };
         tokio::spawn(async move {
-            run(&client, "n1", rx, 0, rt.as_ref(), node_obj, None, cadence).await
+            run(
+                &client,
+                &MemStore::new(1 << 20, 16),
+                "n1",
+                rx,
+                0,
+                rt.as_ref(),
+                node_obj,
+                None,
+                cadence,
+            )
+            .await
         })
     }
 
@@ -1453,7 +1522,18 @@ mod registration_tests {
             status_every: 10_000,
         };
         let task = tokio::spawn(async move {
-            run(&client, "n1", rx, 0, rt.as_ref(), node_obj, None, cadence).await
+            run(
+                &client,
+                &MemStore::new(1 << 20, 16),
+                "n1",
+                rx,
+                0,
+                rt.as_ref(),
+                node_obj,
+                None,
+                cadence,
+            )
+            .await
         });
         let boot = poll_until(&api, |calls| {
             calls

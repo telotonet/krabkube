@@ -202,6 +202,10 @@ async fn push_event(c: &Client, ev: &Value, node: &str, posted: &mut HashSet<Str
 }
 
 /// The API-side copy of a static Pod, as kubelet publishes it: the manifest
+fn node_owner(node: &str, node_uid: &str) -> Value {
+    json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": node_uid, "controller": true}])
+}
+
 /// spec, the node as owner and the kubernetes.io/config annotations. Internal
 /// krab.io state stays out of the API object.
 fn mirror_body(pod: &Value, node: &str, node_uid: &str) -> Value {
@@ -228,10 +232,7 @@ fn mirror_body(pod: &Value, node: &str, node_uid: &str) -> Value {
         );
     }
     meta.insert("annotations".into(), Value::Object(annotations));
-    meta.insert(
-        "ownerReferences".into(),
-        json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": node_uid, "controller": true}]),
-    );
+    meta.insert("ownerReferences".into(), node_owner(node, node_uid));
     json!({
         "apiVersion": "v1",
         "kind": "Pod",
@@ -249,8 +250,8 @@ fn classify_mirrors(
     live: &BTreeMap<String, Value>,
     items: &[Value],
     node: &str,
-) -> (HashMap<String, String>, Vec<Value>) {
-    let mut owns: HashMap<String, String> = HashMap::new();
+) -> (HashMap<String, Value>, Vec<Value>) {
+    let mut owns: HashMap<String, Value> = HashMap::new();
     let mut doomed: Vec<Value> = Vec::new();
     for it in items {
         if s(it, "/spec/nodeName") != node {
@@ -266,7 +267,7 @@ fn classify_mirrors(
         }
         match live.get(&key).filter(|p| uid(p) == claimed) {
             Some(p) if s(it, static_pods::MIRROR_HASH_PTR) == static_pods::static_hash(p) => {
-                owns.insert(key, uid(it).to_string());
+                owns.insert(key, it.clone());
             }
             _ => doomed.push(it.clone()),
         }
@@ -437,8 +438,21 @@ async fn sync_mirrors(
     }
     for (key, pod) in &live {
         match owns.get(key) {
-            Some(api_uid) => {
-                mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid.clone()));
+            Some(api) => {
+                if util::controller_uid(api) != Some(node_uid.as_str()) {
+                    let item = format!("/api/v1/namespaces/{}/pods/{}", ns(api), name(api));
+                    let body =
+                        json!({"metadata": {"ownerReferences": node_owner(node, &node_uid)}});
+                    match c.patch(&item, MERGE, &body).await {
+                        Ok((200, _)) => eprintln!(
+                            "krab-agent: static mirror {key}: the owner node object was recreated, repointing it to uid {node_uid}"
+                        ),
+                        Ok((code, _)) if code < 500 && code != 429 => {}
+                        _ => {}
+                    }
+                }
+                let api_uid = uid(api).to_string();
+                mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid));
                 logged.remove(key);
             }
             None => match ensure_mirror(c, pod, node, &node_uid, logged).await {
@@ -901,10 +915,7 @@ mod tests {
                 "spec": {"nodeName": "node-a"}}),
         ];
         let (owns, doomed) = classify_mirrors(&live, &items, "node-a");
-        assert_eq!(
-            owns.get("pods/kube-system/a").map(String::as_str),
-            Some("api-a")
-        );
+        assert_eq!(owns.get("pods/kube-system/a").map(uid), Some("api-a"));
         assert_eq!(owns.len(), 1);
         let dead: Vec<String> = doomed
             .iter()
@@ -926,6 +937,7 @@ mod tests {
         conflicts: usize,
         created_after: Option<f64>,
         status_patched: bool,
+        owner_patches: Vec<Value>,
         event_codes: &'static [u16],
         event_requests: Vec<(String, String, Value)>,
     }
@@ -1036,6 +1048,11 @@ mod tests {
                 }
                 Ok(json_response(200, &st.old.clone()))
             }
+            ("PATCH", "/api/v1/namespaces/default/pods/p1") => {
+                st.owner_patches.push(body.clone());
+                st.old["metadata"]["ownerReferences"] = body["metadata"]["ownerReferences"].clone();
+                Ok(json_response(200, &st.old.clone()))
+            }
             ("PATCH", "/api/v1/namespaces/default/pods/p1/status") => {
                 st.status_patched = true;
                 Ok(json_response(200, &st.old.clone()))
@@ -1087,6 +1104,7 @@ mod tests {
                 conflicts: 0,
                 created_after: None,
                 status_patched: false,
+                owner_patches: Vec::new(),
                 event_codes,
                 event_requests: Vec::new(),
             })),
@@ -1280,6 +1298,64 @@ mod tests {
         assert_eq!(
             mirrors["pods/default/p1"],
             ("new-uid".into(), "api-new".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owned_mirror_outliving_its_node_object_gets_the_owner_repointed() {
+        let (_dir, client, api) = recreate_fixture(&[]).await;
+        {
+            let mut st = api.state.lock().unwrap();
+            st.old = json!({"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "p1", "namespace": "default", "uid": "api-own",
+                    "annotations": {"kubernetes.io/config.mirror": "new-uid",
+                        "kubernetes.io/config.hash": "h1"},
+                    "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": "n1",
+                        "uid": "node-gone", "controller": true}]},
+                "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "busybox"}]},
+                "status": {"phase": "Running"}});
+        }
+        let store = MemStore::new(1 << 20, 16);
+        store.put("nodes/n1", |_| {
+            bytes::Bytes::from_static(br#"{"metadata":{"uid":"node-live"}}"#)
+        });
+        store.put("pods/default/p1", |_| {
+            bytes::Bytes::from(manifest_p1().to_string())
+        });
+        let (mut mirrors, mut deleted, mut pending_del, mut logged) = Default::default();
+        for _ in 0..2 {
+            assert!(
+                !sync_mirrors(
+                    &client,
+                    &store,
+                    "n1",
+                    &mut mirrors,
+                    &mut deleted,
+                    &mut pending_del,
+                    &mut logged,
+                )
+                .await
+            );
+        }
+        assert_eq!(
+            mirrors["pods/default/p1"],
+            ("new-uid".into(), "api-own".into())
+        );
+        assert!(deleted.is_empty(), "repointing must not doom the mirror");
+        let st = api.state.lock().unwrap();
+        assert_eq!(
+            st.owner_patches.len(),
+            1,
+            "the owner is fixed once the object carries the live uid"
+        );
+        let ref_uid = &st.owner_patches[0]["metadata"]["ownerReferences"][0];
+        assert_eq!(ref_uid["kind"], "Node");
+        assert_eq!(ref_uid["name"], "n1");
+        assert_eq!(ref_uid["uid"], "node-live");
+        assert_eq!(ref_uid["controller"], true);
+        assert_eq!(
+            st.old["metadata"]["ownerReferences"][0]["uid"], "node-live",
+            "the fixture server applied the patch"
         );
     }
 

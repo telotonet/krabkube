@@ -66,6 +66,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Static mirror Pods no longer keep a dangling owner after the agent
+  re-registers its Node. The node object can be deleted and recreated under
+  the same name (for example by the node lifecycle controller after a long
+  NotReady window), and the mirror's `ownerReference` used to stay pinned to
+  the UID captured at creation, so no garbage collector would ever clean the
+  mirrors if the node left for good. The agent now publishes the live UID into
+  its local store on re-registration and repoints an owned mirror's owner to
+  it.
 - A write to a `.../status` subresource no longer erases the stored status
   when the request body omits `status` or sends it as `null`; such a request
   is rejected with a `422` naming `status`. A wiped status could make a

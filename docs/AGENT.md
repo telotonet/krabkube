@@ -434,7 +434,10 @@ API UID saved with the mirror's last published status. This limits the
 deletion request to that instance. An API Pod wearing a manifest's name is
 reclaimed. If deletion is already pending with zero grace and blocked by
 finalizers, the agent retries mirror creation with backoff while the
-finalizers run. The agent credentials must allow creating Pods bound to this
+finalizers run. If the node object itself is deleted and recreated under the
+same name, the agent re-registers it and repoints each owned mirror's owner
+to the new UID, so cascade deletion of the node still collects the mirrors.
+The agent credentials must allow creating Pods bound to this
 node. The upstream node authorizer already grants that, and on the native
 control plane the agent holds the admin kubeconfig. A mirror the API server
 refuses (for example `hostNetwork` on the native control plane) is logged and

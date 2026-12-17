@@ -401,7 +401,12 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         );
     }
     {
-        let (c, rt, name) = (client.clone(), rt.clone(), opts.node_name.clone());
+        let (c, store, rt, name) = (
+            client.clone(),
+            store.clone(),
+            rt.clone(),
+            opts.node_name.clone(),
+        );
         #[cfg(all(feature = "logind", target_os = "linux"))]
         let shutdown = node_shutdown.clone();
         #[cfg(not(all(feature = "logind", target_os = "linux")))]
@@ -409,6 +414,7 @@ pub async fn run<R: Runtime + Clone>(opts: Options, rt: Arc<R>) -> Result<(), St
         tasks.spawn(async move {
             node::run(
                 &c,
+                &store,
                 &name,
                 ip_rx,
                 kport,
