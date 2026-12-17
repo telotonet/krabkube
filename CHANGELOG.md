@@ -72,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When two static Pod manifest files claim the same namespace and name, the
+  last file in sorted file-name order now owns the Pod and the superseded
+  file is reported, as under kubelet's file source; before, the first file
+  won and the later one was ignored.
 - The static Pod config hash now covers the Pod spec instead of the raw
   manifest bytes. Editing a comment, the key
   order, the whitespace, the file format or the manifest's own status block

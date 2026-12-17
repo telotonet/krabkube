@@ -430,7 +430,10 @@ switches to the spec hash at its first real spec edit. Deleting the file stops
 the Pod. Manifests may be up to 1 MiB. An oversized or malformed file is reported
 without blocking other manifests, and an existing Pod keeps its last valid
 manifest. The uid is derived from the node name, the namespace/name and the
-file path, so restarts adopt the running containers. `restartPolicy: Never` is
+file path, so restarts adopt the running containers. When several files claim
+the same namespace and name the last one in sorted file-name order owns the
+Pod, as under kubelet's file source, and the superseded file is reported.
+`restartPolicy: Never` is
 rejected, as kubelet rejects it. An edit to the manifest's labels or
 annotations does not restart the Pod, unlike under kubelet, whose config hash
 covers the whole manifest: krab lets the labels and annotations follow the

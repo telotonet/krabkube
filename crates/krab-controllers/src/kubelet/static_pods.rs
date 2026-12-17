@@ -352,6 +352,8 @@ fn manifest_metadata_edited(cur: &Value, sp: &StaticPod) -> bool {
 /// edit to a manifest of a Pod that already reached a terminal phase
 /// recreates the store object, so the next worker starts fresh like under
 /// kubelet; a labels or annotations edit follows into the object in place.
+/// When several files claim the same namespace and name the last one in
+/// sorted file-name order owns the Pod, as in kubelet's file source.
 pub fn sync_store(store: &MemStore, dir: &Path, node_name: &str) -> Vec<LoadError> {
     let files = match list_manifests(dir) {
         Ok(files) => files,
@@ -373,17 +375,17 @@ pub fn sync_store(store: &MemStore, dir: &Path, node_name: &str) -> Vec<LoadErro
     let mut by_key: BTreeMap<String, &StaticPod> = BTreeMap::new();
     for sp in &loaded {
         let key = store_key(&sp.pod);
-        match by_key.get(&key) {
-            Some(winner) => errors.push(LoadError {
-                path: sp.path.clone(),
+        // kubelet's file source replaces its store with the files in sorted
+        // name order, so a later file owns the Pod and the earlier one is
+        // superseded; its path takes the report.
+        if let Some(loser) = by_key.insert(key.clone(), sp) {
+            errors.push(LoadError {
+                path: loser.path.clone(),
                 message: format!(
-                    "duplicate manifest for pod {key}, {} already claims it",
-                    winner.path.display()
+                    "duplicate manifest for pod {key}, superseded by {}",
+                    sp.path.display()
                 ),
-            }),
-            None => {
-                by_key.insert(key, sp);
-            }
+            });
         }
     }
     for (key, pod) in util::list(store, "pods/") {
@@ -1071,27 +1073,39 @@ mod tests {
     }
 
     #[test]
-    fn sync_reports_duplicate_manifests_and_keeps_the_first() {
+    fn sync_duplicate_manifests_let_the_last_file_own_the_pod() {
         let d = tmp("dupes");
         write(
             &d,
             "a.json",
             &serde_json::to_string(&good_pod("a")).unwrap(),
         );
-        write(
-            &d,
-            "a.yaml",
-            &serde_norway::to_string(&good_pod("a")).unwrap(),
-        );
+        let mut later = good_pod("a");
+        later["spec"]["containers"][0]["image"] = json!("busybox:1.36");
+        write(&d, "a.yaml", &serde_norway::to_string(&later).unwrap());
         let store = MemStore::new(1 << 22, 1024);
         let errors = sync_store(&store, &d, "node-a");
         assert_eq!(util::list(&store, "pods/").len(), 1);
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.path.file_name().unwrap() == "a.yaml"
-                    && e.message.contains("duplicate manifest")),
-            "{errors:?}"
+        let pod = util::list(&store, "pods/")[0].1.clone();
+        assert_eq!(pod["spec"]["containers"][0]["image"], json!("busybox:1.36"));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].path.file_name().unwrap(), "a.json");
+        assert!(errors[0].message.contains("duplicate manifest"));
+        assert!(errors[0].message.contains("a.yaml"));
+        // The winner keeps owning the pod across further scans.
+        let errors = sync_store(&store, &d, "node-a");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            util::list(&store, "pods/")[0].1["spec"]["containers"][0]["image"],
+            json!("busybox:1.36")
+        );
+        // Removing the winner hands the pod back to the surviving file.
+        fs::remove_file(d.join("a.yaml")).unwrap();
+        let errors = sync_store(&store, &d, "node-a");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            util::list(&store, "pods/")[0].1["spec"]["containers"][0]["image"],
+            json!("busybox:1.37")
         );
         let _ = fs::remove_dir_all(&d);
     }
