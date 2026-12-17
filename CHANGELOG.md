@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The endpoints controller manages a Service with an empty `spec.selector:
+  {}`: an empty selector selects every Pod in the namespace, as upstream
+  reads it. Only a missing selector leaves the Endpoints out of band.
 - The endpoints controller keeps a terminating Service's Endpoints until the
   Service object itself is gone, as upstream does. A Service stuck with
   finalizers no longer drops its backends the moment deletion starts.

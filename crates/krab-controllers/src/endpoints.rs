@@ -94,7 +94,7 @@ pub fn sync_all(store: &MemStore) {
     let mut live = HashSet::new();
     for (_, svc) in &svcs {
         let sel = &svc["spec"]["selector"];
-        if sel.as_object().is_none_or(|m| m.is_empty()) || s(svc, "/spec/type") == "ExternalName" {
+        if !sel.is_object() || s(svc, "/spec/type") == "ExternalName" {
             continue;
         }
         let key = format!("endpoints/{}/{}", ns(svc), name(svc));
@@ -235,5 +235,58 @@ mod tests {
         util::delete(&st, "services/default/web");
         sync_all(&st);
         assert!(st.get("endpoints/default/web").is_none());
+    }
+
+    #[test]
+    fn an_empty_selector_covers_the_namespace_and_nil_stays_out_of_band() {
+        let st = MemStore::new(1 << 22, 256);
+        util::create(
+            &st,
+            "services/default/all",
+            json!({"metadata": {"name": "all", "namespace": "default"},
+            "spec": {"selector": {}, "ports": [{"port": 80, "targetPort": 8080}]}}),
+        );
+        util::create(
+            &st,
+            "services/default/none",
+            json!({"metadata": {"name": "none", "namespace": "default"},
+            "spec": {"ports": [{"port": 80, "targetPort": 8080}]}}),
+        );
+        util::create(
+            &st,
+            "endpoints/default/none",
+            json!({"apiVersion": "v1", "kind": "Endpoints",
+            "metadata": {"name": "none", "namespace": "default"},
+            "subsets": [{"addresses": [{"ip": "10.9.9.9"}], "ports": [{"port": 8080, "protocol": "TCP"}]}]}),
+        );
+        for (ns_name, n, ip) in [
+            ("default", "a", "10.0.0.1"),
+            ("default", "b", "10.0.0.2"),
+            ("kube-system", "c", "10.0.0.3"),
+        ] {
+            util::create(
+                &st,
+                &format!("pods/{ns_name}/{n}"),
+                json!({"metadata": {"name": n, "namespace": ns_name, "labels": {"app": "web"}}, "spec": {}}),
+            );
+            mark_ready(&st, &format!("pods/{ns_name}/{n}"), true);
+            util::update(&st, &format!("pods/{ns_name}/{n}"), |p| {
+                p["status"]["podIP"] = json!(ip);
+                true
+            });
+        }
+        sync_all(&st);
+        let ep = util::get(&st, "endpoints/default/all").unwrap();
+        let ips: Vec<&str> = ep["subsets"][0]["addresses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["ip"].as_str().unwrap())
+            .collect();
+        assert_eq!(ips, ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(
+            util::get(&st, "endpoints/default/none").unwrap()["subsets"][0]["addresses"][0]["ip"],
+            "10.9.9.9"
+        );
     }
 }
