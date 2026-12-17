@@ -1274,6 +1274,10 @@ mod tests {
                 })
         })
         .await;
+        assert!(
+            !status(&st, "pods/default/p")["startTime"].is_null(),
+            "the first incarnation published a startTime"
+        );
         util::update(&st, "pods/default/p", |p| {
             p["metadata"]["annotations"]["krab.io/evict"] =
                 json!("The node was low on resource: memory.");
@@ -1301,15 +1305,41 @@ mod tests {
                     })
         })
         .await;
+        assert_eq!(
+            rt.st
+                .lock()
+                .unwrap()
+                .containers
+                .values()
+                .filter(|c| c.name == "krab_default_p_c")
+                .count(),
+            1,
+            "the old incarnation outlived the edit"
+        );
+        assert_eq!(
+            rt.count("create"),
+            before + 1,
+            "the edit started exactly one new container"
+        );
         let started = status(&st, "pods/default/p");
+        assert_eq!(started["phase"], "Running");
+        assert!(
+            started.get("reason").is_none(),
+            "the terminal reason never returned on the fresh status"
+        );
+        assert!(
+            !started["startTime"].is_null(),
+            "the recreated Pod publishes its own startTime"
+        );
         assert_eq!(rt.by_name("krab_default_p_c").unwrap().image, "app:2");
         assert_eq!(started["containerStatuses"][0]["restartCount"], 0);
-        assert!(
+        assert_eq!(
             reasons(&st)
                 .iter()
                 .filter(|r| r.as_str() == "Evicted")
-                .count()
-                >= 1
+                .count(),
+            1,
+            "one eviction, one event"
         );
     }
 
