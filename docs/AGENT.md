@@ -257,8 +257,11 @@ timeouts from `kubectl logs` and `kubectl exec`, and missing metrics in
 ## Upgrade and remove a worker
 
 On the worker, set `tag` to the published release tag and rerun
-`sudo KRAB_VERSION="$tag" sh deploy/install.sh` from that release's checkout.
-When using local binaries, rerun `sudo sh deploy/install-agent.sh ./krab ./youki`.
+`sudo KRAB_VERSION="$tag" sh deploy/install.sh`. The script downloads that
+release's binary and checks its published checksum, so the checkout only hosts
+the install scripts and the unit file; it does not have to be the release
+itself. When using local binaries, rerun
+`sudo sh deploy/install-agent.sh ./krab ./youki`.
 Run `sudo systemctl restart krab-agent`. The agent reads the existing node
 configuration and adopts running containers from its native state. Check the
 node status and run `kubectl exec` against a pod that was running before the
