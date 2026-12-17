@@ -569,6 +569,11 @@ switches between a file and a directory.
   retries at most once every 10 s and reuses the first failure message.
   When a resized container starts again, the runtime reapplies the saved CPU
   shares, CPU quota and memory limit to its OCI configuration.
+- CPU limits are enforced as a CFS quota over a 100 ms period, kubelet's
+  default. `--cpu-cfs-quota-period MS` on the agent (1 to 1000, the range
+  kubelet accepts) scales the quota written for CPU limits with a different
+  CFS period; containers already running keep their cgroup values until the
+  next resize or restart.
   The k3s v1.37 compatibility check adds a 50 MiB
   memory limit to a running container and checks that `memory.swap.max`
   changes from `max` to `0` without restarting the container.

@@ -798,7 +798,7 @@ impl Native {
         });
         if let Some(quota) = quota {
             cpu.insert("quota".into(), quota.into());
-            cpu.insert("period".into(), crate::cgroup::CPU_PERIOD_US.into());
+            cpu.insert("period".into(), crate::cgroup::cfs_period_us().into());
         }
         let have_shares = cpu.contains_key("shares");
         match memory_limit {

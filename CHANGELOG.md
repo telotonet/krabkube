@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pause` holder process that is PID 1 of the namespace, the role the pause
   container plays upstream. 0.2.10 rejected such a Pod with
   `UnexpectedAdmissionError`; before 0.2.10 the field was silently ignored.
+- `krab agent --cpu-cfs-quota-period MS` (1 to 1000, the same range kubelet's
+  `--cpu-cfs-quota-period` accepts) sets the CFS period CPU quota enforcement
+  uses, instead of the fixed 100 ms default. The quota written for a CPU
+  limit scales with the period the same way kubelet's `MilliCPUToQuota`
+  does; with the flag absent the values are unchanged.
 
 ### Fixed
 

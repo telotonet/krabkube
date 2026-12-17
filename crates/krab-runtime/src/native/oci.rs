@@ -597,7 +597,7 @@ pub fn config_json(
     if let Some(n) = spec.nano_cpus.filter(|n| *n > 0) {
         resources["cpu"] = json!({
             "quota": crate::cgroup::cpu_quota(n),
-            "period": crate::cgroup::CPU_PERIOD_US
+            "period": crate::cgroup::cfs_period_us()
         });
     }
     if let Some(shares) = spec.cpu_shares {

@@ -6,10 +6,34 @@ use std::path::Path;
 use serde_json::Value;
 
 pub const CPU_PERIOD_US: i64 = 100_000;
+pub const CPU_MIN_PERIOD_US: i64 = 1_000;
+pub const CPU_MAX_PERIOD_US: i64 = 1_000_000;
 pub const CPU_UNLIMITED: i64 = -1;
 
+static CFS_PERIOD_US: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(CPU_PERIOD_US);
+
+pub fn cfs_period_us() -> i64 {
+    CFS_PERIOD_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_cfs_period_us(period_us: i64) -> Result<(), String> {
+    if !(CPU_MIN_PERIOD_US..=CPU_MAX_PERIOD_US).contains(&period_us) {
+        return Err(format!(
+            "must be between {} and {} microseconds",
+            CPU_MIN_PERIOD_US, CPU_MAX_PERIOD_US
+        ));
+    }
+    CFS_PERIOD_US.store(period_us, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 pub fn cpu_quota(nano_cpus: i64) -> i64 {
-    (nano_cpus.saturating_mul(CPU_PERIOD_US) / 1_000_000_000).max(1000)
+    cpu_quota_with_period(nano_cpus, cfs_period_us())
+}
+
+pub fn cpu_quota_with_period(nano_cpus: i64, period_us: i64) -> i64 {
+    (nano_cpus.saturating_mul(period_us) / 1_000_000_000).max(1000)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -364,6 +388,24 @@ mod tests {
         assert_eq!(cpu_quota(750_000_000), 75_000);
         assert_eq!(cpu_quota(1_000_000), 1_000);
         assert_eq!(cpu_quota(0), 1_000);
+    }
+
+    #[test]
+    fn cpu_quota_scales_with_the_configured_period_like_kubelet() {
+        assert_eq!(cpu_quota_with_period(1_001_000_000, 100_000), 100_100);
+        assert_eq!(cpu_quota_with_period(1_001_000_000, 50_000), 50_050);
+        assert_eq!(cpu_quota_with_period(2_000_000_000, 500_000), 1_000_000);
+        assert_eq!(cpu_quota_with_period(500_000_000, 200_000), 100_000);
+        assert_eq!(cpu_quota_with_period(1_000_000, 1_000), 1_000);
+        assert_eq!(cpu_quota_with_period(50_000_000, 1_000), 1_000);
+    }
+
+    #[test]
+    fn cfs_period_outside_the_kubelet_range_is_rejected() {
+        for period in [0, -1, 999, 1_000_001, i64::MAX] {
+            assert!(set_cfs_period_us(period).is_err());
+        }
+        assert_eq!(cfs_period_us(), CPU_PERIOD_US);
     }
 
     #[test]

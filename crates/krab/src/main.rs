@@ -28,7 +28,7 @@ fn usage() -> ! {
          \x20            [--native-allow-cidr CIDR]... [--kubelet-listen ADDR|off] [--serving-dir DIR] [--static-pods DIR]\n\
          \x20            [--client-ca FILE] [--cluster-cidr CIDR] [--cluster-cidr6 CIDR] [--wireguard] [--wireguard-iface NAME]\n\
          \x20            [--wireguard-port N] [--wireguard-endpoint IP:PORT] [--service-proxy] [--service-aliases]\n\
-         \x20            [--cluster-dns] [--cluster-domain NAME] [--native-trust-cidr CIDR]... [--native-ingress-iface NAME]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR; --native-pod6-cidr auto adopts the IPv6 pod CIDR assigned to the Node)\n\
+         \x20            [--cluster-dns] [--cluster-domain NAME] [--cpu-cfs-quota-period MS] [--native-trust-cidr CIDR]... [--native-ingress-iface NAME]... [--native-pod-host-port PORT]... [--teardown-on-exit] [--allow-host-network] [--allow-privileged] [--allow-probe-host] [--network-policy] [--allow-capability NAME]...   (--native-subnet auto uses Node.spec.podCIDR; --native-pod6-cidr auto adopts the IPv6 pod CIDR assigned to the Node)\n\
          \x20  krab agent join --server https://HOST:PORT --token-file FILE --ca-hash sha256:HEX [--data-dir DIR]\n\
          \x20            [--node-name NAME] ...agent flags above\n\
          \x20  krab net-clean [--data-dir DIR] [--native-root DIR] [--native-bridge NAME]\n\
@@ -308,6 +308,21 @@ fn agent(args: &[String]) {
             "--allow-capability" => {
                 let cap = next_val(&mut rest, &name).to_ascii_uppercase();
                 allow_caps.push(cap.strip_prefix("CAP_").unwrap_or(&cap).to_string());
+            }
+            "--cpu-cfs-quota-period" => {
+                let ms = next_val(&mut rest, &name);
+                let period_us = ms
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|ms| ms.checked_mul(1000))
+                    .unwrap_or_else(|| {
+                        fail(
+                            "--cpu-cfs-quota-period",
+                            "expected milliseconds as an integer",
+                        )
+                    });
+                krab_runtime::cgroup::set_cfs_period_us(period_us)
+                    .unwrap_or_else(|e| fail("--cpu-cfs-quota-period", e));
             }
             "--cluster-dns" => cluster_dns = true,
             "--cluster-domain" => {
@@ -1171,5 +1186,23 @@ mod tests {
         assert!(check_native_auth("native", true, Some("t")).is_ok());
         assert!(check_native_auth("native", false, None).is_ok());
         assert!(check_native_auth("docker", true, None).is_ok());
+    }
+
+    #[test]
+    fn cpu_cfs_quota_period_boundaries_apply_and_reject() {
+        assert!(krab_runtime::cgroup::set_cfs_period_us(1_000).is_ok());
+        assert_eq!(krab_runtime::cgroup::cfs_period_us(), 1_000);
+        assert!(krab_runtime::cgroup::set_cfs_period_us(1_000_000).is_ok());
+        assert_eq!(krab_runtime::cgroup::cfs_period_us(), 1_000_000);
+        assert_eq!(krab_runtime::cgroup::cpu_quota(1_000_000_000), 1_000_000);
+        assert!(krab_runtime::cgroup::set_cfs_period_us(1_000_001).is_err());
+        assert_eq!(krab_runtime::cgroup::cfs_period_us(), 1_000_000);
+        assert_eq!(krab_runtime::cgroup::cpu_quota(1_000_000_000), 1_000_000);
+        assert!(krab_runtime::cgroup::set_cfs_period_us(999).is_err());
+        assert_eq!(krab_runtime::cgroup::cfs_period_us(), 1_000_000);
+        assert!(
+            krab_runtime::cgroup::set_cfs_period_us(krab_runtime::cgroup::CPU_PERIOD_US).is_ok()
+        );
+        assert_eq!(krab_runtime::cgroup::cpu_quota(1_001_000_000), 100_100);
     }
 }
