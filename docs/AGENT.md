@@ -61,7 +61,7 @@ tables.
 ### Tokens and certificates
 - Never pass the bootstrap token on the command line (visible in `ps`): use `--token-file` (0600) or `KRAB_JOIN_TOKEN`. The agent never prints the token and deletes its copy after the certificate is issued.
 - After joining, `/etc/krab/join-token` can be deleted: while the client certificate is valid the token is not read. You need a new token only if the certificate expired while the agent was down.
-- The `system:node:<name>` certificate and key live in `/var/lib/krab-agent/pki` (0600) next to `kubeconfig`. The agent renews it at 80% of its lifetime with a CSR signed by the current certificate; no restart needed.
+- The `system:node:<name>` certificate and key live in `/var/lib/krab-agent/pki` (0600) next to `kubeconfig`. The agent renews it at 80% of its lifetime with a CSR signed by the current certificate; no restart needed. Before installing an issued certificate, at join and at each renewal, the agent checks that its subject CN is its own `system:node:<name>` and refuses any other identity.
 - Do not copy an admin kubeconfig to the node: `system:node` rights plus item 3 are enough.
 
 ## Move a kubeadm worker

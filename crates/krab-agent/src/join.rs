@@ -315,7 +315,19 @@ pub async fn request_client_cert(c: &Client, node: &str) -> Result<(String, Stri
             let pem = base64_decode(cert)
                 .and_then(|b| String::from_utf8(b).ok())
                 .ok_or("CSR certificate is not valid PEM")?;
-            return Ok((req.key_pem, pem));
+            let expected = format!("system:node:{node}");
+            let subject = CertificateDer::pem_slice_iter(pem.as_bytes())
+                .next()
+                .and_then(Result::ok)
+                .and_then(|c| der::subject_cn_o(c.as_ref()));
+            if subject.as_ref().is_some_and(|(cn, _)| cn == &expected) {
+                return Ok((req.key_pem, pem));
+            }
+            let got = subject.map_or_else(
+                || "a certificate with no parseable subject".to_string(),
+                |(cn, _)| format!("subject {cn}"),
+            );
+            return Err(format!("CSR was signed for {got}, this node is {expected}"));
         }
         let failed = csr["status"]["conditions"]
             .as_array()
@@ -552,5 +564,108 @@ Cj1MYSoLruF8QBB0pHWswnbkY4YvEpqDv0A9p9uaZASzGmgpJgXK
         assert_ne!(spki_pin, full);
         assert!(pick_ca(pem.as_bytes(), spki_pin).is_some());
         assert!(pick_ca(pem.as_bytes(), full_cert_pin).is_none());
+    }
+
+    fn signed_cert_for(node: &str) -> String {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, format!("system:node:{node}"));
+        dn.push(rcgen::DnType::OrganizationName, "system:nodes");
+        params.distinguished_name = dn;
+        params.self_signed(&key).unwrap().pem()
+    }
+
+    async fn serve_subject_api(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        cert_pem: Arc<String>,
+    ) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acc, cert_pem) = (acceptor.clone(), cert_pem.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let io = TokioIo::new(tls);
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let cert_pem = cert_pem.clone();
+                        async move {
+                            use http_body_util::BodyExt;
+                            let method = req.method().clone();
+                            let path = req.uri().path().to_string();
+                            let _ = req.into_body().collect().await;
+                            let base = CSR_PATH;
+                            let body = if method == hyper::Method::POST && path == base {
+                                json!({})
+                            } else if method == hyper::Method::GET
+                                && path.starts_with(&format!("{base}/"))
+                            {
+                                json!({"status": {"certificate": b64::encode_std(cert_pem.as_bytes())}})
+                            } else {
+                                json!({"kind": "Status"})
+                            };
+                            let code = if path == base && method == hyper::Method::POST {
+                                201
+                            } else if body["status"]["certificate"].is_string() {
+                                200
+                            } else {
+                                404
+                            };
+                            Ok::<_, std::io::Error>(
+                                hyper::Response::builder()
+                                    .status(code)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    }
+
+    async fn client_against_subject_api(cert_pem: String) -> (Client, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_subject_api(
+            listener,
+            krab_tls::tls::acceptor(&pki).unwrap(),
+            Arc::new(cert_pem),
+        ));
+        std::fs::write(dir.path().join("ca-test.pem"), pki.ca_cert_pem.as_bytes()).unwrap();
+        let kc = format!(
+            "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority: ca-test.pem\n    server: https://127.0.0.1:{port}\n  name: k\ncontexts:\n- context:\n    cluster: k\n    user: u\n  name: k\ncurrent-context: k\nkind: Config\nusers:\n- name: u\n  user:\n    token: test\n"
+        );
+        std::fs::write(dir.path().join("kc"), kc).unwrap();
+        let client = Client::from_kubeconfig(&dir.path().join("kc")).unwrap();
+        (client, dir)
+    }
+
+    #[tokio::test]
+    async fn a_certificate_signed_for_another_node_is_refused() {
+        let (client, _dir) = client_against_subject_api(signed_cert_for("victim")).await;
+        let e = request_client_cert(&client, "n1").await.unwrap_err();
+        assert!(e.contains("system:node:victim"), "{e}");
+        assert!(e.contains("system:node:n1"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_certificate_signed_for_this_node_is_accepted() {
+        let pem = signed_cert_for("n1");
+        let (client, _dir) = client_against_subject_api(pem.clone()).await;
+        let (key, issued) = request_client_cert(&client, "n1").await.unwrap();
+        assert!(key.contains("PRIVATE KEY"));
+        assert_eq!(issued, pem);
     }
 }

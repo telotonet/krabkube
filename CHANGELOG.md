@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Before the agent installs a client certificate, at join and at every
+  renewal, it checks the certificate's subject CN and refuses one signed for
+  another identity than its own `system:node:<name>`. A misconfigured CSR
+  approver can no longer hand the node another node's certificate silently.
 - The agent's kubelet API keeps a container name taken from the exec and
   attach path from injecting extra query parameters: the name is
   percent-encoded when the bridge rewrites the stream request, so a segment
