@@ -437,6 +437,9 @@ finalizers, the agent retries mirror creation with backoff while the
 finalizers run. If the node object itself is deleted and recreated under the
 same name, the agent re-registers it and repoints each owned mirror's owner
 to the new UID, so cascade deletion of the node still collects the mirrors.
+A refused repoint (for example a 403 on kubeadm, where the node credential
+may not patch Pods outside their status subresource) is logged once per
+mirror and retried every sync round.
 The agent credentials must allow creating Pods bound to this
 node. The upstream node authorizer already grants that, and on the native
 control plane the agent holds the admin kubeconfig. A mirror the API server

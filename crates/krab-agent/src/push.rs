@@ -365,6 +365,21 @@ async fn ensure_mirror(
     post_mirror(c, &collection, &body).await
 }
 
+/// Reports a mirror failure once per key: the message is kept until it
+/// changes or the mirror succeeds, so a permanent refusal (a 403 on kubeadm,
+/// where the node credential cannot patch Pods outside their status
+/// subresource) never spams the log, while a fresh or recovered failure
+/// still surfaces. A repair is retried every sync round regardless.
+fn note_report(logged: &mut HashMap<String, String>, key: &str, msg: String) {
+    if logged
+        .insert(key.to_string(), msg.clone())
+        .map(|m| m != msg)
+        .unwrap_or(true)
+    {
+        eprintln!("krab-agent: static mirror sync: {msg}");
+    }
+}
+
 /// Bring the API in sync with the manifest directory: adopt our mirrors,
 /// create the missing ones, reclaim mirrors orphaned by a removed file,
 /// Pods whose manifest changed identity and API Pods wearing a manifest's
@@ -382,6 +397,7 @@ async fn sync_mirrors(
     deleted: &mut Vec<Queued>,
     pending_del: &mut Vec<(String, String, String)>,
     logged: &mut HashMap<String, String>,
+    owner_reports: &mut HashMap<String, String>,
 ) -> bool {
     let live: BTreeMap<String, Value> = util::list(store, "pods/")
         .into_iter()
@@ -445,12 +461,27 @@ async fn sync_mirrors(
                     let body =
                         json!({"metadata": {"ownerReferences": node_owner(node, &node_uid)}});
                     match c.patch(&item, "application/merge-patch+json", &body).await {
-                        Ok((200, _)) => eprintln!(
-                            "krab-agent: static mirror {key}: the owner node object was recreated, repointing it to uid {node_uid}"
+                        Ok((200, _)) => {
+                            eprintln!(
+                                "krab-agent: static mirror {key}: the owner node object was recreated, repointing it to uid {node_uid}"
+                            );
+                            owner_reports.remove(key);
+                        }
+                        Ok((code, _)) => note_report(
+                            owner_reports,
+                            key,
+                            format!(
+                                "repointing the owner of {key} to node uid {node_uid} got HTTP {code}"
+                            ),
                         ),
-                        Ok((code, _)) if code < 500 && code != 429 => {}
-                        _ => {}
+                        Err(e) => note_report(
+                            owner_reports,
+                            key,
+                            format!("repointing the owner of {key} to node uid {node_uid}: {e}"),
+                        ),
                     }
+                } else {
+                    owner_reports.remove(key);
                 }
                 let api_uid = uid(api).to_string();
                 mirrors.insert(key.clone(), (uid(pod).to_string(), api_uid));
@@ -462,15 +493,7 @@ async fn sync_mirrors(
                     logged.remove(key);
                 }
                 Ok(None) => conflict = true,
-                Err(msg) => {
-                    if logged
-                        .insert(key.clone(), msg.clone())
-                        .map(|m| m != msg)
-                        .unwrap_or(true)
-                    {
-                        eprintln!("krab-agent: static mirror sync: {msg}");
-                    }
-                }
+                Err(msg) => note_report(logged, key, msg),
             },
         }
     }
@@ -511,6 +534,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
     let mut mirrors: HashMap<String, (String, String)> = HashMap::new();
     let mut pending_del: Vec<(String, String, String)> = Vec::new();
     let mut logged: HashMap<String, String> = HashMap::new();
+    let mut owner_reports: HashMap<String, String> = HashMap::new();
     let mut sync_now = statics;
     let mut conflict_attempts = 0u32;
     let mut conflict_due: Option<Instant> = None;
@@ -654,6 +678,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                         &mut deleted,
                         &mut pending_del,
                         &mut logged,
+                        &mut owner_reports,
                     )
                     .await
                     {
@@ -939,6 +964,7 @@ mod tests {
         created_after: Option<f64>,
         status_patched: bool,
         owner_patches: Vec<(String, Value)>,
+        owner_patch_code: Option<u16>,
         event_codes: &'static [u16],
         event_requests: Vec<(String, String, Value)>,
     }
@@ -1057,6 +1083,12 @@ mod tests {
             }
             ("PATCH", "/api/v1/namespaces/default/pods/p1") => {
                 st.owner_patches.push((ctype, body.clone()));
+                if let Some(code) = st.owner_patch_code {
+                    return Ok(json_response(
+                        code,
+                        &json!({"kind": "Status", "code": code}),
+                    ));
+                }
                 st.old["metadata"]["ownerReferences"] = body["metadata"]["ownerReferences"].clone();
                 Ok(json_response(200, &st.old.clone()))
             }
@@ -1112,6 +1144,7 @@ mod tests {
                 created_after: None,
                 status_patched: false,
                 owner_patches: Vec::new(),
+                owner_patch_code: None,
                 event_codes,
                 event_requests: Vec::new(),
             })),
@@ -1268,7 +1301,8 @@ mod tests {
         store.put("pods/default/p1", |_| {
             bytes::Bytes::from(manifest_p1().to_string())
         });
-        let (mut mirrors, mut deleted, mut pending_del, mut logged) = Default::default();
+        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut owner_reports) =
+            Default::default();
         for expected_conflicts in 1..=2 {
             assert!(
                 sync_mirrors(
@@ -1279,6 +1313,7 @@ mod tests {
                     &mut deleted,
                     &mut pending_del,
                     &mut logged,
+                    &mut owner_reports,
                 )
                 .await
             );
@@ -1299,6 +1334,7 @@ mod tests {
                 &mut deleted,
                 &mut pending_del,
                 &mut logged,
+                &mut owner_reports,
             )
             .await
         );
@@ -1329,7 +1365,8 @@ mod tests {
         store.put("pods/default/p1", |_| {
             bytes::Bytes::from(manifest_p1().to_string())
         });
-        let (mut mirrors, mut deleted, mut pending_del, mut logged) = Default::default();
+        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut owner_reports) =
+            Default::default();
         for _ in 0..2 {
             assert!(
                 !sync_mirrors(
@@ -1340,6 +1377,7 @@ mod tests {
                     &mut deleted,
                     &mut pending_del,
                     &mut logged,
+                    &mut owner_reports,
                 )
                 .await
             );
@@ -1370,6 +1408,102 @@ mod tests {
             st.old["metadata"]["ownerReferences"][0]["uid"], "node-live",
             "the fixture server applied the patch"
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_owner_repair_is_reported_once_until_it_lands() {
+        let (_dir, client, api) = recreate_fixture(&[]).await;
+        {
+            let mut st = api.state.lock().unwrap();
+            st.old = json!({"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "p1", "namespace": "default", "uid": "api-own",
+                    "annotations": {"kubernetes.io/config.mirror": "new-uid",
+                        "kubernetes.io/config.hash": "h1"},
+                    "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": "n1",
+                        "uid": "node-gone", "controller": true}]},
+                "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "busybox"}]},
+                "status": {"phase": "Running"}});
+            st.owner_patch_code = Some(403);
+        }
+        let store = MemStore::new(1 << 20, 16);
+        store.put("nodes/n1", |_| {
+            bytes::Bytes::from_static(br#"{"metadata":{"uid":"node-live"}}"#)
+        });
+        store.put("pods/default/p1", |_| {
+            bytes::Bytes::from(manifest_p1().to_string())
+        });
+        let (mut mirrors, mut deleted, mut pending_del, mut logged, mut owner_reports) =
+            Default::default();
+        for round in 1..=2 {
+            assert!(
+                !sync_mirrors(
+                    &client,
+                    &store,
+                    "n1",
+                    &mut mirrors,
+                    &mut deleted,
+                    &mut pending_del,
+                    &mut logged,
+                    &mut owner_reports,
+                )
+                .await
+            );
+            let report = owner_reports
+                .get("pods/default/p1")
+                .expect("a refused repair is reported on its first round");
+            assert!(
+                report.contains("403") && report.contains("node-live"),
+                "the report names the refusal and the wanted uid: {report}"
+            );
+            assert!(
+                logged.is_empty(),
+                "an owner report is not a create failure: it must not gate the status path"
+            );
+            assert!(deleted.is_empty(), "a refusal must not doom the mirror");
+            let st = api.state.lock().unwrap();
+            assert_eq!(
+                st.owner_patches.len(),
+                round,
+                "the repair retries every round"
+            );
+            assert_eq!(
+                st.old["metadata"]["ownerReferences"][0]["uid"], "node-gone",
+                "a refused patch leaves the owner alone"
+            );
+        }
+        assert_eq!(
+            mirrors["pods/default/p1"],
+            ("new-uid".into(), "api-own".into()),
+            "a refused repair still rides the mirror"
+        );
+
+        // kubeadm grants the node the patch (or GC recreates the mirror):
+        // the repair lands and re-arms the report for the next failure.
+        api.state.lock().unwrap().owner_patch_code = None;
+        assert!(
+            !sync_mirrors(
+                &client,
+                &store,
+                "n1",
+                &mut mirrors,
+                &mut deleted,
+                &mut pending_del,
+                &mut logged,
+                &mut owner_reports,
+            )
+            .await
+        );
+        assert!(
+            owner_reports.is_empty(),
+            "a repair that landed clears the report"
+        );
+        let st = api.state.lock().unwrap();
+        assert_eq!(
+            st.owner_patches.len(),
+            3,
+            "the success is the third attempt"
+        );
+        assert_eq!(st.old["metadata"]["ownerReferences"][0]["uid"], "node-live");
     }
 
     #[test]
