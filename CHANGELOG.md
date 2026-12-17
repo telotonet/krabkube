@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A disrupted pod the agent finalizes before its local statuses terminate no
+  longer shows containers as `running` under the `Failed` phase until the
+  object is deleted: the terminal eviction status converts every unterminated
+  container status to `Terminated` with exit code `137` and reason
+  `ContainerStatusUnknown` (init containers only inside the initialized
+  prefix), the same defaults kubelet's `TerminatePod` applies.
 - Removing a container's memory limit through in-place Pod resize now raises
   `memory.max` to `max` without restarting the container, as upstream does.
   Before, removing the limit was refused for in-place resize and replaced the

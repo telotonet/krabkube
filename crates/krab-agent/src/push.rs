@@ -87,6 +87,71 @@ fn status_patch(pre_uid: &str, status: &Value) -> Value {
     json!({"metadata": {"uid": pre_uid}, "status": status})
 }
 
+fn unknown_terminated() -> Value {
+    json!({
+        "reason": "ContainerStatusUnknown",
+        "message": "The container could not be located when the pod was terminated",
+        "exitCode": 137,
+    })
+}
+
+fn ever_started(entry: &Value) -> bool {
+    entry["lastState"]["terminated"].is_object() || entry["state"]["waiting"].is_null()
+}
+
+fn pod_initialized(pod: &Value) -> bool {
+    if pod["spec"]["initContainers"]
+        .as_array()
+        .is_none_or(|a| a.is_empty())
+    {
+        return true;
+    }
+    if pod["status"]["containerStatuses"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(ever_started))
+    {
+        return true;
+    }
+    match pod["status"]["initContainerStatuses"].as_array() {
+        Some(a) if !a.is_empty() => {
+            let last = &a[a.len() - 1];
+            let exited = |e: &Value| e["exitCode"].as_i64() == Some(0);
+            exited(&last["lastState"]["terminated"]) || exited(&last["state"]["terminated"])
+        }
+        _ => false,
+    }
+}
+
+fn initialized_prefix(entries: &[Value]) -> usize {
+    for i in (0..entries.len()).rev() {
+        if entries[i]["state"]["waiting"].is_null()
+            || entries[i]["lastState"]["terminated"].is_object()
+        {
+            return i + 1;
+        }
+    }
+    usize::from(!entries.is_empty())
+}
+
+fn terminated_statuses(entries: &[Value], prefix: usize) -> Value {
+    let mut array = vec![json!({"$patch": "replace"})];
+    array.extend(entries.iter().enumerate().map(|(i, entry)| {
+        if i >= prefix || entry["state"]["terminated"].is_object() {
+            return entry.clone();
+        }
+        let mut out = entry.clone();
+        let object = out.as_object_mut().unwrap();
+        object.insert(
+            "state".to_string(),
+            json!({"terminated": unknown_terminated()}),
+        );
+        object.insert("ready".to_string(), json!(false));
+        object.insert("started".to_string(), json!(false));
+        out
+    }));
+    Value::Array(array)
+}
+
 fn terminal_eviction(pod: &Value) -> Option<Value> {
     if !util::terminating(pod)
         || matches!(s(pod, "/status/phase"), "Failed" | "Succeeded")
@@ -102,6 +167,21 @@ fn terminal_eviction(pod: &Value) -> Option<Value> {
     finished["status"] = json!({"phase": "Failed", "conditions": readiness});
     for ty in ["Ready", "ContainersReady"] {
         util::set_condition(&mut finished, ty, false, "PodFailed", "");
+    }
+    let status = finished["status"].as_object_mut().unwrap();
+    if let Some(entries) = pod["status"]["initContainerStatuses"].as_array() {
+        status.insert(
+            "initContainerStatuses".to_string(),
+            terminated_statuses(entries, initialized_prefix(entries)),
+        );
+    }
+    if let Some(entries) = pod["status"]["containerStatuses"].as_array()
+        && pod_initialized(pod)
+    {
+        status.insert(
+            "containerStatuses".to_string(),
+            terminated_statuses(entries, entries.len()),
+        );
     }
     Some(finished)
 }
@@ -764,7 +844,16 @@ mod tests {
         let patch = status_patch(uid(&finished), &owned_status(&finished));
         assert_eq!(patch["metadata"]["uid"], "u1");
         assert_eq!(patch["status"]["phase"], "Failed");
-        assert!(patch["status"].get("containerStatuses").is_none());
+        let statuses = patch["status"]["containerStatuses"].as_array().unwrap();
+        assert_eq!(statuses[0], json!({"$patch": "replace"}));
+        assert_eq!(statuses[1]["name"], "app");
+        assert_eq!(statuses[1]["state"]["terminated"]["exitCode"], 137);
+        assert_eq!(
+            statuses[1]["state"]["terminated"]["reason"],
+            "ContainerStatusUnknown"
+        );
+        assert_eq!(statuses[1]["ready"], false);
+        assert!(patch["status"].get("initContainerStatuses").is_none());
         assert!(patch["status"].get("podIPs").is_none());
         let conditions = patch["status"]["conditions"].as_array().unwrap();
         assert_eq!(conditions.len(), 3);
@@ -776,6 +865,53 @@ mod tests {
         assert!(terminal_eviction(&finished).is_none());
         pod["status"]["phase"] = json!("Succeeded");
         assert!(terminal_eviction(&pod).is_none());
+    }
+
+    #[test]
+    fn terminal_eviction_terminates_statuses_like_the_kubelet_terminate_pod() {
+        let mut pod = json!({
+            "metadata": {"uid": "u1", "namespace": "d", "name": "p",
+                "deletionTimestamp": "2026-12-17T00:00:00Z"},
+            "spec": {"initContainers": [{"name": "init-a"}, {"name": "init-b"}],
+                "containers": [{"name": "app"}]},
+            "status": {"phase": "Running", "conditions": [
+                {"type": "DisruptionTarget", "status": "True", "reason": "EvictionByEvictionAPI"},
+            ], "initContainerStatuses": [
+                {"name": "init-a", "state": {"terminated": {"exitCode": 0}}, "ready": false},
+                {"name": "init-b", "state": {"running": {"startedAt": "t"}}, "ready": true, "started": true},
+                {"name": "init-c", "state": {"waiting": {"reason": "PodInitializing"}}},
+            ], "containerStatuses": [
+                {"name": "app", "state": {"waiting": {"reason": "ContainerCreating"}}},
+            ]},
+        });
+        let finished = terminal_eviction(&pod).unwrap();
+        let init = finished["status"]["initContainerStatuses"]
+            .as_array()
+            .unwrap();
+        assert_eq!(init[0], json!({"$patch": "replace"}));
+        assert_eq!(init[1]["state"]["terminated"]["exitCode"], 0);
+        assert!(init[1]["state"]["terminated"].get("reason").is_none());
+        assert_eq!(init[2]["state"]["terminated"]["exitCode"], 137);
+        assert_eq!(
+            init[2]["state"]["terminated"]["reason"],
+            "ContainerStatusUnknown"
+        );
+        assert_eq!(
+            init[2]["state"]["terminated"]["message"],
+            "The container could not be located when the pod was terminated"
+        );
+        assert_eq!(init[2]["ready"], false);
+        assert_eq!(init[2]["started"], false);
+        assert!(init[2]["state"].get("running").is_none());
+        assert_eq!(init[3]["state"]["waiting"]["reason"], "PodInitializing");
+        assert!(finished["status"].get("containerStatuses").is_none());
+        pod["status"]["containerStatuses"][0]["state"] = json!({"running": {"startedAt": "t"}});
+        let finished = terminal_eviction(&pod).unwrap();
+        let mains = finished["status"]["containerStatuses"].as_array().unwrap();
+        assert_eq!(mains[0], json!({"$patch": "replace"}));
+        assert_eq!(mains[1]["state"]["terminated"]["exitCode"], 137);
+        assert_eq!(mains[1]["ready"], false);
+        assert_eq!(finished["status"]["phase"], "Failed");
     }
 
     #[test]
