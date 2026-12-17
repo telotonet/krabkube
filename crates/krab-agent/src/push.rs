@@ -241,7 +241,13 @@ async fn push_pod(
                 name(pod),
                 s(&out, "/message")
             );
-            code < 500 && code != 409 && code != 429 && code != 403
+            code < 500
+                && code != 400
+                && code != 403
+                && code != 409
+                && code != 415
+                && code != 422
+                && code != 429
         }
         Err(e) => {
             eprintln!("krab-agent: pod status {}/{}: {e}", ns(pod), name(pod));
@@ -1175,6 +1181,8 @@ mod tests {
         conflicts: usize,
         created_after: Option<f64>,
         status_patched: bool,
+        status_codes: &'static [u16],
+        status_requests: Vec<(String, String, Value)>,
         owner_patches: Vec<(String, Value)>,
         owner_patch_code: Option<u16>,
         event_codes: &'static [u16],
@@ -1305,8 +1313,19 @@ mod tests {
                 Ok(json_response(200, &st.old.clone()))
             }
             ("PATCH", "/api/v1/namespaces/default/pods/p1/status") => {
-                st.status_patched = true;
-                Ok(json_response(200, &st.old.clone()))
+                let code = st.status_codes.get(st.status_requests.len()).copied();
+                st.status_requests
+                    .push((method.clone(), path.clone(), body.clone()));
+                match code {
+                    None | Some(200) => {
+                        st.status_patched = true;
+                        Ok(json_response(200, &st.old.clone()))
+                    }
+                    Some(code) => Ok(json_response(
+                        code,
+                        &json!({"kind": "Status", "code": code}),
+                    )),
+                }
             }
             _ => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
         }
@@ -1340,6 +1359,7 @@ mod tests {
 
     async fn recreate_fixture(
         event_codes: &'static [u16],
+        status_codes: &'static [u16],
     ) -> (tempfile::TempDir, Arc<Client>, Recreate) {
         let dir = tempfile::TempDir::new().unwrap();
         let pki = krab_tls::pki::ensure(dir.path(), "agent", &[]).unwrap();
@@ -1355,6 +1375,8 @@ mod tests {
                 conflicts: 0,
                 created_after: None,
                 status_patched: false,
+                status_codes,
+                status_requests: Vec::new(),
                 owner_patches: Vec::new(),
                 owner_patch_code: None,
                 event_codes,
@@ -1374,7 +1396,7 @@ mod tests {
 
     #[tokio::test]
     async fn republishes_an_expired_event_and_retries_a_failed_create() {
-        let (_dir, client, api) = recreate_fixture(&[201, 404, 503, 201, 200]).await;
+        let (_dir, client, api) = recreate_fixture(&[201, 404, 503, 201, 200], &[]).await;
         let mut posted = HashSet::new();
         let mut event = json!({
             "apiVersion": "v1", "kind": "Event",
@@ -1422,7 +1444,7 @@ mod tests {
 
     #[tokio::test]
     async fn retries_a_conflicting_event_create_as_an_update() {
-        let (_dir, client, api) = recreate_fixture(&[409, 503, 200]).await;
+        let (_dir, client, api) = recreate_fixture(&[409, 503, 200], &[]).await;
         let mut posted = HashSet::new();
         let mut event = json!({
             "apiVersion": "v1", "kind": "Event",
@@ -1452,13 +1474,43 @@ mod tests {
         );
     }
 
+    // A status version the API server rejects (validation, content type, bad
+    // request) is retried on the regular retry schedule, not marked published:
+    // the retried request carries the same status under the same uid.
+    #[tokio::test]
+    async fn a_rejected_status_patch_is_retried_not_dropped() {
+        let (_dir, client, api) = recreate_fixture(&[], &[422, 400, 415, 200]).await;
+        let mut last = HashMap::new();
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"uid": "live-1", "namespace": "default", "name": "p1"},
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]},
+            "status": {"phase": "Running", "conditions": [
+                {"type": "Ready", "status": "True", "lastTransitionTime": "t"}]}});
+        assert!(!push_pod(&client, &pod, "live-1", false, &mut last).await);
+        assert!(!push_pod(&client, &pod, "live-1", false, &mut last).await);
+        assert!(!push_pod(&client, &pod, "live-1", false, &mut last).await);
+        assert!(last.is_empty(), "a rejected version is not published");
+        assert!(push_pod(&client, &pod, "live-1", false, &mut last).await);
+        assert!(last.contains_key("live-1"));
+        let state = api.state.lock().unwrap();
+        let requests = &state.status_requests;
+        assert_eq!(requests.len(), 4);
+        for request in requests {
+            assert_eq!(request.0, "PATCH");
+            assert_eq!(request.1, "/api/v1/namespaces/default/pods/p1/status");
+            assert_eq!(request.2["metadata"]["uid"], "live-1");
+            assert_eq!(request.2["status"]["phase"], "Running");
+        }
+    }
+
     // A recreated manifest (new uid) collides with its terminating stale mirror:
     // the first create conflicts, the reclaim delete takes time to finalize, and
     // the retake must land on the next 300 ms retry, not on the 15 s periodic
     // ensure. The Pod status must then ride the mirror.
     #[tokio::test]
     async fn a_mirror_conflicting_with_a_stale_object_is_retaken_on_the_next_tick() {
-        let (_dir, client, api) = recreate_fixture(&[]).await;
+        let (_dir, client, api) = recreate_fixture(&[], &[]).await;
         let store = MemStore::new(1 << 20, 16);
         store.put("nodes/n1", |_| {
             bytes::Bytes::from_static(br#"{"metadata": {"uid": "node-uid"}}"#)
@@ -1499,7 +1551,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_mirror_waiting_for_finalizers_is_not_deleted_again() {
-        let (_dir, client, api) = recreate_fixture(&[]).await;
+        let (_dir, client, api) = recreate_fixture(&[], &[]).await;
         {
             let mut st = api.state.lock().unwrap();
             st.old["metadata"]["deletionTimestamp"] = json!("2026-12-17T00:00:00Z");
@@ -1558,7 +1610,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_owned_mirror_outliving_its_node_object_gets_the_owner_repointed() {
-        let (_dir, client, api) = recreate_fixture(&[]).await;
+        let (_dir, client, api) = recreate_fixture(&[], &[]).await;
         {
             let mut st = api.state.lock().unwrap();
             st.old = json!({"apiVersion": "v1", "kind": "Pod",
@@ -1624,7 +1676,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_owner_repair_is_reported_once_until_it_lands() {
-        let (_dir, client, api) = recreate_fixture(&[]).await;
+        let (_dir, client, api) = recreate_fixture(&[], &[]).await;
         {
             let mut st = api.state.lock().unwrap();
             st.old = json!({"apiVersion": "v1", "kind": "Pod",

@@ -291,6 +291,10 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   the current count and last recorded timestamp when the event recurs.
   If the server already has the Event when the agent tries to create it,
   the agent updates its count and timestamp on the next retry.
+- If the API server rejects a Pod status update with `400`, `415` or `422`,
+  the agent keeps retrying that version and names the server's message in
+  the log; the published status stays at the last accepted version until a
+  retry gets through.
 - The WireGuard mesh routes a peer's `Node.spec.podCIDR` only while it sits
   inside the cluster pod supernet and does not overlap this node's own subnet.
   A peer outside it (or overlapping) is named once in the agent log and stays

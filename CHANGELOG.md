@@ -147,6 +147,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recurring Kubernetes Events are published again with the current count and
   timestamp after the API server expires their previous record. A create
   conflict schedules an update to the existing Event.
+- A Pod status version the API server rejects with `400`, `415` or `422` is
+  retried on the agent's regular retry schedule instead of being marked as
+  published. Before, the rejected version was silently missing from the API
+  until the Pod's next status change.
 - A transient failure while generating the kubelet-serving certificate request
   is retried after a minute instead of ending the renewal task forever, so the
   node keeps renewing its serving certificate past a self-signed expiry.
