@@ -151,6 +151,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retried on the agent's regular retry schedule instead of being marked as
   published. Before, the rejected version was silently missing from the API
   until the Pod's next status change.
+- A Pod status the agent owns is published even when it carries no `phase`:
+  conditions like `Initialized` or the `PodResizeInProgress` retraction reach
+  the API before the Pod reaches its first phase instead of waiting for one.
+  A status with no phase and no conditions stays unpublished, as before.
 - A transient failure while generating the kubelet-serving certificate request
   is retried after a minute instead of ending the renewal task forever, so the
   node keeps renewing its serving certificate past a self-signed expiry.

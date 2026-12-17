@@ -198,7 +198,7 @@ async fn push_pod(
     last: &mut HashMap<String, (Value, String, String)>,
 ) -> bool {
     let status = owned_status(pod);
-    if s(&status, "/phase").is_empty()
+    if (s(&status, "/phase").is_empty() && status.get("conditions").is_none())
         || last
             .get(uid(pod))
             .is_some_and(|l| l.0 == status && l.2 == pre_uid)
@@ -1502,6 +1502,44 @@ mod tests {
             assert_eq!(request.2["metadata"]["uid"], "live-1");
             assert_eq!(request.2["status"]["phase"], "Running");
         }
+    }
+
+    // A status the agent owns without a phase — conditions the API object
+    // carried before the Pod got one — still rides the status patch, while a
+    // phaseless status without conditions stays unpublished.
+    #[tokio::test]
+    async fn a_condition_only_status_without_a_phase_is_published() {
+        let (_dir, client, api) = recreate_fixture(&[], &[200]).await;
+        let mut last = HashMap::new();
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"uid": "live-1", "namespace": "default", "name": "p1"},
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]},
+            "status": {"conditions": [
+                {"type": "PodScheduled", "status": "True", "lastTransitionTime": "t"}]}});
+        assert!(push_pod(&client, &pod, "live-1", false, &mut last).await);
+        assert!(last.contains_key("live-1"));
+        assert!(push_pod(&client, &pod, "live-1", false, &mut last).await);
+
+        let phaseless = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"uid": "live-2", "namespace": "default", "name": "p2"},
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]},
+            "status": {"message": "waiting"}});
+        assert!(push_pod(&client, &phaseless, "live-2", false, &mut last).await);
+        assert!(!last.contains_key("live-2"));
+
+        let state = api.state.lock().unwrap();
+        let requests = &state.status_requests;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "PATCH");
+        assert_eq!(requests[0].1, "/api/v1/namespaces/default/pods/p1/status");
+        assert_eq!(requests[0].2["metadata"]["uid"], "live-1");
+        assert!(requests[0].2["status"].get("phase").is_none());
+        assert_eq!(
+            requests[0].2["status"]["conditions"][0]["type"],
+            "PodScheduled"
+        );
     }
 
     // A recreated manifest (new uid) collides with its terminating stale mirror:
