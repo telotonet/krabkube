@@ -94,10 +94,7 @@ pub fn sync_all(store: &MemStore) {
     let mut live = HashSet::new();
     for (_, svc) in &svcs {
         let sel = &svc["spec"]["selector"];
-        if sel.as_object().is_none_or(|m| m.is_empty())
-            || s(svc, "/spec/type") == "ExternalName"
-            || terminating(svc)
-        {
+        if sel.as_object().is_none_or(|m| m.is_empty()) || s(svc, "/spec/type") == "ExternalName" {
             continue;
         }
         let key = format!("endpoints/{}/{}", ns(svc), name(svc));
@@ -201,6 +198,40 @@ mod tests {
         let rv = st.rev();
         sync_all(&st);
         assert_eq!(st.rev(), rv);
+        util::delete(&st, "services/default/web");
+        sync_all(&st);
+        assert!(st.get("endpoints/default/web").is_none());
+    }
+
+    #[test]
+    fn endpoints_survive_their_terminating_service() {
+        let st = MemStore::new(1 << 22, 256);
+        util::create(
+            &st,
+            "services/default/web",
+            json!({"metadata": {"name": "web", "namespace": "default"},
+            "spec": {"selector": {"app": "web"}, "ports": [{"port": 80, "targetPort": 8080}]}}),
+        );
+        util::create(
+            &st,
+            "pods/default/a",
+            json!({"metadata": {"name": "a", "namespace": "default", "labels": {"app": "web"}}, "spec": {}}),
+        );
+        mark_ready(&st, "pods/default/a", true);
+        sync_all(&st);
+        assert_eq!(
+            util::get(&st, "endpoints/default/web").unwrap()["subsets"][0]["addresses"][0]["ip"],
+            "10.0.0.1"
+        );
+        util::update(&st, "services/default/web", |sv| {
+            sv["metadata"]["deletionTimestamp"] = json!("2026-12-17T00:00:00Z");
+            true
+        });
+        sync_all(&st);
+        assert_eq!(
+            util::get(&st, "endpoints/default/web").unwrap()["subsets"][0]["addresses"][0]["ip"],
+            "10.0.0.1"
+        );
         util::delete(&st, "services/default/web");
         sync_all(&st);
         assert!(st.get("endpoints/default/web").is_none());

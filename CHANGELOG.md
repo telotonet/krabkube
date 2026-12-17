@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The endpoints controller keeps a terminating Service's Endpoints until the
+  Service object itself is gone, as upstream does. A Service stuck with
+  finalizers no longer drops its backends the moment deletion starts.
 - The standalone deployment controller now settles the `Progressing`
   condition to `False` with reason `NewReplicaSetAvailable` once the rollout
   has fully progressed, as upstream does. It stays `True` only while the
