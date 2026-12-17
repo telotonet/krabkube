@@ -66,6 +66,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The static Pod config hash now covers the Pod spec, like kubelet's
+  `hashConfig`, instead of the raw manifest bytes. Editing a comment, the key
+  order, the whitespace, the file format or the manifest's own status block
+  no longer recreates the Pod and no longer resets its published status.
+  Mirrors published with the older whole-file hash are adopted unchanged and
+  move to the spec hash at their first real spec edit.
 - Static mirror Pods no longer keep a dangling owner after the agent
   re-registers its Node. The node object can be deleted and recreated under
   the same name (for example by the node lifecycle controller after a long

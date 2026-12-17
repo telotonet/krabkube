@@ -246,6 +246,8 @@ fn mirror_body(pod: &Value, node: &str, node_uid: &str) -> Value {
 /// our own manifests at the current content hash are adopted by store key,
 /// everything else wearing the mirror annotation or taking a manifest's name
 /// is reclaimed, as kubelet does when an API Pod collides with a static Pod.
+/// A mirror published under the raw-byte hash an older agent computed for the
+/// same file content is adopted too, until a spec edit recreates it.
 /// A mirror at a stale hash is not adopted here: ensure_mirror recreates it.
 fn classify_mirrors(
     live: &BTreeMap<String, Value>,
@@ -267,7 +269,7 @@ fn classify_mirrors(
             continue;
         }
         match live.get(&key).filter(|p| uid(p) == claimed) {
-            Some(p) if s(it, static_pods::MIRROR_HASH_PTR) == static_pods::static_hash(p) => {
+            Some(p) if static_pods::hash_matches(p, s(it, static_pods::MIRROR_HASH_PTR)) => {
                 owns.insert(key, it.clone());
             }
             _ => doomed.push(it.clone()),
@@ -331,7 +333,7 @@ async fn ensure_mirror(
     }
     if static_pods::mirror_uid(&cur) == uid(pod)
         && s(&cur, "/spec/nodeName") == node
-        && s(&cur, static_pods::MIRROR_HASH_PTR) == static_pods::static_hash(pod)
+        && static_pods::hash_matches(pod, s(&cur, static_pods::MIRROR_HASH_PTR))
     {
         return Ok(Some(uid(&cur).to_string()));
     }
@@ -849,7 +851,8 @@ mod tests {
             "metadata": {"name": "a", "namespace": "kube-system", "uid": uid,
                 "labels": {"app": "a"},
                 "annotations": {"owner": "ops", "krab.io/source": "static",
-                    "krab.io/static-hash": "h", "krab.io/static-path": "/etc/krab/a.yaml"}},
+                    "krab.io/static-hash": "h", "krab.io/static-hash-raw": "r",
+                    "krab.io/static-path": "/etc/krab/a.yaml"}},
             "spec": {"nodeName": "node-a", "containers": [{"name": "c", "image": image}],
                 "volumes": [{"name": "data", "hostPath": {"path": "/srv/data"}}]}})
     }
@@ -948,6 +951,28 @@ mod tests {
             .map(|p| format!("{}/{}", ns(p), name(p)))
             .collect();
         assert_eq!(dead, ["default/gone", "kube-system/a", "default/edit"]);
+    }
+
+    #[test]
+    fn a_mirror_published_under_the_legacy_raw_hash_is_still_adopted() {
+        let live: BTreeMap<String, Value> =
+            [("pods/kube-system/a".to_string(), static_pod("s-uid", "b"))]
+                .into_iter()
+                .collect();
+        let mirror = |uid: &str, hash: &str| {
+            json!({"metadata": {"name": "a", "namespace": "kube-system", "uid": uid,
+                "annotations": {"kubernetes.io/config.mirror": "s-uid",
+                    "kubernetes.io/config.hash": hash}},
+                "spec": {"nodeName": "node-a"}})
+        };
+        // an agent before the spec hash published the raw file bytes hash
+        let (owns, doomed) = classify_mirrors(&live, &[mirror("api-raw", "r")], "node-a");
+        assert_eq!(owns.get("pods/kube-system/a").map(uid), Some("api-raw"));
+        assert!(doomed.is_empty());
+        // the hash of different file content is still reclaimed
+        let (owns, doomed) = classify_mirrors(&live, &[mirror("api-x", "r2")], "node-a");
+        assert!(owns.is_empty());
+        assert_eq!(doomed.iter().map(uid).collect::<Vec<_>>(), ["api-x"]);
     }
 
     #[derive(Clone)]

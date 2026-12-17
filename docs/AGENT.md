@@ -414,9 +414,12 @@ stays in use.
 
 Run `krab agent --static-pods DIR`: every `*.yaml`, `*.yml` or `*.json` file in
 the directory holds one `v1/Pod` manifest, and the Pod runs on this node without
-the API server being involved, like kubelet static Pods. Editing a file
-recreates the Pod through the regular spec-hash path, deleting it stops the
-Pod. Manifests may be up to 1 MiB. An oversized or malformed file is reported
+the API server being involved, like kubelet static Pods. Editing the Pod spec in
+a file recreates the Pod; comments, key order, whitespace and the manifest's own
+status block do not, because the config hash covers the spec, as kubelet's does.
+A mirror published with the older whole-file hash is adopted unchanged and
+switches to the spec hash at its first real spec edit. Deleting the file stops
+the Pod. Manifests may be up to 1 MiB. An oversized or malformed file is reported
 without blocking other manifests, and an existing Pod keeps its last valid
 manifest. The uid is derived from the node name, the namespace/name and the
 file path, so restarts adopt the running containers. `restartPolicy: Never` is

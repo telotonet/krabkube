@@ -13,6 +13,7 @@ use krab_store::MemStore;
 pub const STATIC_SOURCE: &str = "static";
 const SOURCE_PTR: &str = "/metadata/annotations/krab.io~1source";
 const HASH_PTR: &str = "/metadata/annotations/krab.io~1static-hash";
+const HASH_RAW_PTR: &str = "/metadata/annotations/krab.io~1static-hash-raw";
 const PATH_PTR: &str = "/metadata/annotations/krab.io~1static-path";
 const SCAN_EVERY: Duration = Duration::from_secs(2);
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -22,6 +23,7 @@ pub struct StaticPod {
     pub path: PathBuf,
     pub uid: String,
     pub hash: u128,
+    pub raw_hash: u128,
     pub pod: Value,
 }
 
@@ -39,6 +41,46 @@ fn fnv1a128(bytes: &[u8]) -> u128 {
         h = h.wrapping_mul(PRIME);
     }
     h
+}
+
+/// The content hash kubelet's `hashConfig` counterpart: FNV-1a over the JSON
+/// encoding of the Pod spec with object keys sorted, so comments, key order,
+/// whitespace, the file format and the manifest's own status block leave it
+/// alone and only a real spec edit moves it.
+fn content_hash(pod: &Value) -> u128 {
+    let mut buf = Vec::new();
+    write_canonical(&pod["spec"], &mut buf);
+    fnv1a128(&buf)
+}
+
+fn write_canonical(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            out.push(b'{');
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend(serde_json::to_vec(key).unwrap_or_default());
+                out.push(b':');
+                write_canonical(&map[*key], out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(b']');
+        }
+        other => out.extend(serde_json::to_vec(other).unwrap_or_default()),
+    }
 }
 
 fn uuid_from(h: u128) -> String {
@@ -157,7 +199,8 @@ fn load_one(path: &Path, node_name: &str) -> Result<StaticPod, String> {
             n.to_string()
         }
     };
-    let hash = fnv1a128(&raw);
+    let hash = content_hash(&pod);
+    let raw_hash = fnv1a128(&raw);
     let name = pod["metadata"]["name"]
         .as_str()
         .unwrap_or_default()
@@ -172,6 +215,7 @@ fn load_one(path: &Path, node_name: &str) -> Result<StaticPod, String> {
         path: path.to_path_buf(),
         uid,
         hash,
+        raw_hash,
         pod,
     })
 }
@@ -224,10 +268,24 @@ pub const MIRROR_UID_PTR: &str = "/metadata/annotations/kubernetes.io~1config.mi
 pub const MIRROR_SOURCE_PTR: &str = "/metadata/annotations/kubernetes.io~1config.source";
 pub const MIRROR_HASH_PTR: &str = "/metadata/annotations/kubernetes.io~1config.hash";
 
-/// The content hash of the manifest file, carried by the store object and
+/// The content hash of the manifest's spec, carried by the store object and
 /// published on the mirror Pod as `kubernetes.io/config.hash`.
 pub fn static_hash(pod: &Value) -> &str {
     util::s(pod, HASH_PTR)
+}
+
+/// The manifest's hash over the raw file bytes, computed by agents before the
+/// spec became the hash input. A mirror published with it is still adopted.
+pub fn static_hash_raw(pod: &Value) -> &str {
+    util::s(pod, HASH_RAW_PTR)
+}
+
+/// True when `kubernetes.io/config.hash` on a mirror was issued by this very
+/// manifest: either its current spec hash or the raw-byte hash an older agent
+/// published for the file as it stands now. A real spec edit moves both, so a
+/// mirror from before the spec hash still gets adopted until its first edit.
+pub fn hash_matches(live: &Value, published: &str) -> bool {
+    published == static_hash(live) || published == static_hash_raw(live)
 }
 
 /// True for API-side mirror Pods. kubelet and krab both mark mirrors with
@@ -256,6 +314,10 @@ fn stamp(sp: &StaticPod) -> Value {
     a.insert(
         "krab.io/static-hash".into(),
         json!(format!("{:032x}", sp.hash)),
+    );
+    a.insert(
+        "krab.io/static-hash-raw".into(),
+        json!(format!("{:032x}", sp.raw_hash)),
     );
     a.insert(
         "krab.io/static-path".into(),
@@ -496,6 +558,90 @@ mod tests {
     }
 
     #[test]
+    fn spec_edits_move_the_hash_and_formatting_edits_do_not() {
+        let d = tmp("hash-style");
+        let p = write(
+            &d,
+            "x.yaml",
+            &serde_norway::to_string(&good_pod("x")).unwrap(),
+        );
+        let (pods, _) = load_static_pods(&d, "node-a");
+        let h1 = pods[0].hash;
+        fs::write(
+            &p,
+            "# tuned by ops\napiVersion: v1\nspec:\n  containers:\n  - image: busybox:1.37 \n    name: c\nkind: Pod\nmetadata:\n  name: x\nstatus:\n  phase: Running\n",
+        )
+        .unwrap();
+        let (pods, _) = load_static_pods(&d, "node-a");
+        assert_eq!(
+            h1, pods[0].hash,
+            "a comment and layout-only edit must not recreate the Pod"
+        );
+        fs::write(
+            &p,
+            serde_json::to_string(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "x"},
+                "spec": {"containers": [{"name": "c", "image": "alpine:3"}]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (pods, _) = load_static_pods(&d, "node-a");
+        assert_ne!(h1, pods[0].hash, "a spec edit must move the hash");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_comment_edit_leaves_the_store_object_untouched() {
+        let d = tmp("hash-store");
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&good_pod("a")).unwrap(),
+        );
+        let store = MemStore::new(1 << 22, 1024);
+        assert!(sync_store(&store, &d, "node-a").is_empty());
+        let before = util::get(&store, "pods/default/a").unwrap();
+        assert_eq!(
+            util::s(&before, HASH_RAW_PTR).len(),
+            32,
+            "the raw-file hash is carried for mirrors an older agent published"
+        );
+        write(
+            &d,
+            "a.yaml",
+            "# ops notes\nstatus:\n  phase: Running\napiVersion: v1\nkind: Pod\nmetadata:\n  name: a\nspec:\n  containers:\n  - image: busybox:1.37\n    name: c\n",
+        );
+        assert!(sync_store(&store, &d, "node-a").is_empty());
+        assert_eq!(
+            util::get(&store, "pods/default/a").unwrap(),
+            before,
+            "a comment edit must not touch the store object"
+        );
+        write(
+            &d,
+            "a.yaml",
+            &serde_norway::to_string(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "a"},
+                "spec": {"containers": [{"name": "c", "image": "alpine:3"}]}
+            }))
+            .unwrap(),
+        );
+        assert!(sync_store(&store, &d, "node-a").is_empty());
+        let after = util::get(&store, "pods/default/a").unwrap();
+        assert_ne!(util::s(&after, HASH_PTR), util::s(&before, HASH_PTR));
+        assert_ne!(
+            util::s(&after, HASH_RAW_PTR),
+            util::s(&before, HASH_RAW_PTR)
+        );
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn oversized_manifest_preserves_the_last_valid_pod_without_blocking_others() {
         let d = tmp("manifest-limit");
         let mut body = serde_json::to_string(&good_pod("a")).unwrap();
@@ -522,7 +668,11 @@ mod tests {
         assert!(sync_store(&store, &d, "node-a").is_empty());
         let recovered = util::get(&store, "pods/default/a").unwrap();
         assert_eq!(util::uid(&recovered), util::uid(&previous));
-        assert_ne!(static_hash(&recovered), static_hash(&previous));
+        assert_eq!(
+            static_hash(&recovered),
+            static_hash(&previous),
+            "dropping the padding must not recreate the Pod"
+        );
         fs::remove_dir_all(d).unwrap();
     }
 
