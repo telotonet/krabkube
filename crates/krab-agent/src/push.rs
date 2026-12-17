@@ -201,11 +201,12 @@ async fn push_event(c: &Client, ev: &Value, node: &str, posted: &mut HashSet<Str
     }
 }
 
-/// The API-side copy of a static Pod, as kubelet publishes it: the manifest
+/// The node ownerReference a mirror carries: one entry, controller set.
 fn node_owner(node: &str, node_uid: &str) -> Value {
     json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": node_uid, "controller": true}])
 }
 
+/// The API-side copy of a static Pod, as kubelet publishes it: the manifest
 /// spec, the node as owner and the kubernetes.io/config annotations. Internal
 /// krab.io state stays out of the API object.
 fn mirror_body(pod: &Value, node: &str, node_uid: &str) -> Value {
@@ -443,7 +444,7 @@ async fn sync_mirrors(
                     let item = format!("/api/v1/namespaces/{}/pods/{}", ns(api), name(api));
                     let body =
                         json!({"metadata": {"ownerReferences": node_owner(node, &node_uid)}});
-                    match c.patch(&item, MERGE, &body).await {
+                    match c.patch(&item, "application/merge-patch+json", &body).await {
                         Ok((200, _)) => eprintln!(
                             "krab-agent: static mirror {key}: the owner node object was recreated, repointing it to uid {node_uid}"
                         ),
@@ -937,7 +938,7 @@ mod tests {
         conflicts: usize,
         created_after: Option<f64>,
         status_patched: bool,
-        owner_patches: Vec<Value>,
+        owner_patches: Vec<(String, Value)>,
         event_codes: &'static [u16],
         event_requests: Vec<(String, String, Value)>,
     }
@@ -992,6 +993,12 @@ mod tests {
         use http_body_util::BodyExt;
         let method = req.method().to_string();
         let path = req.uri().path().to_string();
+        let ctype = req
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
         let mut body = Value::Null;
         if let Ok(collected) = req.into_body().collect().await {
             let mut buf = collected.aggregate();
@@ -1049,7 +1056,7 @@ mod tests {
                 Ok(json_response(200, &st.old.clone()))
             }
             ("PATCH", "/api/v1/namespaces/default/pods/p1") => {
-                st.owner_patches.push(body.clone());
+                st.owner_patches.push((ctype, body.clone()));
                 st.old["metadata"]["ownerReferences"] = body["metadata"]["ownerReferences"].clone();
                 Ok(json_response(200, &st.old.clone()))
             }
@@ -1348,7 +1355,13 @@ mod tests {
             1,
             "the owner is fixed once the object carries the live uid"
         );
-        let ref_uid = &st.owner_patches[0]["metadata"]["ownerReferences"][0];
+        let ref_uid = &st.owner_patches[0].1["metadata"]["ownerReferences"][0];
+        assert_eq!(
+            st.owner_patches[0].0.as_str(),
+            "application/merge-patch+json",
+            "ownerReferences is merge/uid-keyed on real servers: a strategic \
+             patch would append beside the dangling ref and yield two controllers"
+        );
         assert_eq!(ref_uid["kind"], "Node");
         assert_eq!(ref_uid["name"], "n1");
         assert_eq!(ref_uid["uid"], "node-live");
