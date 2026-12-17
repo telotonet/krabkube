@@ -77,6 +77,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The kubelet API no longer trusts the CA that verifies the API server as a
+  fallback client CA when `--client-ca` is not passed and the
+  `extension-apiserver-authentication` ConfigMap cannot be read. On clusters
+  where those CAs differ, any certificate signed by that CA (serving ones
+  included) could authenticate to the node as a subject its holder picked.
+  The agent now trusts only the CA named by `--client-ca` or by the
+  ConfigMap; with neither readable the kubelet API serves bearer tokens only
+  until a source answers. `deploy/cluster/krab-agent-rbac.yaml` grants the
+  nodes group `get` on that one ConfigMap.
 - Before the agent installs a client certificate, at join and at every
   renewal, it checks the certificate's subject CN and refuses one signed for
   another identity than its own `system:node:<name>`. A misconfigured CSR

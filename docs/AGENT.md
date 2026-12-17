@@ -14,7 +14,7 @@ Agent RSS (without youki and containers): 5 to 6 MiB idle, about 7 MiB with 20 p
 ## Cluster side
 1. `kube-controller-manager` with `--allocate-node-cidrs` and `--cluster-cidr` (kubeadm does it with `podSubnet`, k3s by default). The agent reads the pod CIDR from `Node.spec`.
 2. Bootstrap token and RBAC (kubeadm already has them): token `[a-z0-9]{6}.[a-z0-9]{16}`, `enable-bootstrap-token-auth` on the apiserver, the token group bound to `system:node-bootstrapper` and `system:certificates.k8s.io:certificatesigningrequests:nodeclient`, group `system:nodes` bound to `...:selfnodeclient` for rotation.
-3. A ClusterRole with `list/watch` on `nodes` and `endpointslices.discovery.k8s.io` for the nodes group, otherwise the Node authorizer answers 403 for WireGuard and ClusterIP lists: `kubectl apply -f deploy/cluster/krab-agent-rbac.yaml`.
+3. `kubectl apply -f deploy/cluster/krab-agent-rbac.yaml`: a ClusterRole with `list/watch` on `nodes` and `endpointslices.discovery.k8s.io` for the nodes group, otherwise the Node authorizer answers 403 for WireGuard and ClusterIP lists, and a Role giving the nodes group `get` on the `extension-apiserver-authentication` ConfigMap, which carries the client CA for the kubelet API (see Tokens and certificates).
 4. Keep `kube-proxy` off krab nodes (the agent labels the node `krab.io/agent=true`): `sh deploy/cluster/exclude-kube-proxy.sh`.
 5. Approve the node's `kubernetes.io/kubelet-serving` CSR, as with kubelet `serverTLSBootstrap`: `sh deploy/cluster/approve-serving-csr.sh <node>` approves only a pending CSR requested by that node whose subject and SANs (node name and InternalIP) match the node. Until then the kubelet API uses a self-signed certificate the apiserver rejects: pods run, logs/exec/top do not work.
 6. k3s only: `--kube-apiserver-arg enable-bootstrap-token-auth=true`, pass the client CA (`server/tls/client-ca.crt`) with `--client-ca`, and `--egress-selector-mode=disabled` (k3s tunnels to nodes through its own agent otherwise).
@@ -63,6 +63,7 @@ tables.
 - After joining, `/etc/krab/join-token` can be deleted: while the client certificate is valid the token is not read. You need a new token only if the certificate expired while the agent was down.
 - The `system:node:<name>` certificate and key live in `/var/lib/krab-agent/pki` (0600) next to `kubeconfig`. The agent renews it at 80% of its lifetime with a CSR signed by the current certificate; no restart needed. Before installing an issued certificate, at join and at each renewal, the agent checks that its subject CN is its own `system:node:<name>` and refuses any other identity.
 - Do not copy an admin kubeconfig to the node: `system:node` rights plus item 3 are enough.
+- The kubelet API verifies client certificates against the client CA from `--client-ca` or from the `extension-apiserver-authentication` ConfigMap. It never falls back to the CA that verifies the API server: where those CAs differ, that CA's other certificates (serving ones included) would otherwise authenticate as any subject their holder picked. With neither source readable the kubelet API serves bearer tokens only; the agent re-reads the source every 60 s and turns client certificates on as soon as it answers.
 
 ## Move a kubeadm worker
 

@@ -572,6 +572,16 @@ async fn stats_summary<R: Runtime + Clone>(cx: &Ctx<R>) -> Value {
     })
 }
 
+/// Picks the client CA for the kubelet API: the explicit file first, then the
+/// extension-apiserver-authentication ConfigMap. When neither answers, nothing
+/// is trusted: the cluster CA that verifies the API server may be a different
+/// CA whose certificates (serving ones included) must not become client
+/// identities with a subject the holder picked. The refresh task installs the
+/// CA as soon as a source answers.
+async fn initial_client_ca(client: &Client, file: Option<&Path>) -> String {
+    client_ca(client, file).await.unwrap_or_default()
+}
+
 async fn client_ca(client: &Client, file: Option<&Path>) -> Option<String> {
     if let Some(f) = file {
         return std::fs::read_to_string(f).ok();
@@ -771,16 +781,13 @@ pub async fn run<R: Runtime + Clone>(
     let sans = vec![opts.node_ip.clone(), opts.node_name.clone()];
     let (cert, key) =
         csr::self_signed_serving(&opts.node_name, &sans).map_err(|e| e.to_string())?;
-    let ca = match client_ca(&client, opts.client_ca.as_deref()).await {
-        Some(c) => c,
-        None => client.ca_pem(),
-    };
+    let ca = initial_client_ca(&client, opts.client_ca.as_deref()).await;
     if let Err(e) = std::fs::create_dir_all(&opts.serving_dir) {
         return Err(format!("serving dir {}: {e}", opts.serving_dir.display()));
     }
     if ca.is_empty() {
         eprintln!(
-            "krab-agent: cluster client CA unavailable, client certificates are not accepted (bearer tokens only)"
+            "krab-agent: kubelet api client CA unavailable (--client-ca, extension-apiserver-authentication ConfigMap), client certificates are not accepted (bearer tokens only)"
         );
     }
     let acceptor = Arc::new(Mutex::new(
@@ -1031,6 +1038,38 @@ mod tests {
         assert!(token_key("x").bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
+    #[tokio::test]
+    async fn no_client_ca_source_never_falls_back_to_the_cluster_ca() {
+        let (_dir, cx, _api) = ctx().await;
+        assert!(
+            !cx.client.ca_pem().is_empty(),
+            "the fixture must carry a cluster CA, the way a joined node does"
+        );
+        assert_eq!(initial_client_ca(&cx.client, None).await, "");
+    }
+
+    #[tokio::test]
+    async fn the_extension_config_map_supplies_the_client_ca() {
+        let (dir, cx, api) = ctx().await;
+        let other = krab_tls::pki::ensure(&dir.path().join("split"), "split", &[]).unwrap();
+        assert_ne!(other.ca_cert_pem, cx.client.ca_pem());
+        *api.client_ca.lock().unwrap() = Some(other.ca_cert_pem.clone());
+        assert_eq!(initial_client_ca(&cx.client, None).await, other.ca_cert_pem);
+    }
+
+    #[tokio::test]
+    async fn the_client_ca_file_wins_over_the_config_map() {
+        let (dir, cx, api) = ctx().await;
+        let other = krab_tls::pki::ensure(&dir.path().join("split"), "split", &[]).unwrap();
+        *api.client_ca.lock().unwrap() = Some(other.ca_cert_pem);
+        let file = dir.path().join("client-ca.pem");
+        std::fs::write(&file, cx.client.ca_pem()).unwrap();
+        assert_eq!(
+            initial_client_ca(&cx.client, Some(&file)).await,
+            std::fs::read_to_string(&file).unwrap()
+        );
+    }
+
     #[derive(Clone)]
     struct Rt;
 
@@ -1057,6 +1096,7 @@ mod tests {
     struct Api {
         posts: Arc<AtomicUsize>,
         fail: Arc<AtomicBool>,
+        client_ca: Arc<Mutex<Option<String>>>,
     }
 
     fn json_response(
@@ -1077,12 +1117,26 @@ mod tests {
         req: hyper::Request<hyper::body::Incoming>,
     ) -> std::io::Result<hyper::Response<http_body_util::Full<bytes::Bytes>>> {
         use http_body_util::BodyExt;
+        let is_ca_request = req.method() == hyper::Method::GET
+            && req.uri().path()
+                == "/api/v1/namespaces/kube-system/configmaps/extension-apiserver-authentication";
         let mut body = Vec::new();
         if let Ok(collected) = req.into_body().collect().await {
             use bytes::Buf;
             let mut buf = collected.aggregate();
             body.resize(buf.remaining(), 0);
             buf.copy_to_slice(&mut body);
+        }
+        if is_ca_request {
+            return match api
+                .client_ca
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                Some(ca) => Ok(json_response(200, &json!({"data": {"client-ca-file": ca}}))),
+                None => Ok(json_response(404, &json!({"kind": "Status", "code": 404}))),
+            };
         }
         api.posts.fetch_add(1, Ordering::SeqCst);
         if api.fail.load(Ordering::SeqCst) {
@@ -1132,6 +1186,7 @@ mod tests {
         let api = Api {
             posts: Arc::new(AtomicUsize::new(0)),
             fail: Arc::new(AtomicBool::new(false)),
+            client_ca: Arc::new(Mutex::new(None)),
         };
         tokio::spawn(serve_token_api(listener, acceptor, api.clone()));
         std::fs::write(dir.path().join("ca-test.pem"), pki.ca_cert_pem.as_bytes()).unwrap();
