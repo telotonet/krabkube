@@ -440,6 +440,24 @@ covers the whole manifest: krab lets the labels and annotations follow the
 file in place and republishes the mirror copy in the API, so selectors and
 readers see the change without waiting for a spec edit.
 
+The derived uid is the Pod's identity: the manifest's own `metadata.uid` is
+ignored, so rewriting the manifest with a different uid does not restart or
+recreate the Pod.
+The uid moves only with the file path or the node name — renaming or moving
+the manifest file, or restarting the agent with another `--node-name`,
+recreates the Pod with fresh containers and a fresh volume directory, while
+kubelet derives the uid from the content and would not restart on a rename.
+Resetting a terminal Pod keeps the uid: a spec edit while the Pod reads
+Failed or Succeeded resets it in place, so the volume directory and its
+emptyDir contents carry over, and the reset Pod can adopt the previous
+incarnation's exited containers and report them terminated for a round
+before starting the new ones; kubelet would hand the recreated Pod a fresh
+uid and fresh volumes. Containers are matched to the Pod by their
+`krab.io/*` labels, not by runtime names: a container relabelled onto a
+live Pod by hand is neither adopted nor collected while that Pod keeps
+running, and is only stopped when the Pod goes away, so relabelling
+containers outside the agent is not supported.
+
 While the API is reachable each static Pod appears as a mirror Pod: the same
 namespace and name, `kubernetes.io/config.source=file`,
 `kubernetes.io/config.mirror` (the static uid) and `kubernetes.io/config.hash`
