@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When the agent cannot delete its bootstrap token or bootstrap kubeconfig
+  after the client certificate is issued, it now says so in its log and names
+  the file instead of staying silent: while the token is still valid, a reader
+  of that file can request a client certificate, so the operator can remove it.
 - The kubelet API no longer trusts the CA that verifies the API server as a
   fallback client CA when `--client-ca` is not passed and the
   `extension-apiserver-authentication` ConfigMap cannot be read. On clusters

@@ -280,6 +280,17 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     crate::kubelet_api::write_private(path, data).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn remove_bootstrap(path: &Path) -> Option<String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!(
+            "krab: {} did not go away after the certificate was issued: {e}; while the bootstrap token is still valid a reader of this file can request a client certificate, so delete the file by hand",
+            path.display()
+        )),
+    }
+}
+
 fn kubeconfig_text(server: &str, ca: &str, user: &str) -> String {
     format!(
         "apiVersion: v1\nkind: Config\nclusters:\n- name: krab\n  cluster:\n    server: {server}\n    certificate-authority-data: {}\ncontexts:\n- name: krab\n  context:\n    cluster: krab\n    user: node\ncurrent-context: krab\nusers:\n- name: node\n  user:\n{user}",
@@ -405,8 +416,11 @@ pub async fn join(o: &JoinOpts) -> Result<PathBuf, String> {
         write_final(&o.dir, &o.server, &ca)
     }
     .await;
-    let _ = std::fs::remove_file(&token_file);
-    let _ = std::fs::remove_file(&boot);
+    for artifact in [&token_file, &boot] {
+        if let Some(warning) = remove_bootstrap(artifact) {
+            eprintln!("{warning}");
+        }
+    }
     path
 }
 
@@ -461,6 +475,23 @@ pub async fn rotate_loop(kubeconfig: PathBuf, node: String, dir: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_cleanup_reports_artifacts_that_stayed_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let issued = d.path().join("bootstrap-token");
+        write_private(&issued, b"abcdef.0123456789abcdef").unwrap();
+        assert_eq!(remove_bootstrap(&issued), None);
+        assert!(!issued.exists());
+        assert_eq!(remove_bootstrap(&issued), None);
+        let stuck = d.path().join("bootstrap-kubeconfig");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("held"), b"x").unwrap();
+        let warning = remove_bootstrap(&stuck).unwrap();
+        assert!(warning.contains(&stuck.display().to_string()));
+        assert!(warning.contains("delete the file by hand"));
+        assert!(stuck.exists());
+    }
 
     #[test]
     fn parses_inputs() {
