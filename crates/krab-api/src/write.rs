@@ -747,15 +747,19 @@ fn compose(
     }
     match sub {
         Sub::Status => {
+            let Some(st) = new.get("status").filter(|v| !v.is_null()) else {
+                return Err(invalid(
+                    def,
+                    name,
+                    vec![(
+                        "status".into(),
+                        "Required value: a status must be provided on the status subresource"
+                            .into(),
+                    )],
+                ));
+            };
             let mut res = old.clone();
-            match new.get_mut("status").map(Value::take) {
-                Some(st) if !st.is_null() => res["status"] = st,
-                _ => {
-                    if let Some(o) = res.as_object_mut() {
-                        o.remove("status");
-                    }
-                }
-            }
+            res["status"] = st.clone();
             Ok(res)
         }
         Sub::Scale => {
@@ -1626,6 +1630,104 @@ mod tests {
         assert_eq!(v["spec"]["ipFamilyPolicy"], "SingleStack");
         let o = json!({"metadata": {"name": "t"}, "spec": {"ports": [{"port": 80}], "ipFamilyPolicy": "PreferDualStack", "clusterIPs": ["fd00:10:96::beef"]}});
         create(&st, d, Some("d"), o, &dual_opts()).unwrap();
+    }
+
+    #[test]
+    fn status_writes_never_strip_a_live_status() {
+        let st = store();
+        let d = find("", "v1", "pods").unwrap();
+        let o = json!({"metadata": {"name": "p"}, "spec": {"containers": [{"name": "c", "image": "app:1"}]}});
+        create(&st, d, Some("d"), o, &Opts::default()).unwrap();
+        let (_, b) = update(
+            &st,
+            d,
+            Some("d"),
+            "p",
+            Sub::Status,
+            json!({"status": {"phase": "Failed"}}),
+            &Opts::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["status"]["phase"], "Failed");
+        let key = d.key(Some("d"), "p");
+        let stored = || -> Value { serde_json::from_slice(&st.get(&key).unwrap()).unwrap() };
+        assert_eq!(stored()["status"]["phase"], "Failed");
+
+        let mut stripped = stored();
+        stripped.as_object_mut().unwrap().remove("status");
+        assert_eq!(
+            update(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Status,
+                stripped,
+                &Opts::default()
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
+        let mut nul = stored();
+        nul["status"] = Value::Null;
+        assert_eq!(
+            update(&st, d, Some("d"), "p", Sub::Status, nul, &Opts::default())
+                .unwrap_err()
+                .code,
+            422
+        );
+        assert_eq!(
+            patch(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Status,
+                "application/merge-patch+json",
+                json!({"status": null}).to_string().as_bytes(),
+                &Opts::default(),
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
+        assert_eq!(
+            patch(
+                &st,
+                d,
+                Some("d"),
+                "p",
+                Sub::Status,
+                "application/json-patch+json",
+                json!([{"op": "remove", "path": "/status"}])
+                    .to_string()
+                    .as_bytes(),
+                &Opts::default(),
+            )
+            .unwrap_err()
+            .code,
+            422
+        );
+        assert_eq!(stored()["status"]["phase"], "Failed");
+
+        let (_, b) = patch(
+            &st,
+            d,
+            Some("d"),
+            "p",
+            Sub::Status,
+            "application/merge-patch+json",
+            json!({"metadata": {"labels": {"seen": "yes"}}})
+                .to_string()
+                .as_bytes(),
+            &Opts::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["status"]["phase"], "Failed");
+        assert_eq!(stored()["status"]["phase"], "Failed");
     }
 
     #[test]

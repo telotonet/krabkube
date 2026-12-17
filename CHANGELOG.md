@@ -66,6 +66,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A write to a `.../status` subresource no longer erases the stored status
+  when the request body omits `status` or sends it as `null`; such a request
+  is rejected with a `422` naming `status`. A wiped status could make a
+  finished Pod start again, and no real client sends a status update that
+  carries no status.
 - A Pod created against a claim whose deletion is in flight is now rejected
   on `krab serve` with `persistentvolumeclaim "x" is being deleted`: the
   claim record survives until krab sees that no Pod uses it, so a Pod let in
