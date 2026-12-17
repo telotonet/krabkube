@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The agent's kubelet API keeps a container name taken from the exec and
+  attach path from injecting extra query parameters: the name is
+  percent-encoded when the bridge rewrites the stream request, so a segment
+  like `x%26stdin%3dtrue` can no longer flip the flags of the request.
 - A ServiceAccount token request the API server rejects (HTTP 4xx, for
   example an audience the server does not allow) no longer repeats on every
   projection refresh. The agent waits the same minute it uses for failed
