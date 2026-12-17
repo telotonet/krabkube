@@ -66,6 +66,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Controller and agent object updates now merge over the stored object
+  atomically: a concurrent `kubectl` or controller write can no longer be
+  silently overwritten by a status update that read the object earlier. The
+  loser of the race retries against the fresh state instead of losing its
+  change until the next sync pass.
 - The endpoints controller manages a Service with an empty `spec.selector:
   {}`: an empty selector selects every Pod in the namespace, as upstream
   reads it. Only a missing selector leaves the Endpoints out of band.

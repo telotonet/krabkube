@@ -285,37 +285,34 @@ pub fn fix_object(v: &mut Value, ptr: &str) {
 }
 
 pub fn update(store: &MemStore, key: &str, mut f: impl FnMut(&mut Value) -> bool) -> Option<Value> {
-    for _ in 0..8 {
-        let cur = store.get(key)?;
-        let mut v = parse(&cur)?;
-        if !v.is_object() {
-            return None;
-        }
-        for p in [
-            "/metadata",
-            "/metadata/labels",
-            "/metadata/annotations",
-            "/spec",
-            "/status",
-        ] {
-            fix_object(&mut v, p);
-        }
-        let spec_before = v["spec"].clone();
-        if !f(&mut v) {
-            return None;
-        }
-        if v["spec"] != spec_before && !key.starts_with("pods/") {
-            let g = v["metadata"]["generation"].as_i64().unwrap_or(1);
-            v["metadata"]["generation"] = json!(g + 1);
-        }
-        if store.get(key).as_ref() != Some(&cur) {
-            continue;
-        }
-        let rev = store.put(key, |rev| to_bytes(&v, rev));
-        v["metadata"]["resourceVersion"] = json!(rev.to_string());
-        return Some(v);
-    }
-    None
+    let mut done: Option<Value> = None;
+    store
+        .put_checked(key, |cur, rev| {
+            let cur = cur.ok_or(())?;
+            let mut v = parse(cur).filter(Value::is_object).ok_or(())?;
+            for p in [
+                "/metadata",
+                "/metadata/labels",
+                "/metadata/annotations",
+                "/spec",
+                "/status",
+            ] {
+                fix_object(&mut v, p);
+            }
+            let spec_before = v["spec"].clone();
+            if !f(&mut v) {
+                return Err(());
+            }
+            if v["spec"] != spec_before && !key.starts_with("pods/") {
+                let g = v["metadata"]["generation"].as_i64().unwrap_or(1);
+                v["metadata"]["generation"] = json!(g + 1);
+            }
+            v["metadata"]["resourceVersion"] = json!(rev.to_string());
+            done = Some(v.clone());
+            Ok(to_bytes(&v, rev))
+        })
+        .ok()?;
+    done
 }
 
 pub fn delete(store: &MemStore, key: &str) -> bool {
@@ -707,6 +704,36 @@ mod tests {
             json!(st.rev().to_string())
         );
         assert!(update(&st, "deployments/d/x", |_| false).is_none());
+    }
+
+    #[test]
+    fn concurrent_updates_keep_every_writer_change() {
+        let st = MemStore::new(1 << 22, 1024);
+        create(
+            &st,
+            "configmaps/d/cnt",
+            json!({"metadata": {"name": "cnt"}}),
+        );
+        let threads = ["a", "b", "c", "d"].map(|who| {
+            let st = st.clone();
+            std::thread::spawn(move || {
+                for _ in 0..250 {
+                    let bumped = update(&st, "configmaps/d/cnt", |o| {
+                        let cur = o["data"][who].as_i64().unwrap_or(0);
+                        o["data"][who] = json!(cur + 1);
+                        true
+                    });
+                    assert!(bumped.is_some(), "{who} update was dropped");
+                }
+            })
+        });
+        for t in threads {
+            t.join().unwrap();
+        }
+        let v = get(&st, "configmaps/d/cnt").unwrap();
+        for who in ["a", "b", "c", "d"] {
+            assert_eq!(v["data"][who], json!(250), "{who} lost updates");
+        }
     }
 
     #[test]
