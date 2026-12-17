@@ -115,6 +115,40 @@ fn admit(def: &ResDef, name: &str, o: &Value, opts: &Opts) -> Result<(), ApiErro
     }
 }
 
+fn admit_claims(
+    def: &ResDef,
+    store: &MemStore,
+    ns: Option<&str>,
+    name: &str,
+    o: &Value,
+) -> Result<(), ApiError> {
+    for v in o["spec"]["volumes"].as_array().into_iter().flatten() {
+        let claim = s(v, "/persistentVolumeClaim/claimName");
+        if claim.is_empty() {
+            continue;
+        }
+        let key = format!(
+            "persistentvolumeclaims/{}/{}",
+            ns.unwrap_or_default(),
+            claim
+        );
+        let Some(b) = store.get(&key) else {
+            continue;
+        };
+        let Ok(pvc) = serde_json::from_slice::<Value>(&b) else {
+            continue;
+        };
+        if !pvc["metadata"]["deletionTimestamp"].is_null() {
+            return Err(status::forbidden(
+                def,
+                name,
+                &format!("persistentvolumeclaim \"{claim}\" is being deleted"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_type(def: &ResDef, o: &mut Value) -> Result<(), ApiError> {
     if !o.is_object() {
         return Err(ApiError::new(
@@ -656,6 +690,9 @@ pub fn create(store: &MemStore, def: &ResDef, ns: Option<&str>, mut o: Value, op
         return Err(invalid(def, &name, errs));
     }
     admit(def, &name, &o, opts)?;
+    if def.kind == "Pod" {
+        admit_claims(def, store, ns, &name, &o)?;
+    }
     let key = def.key(ns, &name);
     if def.kind == "Service" {
         if !o.get("spec").is_some_and(Value::is_object) {
@@ -1307,6 +1344,36 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn pods_reject_a_claim_being_deleted() {
+        let st = store();
+        let d = find("", "v1", "persistentvolumeclaims").unwrap();
+        let p = find("", "v1", "pods").unwrap();
+        st.put("namespaces/e", |_| Bytes::from_static(b"{}"));
+        create(
+            &st,
+            d,
+            Some("d"),
+            json!({"metadata": {"name": "data"}, "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}}),
+            &Opts::default(),
+        )
+        .unwrap();
+        let pod = |name: &str, claim: &str| json!({"metadata": {"name": name}, "spec": {"containers": [{"name": "c", "image": "x"}], "volumes": [{"name": "v", "persistentVolumeClaim": {"claimName": claim}}]}});
+        create(&st, p, Some("d"), pod("one", "data"), &Opts::default()).unwrap();
+        delete(&st, d, Some("d"), "data", &Opts::default(), (None, None)).unwrap();
+        let e = create(&st, p, Some("d"), pod("two", "data"), &Opts::default()).unwrap_err();
+        assert_eq!(e.code, 403);
+        assert_eq!(e.reason, "Forbidden");
+        assert!(
+            e.message
+                .contains("persistentvolumeclaim \"data\" is being deleted"),
+            "{}",
+            e.message
+        );
+        create(&st, p, Some("d"), pod("three", "ghost"), &Opts::default()).unwrap();
+        create(&st, p, Some("e"), pod("four", "data"), &Opts::default()).unwrap();
     }
 
     #[test]

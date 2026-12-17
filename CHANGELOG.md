@@ -66,6 +66,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A Pod created against a claim whose deletion is in flight is now rejected
+  on `krab serve` with `persistentvolumeclaim "x" is being deleted`: the
+  claim record survives until krab sees that no Pod uses it, so a Pod let in
+  during that window could never mount it. This is the standalone pair of the
+  upstream scheduler gate. A Pod referencing a claim that is already gone
+  still starts and waits on its volume, as before.
 - A standalone claim with `spec.volumeName` set by hand now posts one
   `ProvisioningSkipped` warning event per value instead of staying `Pending`
   in silence: krab binds only volumes it provisions itself. Clearing the
