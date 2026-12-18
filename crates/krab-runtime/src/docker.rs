@@ -261,7 +261,7 @@ impl Docker {
     async fn managed_object(&self, path: &str, name: &str) -> io::Result<()> {
         let body = self.get_json(path).await?;
         let v: Value = serde_json::from_slice(&body).map_err(io::Error::other)?;
-        if name.starts_with("krab") && v["Labels"][MANAGED_LABEL].as_str() == Some("true") {
+        if guarded_object_name(name) && v["Labels"][MANAGED_LABEL].as_str() == Some("true") {
             Ok(())
         } else {
             Err(io::Error::new(
@@ -270,6 +270,10 @@ impl Docker {
             ))
         }
     }
+}
+
+fn guarded_object_name(name: &str) -> bool {
+    name == "krab" || name.starts_with(NAME_PREFIX)
 }
 
 pub fn split_image(image: &str) -> (&str, &str) {
@@ -930,6 +934,16 @@ mod tests {
             "abc%2Farchive%3Fpath%3D%2Fetc%26"
         );
         assert_eq!(enc("krab_default_p_c"), "krab_default_p_c");
+    }
+
+    #[test]
+    fn guarded_names_are_the_default_network_or_the_managed_prefix() {
+        assert!(guarded_object_name("krab"));
+        assert!(guarded_object_name("krab_default_p_c"));
+        assert!(guarded_object_name("krab_uid__ab_c"));
+        assert!(!guarded_object_name("krabnet"));
+        assert!(!guarded_object_name("krabby"));
+        assert!(!guarded_object_name("evil"));
     }
 
     #[test]

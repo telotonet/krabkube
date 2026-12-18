@@ -56,6 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `krab agent join --token TOKEN` and `krab serve --token TOKEN` now warn on
+  stderr that the value is readable in the process list while the process
+  runs. Pass `--token-file` or `KRAB_JOIN_TOKEN` to join, and `KRAB_TOKEN` to
+  serve, to keep the token out of `ps`.
 - A disrupted pod the agent finalizes before its local statuses terminate no
   longer shows containers as `running` under the `Failed` phase until the
   object is deleted: the terminal eviction status converts every unterminated
@@ -80,6 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The docker backend only treats the network named `krab` and objects with
+  the `krab_` name prefix as its own. A docker socket client could label any
+  network or volume `krab.io/managed=true` under a name like `krabnet`, and
+  agent teardown deleted or refused it by name prefix alone; now only the
+  names krab itself creates pass the guard, matching container management.
 - The WireGuard mesh no longer routes two peers whose pod CIDRs overlap:
   only the widest prefix keeps its route (an equal claim is settled by the
   peer key) and the loser is named once in the agent log. A node that

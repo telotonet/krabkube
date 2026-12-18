@@ -206,7 +206,12 @@ fn join_step(rest: &mut Vec<String>) -> PathBuf {
         (Some(f), _, _) => std::fs::read_to_string(&f)
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|e| fail(&f, e)),
-        (None, Some(t), _) => t,
+        (None, Some(t), _) => {
+            eprintln!(
+                "krab agent join: --token leaks into ps, prefer --token-file or KRAB_JOIN_TOKEN"
+            );
+            t
+        }
         (None, None, Some(t)) => t,
         _ => {
             eprintln!("krab agent join: pass --token-file FILE (or KRAB_JOIN_TOKEN)");
@@ -631,7 +636,10 @@ fn serve(args: &[String]) {
             "--listen" => cfg.listen = next_val(&mut rest, &name),
             "--encryption-key-file" => key_file = Some(next_val(&mut rest, &name)),
             "--docker-sock" => sock = next_val(&mut rest, &name),
-            "--token" => cfg.token = Some(next_val(&mut rest, &name)),
+            "--token" => {
+                eprintln!("krab serve: --token leaks into ps, prefer KRAB_TOKEN");
+                cfg.token = Some(next_val(&mut rest, &name));
+            }
             "--cgroup-root" => cfg.cgroup_root = next_val(&mut rest, &name),
             "--poll-secs" => {
                 cfg.poll_interval =
