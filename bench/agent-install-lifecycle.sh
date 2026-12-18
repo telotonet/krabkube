@@ -33,7 +33,7 @@ spec:
   terminationGracePeriodSeconds: 1
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: ["sh", "-ec", "mkdir -p /tmp/www; echo uid-check | tee /tmp/www/index.html; exec httpd -f -p 8080 -h /tmp/www"]
 EOY
   kc wait --for=condition=Ready pod/uid-check --timeout=120s >/dev/null
