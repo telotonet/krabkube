@@ -497,6 +497,44 @@ fn keep_routable(
     out
 }
 
+/// Two nodes claiming overlapping pod CIDRs split the mesh: WireGuard and
+/// the kernel both send traffic to the more specific prefix, so a node that
+/// annotates a prefix nested in another node's range would capture that
+/// node's pod traffic. Only the widest claim keeps its route; ties go to the
+/// first key. Report each loser once, until its annotation stops overlapping
+/// or the peer leaves the mesh.
+fn keep_disjoint(want: Vec<Peer>, reported: &mut BTreeSet<String>) -> Vec<Peer> {
+    let previously = std::mem::take(reported);
+    let mut order: Vec<&Peer> = want.iter().collect();
+    order.sort_by_key(|p| {
+        (
+            Subnet::parse_pod(&p.cidr).map_or(0, |s| s.prefix),
+            p.key.clone(),
+        )
+    });
+    let mut adopted: Vec<Subnet> = Vec::new();
+    let mut out = Vec::new();
+    for p in order {
+        let Ok(net) = Subnet::parse_pod(&p.cidr) else {
+            out.push(p.clone());
+            continue;
+        };
+        if adopted.iter().any(|a| a.overlaps(&net)) {
+            if reported.insert(p.key.clone()) && !previously.contains(&p.key) {
+                eprintln!(
+                    "krab-agent: wireguard: peer {} publishes pod CIDR {:?} overlapping another \
+                     peer, it stays unrouted until the node annotations stop overlapping",
+                    p.key, p.cidr
+                );
+            }
+            continue;
+        }
+        adopted.push(net);
+        out.push(p.clone());
+    }
+    out
+}
+
 pub async fn reconcile(
     iface: &str,
     want: &[Peer],
@@ -611,6 +649,7 @@ async fn mesh(
     let mut pins = load_pins(&pins_path);
     let mut warned: BTreeSet<String> = BTreeSet::new();
     let mut unroutable: BTreeSet<String> = BTreeSet::new();
+    let mut overlapping: BTreeSet<String> = BTreeSet::new();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -647,11 +686,14 @@ async fn mesh(
         {
             let _ = crate::kubelet_api::write_private(&pins_path, &text);
         }
-        let mut peers = keep_routable(
-            peers_from_nodes(&nodes, &o.node, o.port),
-            o.cluster_subnet,
-            o.local_subnet,
-            &mut unroutable,
+        let mut peers = keep_disjoint(
+            keep_routable(
+                peers_from_nodes(&nodes, &o.node, o.port),
+                o.cluster_subnet,
+                o.local_subnet,
+                &mut unroutable,
+            ),
+            &mut overlapping,
         );
         gate_v6(&mut peers, o.cluster6, o.local6);
         if let Err(e) = reconcile(&o.iface, &peers, &mut warned).await {
@@ -922,6 +964,40 @@ mod tests {
         );
         assert_eq!(kept.len(), 2);
         assert_eq!(reported, ["overlap".to_string()].into());
+    }
+
+    #[test]
+    fn overlapping_peer_cidrs_keep_the_widest_claim() {
+        let mk = |key: &str, cidr: &str| Peer {
+            key: key.into(),
+            endpoint: "10.0.0.2:51820".into(),
+            cidr: cidr.into(),
+            cidr6: String::new(),
+            src: "10.0.0.2".into(),
+        };
+        let mut reported = BTreeSet::new();
+        let kept = keep_disjoint(
+            vec![
+                mk("nested", "10.42.1.128/25"),
+                mk("claim", "10.42.1.0/24"),
+                mk("good", "10.42.9.0/24"),
+                mk("twin", "10.42.1.0/24"),
+            ],
+            &mut reported,
+        );
+        let kept_cidrs: Vec<&str> = kept.iter().map(|p| p.cidr.as_str()).collect();
+        assert_eq!(kept_cidrs, ["10.42.1.0/24", "10.42.9.0/24"]);
+        assert_eq!(reported, ["nested".to_string(), "twin".to_string()].into());
+        let kept = keep_disjoint(
+            vec![
+                mk("nested", "10.42.5.0/24"),
+                mk("wide", "10.42.1.0/24"),
+                mk("good", "10.42.9.0/24"),
+            ],
+            &mut reported,
+        );
+        assert_eq!(kept.len(), 3);
+        assert!(reported.is_empty());
     }
 
     #[test]

@@ -310,7 +310,10 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
 - The WireGuard mesh routes a peer's `Node.spec.podCIDR` only while it sits
   inside the cluster pod supernet and does not overlap this node's own subnet.
   A peer outside it (or overlapping) is named once in the agent log and stays
-  unrouted until the annotation is fixed.
+  unrouted until the annotation is fixed. Peers that overlap each other are
+  handled the same way: only the widest prefix stays routed (an equal claim is
+  settled by the peer key), so a node cannot capture a neighbour's pod traffic
+  by publishing a prefix nested inside it.
 - Node conditions MemoryPressure (under 100 MiB available), DiskPressure (under 10% free) and PIDPressure (over 90% of threads) are real; the control plane stops scheduling. Under memory pressure the agent evicts one pod per 30 s: BestEffort first, then Burstable, newest first; Guaranteed, `kube-system` and `system-*` priority are spared.
   The agent keeps its local eviction decision for the same pod UID across
   updates from the API server. A disrupted pod finalized before its local

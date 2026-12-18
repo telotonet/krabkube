@@ -80,6 +80,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The WireGuard mesh no longer routes two peers whose pod CIDRs overlap:
+  only the widest prefix keeps its route (an equal claim is settled by the
+  peer key) and the loser is named once in the agent log. A node that
+  published a prefix nested inside another node's range used to capture that
+  node's pod traffic, because the more specific route wins.
 - Native network cleanup continues if the host veth disappears when the kernel
   finishes tearing down its pod network namespace.
 - When the agent cannot delete its bootstrap token or bootstrap kubeconfig
