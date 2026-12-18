@@ -638,6 +638,19 @@ fn run(bin: &Path, args: &[&str]) -> io::Result<String> {
     }
 }
 
+fn delete_veth_if_present(
+    path: &Path,
+    delete: impl FnOnce() -> io::Result<String>,
+) -> io::Result<()> {
+    if path.try_exists()?
+        && let Err(error) = delete()
+        && !matches!(path.try_exists(), Ok(false))
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
@@ -1490,10 +1503,9 @@ impl Net {
             self.ip(&["netns", "del", &netns_name(key)])?;
         }
         let link = veth_name(key);
-        if Path::new("/sys/class/net").join(&link).try_exists()? {
-            self.ip(&["link", "del", &link])?;
-        }
-        Ok(())
+        delete_veth_if_present(&Path::new("/sys/class/net").join(&link), || {
+            self.ip(&["link", "del", &link])
+        })
     }
 
     fn setup_pod(&self, key: &str, ip: Ipv4Addr, ip6: Option<Ipv6Addr>) -> io::Result<()> {
@@ -2068,6 +2080,21 @@ mod tests {
 
     fn cfg() -> NetConfig {
         NetConfig::default()
+    }
+
+    #[test]
+    fn veth_deletion_accepts_a_disappearing_peer_but_reports_a_remaining_link() {
+        let link = std::env::temp_dir().join(format!("krab-veth-delete-{}", std::process::id()));
+        fs::write(&link, "").unwrap();
+        let error =
+            delete_veth_if_present(&link, || Err(io::Error::other("delete failed"))).unwrap_err();
+        assert_eq!(error.to_string(), "delete failed");
+        delete_veth_if_present(&link, || {
+            fs::remove_file(&link).unwrap();
+            Err(io::Error::other("device disappeared"))
+        })
+        .unwrap();
+        delete_veth_if_present(&link, || panic!("attempted to delete an absent link")).unwrap();
     }
 
     #[test]

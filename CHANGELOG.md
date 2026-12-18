@@ -80,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Native network cleanup continues if the host veth disappears when the kernel
+  finishes tearing down its pod network namespace.
 - When the agent cannot delete its bootstrap token or bootstrap kubeconfig
   after the client certificate is issued, it now says so in its log and names
   the file instead of staying silent: while the token is still valid, a reader
