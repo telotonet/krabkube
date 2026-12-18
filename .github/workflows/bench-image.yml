@@ -35,7 +35,11 @@ jobs:
               done
             done
             test -n "$pulled"
-            test "$(docker image inspect --format '{{.Id}}' "$pulled")" = "$id"
+            got=$(docker image inspect --format '{{.Id}}' "$pulled") || {
+              echo "inspect failed for: $pulled" >&2; exit 1;
+            }
+            echo "tag=$tag pulled=$pulled got=$got want=$id"
+            test "$got" = "$id"
             docker tag "$pulled" "$IMAGE:$tag"
             docker push "$IMAGE:$tag"
           }
