@@ -1242,8 +1242,18 @@ EOY
   wait_until top_pods_ready
   kc top pods -A
   summary=$(kc get --raw /api/v1/nodes/node-a/proxy/stats/summary)
-  echo "Node fs on node-a: $(echo "$summary" | grep -o '"fs":{[^}]*}' | head -1)"
-  echo "$summary" | grep -q '"capacityBytes"' || { echo "stats/summary has no node filesystem section"; exit 1; }
+  node_fs=$(jq -ce '
+    .node
+    | select(.nodeName == "node-a")
+    | select(.cpu.usageCoreNanoSeconds | numbers | . > 0)
+    | select(.memory.workingSetBytes | numbers | . > 0)
+    | .fs
+    | select(.capacityBytes | numbers | . > 0)
+    | select(.availableBytes | numbers | . >= 0)
+    | select(.usedBytes | numbers | . >= 0)
+    | select(.availableBytes + .usedBytes <= .capacityBytes)
+  ' <<<"$summary") || { echo "stats/summary has invalid node-a CPU, memory or filesystem counters" >&2; exit 1; }
+  echo "Node fs on node-a: $node_fs"
   echo "Passed kubectl top nodes and pods with metrics-server"
   for n in a b; do echo "RSS node-$n after top: $(rss ${NODE}-$n) KiB"; done
 fi

@@ -248,12 +248,14 @@ memory series carry it). Network and disk-throughput counters and
 
 ### Node summary
 
-`GET https://NODE_INTERNAL_IP:10250/stats/summary`, same authorization,
-answers with node CPU, memory and root filesystem usage plus per-pod and
-per-container CPU and memory, using the kubelet Summary API field names.
-Filesystem counters live only here, as on kubelet, where `/metrics/resource`
-has none. The image filesystem, network and volume sections are not reported
-yet.
+`GET https://NODE_INTERNAL_IP:10250/stats/summary` requires `get` on
+`nodes/stats` for direct scrapes. Use the same TLS and token setup as for
+Prometheus. The response includes node CPU, memory and filesystem usage under
+`.node`, plus per-pod and per-container CPU and memory. The filesystem
+counters describe the filesystem containing `/var/lib`, falling back to
+`/`. The agent also exports node filesystem counters through
+`/metrics/cadvisor`. The image filesystem, network and volume sections are
+not reported yet.
 
 Run the agent with `--kubelet-listen off` and the node reports port `0` in
 `status.daemonEndpoints.kubeletEndpoint`. The agent posts a
