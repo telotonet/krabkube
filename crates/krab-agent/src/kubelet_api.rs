@@ -327,7 +327,8 @@ struct Sample {
     uid: String,
     container: String,
     cpu_usec: u64,
-    mem: u64,
+    mem_bytes: u64,
+    working_set_bytes: u64,
     started: i64,
 }
 
@@ -348,7 +349,8 @@ async fn samples<R: Runtime + Clone>(cx: &Ctx<R>) -> Vec<Sample> {
                 uid: l("krab.io/uid"),
                 container: l("krab.io/container"),
                 cpu_usec: u.cpu_usec,
-                mem: u.mem_bytes,
+                mem_bytes: u.mem_bytes,
+                working_set_bytes: u.working_set_bytes,
                 started: util::parse_rfc3339(&c.started_at).unwrap_or(0),
             })
         })
@@ -390,7 +392,7 @@ async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>, with_timestamps: bool
         ));
         let e = pods.entry((c.ns.clone(), c.pod.clone())).or_default();
         e.0 += c.cpu_usec;
-        e.1 += c.mem;
+        e.1 += c.working_set_bytes;
     }
     out.push_str("# TYPE container_memory_working_set_bytes gauge\n");
     for c in &list {
@@ -399,7 +401,7 @@ async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>, with_timestamps: bool
             esc(&c.container),
             esc(&c.ns),
             esc(&c.pod),
-            c.mem
+            c.working_set_bytes
         ));
     }
     out.push_str("# TYPE container_start_time_seconds gauge\n");
@@ -465,7 +467,7 @@ fn cadvisor_text(
             esc(&c.id),
             esc(&c.ns),
             esc(&c.pod),
-            c.mem
+            c.working_set_bytes
         ));
     }
     out.push_str("# TYPE container_memory_usage_bytes gauge\n");
@@ -476,7 +478,7 @@ fn cadvisor_text(
             esc(&c.id),
             esc(&c.ns),
             esc(&c.pod),
-            c.mem
+            c.mem_bytes
         ));
     }
     out.push_str("# TYPE container_start_time_seconds gauge\n");
@@ -536,7 +538,7 @@ async fn stats_summary<R: Runtime + Clone>(cx: &Ctx<R>) -> Value {
             "name": c.container,
             "startTime": util::rfc3339(c.started),
             "cpu": {"time": time, "usageCoreNanoSeconds": c.cpu_usec * 1000},
-            "memory": {"time": time, "workingSetBytes": c.mem, "usageBytes": c.mem}
+            "memory": {"time": time, "workingSetBytes": c.working_set_bytes, "usageBytes": c.mem_bytes}
         }));
     }
     let pods: Vec<Value> = pods
@@ -546,14 +548,18 @@ async fn stats_summary<R: Runtime + Clone>(cx: &Ctx<R>) -> Value {
                 .iter()
                 .map(|c| c["cpu"]["usageCoreNanoSeconds"].as_u64().unwrap_or(0))
                 .sum();
-            let mem: u64 = cs
+            let working_set: u64 = cs
                 .iter()
                 .map(|c| c["memory"]["workingSetBytes"].as_u64().unwrap_or(0))
+                .sum();
+            let usage: u64 = cs
+                .iter()
+                .map(|c| c["memory"]["usageBytes"].as_u64().unwrap_or(0))
                 .sum();
             json!({
                 "podRef": {"name": p, "namespace": n, "uid": u},
                 "cpu": {"time": time, "usageCoreNanoSeconds": cpu},
-                "memory": {"time": time, "workingSetBytes": mem, "usageBytes": mem},
+                "memory": {"time": time, "workingSetBytes": working_set, "usageBytes": usage},
                 "containers": cs
             })
         })
@@ -964,7 +970,7 @@ mod tests {
         }
     }
 
-    fn sample(id: &str, cpu_usec: u64, mem: u64) -> Sample {
+    fn sample(id: &str, cpu_usec: u64, mem_bytes: u64, working_set_bytes: u64) -> Sample {
         Sample {
             id: id.to_string(),
             ns: "default".into(),
@@ -972,14 +978,18 @@ mod tests {
             uid: "u1".into(),
             container: "app".into(),
             cpu_usec,
-            mem,
+            mem_bytes,
+            working_set_bytes,
             started: 1700000000,
         }
     }
 
     #[test]
     fn cadvisor_text_reports_machine_containers_and_node_fs() {
-        let list = vec![sample("c1", 2_500_000, 4096), sample("c2", 1_000_000, 1024)];
+        let list = vec![
+            sample("c1", 2_500_000, 4096, 3072),
+            sample("c2", 1_000_000, 2048, 1024),
+        ];
         let fs = FsStats {
             capacity_bytes: 1000,
             available_bytes: 300,
@@ -997,7 +1007,7 @@ mod tests {
             "container_memory_working_set_bytes{container=\"app\",id=\"c2\",namespace=\"default\",pod=\"web-1\"} 1024\n"
         ));
         assert!(body.contains(
-            "container_memory_usage_bytes{container=\"app\",id=\"c1\",namespace=\"default\",pod=\"web-1\"} 4096\n"
+            "container_memory_usage_bytes{container=\"app\",id=\"c2\",namespace=\"default\",pod=\"web-1\"} 2048\n"
         ));
         assert!(body.contains(
             "container_start_time_seconds{container=\"app\",id=\"c1\",namespace=\"default\",pod=\"web-1\"} 1700000000\n"
@@ -1020,7 +1030,7 @@ mod tests {
 
     #[test]
     fn cadvisor_text_escapes_label_values() {
-        let mut s = sample("id\"1", 0, 0);
+        let mut s = sample("id\"1", 0, 0, 0);
         s.pod = "p\\1".into();
         let body = cadvisor_text(&[s], 1, 1, None);
         let needle = "id=\"id\\\"1\",namespace=\"default\",pod=\"p\\\\1\"";

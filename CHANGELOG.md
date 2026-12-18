@@ -84,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Worker pod and container memory working sets exclude inactive file cache
+  for `kubectl top`, Prometheus and the kubelet Summary API. The cAdvisor and
+  Summary API usage fields still report total memory consumption.
+
 - Agent Cluster DNS forwards out-of-zone queries only to ready kube-dns
   endpoints or a resolver configured on the node. With neither available,
   it returns `REFUSED` for those queries.

@@ -40,6 +40,7 @@ pub fn cpu_quota_with_period(nano_cpus: i64, period_us: i64) -> i64 {
 pub struct Usage {
     pub cpu_usec: u64,
     pub mem_bytes: u64,
+    pub working_set_bytes: u64,
 }
 
 pub fn container_usage(root: &str, id: &str) -> Option<Usage> {
@@ -352,14 +353,24 @@ pub(crate) fn realign_startup_resources(
 
 fn read_dir(dir: &str) -> Option<Usage> {
     let mem = fs::read_to_string(format!("{dir}/memory.current")).ok()?;
+    let mem_bytes: u64 = mem.trim().parse().ok()?;
     let cpu = fs::read_to_string(format!("{dir}/cpu.stat")).ok()?;
     let cpu_usec = cpu
         .lines()
         .find_map(|l| l.strip_prefix("usage_usec "))
         .and_then(|v| v.trim().parse().ok())?;
+    let inactive_file = fs::read_to_string(format!("{dir}/memory.stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix("inactive_file "))
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0);
     Some(Usage {
         cpu_usec,
-        mem_bytes: mem.trim().parse().ok()?,
+        mem_bytes,
+        working_set_bytes: mem_bytes.saturating_sub(inactive_file),
     })
 }
 
@@ -385,6 +396,38 @@ pub fn parse_stat_cpu(stat: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_working_set_excludes_inactive_file_memory() {
+        let root = std::env::temp_dir().join(format!(
+            "krab-cgroup-working-set-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("docker/test");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cpu.stat"), "usage_usec 123\n").unwrap();
+        fs::write(dir.join("memory.current"), "4096\n").unwrap();
+        for (stat, expected) in [
+            (None, 4096),
+            (Some("file 4096\ninactive_file 1024\n"), 3072),
+            (Some("inactive_file 8192\n"), 0),
+            (Some("inactive_file invalid\n"), 4096),
+            (Some("inactive_anon 1024\n"), 4096),
+        ] {
+            if let Some(stat) = stat {
+                fs::write(dir.join("memory.stat"), stat).unwrap();
+            }
+            let usage = container_usage(root.to_str().unwrap(), "test").unwrap();
+            assert_eq!(usage.cpu_usec, 123);
+            assert_eq!(usage.mem_bytes, 4096);
+            assert_eq!(usage.working_set_bytes, expected, "{stat:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn parses_proc_stat() {

@@ -235,16 +235,21 @@ Scrape `https://NODE_INTERNAL_IP:10250/metrics` with the CA that signed the
 node's kubelet-serving certificate. Give the scraper's service account `get`
 on the `nodes/metrics` subresource and use a service account token for
 authentication. The endpoint reports node, pod and container CPU and memory
-metrics in Prometheus text format. It collects them on each scrape.
+metrics in Prometheus text format. It collects them on each scrape. For
+containers, the working set is cgroup v2 `memory.current` minus
+`inactive_file` from `memory.stat`, with a floor of zero. It falls back to
+`memory.current` if the inactive-file counter is unavailable. Pod working
+sets sum their container working sets. Metrics-server uses these values for
+`kubectl top pods`.
 
 `GET https://NODE_INTERNAL_IP:10250/metrics/cadvisor`, same authorization,
 exposes these cAdvisor series for Prometheus:
 `machine_cpu_cores`, `machine_memory_bytes`, per-container
 `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`,
 `container_memory_usage_bytes`, `container_start_time_seconds` and node
-filesystem counters under `id="/"` (cgroup v2 reports one counter, so both
-memory series carry it). Network and disk-throughput counters and
-`container_spec_*` are not reported yet.
+filesystem counters under `id="/"`. The memory usage series reports the
+full `memory.current` value, including inactive file cache. The endpoint
+omits network and disk-throughput counters and `container_spec_*` series.
 
 For an administrative check, query cAdvisor through the Kubernetes API with
 an account that already has `get` access to `nodes/proxy`.
@@ -270,7 +275,8 @@ See the [Lens metrics setup](https://docs.lenshq.io/k8slens/cluster/cluster-metr
 `GET https://NODE_INTERNAL_IP:10250/stats/summary` requires `get` on
 `nodes/stats` for direct scrapes. Use the same TLS and token setup as for
 Prometheus. The response includes node CPU, memory and filesystem usage under
-`.node`, plus per-pod and per-container CPU and memory. The filesystem
+`.node`, plus per-pod and per-container CPU and memory. Pod and container
+memory includes both `usageBytes` and `workingSetBytes`. The filesystem
 counters describe the filesystem containing `/var/lib`, falling back to
 `/`. The agent also exports node filesystem counters through
 `/metrics/cadvisor`. The image filesystem, network and volume sections are
