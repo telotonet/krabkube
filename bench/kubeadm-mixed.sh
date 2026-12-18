@@ -1,11 +1,11 @@
 #!/bin/bash
 set -euo pipefail
+source "$(dirname "$0")/ghcr-cred.sh"
 cd "$(dirname "$0")"
 KRAB=${KRAB:?path to krab binary}
 YOUKI=${YOUKI:?path to youki binary}
 NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
 BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
-source "$(dirname "$0")/ghcr-cred.sh"
 KEEP=${KEEP:-}
 PFX=krab-kubeadm-$$
 NET=$PFX-net

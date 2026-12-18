@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+source "$(dirname "$0")/ghcr-cred.sh"
 cd "$(dirname "$0")"
 VARIANT=${VARIANT:?kubeadm, k3s or krab}
 KRAB_VERSION=${KRAB_VERSION:-v0.2.10}
@@ -8,7 +9,6 @@ KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
 K3S_VERSION=${K3S_VERSION:-v1.34.1+k3s1}
 FLANNEL_VERSION=${FLANNEL_VERSION:-v0.28.11}
 BUSYBOX_IMAGE='ghcr.io/telotonet/krab-busybox:1.37'
-source "$(dirname "$0")/ghcr-cred.sh"
 PODS=${PODS:-20}
 SETTLE=${SETTLE:-180}
 PF_RSS=${PF_RSS:-0}

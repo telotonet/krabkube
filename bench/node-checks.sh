@@ -48,7 +48,7 @@ until [[ "$(kc get namespace $NS -o jsonpath='{.status.phase}' 2>/dev/null)" == 
   kc create namespace $NS >/dev/null 2>&1
   sleep 2
 done
-bench_cred KC $NS
+bench_cred "$KC" $NS
 kc -n $NS create configmap cm1 --from-literal=k=cmval --from-literal=a=aval >/dev/null
 kc -n $NS create secret generic sec1 --from-literal=k=secval --from-literal=pw=s3cret >/dev/null
 kc -n $NS create configmap token-overlay --from-literal=first=overlay >/dev/null

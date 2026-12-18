@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+source "$(dirname "$0")/ghcr-cred.sh"
 cd "$(dirname "$0")"
 KRAB=${KRAB:?path to krab binary}
 YOUKI=${YOUKI:?path to youki binary}
@@ -8,7 +9,6 @@ SONO_VERSION=${SONO_VERSION:?sonobuoy version, e.g. v0.57.6}
 SONO_IMAGE=${SONO_IMAGE:-docker.io/sonobuoy/sonobuoy:$SONO_VERSION}
 NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.37.0}
 BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
-source "$(dirname "$0")/ghcr-cred.sh"
 DEBUG_FOCUS=${DEBUG_FOCUS:-}
 CONFORMANCE_METADATA_REV=1e05493f3517abe3d214022baf212152962d4708
 KEEP=${KEEP:-}

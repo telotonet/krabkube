@@ -1,10 +1,10 @@
 #!/bin/bash
 set -euo pipefail
+source "$(dirname "$0")/ghcr-cred.sh"
 cd "$(dirname "$0")"
 OUT=${OUT:-$PWD/k3s-worker-samples.jsonl}
 IMAGE=${K3S_IMAGE:-rancher/k3s:latest}
 BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
-source "$(dirname "$0")/ghcr-cred.sh"
 SETTLE=${SETTLE:-60}
 RUNS=${RUNS:-3}
 TOKEN=$(openssl rand -hex 16)

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "$0")/ghcr-cred.sh"
 cd "$(dirname "$0")"
 KRAB=${KRAB:?path to krab binary}
 IMAGE=${K3S_IMAGE:-rancher/k3s:latest}
 BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
-source "$(dirname "$0")/ghcr-cred.sh"
 NODE=static-bench
 NODE_IP=${NODE_IP:-$(hostname -I | awk '{print $1}')}
 TMP=$(mktemp -d)

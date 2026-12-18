@@ -1,10 +1,10 @@
 #!/bin/bash
 set -euo pipefail
+source "$(dirname "$0")/ghcr-cred.sh"
 cd "$(dirname "$0")"
 KRAB=${KRAB:?path to krab binary}
 IMAGE=${K3S_IMAGE:-rancher/k3s:latest}
 BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
-source "$(dirname "$0")/ghcr-cred.sh"
 PODS=${PODS:-20}
 RUNS=${RUNS:-3}
 SETTLE=${SETTLE:-20}

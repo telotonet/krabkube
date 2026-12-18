@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+source "$(dirname "$0")/ghcr-cred.sh"
 cd "$(dirname "$0")"
 KRAB=${KRAB:?path to krab binary}
 YOUKI=${YOUKI:?path to youki binary}
@@ -8,7 +9,6 @@ JOIN_ARGS=""
 [[ "${JOIN:-0}" == 1 ]] && JOIN_ARGS="--kube-apiserver-arg=enable-bootstrap-token-auth=true"
 [[ "${TOP:-0}" == 1 ]] && JOIN_ARGS="$JOIN_ARGS --kube-apiserver-arg=enable-aggregator-routing=true"
 BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
-source "$(dirname "$0")/ghcr-cred.sh"
 KEEP=${KEEP:-}
 RSS_PODS=${RSS_PODS:-0}
 NODEAUTH=${NODEAUTH:-0}
