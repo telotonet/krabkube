@@ -889,6 +889,34 @@ gap was 80 KiB in the first run and 4 KiB in the reverse run. Each order
 was measured once and the workload image digest was not recorded.
 [Reverse-order QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/50322260640)
 
+#### File-backed RSS by mapping
+
+A third, release-first QEMU pair used kernel 6.8.0-155-generic and pinned
+the BusyBox workload to manifest
+`sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a`.
+The installed v0.2.10 and `dfd4f6b` binary hashes matched both previous
+pairs. Each agent kept one PID through 36 rollouts and finished with
+20 ready, running Pods and zero container restarts.
+
+The table gives release → candidate values in KiB. File-backed RSS for
+each mapping is its `Rss - Anonymous` in `smaps`.
+
+| Phase | VmRSS | RssFile | `krab` executable (`r-xp`) | `krab` read-only (`r--p`) |
+|---|---:|---:|---:|---:|
+| Idle | 7092 → 7212 | 6020 → 6148 (+128) | 5284 → 5468 (+184) | 732 → 676 (−56) |
+| 20 Pods before churn | 9732 → 9800 | 6328 → 6396 (+68) | 5592 → 5716 (+124) | 732 → 676 (−56) |
+| After 36 rollouts | 11972 → 12072 | 6332 → 6400 (+68) | 5596 → 5720 (+124) | 732 → 676 (−56) |
+
+The two sets of mappings for `/usr/local/bin/krab` explain the full
+RssFile difference in all three snapshots. Subtracting the sum of the
+captured file mappings from process RssFile leaves 4 KiB in each snapshot
+on both builds. The executable mapping itself was 6372 → 6556 KiB in size.
+
+Sampled churn VmRSS peaked at 12024 → 12084 KiB, with a slope of
+12.6 → 13.2 KiB per rollout over rollouts 5–36. Both builds met the
+idle, loaded, and slope limits. The final sampled VmHWM was 12672 → 12920 KiB.
+[Paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50337777577)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
