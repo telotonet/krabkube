@@ -920,6 +920,33 @@ Sampled churn VmRSS peaked at 12024 → 12084 KiB, with a slope of
 idle, loaded, and slope limits. The final sampled VmHWM was 12672 → 12920 KiB.
 [Paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50337777577)
 
+### Main fc82b62 against published v0.2.10 after 36 rollouts (2026-12-19)
+
+One QEMU job measured the published v0.2.10 binary first and built
+`fc82b62` with locked dependencies for `x86_64-unknown-linux-musl`.
+The harness verified the installed candidate binary against the runner
+build by SHA-256. Both guests ran kernel 6.8.0-155-generic and used
+`ghcr.io/telotonet/krab-busybox:1.37`. All memory values are in KiB.
+
+- **Idle.** VmRSS was 6972 → 7244 (+272), RssAnon was 1016 → 1032,
+  and RssFile was 5956 → 6212.
+- **20 Pods before churn.** VmRSS was 9684 → 9928 (+244), RssAnon was
+  3420 → 3464, and RssFile was 6264 → 6464.
+- **During churn.** Sampled VmRSS ranged from 11144 to 11988 on v0.2.10
+  and from 11312 to 12036 on `fc82b62`. The final sampled VmHWM was
+  13204 → 12888. Slopes over rollouts 5–36 were 13.7 → 11.5 KiB per
+  rollout against a limit of 40 KiB per rollout.
+- **After churn.** VmRSS was 11972 → 11944 (−28), RssAnon was
+  5704 → 5480, and RssFile was 6268 → 6464.
+
+Both workers met the 10240 KiB idle and 15360 KiB loaded budgets, kept
+their agent PID through all 36 rollouts, and finished with 20 ready,
+running Pods and zero container restarts. File-backed memory accounted
+for 256 KiB of the 272 KiB idle increase and 200 KiB of the 244 KiB
+increase with 20 Pods. This comparison covers one run per build. The
+workload image digest and mapping-level RSS were unrecorded.
+[Paired QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/50403432388)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
