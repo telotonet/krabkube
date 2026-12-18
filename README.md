@@ -85,6 +85,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 
 The shim test embeds the OCI start failure fixture at `crates/krab-runtime/tests/fixtures/youki-start-failure.sh` and writes its contents, marked executable, into a temporary directory as the OCI runtime.
 The Linux OCI cleanup integration test sets `KRAB_SHIM` in a child test process so the runtime sends shim commands to the built `krab` binary.
+The libFuzzer harness in `fuzz/` attacks the DNS packet parser; run a target locally with `cargo +nightly fuzz run parse_query -- -max_total_time=60`, and the `fuzz` workflow runs every target daily and on pull requests that touch the parser or the harness.
 
 ## License
 

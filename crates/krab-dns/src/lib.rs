@@ -1098,6 +1098,65 @@ mod tests {
     }
 
     #[test]
+    fn pseudo_random_queries_keep_name_invariants() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..30_000u64 {
+            let len = (next() % 132) as usize;
+            let mut buf: Vec<u8> = (0..len).map(|_| (next() >> 24) as u8).collect();
+            if i % 2 == 0 && buf.len() >= 6 {
+                buf[4] = 0;
+                buf[5] = 1;
+            }
+            if let Ok(query) = parse_query(&buf) {
+                assert!(query.name.len() <= MAX_NAME_LEN);
+                assert!(!query.name.ends_with('.'));
+                assert!(!query.name.contains(".."));
+                assert!(
+                    query.name.bytes().all(
+                        |b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'*' | b'.')
+                    )
+                );
+                if !query.name.is_empty() {
+                    assert!(
+                        query
+                            .name
+                            .split('.')
+                            .all(|l| !l.is_empty() && l.len() <= MAX_LABEL_LEN)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_names_round_trip() {
+        let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..5_000 {
+            let mut octets = [0u8; 16];
+            for chunk in octets.chunks_mut(8) {
+                let word = next();
+                chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+            }
+            let v4 = IpAddr::V4(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]));
+            assert!(is_reverse(&reverse_name(&v4)));
+            let v6 = IpAddr::V6(Ipv6Addr::from(octets));
+            assert!(is_reverse(&reverse_name(&v6)));
+        }
+    }
+
+    #[test]
     fn rejects_garbage() {
         assert_eq!(parse_query(&[]), Err(DnsError::Truncated));
         assert_eq!(parse_query(&[0u8; 3]), Err(DnsError::Truncated));
