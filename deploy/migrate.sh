@@ -284,7 +284,7 @@ mv -T "$SNAPSHOT.new" "$SNAPSHOT"
 pods=$(crictl pods -q) || die "could not list containerd pod sandboxes"
 if [ -n "$pods" ]; then
     crictl stopp $pods >/dev/null 2>&1 || true
-    crictl rmp -f $pods >/dev/null 2>&1 || true
+    crictl rmp -f $pods >/dev/null || die "could not remove containerd pod sandboxes"
 fi
 systemctl is-active --quiet docker || systemctl disable --now containerd >/dev/null 2>&1
 if [ -n "$flannel" ]; then
