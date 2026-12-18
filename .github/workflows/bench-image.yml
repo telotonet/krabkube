@@ -38,8 +38,11 @@ jobs:
             got=$(docker image inspect --format '{{.Id}}' "$pulled") || {
               echo "inspect failed for: $pulled" >&2; exit 1;
             }
-            echo "tag=$tag pulled=$pulled got=$got want=$id"
-            test "$got" = "$id"
+            echo "tag=$tag pulled=$pulled got=$got want=$digest or $id"
+            case $got in
+              "$digest"|"$id") ;;
+              *) echo "image id mismatch" >&2; exit 1 ;;
+            esac
             docker tag "$pulled" "$IMAGE:$tag"
             docker push "$IMAGE:$tag"
           }
