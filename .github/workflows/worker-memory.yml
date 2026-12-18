@@ -48,6 +48,10 @@ on:
         description: Rolling restarts to run for the churn soak
         type: string
         default: '12'
+      smaps:
+        description: Record file mappings in a paired source-build churn run with a pinned workload digest
+        type: boolean
+        default: false
   push:
     branches: ['bench/**']
 permissions:
@@ -64,6 +68,17 @@ jobs:
       matrix:
         variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle || github.event_name == 'schedule' || inputs.churn) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
     steps:
+      - name: Validate mapping diagnostics inputs
+        if: inputs.smaps
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          BASELINE_SHA: ${{ inputs.baseline_sha }}
+          CHURN_ENABLED: ${{ inputs.churn }}
+        run: |
+          if [[ "$CANDIDATE" != true || "$CHURN_ENABLED" != true || ! "$BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'smaps requires candidate=true, churn=true and a full baseline_sha' >&2
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         if: github.event_name == 'schedule' || inputs.churn || inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle
@@ -108,6 +123,7 @@ jobs:
           KRAB: ''
           PF_RSS: ${{ inputs.port_forward && '1' || '0' }}
           CHURN: ${{ inputs.churn && inputs.churn_rollouts || '0' }}
+          SMAPS: ${{ inputs.smaps && '1' || '0' }}
           OUT: ${{ github.workspace }}/bench/vm-krab-baseline.txt
         run: KRAB="${KRAB_BASELINE:-}" bash bench/vm-worker.sh
       - name: Measure a 1 GB worker
@@ -120,6 +136,7 @@ jobs:
           PODS: ${{ inputs.install_lifecycle && '1' || '20' }}
           SETTLE: ${{ inputs.install_lifecycle && '5' || '180' }}
           CHURN: ${{ github.event_name == 'schedule' && '12' || (inputs.churn && inputs.churn_rollouts || '0') }}
+          SMAPS: ${{ inputs.smaps && '1' || '0' }}
         run: bash bench/vm-worker.sh
       - name: Measure the worker with the IPv6 pod CIDR
         if: inputs.pod6

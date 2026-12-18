@@ -66,6 +66,13 @@ if (( CHURN > 0 )); then
   [[ $VARIANT == krab && -z $POD6_CIDR && -z $CSI_SYSTEMD_DRIVER && $SHUTDOWN_LOGIND == 0 && $PF_RSS == 0 && $DUAL_STACK == 0 && $STATIC_PODS == 0 ]] ||
     { echo "CHURN requires the krab variant and no other feature toggles" >&2; exit 1; }
 fi
+SMAPS=${SMAPS:-0}
+if [[ $SMAPS != [01] ]]; then echo "SMAPS must be 0 or 1" >&2; exit 1; fi
+if [[ $SMAPS == 1 ]]; then
+  [[ $CHURN -gt 0 && -n $KRAB ]] ||
+    { echo "SMAPS requires CHURN and a local KRAB binary" >&2; exit 1; }
+  BUSYBOX_IMAGE='ghcr.io/telotonet/krab-busybox@sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a'
+fi
 INSTALL_LIFECYCLE=${INSTALL_LIFECYCLE:-0}
 if [[ $INSTALL_LIFECYCLE != [01] ]]; then echo "INSTALL_LIFECYCLE must be 0 or 1" >&2; exit 1; fi
 if [[ $INSTALL_LIFECYCLE == 1 ]]; then
@@ -161,14 +168,30 @@ printf '### workload image %s\n' "$BUSYBOX_IMAGE" > "$OUT"
 [[ $DUAL_SVC == 0 ]] || echo '### dual-stack services and DNS' >> "$OUT"
 [[ $STATIC_PODS == 0 ]] || echo '### static Pods' >> "$OUT"
 show() { printf '$ %s\n' "$1" >> "$OUT"; vm "$1" >> "$OUT"; echo >> "$OUT"; }
+agent_pid() { vm 'systemctl show -p MainPID --value krab-agent'; }
+smaps_pid=
 snapshot() {
+  local pid
   echo "### $1" >> "$OUT"
   vm 'sudo systemctl stop packagekit 2>/dev/null; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches' >/dev/null
   sleep 5
   show 'free -m'
   show 'ps -eo rss,comm --sort=-rss | head -n 16'
   if [[ $VARIANT == krab && $1 != clean ]]; then
+    if [[ $SMAPS == 1 ]]; then
+      pid=$(agent_pid)
+      [[ $pid =~ ^[1-9][0-9]*$ && $pid == "${smaps_pid:-$pid}" ]] ||
+        { echo "smaps $1: expected the same running krab-agent" >&2; return 1; }
+      smaps_pid=$pid
+    fi
     show "$RSS_CMD"
+    if [[ $SMAPS == 1 ]]; then
+      printf 'smaps pid=%s\n' "$smaps_pid" >> "$OUT"
+      vm "sudo awk -f - /proc/$smaps_pid/smaps" < worker-smaps.awk >> "$OUT"
+      [[ $(agent_pid) == "$smaps_pid" ]] ||
+        { echo "smaps $1: krab-agent restarted during the snapshot" >&2; return 1; }
+      echo >> "$OUT"
+    fi
   fi
   echo "### $1 totals" >> "$OUT"
   show "sudo awk '/^(MemTotal|MemAvailable|AnonPages|Slab):/' /proc/meminfo"
@@ -484,15 +507,16 @@ if [[ $INSTALL_LIFECYCLE == 1 ]]; then
   exit
 fi
 if (( CHURN > 0 )); then
-  churn_pid=$(vm 'systemctl show -p MainPID --value krab-agent')
-  [[ $churn_pid =~ ^[1-9][0-9]*$ ]] || { echo "churn needs a running krab-agent" >&2; exit 1; }
+  churn_pid=$(agent_pid)
+  [[ $churn_pid =~ ^[1-9][0-9]*$ && $churn_pid == "${smaps_pid:-$churn_pid}" ]] ||
+    { echo "churn needs the same running krab-agent" >&2; exit 1; }
   : > "$TMP/churn.tsv"
   max_rss=0
   for i in $(seq 1 "$CHURN"); do
     kc rollout restart deployment/bb >/dev/null
     kc rollout status deployment/bb --timeout=300s >/dev/null
     sleep 15
-    [[ $(vm 'systemctl show -p MainPID --value krab-agent') == "$churn_pid" ]] ||
+    [[ $(agent_pid) == "$churn_pid" ]] ||
       { echo "krab-agent restarted during the churn soak" >&2; exit 1; }
     sample=$(vm "grep -E '^(VmRSS|VmHWM):' /proc/$churn_pid/status")
     rss=$(sed -n 's/^VmRSS:[[:space:]]*\([0-9]*\) kB$/\1/p' <<<"$sample")

@@ -540,6 +540,22 @@ gh workflow run worker-memory.yml --ref main -f candidate=true -f churn=true -f 
 The release samples are in the `worker-krab-baseline` artifact and the
 candidate samples are in `worker-krab`.
 
+To collect file mappings at idle, with 20 Pods and after churn, build both
+revisions from source and enable `smaps`:
+
+```sh
+gh workflow run worker-memory.yml --ref main -f candidate=true -f churn=true \
+  -f churn_rollouts=36 -f smaps=true \
+  -f baseline_sha=8aff8e89c7c5bbacad99e33e89965c1e34fd428b
+```
+
+Both artifacts record the pinned BusyBox manifest digest and the mapping
+path, permissions, offset, size, RSS and anonymous RSS. Compare
+`nonanonymous_kib` by path and permissions to locate the difference. Compare
+the sum with `RssFile` from the adjacent status sample and record any
+residual separately. The kernel reads these counters at different times,
+and shared memory can also contribute to non-anonymous mapping RSS.
+
 ## Matched 36-rollout churn: main 60c20ef against v0.2.10 (2026-12-10)
 
 One QEMU CI runner measured both binaries with the same 20-Pod deployment,
