@@ -84,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Agent Cluster DNS forwards out-of-zone queries only to ready kube-dns
+  endpoints or a resolver configured on the node. With neither available,
+  it returns `REFUSED` for those queries.
+
 - The docker backend only treats the network named `krab` and objects with
   the `krab_` name prefix as its own. A docker socket client could label any
   network or volume `krab.io/managed=true` under a name like `krabnet`, and

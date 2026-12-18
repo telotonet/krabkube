@@ -6,6 +6,7 @@ use krab_store::MemStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -1274,8 +1275,7 @@ pub fn dns_srv_records(
 }
 
 /// The node's own resolver, read the way glibc reads it: whitespace after
-/// `nameserver` (tabs included), IPv4 preferred, IPv6 accepted so an
-/// IPv6-only node keeps a reachable upstream instead of the 1.1.1.1 fallback.
+/// `nameserver` (tabs included), IPv4 preferred, IPv6 accepted.
 fn pick_resolver(text: &str) -> Option<SocketAddr> {
     let mut v6 = None;
     for line in text.lines() {
@@ -1296,7 +1296,7 @@ fn pick_resolver(text: &str) -> Option<SocketAddr> {
             && let Ok(a) = raw.parse::<Ipv6Addr>()
             && !a.is_unspecified()
             // Link-local without a scope is not a send-to target either (Linux
-            // wants `%iface`); skipping it keeps the fallback reachable.
+            // wants `%iface`).
             && !a.is_unicast_link_local()
         {
             v6 = Some(a);
@@ -1305,11 +1305,10 @@ fn pick_resolver(text: &str) -> Option<SocketAddr> {
     v6.map(|a| (a, 53).into())
 }
 
-fn host_resolver() -> SocketAddr {
-    std::fs::read_to_string("/etc/resolv.conf")
+fn host_resolver(path: &Path) -> Option<SocketAddr> {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|t| pick_resolver(&t))
-        .unwrap_or_else(|| ([1, 1, 1, 1], 53).into())
 }
 
 /// Out-of-cluster DNS upstream, in the spirit of kubelet's ClusterDNS: while
@@ -1455,7 +1454,13 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
     }
     let records = Records::new();
     let domain = o.dns.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
-    let dns_upstream = Upstream::new(host_resolver());
+    let resolv_conf = Path::new("/etc/resolv.conf");
+    let dns_upstream = o
+        .dns
+        .as_ref()
+        .and_then(|_| host_resolver(resolv_conf))
+        .map(Upstream::new)
+        .unwrap_or_default();
     if let Some((bind, d)) = &o.dns {
         tokio::spawn(serve_dns(
             IpAddr::V4(*bind),
@@ -1611,10 +1616,14 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, o: Opts) {
             }
         }
         if o.dns.is_some() {
-            let want_up = cluster_upstream(&services, &slices).unwrap_or_else(host_resolver);
-            if last_up != Some(want_up) {
-                dns_upstream.set(want_up);
-                last_up = Some(want_up);
+            let want_up =
+                cluster_upstream(&services, &slices).or_else(|| host_resolver(resolv_conf));
+            if last_up != want_up {
+                match want_up {
+                    Some(addr) => dns_upstream.set(addr),
+                    None => dns_upstream.clear(),
+                }
+                last_up = want_up;
             }
             let want = dns_records(&services, &slices, &domain);
             for (n, ips) in &want {
@@ -1721,7 +1730,6 @@ mod tests {
             pick_resolver("nameserver fe80:1::9\nnameserver\t9.9.9.9\n").unwrap(),
             SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 53))
         );
-        // IPv6-only node: use its resolver, no 1.1.1.1 blackhole.
         assert_eq!(
             pick_resolver("nameserver fe80::1%eth0\nnameserver 2001:db8::1\noptions edns0\n")
                 .unwrap(),
@@ -1729,14 +1737,23 @@ mod tests {
         );
         assert_eq!(pick_resolver("nameserver 0.0.0.0\nnameserver ::\n"), None);
         assert_eq!(pick_resolver("nameserver fe80::1%eth0\n"), None);
-        // glibc allows an unscoped link-local; forwarding there can never
-        // connect, so it must not beat the fallback either.
         assert_eq!(pick_resolver("nameserver fe80::1\n"), None);
         assert_eq!(
             pick_resolver("nameserver fe80::abcd\nnameserver 2001:db8::1\n").unwrap(),
             SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 53))
         );
         assert_eq!(pick_resolver(""), None);
+    }
+
+    #[test]
+    fn host_resolver_requires_a_usable_nameserver() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        assert_eq!(host_resolver(&path), None);
+        std::fs::write(&path, "nameserver ::\nnameserver fe80::1%eth0\n").unwrap();
+        assert_eq!(host_resolver(&path), None);
+        std::fs::write(&path, "nameserver 192.0.2.53\n").unwrap();
+        assert_eq!(host_resolver(&path), Some("192.0.2.53:53".parse().unwrap()));
     }
 
     fn slice(n: &str, svcname: &str, eps: Value, ports: Value) -> Value {
