@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The agent's built-in cluster DNS throttles UDP per source address with a
+  token bucket (100 queries per second, bursts of 300): over budget a query is
+  dropped without an answer instead of being served, so a pod that forges
+  source addresses inside its pod subnet cannot turn the node into a DNS
+  reflection amplifier. TCP DNS is untouched because its source cannot be
+  spoofed.
 - New native container IDs include a digest of pod identity, so a replacement
   pod can reuse its name without colliding with an old container ID. Running
   containers keep their IDs and cgroups when the agent is upgraded.

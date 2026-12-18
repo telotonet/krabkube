@@ -494,6 +494,12 @@ pub struct Config {
     pub upstream: Upstream,
     pub upstream_timeout: Duration,
     pub tcp_idle_timeout: Duration,
+    /// Queries a single UDP source may take from its token bucket at once.
+    pub udp_per_source_burst: u32,
+    /// Tokens a UDP source's bucket regains per second (0 never refills).
+    pub udp_per_source_qps: u32,
+    /// How many UDP sources the bucket table tracks at most.
+    pub udp_source_table_cap: usize,
 }
 
 impl Default for Config {
@@ -503,6 +509,9 @@ impl Default for Config {
             upstream: Upstream::default(),
             upstream_timeout: Duration::from_secs(3),
             tcp_idle_timeout: DEFAULT_TCP_IDLE_TIMEOUT,
+            udp_per_source_burst: 300,
+            udp_per_source_qps: 100,
+            udp_source_table_cap: 8192,
         }
     }
 }
@@ -789,11 +798,65 @@ fn recv_backoff(consecutive: u32) -> Option<Duration> {
     })
 }
 
+/// Tokens left in one UDP source's bucket, and when they were last counted.
+#[derive(Debug)]
+struct Bucket {
+    tokens: f64,
+    last: tokio::time::Instant,
+}
+
+/// Per-source UDP token bucket. A pod netns can forge source addresses inside
+/// its own pod subnet, so an unthrottled resolver answers any claimed source:
+/// a flood would reflect off this node. Each source gets `udp_per_source_burst`
+/// queries up front and `udp_per_source_qps` per second after that; over
+/// budget the packet is dropped without any answer, so the node sends nothing
+/// to a claimed address more often than the budget allows. The table is capped;
+/// a full table first forgets sources whose bucket has fully refilled (waiting
+/// senders are kept), and drops the newcomer if nothing can be freed. TCP
+/// needs no bucket: its source cannot be spoofed.
+fn udp_source_allows(
+    buckets: &mut HashMap<IpAddr, Bucket>,
+    cfg: &Config,
+    src: IpAddr,
+    now: tokio::time::Instant,
+) -> bool {
+    let burst = cfg.udp_per_source_burst as f64;
+    let refill = cfg.udp_per_source_qps as f64;
+    if let Some(b) = buckets.get_mut(&src) {
+        b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * refill).min(burst);
+        b.last = now;
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            return true;
+        }
+        return false;
+    }
+    if buckets.len() >= cfg.udp_source_table_cap {
+        buckets.retain(|_, b| {
+            b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * refill).min(burst);
+            b.last = now;
+            b.tokens < burst
+        });
+        if buckets.len() >= cfg.udp_source_table_cap {
+            return false;
+        }
+    }
+    buckets.insert(
+        src,
+        Bucket {
+            tokens: burst - 1.0,
+            last: now,
+        },
+    );
+    true
+}
+
 async fn serve_udp(socket: UdpSocket, records: Records, cfg: Config, permits: Arc<Semaphore>) {
     let suffix = normalize(&cfg.zone_suffix);
     let dot_suffix = format!(".{suffix}");
     let upstream_timeout = cfg.upstream_timeout;
     let socket = Arc::new(socket);
+    let mut buckets: HashMap<IpAddr, Bucket> = HashMap::new();
     let mut buf = vec![0u8; MAX_PACKET];
     let mut recv_fails = 0u32;
     loop {
@@ -817,6 +880,9 @@ async fn serve_udp(socket: UdpSocket, records: Records, cfg: Config, permits: Ar
         let Ok(query) = parse_query(&buf[..len]) else {
             continue;
         };
+        if !udp_source_allows(&mut buckets, &cfg, src.ip(), tokio::time::Instant::now()) {
+            continue;
+        }
         if query.qclass != CLASS_IN {
             let response = build_response(&query, NOTIMP, &[]);
             let _ = socket.send_to(&response, src).await;
@@ -1314,6 +1380,7 @@ mod tests {
             upstream,
             upstream_timeout: Duration::from_millis(200),
             tcp_idle_timeout: Duration::from_secs(30),
+            ..Config::default()
         }
     }
 
@@ -2124,6 +2191,7 @@ mod tests {
             upstream: Upstream::new(upstream),
             upstream_timeout: Duration::from_secs(30),
             tcp_idle_timeout: Duration::from_secs(30),
+            ..Config::default()
         }
     }
 
@@ -2366,5 +2434,120 @@ mod tests {
         assert_eq!(&resp[0..2], &200u16.to_be_bytes());
         assert_eq!(ancount(&resp), 1);
         drop(silent);
+    }
+
+    fn gate_cfg(burst: u32, qps: u32, cap: usize) -> Config {
+        Config {
+            udp_per_source_burst: burst,
+            udp_per_source_qps: qps,
+            udp_source_table_cap: cap,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn gate_spends_a_burst_then_drops_the_same_source() {
+        let cfg = gate_cfg(3, 0, 16);
+        let mut buckets = HashMap::new();
+        let src: IpAddr = "10.244.0.5".parse().unwrap();
+        let now = tokio::time::Instant::now();
+        for _ in 0..3 {
+            assert!(udp_source_allows(&mut buckets, &cfg, src, now));
+        }
+        assert!(!udp_source_allows(&mut buckets, &cfg, src, now));
+    }
+
+    #[test]
+    fn gate_refills_a_source_by_rate() {
+        let cfg = gate_cfg(1, 10, 16);
+        let mut buckets = HashMap::new();
+        let src: IpAddr = "10.244.0.5".parse().unwrap();
+        let t0 = tokio::time::Instant::now();
+        assert!(udp_source_allows(&mut buckets, &cfg, src, t0));
+        assert!(!udp_source_allows(&mut buckets, &cfg, src, t0));
+        // Half a token back after 50 ms of a 10-per-second refill.
+        assert!(!udp_source_allows(
+            &mut buckets,
+            &cfg,
+            src,
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(udp_source_allows(
+            &mut buckets,
+            &cfg,
+            src,
+            t0 + Duration::from_millis(150)
+        ));
+    }
+
+    #[test]
+    fn gate_gives_each_source_its_own_budget() {
+        let cfg = gate_cfg(1, 0, 16);
+        let mut buckets = HashMap::new();
+        let a: IpAddr = "10.244.0.5".parse().unwrap();
+        let b: IpAddr = "10.244.0.6".parse().unwrap();
+        let now = tokio::time::Instant::now();
+        assert!(udp_source_allows(&mut buckets, &cfg, a, now));
+        assert!(udp_source_allows(&mut buckets, &cfg, b, now));
+        assert!(!udp_source_allows(&mut buckets, &cfg, a, now));
+        assert!(!udp_source_allows(&mut buckets, &cfg, b, now));
+    }
+
+    #[test]
+    fn gate_full_table_forgets_refilled_sources() {
+        let cfg = gate_cfg(1, 10, 2);
+        let mut buckets = HashMap::new();
+        let a: IpAddr = "10.244.0.5".parse().unwrap();
+        let b: IpAddr = "10.244.0.6".parse().unwrap();
+        let c: IpAddr = "10.244.0.7".parse().unwrap();
+        let t0 = tokio::time::Instant::now();
+        assert!(udp_source_allows(&mut buckets, &cfg, a, t0));
+        assert!(udp_source_allows(&mut buckets, &cfg, b, t0));
+        assert!(!udp_source_allows(&mut buckets, &cfg, a, t0));
+        assert!(!udp_source_allows(&mut buckets, &cfg, b, t0));
+        assert!(!udp_source_allows(&mut buckets, &cfg, c, t0));
+        assert_eq!(buckets.len(), 2);
+        // Both spent buckets fully refill within 100 ms, so a newcomer replaces them.
+        assert!(udp_source_allows(
+            &mut buckets,
+            &cfg,
+            c,
+            t0 + Duration::from_millis(150)
+        ));
+        assert_eq!(buckets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn serve_udp_drops_queries_over_the_per_source_budget() {
+        let records = Records::new();
+        records
+            .set(
+                "web.default.svc.cluster.local",
+                vec![IpAddr::from(Ipv4Addr::new(10, 244, 0, 5))],
+            )
+            .await;
+        let cfg = Config {
+            udp_per_source_burst: 1,
+            udp_per_source_qps: 0,
+            ..cfg(None)
+        };
+        let addr = start(records, cfg).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(addr).await.unwrap();
+        let packet = build_query(7, "web.default.svc.cluster.local", TYPE_A);
+        client.send(&packet).await.unwrap();
+        let mut buf = vec![0u8; MAX_PACKET];
+        let len = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf))
+            .await
+            .expect("no first reply")
+            .unwrap();
+        assert_eq!(rcode(&buf[..len]), NOERROR);
+        client.send(&packet).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), client.recv(&mut buf))
+                .await
+                .is_err(),
+            "a query over the per-source budget must draw no answer"
+        );
     }
 }
