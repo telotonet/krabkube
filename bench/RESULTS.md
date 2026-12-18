@@ -523,6 +523,14 @@ RSS over 12 rollouts. Find the samples in the `worker-krab` artifact.
 The workflow installs its build and QEMU packages from the runner's Ubuntu APT
 sources so a third-party package repository outage cannot block the setup.
 
+To measure the selected ref by itself over 12 rollouts:
+
+```sh
+gh workflow run worker-memory.yml --ref main -f churn=true
+```
+
+The `worker-krab` artifact includes the checksum of the binary copied into the VM.
+
 To run 36 rollouts on both the released worker and main in the same job:
 
 ```sh
