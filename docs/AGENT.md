@@ -550,6 +550,16 @@ with no endpoint to serve gets no rule and the kernel refuses the
 connection, as an unprogrammed kube-proxy chain does. Headless Services
 that publish a nodePort are covered too.
 
+When a ServicePort claims a NodePort this node cannot serve in a family
+(`externalTrafficPolicy: Local` with no local endpoint, or no ready
+endpoint in that family at all), a verdict takes the place of the DNAT:
+new connections to the node addresses on that port are dropped while the
+Service has endpoints elsewhere in the family, and refused when none are
+ready anywhere. Loopback is exempt. The rule also shadows a host process
+listening on the wildcard address for the same port: traffic to a node IP
+meets the verdict before the listener. kube-proxy's NodePort INPUT
+verdicts do the same, so this is deliberate parity, not a bug.
+
 ## Projected service account tokens
 
 The agent rotates a `serviceAccountToken` for each path it provides in a
