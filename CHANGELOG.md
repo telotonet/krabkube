@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- New native container IDs include a digest of pod identity, so a replacement
+  pod can reuse its name without colliding with an old container ID. Running
+  containers keep their IDs and cgroups when the agent is upgraded.
 - `krab agent --cluster-cidr6 CIDR` routes pod IPv6 across krab workers:
   each peer's `Node.spec.podCIDRs[1]` joins the WireGuard tunnel
   (allowed-ips and routes), the supernet crosses the forward chain and stays

@@ -229,11 +229,18 @@ impl std::fmt::Debug for MemoryLimit {
     }
 }
 pub const NAME_PREFIX: &str = "krab_";
+const NATIVE_UID_NAME_PREFIX: &str = "uid__";
 
 pub const POD_IP_TOKEN: &str = "\u{1}krab-pod-ip\u{1}";
 
 pub fn container_name(ns: &str, pod: &str, container: &str) -> String {
     format!("{NAME_PREFIX}{ns}_{pod}_{container}")
+}
+
+pub fn native_container_name(ns: &str, pod: &str, uid: &str, container: &str) -> String {
+    let identity = format!("{ns}\0{pod}\0{uid}");
+    let digest = native::registry::sha256_hex(identity.as_bytes());
+    format!("{NAME_PREFIX}{NATIVE_UID_NAME_PREFIX}{digest}_{container}")
 }
 
 pub fn is_managed(info: &ContainerInfo) -> bool {

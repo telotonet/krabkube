@@ -12,6 +12,7 @@ use krab_runtime::subpath::MEMORY_EMPTY_DIR;
 use krab_runtime::{
     ContainerInfo, ContainerResourceUpdate, ContainerSpec, ImageVolumePull, LogOpts, MemoryLimit,
     RestartPolicy, Runtime, STARTUP_RESOURCES_LABEL as STARTUP_RESOURCES, is_managed,
+    native_container_name,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -1562,6 +1563,14 @@ impl<R: Runtime> Worker<R> {
             Ok(s) => s,
             Err(e) => return self.fail_create(role, i, "CreateContainerConfigError", e),
         };
+        if self.cid_scheme == "native" {
+            spec.name = native_container_name(
+                ns(&self.pod),
+                name(&self.pod),
+                &self.uid,
+                s(&cjson, "/name"),
+            );
+        }
         spec.oom_score_adj =
             container_oom_score_adj(&self.pod, &cjson, krab_runtime::host::mem_capacity_bytes());
         if role == Role::Ephemeral {

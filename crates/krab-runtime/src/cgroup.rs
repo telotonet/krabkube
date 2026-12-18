@@ -56,7 +56,7 @@ pub fn container_usage(root: &str, id: &str) -> Option<Usage> {
 
 pub fn native_cgroup_path(id: &str) -> Option<String> {
     let name = id.strip_prefix(crate::NAME_PREFIX)?;
-    if let Some(name) = name.strip_prefix("uid__") {
+    if let Some(name) = name.strip_prefix(crate::NATIVE_UID_NAME_PREFIX) {
         let (pod, container) = name.split_once('_')?;
         let digest = pod.len() == 64
             && pod
@@ -902,6 +902,33 @@ mod tests {
         // A container part with further underscores splits short of the id:
         // the third splitn part would carry '_' and is rejected.
         assert_eq!(native_cgroup_path("krab_default_web_ng_b"), None);
+    }
+
+    #[test]
+    fn new_native_ids_use_pod_identity_and_share_a_cgroup_parent() {
+        use crate::native_container_name;
+
+        let id = native_container_name("default", "web", "pod-uid", "app");
+        assert_eq!(
+            id,
+            "krab_uid__8890890fc522246f95431785de08cdf08052bb7e67e36f59d8847ecd652f51ef_app"
+        );
+        let cgroup = native_cgroup_path(&id).unwrap();
+        let sidecar = native_cgroup_path(&native_container_name(
+            "default", "web", "pod-uid", "sidecar",
+        ))
+        .unwrap();
+        assert_eq!(Path::new(&cgroup).parent(), Path::new(&sidecar).parent());
+        for (ns, pod, uid) in [
+            ("other", "web", "pod-uid"),
+            ("default", "other", "pod-uid"),
+            ("default", "web", "replacement-uid"),
+        ] {
+            assert_ne!(id, native_container_name(ns, pod, uid, "app"));
+        }
+        let long = native_container_name(&"n".repeat(63), &"p".repeat(253), "uid", &"c".repeat(63));
+        assert_eq!(long.len(), 138);
+        assert!(native_cgroup_path(&long).is_some());
     }
 
     #[test]
