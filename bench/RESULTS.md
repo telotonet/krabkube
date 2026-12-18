@@ -541,7 +541,7 @@ The release samples are in the `worker-krab-baseline` artifact and the
 candidate samples are in `worker-krab`.
 
 To collect file mappings at idle, with 20 Pods and after churn, build both
-revisions from source and enable `smaps`:
+revisions from source, leave `dual_stack` off, and enable `smaps`:
 
 ```sh
 gh workflow run worker-memory.yml --ref main -f candidate=true -f churn=true \

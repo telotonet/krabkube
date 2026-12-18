@@ -74,7 +74,12 @@ jobs:
           CANDIDATE: ${{ inputs.candidate }}
           BASELINE_SHA: ${{ inputs.baseline_sha }}
           CHURN_ENABLED: ${{ inputs.churn }}
+          DUAL_STACK: ${{ inputs.dual_stack }}
         run: |
+          if [[ "$DUAL_STACK" == true ]]; then
+            echo 'smaps requires dual_stack=false' >&2
+            exit 1
+          fi
           if [[ "$CANDIDATE" != true || "$CHURN_ENABLED" != true || ! "$BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo 'smaps requires candidate=true, churn=true and a full baseline_sha' >&2
             exit 1
