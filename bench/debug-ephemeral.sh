@@ -2,7 +2,7 @@
 set -euo pipefail
 BIN=${1:?usage: debug-ephemeral.sh /path/to/krab [port=16453]}
 PORT=${2:-16453}
-IMAGE=${BENCH_IMAGE:-busybox:1.37}
+IMAGE=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
 URL=http://127.0.0.1:$PORT
 K=(kubectl --server="$URL")
 D=$(mktemp -d)

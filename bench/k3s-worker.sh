@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 OUT=${OUT:-$PWD/k3s-worker-samples.jsonl}
 IMAGE=${K3S_IMAGE:-rancher/k3s:latest}
-BB=${BENCH_IMAGE:-busybox:1.37}
+BB=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
 SETTLE=${SETTLE:-60}
 RUNS=${RUNS:-3}
 TOKEN=$(openssl rand -hex 16)

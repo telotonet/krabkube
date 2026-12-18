@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 KRAB=${KRAB:?path to krab binary}
 YOUKI=${YOUKI:?path to youki binary}
 NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
-BB=${BENCH_IMAGE:-busybox:1.37}
+BB=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
 KEEP=${KEEP:-}
 PFX=krab-kubeadm-$$
 NET=$PFX-net

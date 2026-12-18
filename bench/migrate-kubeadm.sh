@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
-BB=${BENCH_IMAGE:-busybox:1.37}
+BB=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
 CNI=${CNI:-ptp}
 FLANNEL_MANIFEST=${FLANNEL_MANIFEST:-https://raw.githubusercontent.com/flannel-io/flannel/v0.28.11/Documentation/kube-flannel.yml}
 CALICO_MANIFEST=${CALICO_MANIFEST:-https://raw.githubusercontent.com/projectcalico/calico/v3.29.0/manifests/calico.yaml}

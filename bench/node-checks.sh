@@ -2,7 +2,7 @@
 set -uo pipefail
 KC=${KC:?kubectl command prefix, for example "kubectl --kubeconfig f"}
 NODE=${NODE:?node name}
-BB=${BENCH_IMAGE:-busybox:1.37}
+BB=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
 NS=nc
 RESULTS=${RESULTS:-/tmp/node-checks.txt}
 : > "$RESULTS"
@@ -524,7 +524,11 @@ kc -n $NS delete networkpolicy --all >/dev/null
 until_true 30 reach np-stranger
 check "deleting the policies restores traffic" reach np-stranger
 
-BB2=${BENCH_IMAGE_ALT:-${BB%:*}:1.36}
+case $BB in
+  *@sha256:*) BB_NAME=${BB%@*} ;;
+  *) BB_NAME=${BB%:*} ;;
+esac
+BB2=${BENCH_IMAGE_ALT:-$BB_NAME:1.36}
 kc -n $NS apply -f - >/dev/null <<EOY
 apiVersion: v1
 kind: Pod
@@ -556,7 +560,7 @@ else
       [[ "$(jp ip-keep '{.status.containerStatuses[0].image}')" == "$BB2" &&
          "$(jp ip-keep '{.status.containerStatuses[0].ready}')" == true ]]
   }
-  kc -n $NS patch pod ip-keep -p "{\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"${BB%:*}:krab-missing-tag\"}]}}" >/dev/null
+  kc -n $NS patch pod ip-keep -p "{\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"${BB_NAME}:krab-missing-tag\"}]}}" >/dev/null
   sleep 20
   kc -n $NS patch pod ip-keep -p "{\"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"$BB2\"}]}}" >/dev/null
   until_true 180 holds_after_failed_pull
