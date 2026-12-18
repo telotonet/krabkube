@@ -1,0 +1,26 @@
+[package]
+name = "krab-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+krab-dns = { path = "../crates/krab-dns" }
+
+[workspace]
+
+[[bin]]
+name = "parse_query"
+path = "fuzz_targets/parse_query.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "reverse_name_query"
+path = "fuzz_targets/reverse_name_query.rs"
+test = false
+doc = false

@@ -1,0 +1,26 @@
+name: fuzz
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '10 3 * * *'
+  pull_request:
+    paths:
+      - crates/krab-dns/**
+      - fuzz/**
+      - .github/workflows/fuzz.yml
+jobs:
+  dns-parser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo fuzz build
+      - run: cargo fuzz run parse_query -- -max_total_time=120 -max_len=1024
+      - run: cargo fuzz run reverse_name_query -- -max_total_time=60
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
