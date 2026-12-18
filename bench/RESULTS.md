@@ -847,6 +847,32 @@ kept the same agent PID throughout their 36 rollouts, and finished with
 in baseline-first order.
 [Paired QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/50306946664)
 
+#### Same builds in reverse order
+
+A second QEMU job measured `dfd4f6b` first and v0.2.10 second with the
+same kernel and workload image tag. Both installed binary hashes matched
+their corresponding hashes from the first job. Values below are listed
+in release → candidate order and are in KiB.
+
+- **Idle.** VmRSS was 7024 → 7260 (+236), RssAnon was 1004 → 1112,
+  and RssFile was 6020 → 6148.
+- **20 Pods before churn.** VmRSS was 9744 → 9780 (+36), RssAnon was
+  3416 → 3384, and RssFile was 6328 → 6396.
+- **During churn.** Sampled VmRSS ranged from 11028 to 12036 on v0.2.10
+  and from 11040 to 12072 on `dfd4f6b`. The final sampled VmHWM was
+  12948 → 12960. Slopes over rollouts 5–36 were 13.6 → 16.0 KiB per
+  rollout.
+- **After churn.** VmRSS was 12004 → 12076 (+72), RssAnon was
+  5672 → 5676, and RssFile was 6332 → 6400.
+
+Both builds passed the RSS and slope budgets and the agent PID check
+at all 36 rollouts. Each finished with 20 ready, running Pods and zero
+container restarts. In both orders, file-backed RSS was 128 KiB higher
+at idle and 68 KiB higher after churn. The post-churn anonymous RSS
+gap was 80 KiB in the first run and 4 KiB in the reverse run. Each order
+was measured once and the workload image digest was not recorded.
+[Reverse-order QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/50322260640)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
