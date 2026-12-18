@@ -246,6 +246,16 @@ filesystem counters under `id="/"` (cgroup v2 reports one counter, so both
 memory series carry it). Network and disk-throughput counters and
 `container_spec_*` are not reported yet.
 
+For an administrative check, query cAdvisor through the Kubernetes API with
+an account that already has `get` access to `nodes/proxy`.
+
+```sh
+kubectl get --raw /api/v1/nodes/worker1/proxy/metrics/cadvisor
+```
+
+The k3s compatibility check verifies node, container and filesystem series
+through both the direct HTTPS scrape and the Kubernetes API proxy.
+
 ### Node summary
 
 `GET https://NODE_INTERNAL_IP:10250/stats/summary` requires `get` on

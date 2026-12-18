@@ -1,7 +1,7 @@
 #!/bin/bash
 
 check_prometheus_scrape() {
-  local config="$TMP/prometheus" node_ip prom_ip
+  local config="$TMP/prometheus" node_ip prom_ip cad
   mkdir -m 700 "$config"
   node_ip=$(kc get node node-a -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
   docker cp "$SERVER:/var/lib/rancher/k3s/server/tls/server-ca.crt" "$config/ca.crt" >/dev/null
@@ -34,17 +34,12 @@ YAML
   [[ $(curl -sS --max-time 10 --cacert "$config/ca.crt" -o /dev/null -w '%{http_code}' "https://$node_ip:10250/metrics/cadvisor") == 401 ]]
   cad=$(curl -sS --max-time 10 --cacert "$config/ca.crt" -H "@$config/header" -w '\n%{http_code}' "https://$node_ip:10250/metrics/cadvisor")
   [[ "${cad##*$'\n'}" == 200 ]] || { echo "cadvisor scrape was not 200 for the metrics-only token"; exit 1; }
-  cad="${cad%$'\n'*}"
-  echo "$cad" | grep -Eq '^machine_cpu_cores [1-9][0-9]*$' || { echo "cadvisor metrics have no machine_cpu_cores"; exit 1; }
-  echo "$cad" | grep -Eq '^machine_memory_bytes [1-9]' || { echo "cadvisor metrics have no machine_memory_bytes"; exit 1; }
-  echo "$cad" | grep -Eq '^container_cpu_usage_seconds_total\{container="c",id="[^"]+",namespace="default",pod="client"\} [0-9.]+$' || { echo "cadvisor metrics have no container cpu series"; exit 1; }
-  echo "$cad" | grep -Eq '^container_memory_working_set_bytes\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9]' || { echo "cadvisor metrics have no container working set series"; exit 1; }
-  echo "$cad" | grep -Eq '^container_memory_usage_bytes\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9]' || { echo "cadvisor metrics have no container memory usage series"; exit 1; }
-  echo "$cad" | grep -Eq '^container_start_time_seconds\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9][0-9]*$' || { echo "cadvisor metrics have no container start time series"; exit 1; }
-  echo "$cad" | grep -Eq '^container_fs_usage_bytes\{id="/"\} [1-9]' || { echo "cadvisor metrics have no node filesystem usage"; exit 1; }
-  echo "$cad" | grep -Eq '^container_fs_limit_bytes\{id="/"\} [1-9]' || { echo "cadvisor metrics have no node filesystem limit"; exit 1; }
-  echo "$cad" | grep -Eq '^container_fs_inodes_total\{id="/"\} [1-9]' || { echo "cadvisor metrics have no node filesystem inodes"; exit 1; }
+  check_cadvisor_series "${cad%$'\n'*}" "direct HTTPS scrape"
   echo "Passed the cAdvisor metrics scrape: machine, per-container and node filesystem series on the live node"
+
+  cad=$(kc --request-timeout=10s get --raw /api/v1/nodes/node-a/proxy/metrics/cadvisor)
+  check_cadvisor_series "$cad" "Kubernetes API proxy"
+  echo "Passed cAdvisor metrics through the Kubernetes API proxy"
 
   cat > "$config/prometheus.yml" <<YAML
 global:
@@ -68,6 +63,19 @@ YAML
   echo "Passed Prometheus scrape of node, pod and container metrics"
   record_rss "after Prometheus scrape" 15360
   docker rm -fv "$PROM" >/dev/null
+}
+
+check_cadvisor_series() {
+  local cad=$1 source=$2
+  grep -Eq '^machine_cpu_cores [1-9][0-9]*$' <<<"$cad" || { echo "$source: missing cAdvisor machine_cpu_cores" >&2; return 1; }
+  grep -Eq '^machine_memory_bytes [1-9]' <<<"$cad" || { echo "$source: missing cAdvisor machine_memory_bytes" >&2; return 1; }
+  grep -Eq '^container_cpu_usage_seconds_total\{container="c",id="[^"]+",namespace="default",pod="client"\} [0-9.]+$' <<<"$cad" || { echo "$source: missing cAdvisor container CPU series" >&2; return 1; }
+  grep -Eq '^container_memory_working_set_bytes\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9]' <<<"$cad" || { echo "$source: missing cAdvisor container working set series" >&2; return 1; }
+  grep -Eq '^container_memory_usage_bytes\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9]' <<<"$cad" || { echo "$source: missing cAdvisor container memory usage series" >&2; return 1; }
+  grep -Eq '^container_start_time_seconds\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9][0-9]*$' <<<"$cad" || { echo "$source: missing cAdvisor container start time series" >&2; return 1; }
+  grep -Eq '^container_fs_usage_bytes\{id="/"\} [1-9]' <<<"$cad" || { echo "$source: missing cAdvisor node filesystem usage" >&2; return 1; }
+  grep -Eq '^container_fs_limit_bytes\{id="/"\} [1-9]' <<<"$cad" || { echo "$source: missing cAdvisor node filesystem limit" >&2; return 1; }
+  grep -Eq '^container_fs_inodes_total\{id="/"\} [1-9]' <<<"$cad" || { echo "$source: missing cAdvisor node filesystem inodes" >&2; return 1; }
 }
 
 prometheus_has_worker_samples() {
