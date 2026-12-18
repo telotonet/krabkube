@@ -1,0 +1,43 @@
+name: bench-image
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/bench-image.yml"]
+permissions:
+  contents: read
+  packages: write
+env:
+  IMAGE: ghcr.io/telotonet/krab-busybox
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror pinned BusyBox to ghcr
+        run: |
+          set -eu
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          mirror() {
+            local digest id tag=$1
+            case $tag in
+              1.37) digest=sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a
+                    id=sha256:6829467b9c16a1c6e24da47133fdfd63f0a297a39d39e3d642c3454b2d03ceb2 ;;
+              1.36) digest=sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f
+                    id=sha256:b116e155074440ffd9e449559433feb4cd2341eb3554b1da1c638c976e56451d ;;
+              *) echo "unknown tag $tag" >&2; return 1 ;;
+            esac
+            local pulled=""
+            for try in 1 2 3 4 5; do
+              for reg in public.ecr.aws/docker/library/busybox docker.io/library/busybox; do
+                if pulled=$(docker pull -q "$reg@$digest" 2>&1); then break 2; fi
+                sleep $((try * 30))
+              done
+            done
+            test -n "$pulled"
+            test "$(docker image inspect --format '{{.Id}}' "$pulled")" = "$id"
+            docker tag "$pulled" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          }
+          mirror 1.37
+          mirror 1.36
+          docker manifest inspect "$IMAGE:1.37" >/dev/null
+          docker manifest inspect "$IMAGE:1.36" >/dev/null
