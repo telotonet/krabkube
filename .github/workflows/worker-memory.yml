@@ -68,20 +68,28 @@ jobs:
       matrix:
         variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle || github.event_name == 'schedule' || inputs.churn) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
     steps:
-      - name: Validate mapping diagnostics inputs
-        if: inputs.smaps
+      - name: Validate churn and mapping diagnostics inputs
+        if: inputs.churn || inputs.smaps
         env:
           CANDIDATE: ${{ inputs.candidate }}
           BASELINE_SHA: ${{ inputs.baseline_sha }}
           CHURN_ENABLED: ${{ inputs.churn }}
+          CHURN_ROLLOUTS: ${{ inputs.churn_rollouts }}
           DUAL_STACK: ${{ inputs.dual_stack }}
+          PORT_FORWARD: ${{ inputs.port_forward }}
+          INSTALL_LIFECYCLE: ${{ inputs.install_lifecycle }}
+          SMAPS: ${{ inputs.smaps }}
         run: |
-          if [[ "$DUAL_STACK" == true ]]; then
-            echo 'smaps requires dual_stack=false' >&2
+          if [[ "$SMAPS" == true && ( "$CANDIDATE" != true || "$CHURN_ENABLED" != true || ! "$BASELINE_SHA" =~ ^[0-9a-f]{40}$ ) ]]; then
+            echo 'smaps requires candidate=true, churn=true and a full baseline_sha' >&2
             exit 1
           fi
-          if [[ "$CANDIDATE" != true || "$CHURN_ENABLED" != true || ! "$BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo 'smaps requires candidate=true, churn=true and a full baseline_sha' >&2
+          if [[ "$DUAL_STACK" == true || "$PORT_FORWARD" == true || "$INSTALL_LIFECYCLE" == true ]]; then
+            echo 'churn requires dual_stack=false, port_forward=false and install_lifecycle=false' >&2
+            exit 1
+          fi
+          if [[ ! "$CHURN_ROLLOUTS" =~ ^[1-9][0-9]*$ || $((CHURN_ROLLOUTS)) != "$CHURN_ROLLOUTS" ]]; then
+            echo 'churn_rollouts must be a positive decimal integer without leading zeros' >&2
             exit 1
           fi
       - uses: actions/checkout@v4

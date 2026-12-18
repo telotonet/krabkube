@@ -530,6 +530,9 @@ gh workflow run worker-memory.yml --ref main -f churn=true
 ```
 
 The `worker-krab` artifact includes the checksum of the binary copied into the VM.
+For manual churn, set `churn_rollouts` to a positive decimal integer without
+leading zeros. Run `dual_stack`, `port_forward` and `install_lifecycle` in
+separate workflow runs from churn.
 
 To run 36 rollouts on both the released worker and main in the same job:
 
@@ -541,7 +544,7 @@ The release samples are in the `worker-krab-baseline` artifact and the
 candidate samples are in `worker-krab`.
 
 To collect file mappings at idle, with 20 Pods and after churn, build both
-revisions from source, leave `dual_stack` off, and enable `smaps`:
+revisions from source and enable `smaps`:
 
 ```sh
 gh workflow run worker-memory.yml --ref main -f candidate=true -f churn=true \
