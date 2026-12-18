@@ -100,8 +100,9 @@ sh deploy/cluster/approve-serving-csr.sh worker1 && kubectl uncordon worker1
 `sh deploy/migrate.sh --check` on the worker runs the checks and changes
 nothing. The script stops if the node is not drained, is a control-plane node,
 has a CNI krab cannot join, or has no readable `InternalIP` in its Node status.
-If the pod list request fails, resolve the API error and retry the preflight
-before migrating.
+Preflight lists existing krab nodes to decide whether to enable WireGuard.
+If either the pod list or the krab node list request fails, resolve the API
+error and retry the preflight before migrating.
 If krab does not become Ready, the script attempts automatic rollback. Each migration saves the firewall rules after stopping kubelet,
 before removing pod sandboxes or changing the network. The snapshots are
 published under `/etc/krab/migrate/iptables` and include rules changed during

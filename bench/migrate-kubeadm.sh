@@ -323,6 +323,12 @@ case "$*" in
       exit 1
     fi
     ;;
+  *'get nodes -l krab.io/agent=true -o name'*)
+    case "$PREFLIGHT_CASE" in
+      krab-node-list-error) exit 1 ;;
+      partial-krab-node-list-error) echo node/krab-peer; exit 1 ;;
+    esac
+    ;;
   *'jsonpath={.status.addresses['*)
     case "$PREFLIGHT_CASE" in
       missing-ip) exit 0 ;;
@@ -350,9 +356,11 @@ EOS
   reject_preflight pod-list-error 'cannot list pods on w1 to verify the drain'
   reject_preflight missing-ip 'node w1 has no InternalIP'
   reject_preflight unreadable-ip 'cannot read InternalIP for node w1'
+  reject_preflight krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
+  reject_preflight partial-krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
   docker exec "$W" rm /opt/migrate-preflight/kubectl
   docker exec "$W" systemctl is-active --quiet kubelet
-  echo "Passed migration preflight with a failed pod list and missing or unreadable InternalIP"
+  echo "Passed migration preflight with failed pod and krab node lists and missing or unreadable InternalIP"
 
   docker exec "$W" mkdir -p /etc/krab/agent.env
   if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1) ||

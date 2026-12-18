@@ -217,7 +217,9 @@ args="--node-name $node --node-ip $node_ip"
 if [ -n "$calico" ] && ip link show tunl0 >/dev/null 2>&1; then
     args="$args --native-ingress-iface tunl0"
 fi
-if [ -n "$(k get nodes -l krab.io/agent=true -o name)" ]; then
+krab_nodes=$(k get nodes -l krab.io/agent=true -o name) ||
+    die "cannot list krab nodes to determine whether WireGuard is required"
+if [ -n "$krab_nodes" ]; then
     command -v wg >/dev/null 2>&1 || die "wireguard-tools is required: the cluster already has krab nodes"
     args="$args --wireguard"
 fi
