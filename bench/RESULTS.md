@@ -820,6 +820,33 @@ higher and RssAnon was 44 KiB lower.
 The comparison covers one run per build with the release measured first.
 [Paired QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/50239454424)
 
+### Main dfd4f6b after 36 rollouts (2026-12-18)
+
+One QEMU job built the v0.2.10 tag (`8aff8e8`) and `dfd4f6b` from
+source with locked dependencies and the same musl toolchain. The baseline
+ran first. Both guests ran kernel 6.8.0-155-generic and used
+`ghcr.io/telotonet/krab-busybox:1.37`. The harness verified the SHA-256
+of each installed binary against its runner build. All RSS values are in KiB.
+
+- **Idle.** VmRSS was 7048 → 7212 (+164), RssAnon was 1028 → 1064,
+  and RssFile was 6020 → 6148.
+- **20 Pods before churn.** VmRSS was 9752 → 9800 (+48), RssAnon was
+  3424 → 3404, and RssFile was 6328 → 6396.
+- **During churn.** Sampled VmRSS ranged from 10996 to 11960 on v0.2.10
+  and from 11296 to 12072 on `dfd4f6b`. The final sampled VmHWM was
+  12868 → 12756. Slopes over rollouts 5–36 were 13.8 → 14.8 KiB per
+  rollout against a limit of 40 KiB per rollout.
+- **After churn.** VmRSS was 11888 → 12036 (+148), RssAnon was
+  5556 → 5636, and RssFile was 6332 → 6400.
+
+Both builds met the 10240 KiB idle and 15360 KiB loaded budgets,
+kept the same agent PID throughout their 36 rollouts, and finished with
+20 ready, running Pods and zero container restarts. The candidate's
+148 KiB post-churn increase comprised 80 KiB of anonymous memory and
+68 KiB of file-backed memory. This comparison covers one run per revision
+in baseline-first order.
+[Paired QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/50306946664)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
