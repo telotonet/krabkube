@@ -281,7 +281,7 @@ if command -v ip6tables-save >/dev/null 2>&1; then
     fi
 fi
 mv -T "$SNAPSHOT.new" "$SNAPSHOT"
-pods=$(crictl pods -q 2>/dev/null || true)
+pods=$(crictl pods -q) || die "could not list containerd pod sandboxes"
 if [ -n "$pods" ]; then
     crictl stopp $pods >/dev/null 2>&1 || true
     crictl rmp -f $pods >/dev/null 2>&1 || true

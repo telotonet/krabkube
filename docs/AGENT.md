@@ -107,6 +107,8 @@ before removing pod sandboxes or changing the network. The snapshots are
 published under `/etc/krab/migrate/iptables` and include rules changed during
 kubelet shutdown. If saving the required IPv4 snapshot fails, the script
 restarts kubelet and containerd so you can fix the error and retry.
+If the CRI sandbox list fails, the script rolls back before removing any
+sandboxes. Resolve the `crictl pods` error before retrying.
 If saving IPv6 fails or `ip6tables-save` is missing, the script leaves the IPv6
 iptables rules in place. Automatic and manual rollback stop krab-agent and
 verify that its launch markers and OCI container state are clear before
