@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 OUT=${OUT:-$PWD/k3s-worker-samples.jsonl}
 IMAGE=${K3S_IMAGE:-rancher/k3s:latest}
-BB=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
+BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
+source "$(dirname "$0")/ghcr-cred.sh"
 SETTLE=${SETTLE:-60}
 RUNS=${RUNS:-3}
 TOKEN=$(openssl rand -hex 16)
@@ -19,6 +20,7 @@ cleanup
 docker network create krab-k3s-net >/dev/null
 docker run -d --name krab-k3s-server --privileged --network krab-k3s-net -p 127.0.0.1:16401:6443 --label krab.io/bench=1 -e K3S_TOKEN="$TOKEN" "$IMAGE" server --disable=traefik --disable=servicelb --disable=metrics-server --disable=local-storage --disable=coredns --disable-agent --write-kubeconfig-mode=644 >/dev/null
 until kc get --raw /readyz >/dev/null 2>&1; do sleep 2; done
+bench_cred kc default
 
 for run in $(seq 1 "$RUNS"); do
   node=bench$run

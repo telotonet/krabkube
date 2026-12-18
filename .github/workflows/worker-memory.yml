@@ -55,6 +55,9 @@ permissions:
 jobs:
   vm:
     runs-on: ubuntu-24.04
+    env:
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GHCR_USER: ${{ github.actor }}
     timeout-minutes: ${{ (inputs.port_forward || github.event_name == 'schedule' || inputs.churn) && 70 || ((inputs.candidate || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle) && 55 || 35) }}
     strategy:
       fail-fast: false

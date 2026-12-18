@@ -4,7 +4,8 @@ cd "$(dirname "$0")"
 KRAB=${KRAB:?path to krab binary}
 YOUKI=${YOUKI:?path to youki binary}
 NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
-BB=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
+BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
+source "$(dirname "$0")/ghcr-cred.sh"
 KEEP=${KEEP:-}
 PFX=krab-kubeadm-$$
 NET=$PFX-net
@@ -180,6 +181,7 @@ docker run -d --name "$KN" --privileged --cgroupns=private --network "$NET" --ip
 node_ready() { [[ "$(kc get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == True ]]; }
 wait_until node_ready w1
 wait_until node_ready krab1
+bench_cred kc default
 if [[ -n "${NODE_CHECKS:-}" ]]; then
   KC="docker exec -i $CP kubectl --kubeconfig=/etc/kubernetes/admin.conf" NODE=krab1 BENCH_IMAGE="$BB" \
     RESULTS="${NODE_CHECKS_LOG:-$PWD/node-checks.txt}" bash "$PWD/node-checks.sh" || NODE_FAILED=1

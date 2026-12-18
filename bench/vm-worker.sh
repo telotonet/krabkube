@@ -7,7 +7,8 @@ K8S_MINOR=${K8S_MINOR:-v1.34}
 KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
 K3S_VERSION=${K3S_VERSION:-v1.34.1+k3s1}
 FLANNEL_VERSION=${FLANNEL_VERSION:-v0.28.11}
-BUSYBOX_IMAGE='public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028'
+BUSYBOX_IMAGE='ghcr.io/telotonet/krab-busybox:1.37'
+source "$(dirname "$0")/ghcr-cred.sh"
 PODS=${PODS:-20}
 SETTLE=${SETTLE:-180}
 PF_RSS=${PF_RSS:-0}
@@ -284,6 +285,7 @@ EOY
 fi
 
 WAIT=420 wait_until node_ready
+bench_cred kc default
 if [[ $KUBELET_PROXY == 1 ]]; then
   approve_serving_csr() {
     local csr

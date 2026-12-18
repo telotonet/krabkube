@@ -3,7 +3,8 @@ set -euo pipefail
 BIN=${1:?usage: rss.sh /path/to/krab [pods=20] [port=16443]}
 PODS=${2:-20}
 PORT=${3:-16443}
-IMAGE=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
+IMAGE=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
+source "$(dirname "$0")/ghcr-cred.sh"
 URL=http://127.0.0.1:$PORT
 K="kubectl --server=$URL"
 D=$(mktemp -d)
@@ -23,6 +24,7 @@ KPID=$!
 sleep 6
 IDLE=$(status $KPID VmRSS)
 FOREIGN=$($K get pods -A --no-headers | wc -l)
+bench_cred "$K" default
 cat <<YAML | $K apply -f - >/dev/null
 apiVersion: apps/v1
 kind: Deployment
@@ -33,6 +35,7 @@ spec:
   template:
     metadata: {labels: {app: bench}}
     spec:
+      imagePullSecrets: [{name: krab-bench-registry}]
       containers:
       - {name: c, image: "$IMAGE", command: [sleep, "3600"]}
 YAML

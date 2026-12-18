@@ -21,6 +21,9 @@ permissions:
 jobs:
   graceful-shutdown:
     runs-on: ubuntu-24.04
+    env:
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GHCR_USER: ${{ github.actor }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4

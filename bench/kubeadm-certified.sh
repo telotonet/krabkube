@@ -7,7 +7,8 @@ SONOBUOY=${SONOBUOY:?path to sonobuoy binary}
 SONO_VERSION=${SONO_VERSION:?sonobuoy version, e.g. v0.57.6}
 SONO_IMAGE=${SONO_IMAGE:-docker.io/sonobuoy/sonobuoy:$SONO_VERSION}
 NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.37.0}
-BB=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
+BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
+source "$(dirname "$0")/ghcr-cred.sh"
 DEBUG_FOCUS=${DEBUG_FOCUS:-}
 CONFORMANCE_METADATA_REV=1e05493f3517abe3d214022baf212152962d4708
 KEEP=${KEEP:-}
@@ -237,6 +238,7 @@ docker exec "$CP" ip route replace "$k1_cidr" via "$NET_BASE.4"
 docker exec "$CP" ip route replace "$k2_cidr" via "$NET_BASE.5"
 docker exec "$K1" ip route replace "$cp_cidr" via "$NET_BASE.2"
 docker exec "$K2" ip route replace "$cp_cidr" via "$NET_BASE.2"
+bench_cred kc default
 
 kci apply -f - >/dev/null <<EOY
 apiVersion: apps/v1

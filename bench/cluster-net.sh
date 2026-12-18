@@ -7,7 +7,8 @@ IMAGE=${K3S_IMAGE:-rancher/k3s:v1.34.1-k3s1}
 JOIN_ARGS=""
 [[ "${JOIN:-0}" == 1 ]] && JOIN_ARGS="--kube-apiserver-arg=enable-bootstrap-token-auth=true"
 [[ "${TOP:-0}" == 1 ]] && JOIN_ARGS="$JOIN_ARGS --kube-apiserver-arg=enable-aggregator-routing=true"
-BB=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
+BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
+source "$(dirname "$0")/ghcr-cred.sh"
 KEEP=${KEEP:-}
 RSS_PODS=${RSS_PODS:-0}
 NODEAUTH=${NODEAUTH:-0}
@@ -418,6 +419,7 @@ if [[ -n "$REGISTRY_BENCH" ]]; then
   run_registry_cases
   exit
 fi
+bench_cred kc default
 if [[ "$PCR_BENCH" == 1 ]]; then
   source ./pod-certificate-restart.sh
 fi

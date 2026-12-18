@@ -6,6 +6,9 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GHCR_USER: ${{ github.actor }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +77,9 @@ jobs:
             rss.md
   csi:
     runs-on: ubuntu-latest
+    env:
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GHCR_USER: ${{ github.actor }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 KRAB=${KRAB:?path to krab binary}
 IMAGE=${K3S_IMAGE:-rancher/k3s:latest}
-BB=${BENCH_IMAGE:-public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
+BB=${BENCH_IMAGE:-ghcr.io/telotonet/krab-busybox:1.37}
+source "$(dirname "$0")/ghcr-cred.sh"
 PODS=${PODS:-20}
 RUNS=${RUNS:-3}
 SETTLE=${SETTLE:-20}
@@ -69,6 +70,7 @@ for run in $(seq 1 "$RUNS"); do
   APPROVER=$!
   until kc get node krab-agent-bench 2>/dev/null | grep -q ' Ready'; do sleep 1; done
   sleep "$SETTLE"
+  bench_cred kc default
   idle=$(rss VmRSS "$APID"); idle_hwm=$(rss VmHWM "$APID")
   kc create deployment bb --image="$BB" --replicas=2 -- sleep 3600 >/dev/null
   kc rollout status deployment/bb --timeout=180s >/dev/null
