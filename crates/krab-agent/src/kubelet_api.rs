@@ -357,10 +357,19 @@ async fn samples<R: Runtime + Clone>(cx: &Ctx<R>) -> Vec<Sample> {
         .collect()
 }
 
-fn node_usage() -> (f64, u64) {
-    let cpu = cpu_busy_ticks().unwrap_or(0) as f64 / 100.0;
+struct NodeUsage {
+    cpu_seconds: f64,
+    memory_total_bytes: u64,
+    memory_working_set_bytes: u64,
+}
+
+fn node_usage() -> NodeUsage {
     let (total, avail) = meminfo();
-    (cpu, total.saturating_sub(avail) * 1024)
+    NodeUsage {
+        cpu_seconds: cpu_busy_ticks().unwrap_or(0) as f64 / 100.0,
+        memory_total_bytes: total * 1024,
+        memory_working_set_bytes: total.saturating_sub(avail) * 1024,
+    }
 }
 
 fn esc(v: &str) -> String {
@@ -375,9 +384,10 @@ async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>, with_timestamps: bool
     } else {
         String::new()
     };
-    let (cpu, mem) = node_usage();
+    let node = node_usage();
     let mut out = format!(
-        "# TYPE node_cpu_usage_seconds_total counter\nnode_cpu_usage_seconds_total {cpu}{ts}\n# TYPE node_memory_working_set_bytes gauge\nnode_memory_working_set_bytes {mem}{ts}\n"
+        "# TYPE node_cpu_usage_seconds_total counter\nnode_cpu_usage_seconds_total {}{ts}\n# TYPE node_memory_working_set_bytes gauge\nnode_memory_working_set_bytes {}{ts}\n",
+        node.cpu_seconds, node.memory_working_set_bytes
     );
     let list = samples(cx).await;
     let mut pods: HashMap<(String, String), (u64, u64)> = HashMap::new();
@@ -442,13 +452,17 @@ fn node_fs_stats() -> Option<FsStats> {
 fn cadvisor_text(
     list: &[Sample],
     machine_cpus: u64,
-    machine_mem: u64,
+    node: &NodeUsage,
     fs: Option<&FsStats>,
 ) -> String {
     let mut out = format!(
-        "# TYPE machine_cpu_cores gauge\nmachine_cpu_cores {machine_cpus}\n# TYPE machine_memory_bytes gauge\nmachine_memory_bytes {machine_mem}\n"
+        "# TYPE machine_cpu_cores gauge\nmachine_cpu_cores {machine_cpus}\n# TYPE machine_memory_bytes gauge\nmachine_memory_bytes {}\n",
+        node.memory_total_bytes
     );
-    out.push_str("# TYPE container_cpu_usage_seconds_total counter\n");
+    out.push_str(&format!(
+        "# TYPE container_cpu_usage_seconds_total counter\ncontainer_cpu_usage_seconds_total{{cpu=\"total\",id=\"/\"}} {}\n",
+        node.cpu_seconds
+    ));
     for c in list {
         out.push_str(&format!(
             "container_cpu_usage_seconds_total{{container=\"{}\",id=\"{}\",namespace=\"{}\",pod=\"{}\"}} {}\n",
@@ -459,7 +473,10 @@ fn cadvisor_text(
             c.cpu_usec as f64 / 1e6
         ));
     }
-    out.push_str("# TYPE container_memory_working_set_bytes gauge\n");
+    out.push_str(&format!(
+        "# TYPE container_memory_working_set_bytes gauge\ncontainer_memory_working_set_bytes{{id=\"/\"}} {}\n",
+        node.memory_working_set_bytes
+    ));
     for c in list {
         out.push_str(&format!(
             "container_memory_working_set_bytes{{container=\"{}\",id=\"{}\",namespace=\"{}\",pod=\"{}\"}} {}\n",
@@ -504,13 +521,10 @@ fn cadvisor_text(
 
 async fn cadvisor_metrics<R: Runtime + Clone>(cx: &Ctx<R>) -> String {
     let list = samples(cx).await;
-    let info = krab_runtime::host::host_info();
-    cadvisor_text(
-        &list,
-        info.cpus,
-        info.mem_total_kib * 1024,
-        node_fs_stats().as_ref(),
-    )
+    let machine_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
+    cadvisor_text(&list, machine_cpus, &node_usage(), node_fs_stats().as_ref())
 }
 
 fn fs_value(time: &str, st: &FsStats) -> Value {
@@ -531,7 +545,7 @@ fn node_fs(time: &str) -> Option<Value> {
 
 async fn stats_summary<R: Runtime + Clone>(cx: &Ctx<R>) -> Value {
     let time = util::now_rfc();
-    let (cpu, mem) = node_usage();
+    let usage = node_usage();
     let mut pods: HashMap<(String, String, String), Vec<Value>> = HashMap::new();
     for c in samples(cx).await {
         pods.entry((c.ns, c.pod, c.uid)).or_default().push(json!({
@@ -566,8 +580,8 @@ async fn stats_summary<R: Runtime + Clone>(cx: &Ctx<R>) -> Value {
         .collect();
     let mut node = json!({
         "nodeName": cx.node,
-        "cpu": {"time": time, "usageCoreNanoSeconds": (cpu * 1e9) as u64},
-        "memory": {"time": time, "workingSetBytes": mem, "usageBytes": mem}
+        "cpu": {"time": time, "usageCoreNanoSeconds": (usage.cpu_seconds * 1e9) as u64},
+        "memory": {"time": time, "workingSetBytes": usage.memory_working_set_bytes, "usageBytes": usage.memory_working_set_bytes}
     });
     if let Some(fs) = node_fs(&time) {
         node["fs"] = fs;
@@ -984,6 +998,12 @@ mod tests {
         }
     }
 
+    const NODE_USAGE: NodeUsage = NodeUsage {
+        cpu_seconds: 123.5,
+        memory_total_bytes: 34_359_738_368,
+        memory_working_set_bytes: 2_147_483_648,
+    };
+
     #[test]
     fn cadvisor_text_reports_machine_containers_and_node_fs() {
         let list = vec![
@@ -997,7 +1017,7 @@ mod tests {
             inodes: 40,
             inodes_free: 15,
         };
-        let body = cadvisor_text(&list, 8, 34_359_738_368, Some(&fs));
+        let body = cadvisor_text(&list, 8, &NODE_USAGE, Some(&fs));
         assert!(body.contains("machine_cpu_cores 8\n"));
         assert!(body.contains("machine_memory_bytes 34359738368\n"));
         assert!(body.contains(
@@ -1021,9 +1041,11 @@ mod tests {
 
     #[test]
     fn cadvisor_text_without_containers_or_fs_stays_valid() {
-        let body = cadvisor_text(&[], 2, 2048, None);
+        let body = cadvisor_text(&[], 2, &NODE_USAGE, None);
         assert!(body.contains("machine_cpu_cores 2\n"));
-        assert!(!body.contains("container_cpu_usage_seconds_total{"));
+        assert!(body.contains("container_cpu_usage_seconds_total{cpu=\"total\",id=\"/\"} 123.5\n"));
+        assert!(body.contains("container_memory_working_set_bytes{id=\"/\"} 2147483648\n"));
+        assert!(!body.contains("container_cpu_usage_seconds_total{container="));
         assert!(!body.contains("container_fs_"));
         assert!(body.ends_with("scrape_error 0\n"));
     }
@@ -1032,7 +1054,7 @@ mod tests {
     fn cadvisor_text_escapes_label_values() {
         let mut s = sample("id\"1", 0, 0, 0);
         s.pod = "p\\1".into();
-        let body = cadvisor_text(&[s], 1, 1, None);
+        let body = cadvisor_text(&[s], 1, &NODE_USAGE, None);
         let needle = "id=\"id\\\"1\",namespace=\"default\",pod=\"p\\\\1\"";
         assert_eq!(body.matches(needle).count(), 4);
     }

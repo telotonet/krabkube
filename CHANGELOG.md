@@ -20,8 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mesh stays IPv4-only, as before.
 - `/metrics/cadvisor` on the agent answers in cAdvisor metric names for
   Grafana and Lens dashboards: machine CPU and memory, per-container CPU,
-  memory and start time, and node filesystem counters under `id="/"`. Same
-  `nodes/metrics` authorization as `/metrics`.
+  memory and start time, and node CPU, memory working set and filesystem
+  series under `id="/"`. It uses the same `nodes/metrics` authorization as
+  `/metrics`.
 - `/stats/summary` on the agent carries the node root filesystem in the
   kubelet Summary API `fs` section: capacity, available and used bytes and
   inode counters. Filesystem counters exist only there, as on kubelet.

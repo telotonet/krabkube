@@ -35,7 +35,7 @@ YAML
   cad=$(curl -sS --max-time 10 --cacert "$config/ca.crt" -H "@$config/header" -w '\n%{http_code}' "https://$node_ip:10250/metrics/cadvisor")
   [[ "${cad##*$'\n'}" == 200 ]] || { echo "cadvisor scrape was not 200 for the metrics-only token"; exit 1; }
   check_cadvisor_series "${cad%$'\n'*}" "direct HTTPS scrape"
-  echo "Passed the cAdvisor metrics scrape: machine, per-container and node filesystem series on the live node"
+  echo "Passed the cAdvisor metrics scrape: node and per-container series on the live node"
 
   cad=$(kc --request-timeout=10s get --raw /api/v1/nodes/node-a/proxy/metrics/cadvisor)
   check_cadvisor_series "$cad" "Kubernetes API proxy"
@@ -80,6 +80,8 @@ check_cadvisor_series() {
   local cad=$1 source=$2
   grep -Eq '^machine_cpu_cores [1-9][0-9]*$' <<<"$cad" || { echo "$source: missing cAdvisor machine_cpu_cores" >&2; return 1; }
   grep -Eq '^machine_memory_bytes [1-9]' <<<"$cad" || { echo "$source: missing cAdvisor machine_memory_bytes" >&2; return 1; }
+  grep -Eq '^container_cpu_usage_seconds_total\{cpu="total",id="/"\} [0-9]+(\.[0-9]+)?$' <<<"$cad" || { echo "$source: missing cAdvisor node CPU series" >&2; return 1; }
+  grep -Eq '^container_memory_working_set_bytes\{id="/"\} [1-9][0-9]*$' <<<"$cad" || { echo "$source: missing cAdvisor node working set series" >&2; return 1; }
   grep -Eq '^container_cpu_usage_seconds_total\{container="c",id="[^"]+",namespace="default",pod="client"\} [0-9.]+$' <<<"$cad" || { echo "$source: missing cAdvisor container CPU series" >&2; return 1; }
   grep -Eq '^container_memory_working_set_bytes\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9]' <<<"$cad" || { echo "$source: missing cAdvisor container working set series" >&2; return 1; }
   grep -Eq '^container_memory_usage_bytes\{container="c",id="[^"]+",namespace="default",pod="client"\} [1-9]' <<<"$cad" || { echo "$source: missing cAdvisor container memory usage series" >&2; return 1; }
@@ -100,6 +102,8 @@ prometheus_has_cadvisor_samples() {
   local ip=$1
   curl -fsS --max-time 5 -G "http://$ip:9090/api/v1/query" --data-urlencode 'query=
     (up{job="krab-cadvisor"} == 1)
+    and on(instance) (rate(container_cpu_usage_seconds_total{job="krab-cadvisor",id="/",cpu="total"}[1m]) > 0)
+    and on(instance) (container_memory_working_set_bytes{job="krab-cadvisor",id="/"} > 0)
     and on(instance) (rate(container_cpu_usage_seconds_total{job="krab-cadvisor",namespace="default",pod="client",container="c"}[1m]) >= 0)
     and on(instance) (container_memory_working_set_bytes{job="krab-cadvisor",namespace="default",pod="client",container="c"} > 0)
     and on(instance) (container_fs_usage_bytes{job="krab-cadvisor",id="/"} >= 0)

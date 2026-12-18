@@ -248,8 +248,12 @@ exposes these cAdvisor series for Prometheus:
 `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`,
 `container_memory_usage_bytes`, `container_start_time_seconds` and node
 filesystem counters under `id="/"`. The memory usage series reports the
-full `memory.current` value, including inactive file cache. The endpoint
-omits network and disk-throughput counters and `container_spec_*` series.
+full `memory.current` value, including inactive file cache. The node CPU
+counter (`container_cpu_usage_seconds_total{cpu="total",id="/"}`) and the
+node memory working set (`container_memory_working_set_bytes{id="/"}`)
+use the same host counters as `/metrics/resource`. The node working set is
+`MemTotal - MemAvailable`. The endpoint omits network and disk-throughput
+counters and `container_spec_*` series.
 
 For an administrative check, query cAdvisor through the Kubernetes API with
 an account that already has `get` access to `nodes/proxy`.
@@ -260,8 +264,8 @@ kubectl get --raw /api/v1/nodes/worker1/proxy/metrics/cadvisor
 
 The k3s compatibility check verifies node, container and filesystem series
 through both the direct HTTPS scrape and the Kubernetes API proxy. It also
-uses Prometheus to scrape `/metrics/cadvisor` over HTTPS and query container
-CPU rates, memory working sets and node filesystem counters.
+uses Prometheus to scrape `/metrics/cadvisor` over HTTPS and query node and
+container CPU rates, memory working sets and node filesystem counters.
 
 For Lens charts backed by Prometheus, enable Lens Metrics or select your
 existing provider under the cluster's metric settings. If discovery fails,
