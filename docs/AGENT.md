@@ -265,6 +265,10 @@ The API server and metrics-server fall back to their configured kubelet port
 timeouts from `kubectl logs` and `kubectl exec`, and missing metrics in
 `kubectl top`.
 
+The k3s compatibility check starts a worker with this setting and verifies that
+the node becomes Ready, reports port `0`, has no listener on port `10250`,
+and publishes the event using its node credentials.
+
 ## Upgrade and remove a worker
 
 On the worker, set `tag` to the published release tag and rerun

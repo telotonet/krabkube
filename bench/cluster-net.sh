@@ -62,7 +62,7 @@ record_rss() {
 cleanup() {
   local status=$? n
   if (( status != 0 )); then
-    for n in a b; do
+    for n in a b off; do
       if docker inspect --type container "${NODE}-$n" >/dev/null 2>&1; then
         echo "node-$n agent log" >&2
         docker logs --tail 40 "${NODE}-$n" >&2 || true
@@ -103,7 +103,7 @@ cleanup() {
   if [[ -n "$REGISTRY_BENCH" ]]; then
     docker rm -fv "${REG_BEARER:-none}" "${REG:-none}" >/dev/null 2>&1 || true
   fi
-  docker rm -fv "${NODE}-a" "${NODE}-b" "$S2" "$S3" "$HAP" "$PROM" "$SERVER" >/dev/null 2>&1 || true
+  docker rm -fv "${NODE}-a" "${NODE}-b" "${NODE}-off" "$S2" "$S3" "$HAP" "$PROM" "$SERVER" >/dev/null 2>&1 || true
   docker volume rm ${NODE}-a-data ${NODE}-b-data >/dev/null 2>&1 || true
   docker network rm $NETWORK >/dev/null 2>&1 || true
   rm -rf "$TMP"
@@ -1256,6 +1256,33 @@ EOY
   echo "Node fs on node-a: $node_fs"
   echo "Passed kubectl top nodes and pods with metrics-server"
   for n in a b; do echo "RSS node-$n after top: $(rss ${NODE}-$n) KiB"; done
+
+  node_credentials node-off "$TMP/node-off"
+  docker run -d --name "${NODE}-off" --privileged --cgroupns=private --network "$NETWORK" --hostname node-off --label krab.io/bench=1 \
+    -v "$TMP/node-off:/cfg:ro" -v "$KRAB:/usr/local/bin/krab:ro" -v "$YOUKI:/usr/local/bin/youki:ro" krab-node:dev \
+    krab agent --kubeconfig /cfg/kubeconfig --node-name node-off --runtime native --youki /usr/local/bin/youki \
+    --native-root /data/native --volume-root /data/volumes --native-subnet auto --kubelet-listen off >/dev/null
+  wait_until node_registered node-off
+  node_uid=$(kc get node node-off -o jsonpath='{.metadata.uid}')
+  [[ -n "$node_uid" ]]
+  kubelet_disabled_event_ready() {
+    local event
+    event=$(kc -n default get event node-off.kubelet-api-disabled -o json 2>/dev/null) || return 1
+    jq -e --arg uid "$node_uid" '
+      .reason == "KubeletAPIDisabled" and
+      .involvedObject.kind == "Node" and
+      .involvedObject.name == "node-off" and
+      .involvedObject.uid == $uid and
+      (.message | contains("--kubelet-listen off"))
+    ' <<<"$event" >/dev/null
+  }
+  wait_until kubelet_disabled_event_ready
+  kc wait --for=condition=Ready node/node-off --timeout=120s
+  port=$(kc get node node-off -o jsonpath='{.status.daemonEndpoints.kubeletEndpoint.Port}')
+  [[ "$port" == 0 ]] || { echo "node-off published kubelet port '$port', expected 0" >&2; exit 1; }
+  listeners=$(docker exec "${NODE}-off" ss -H -ltn 'sport = :10250')
+  [[ -z "$listeners" ]] || { echo "node-off is listening on kubelet port 10250" >&2; exit 1; }
+  echo "Passed disabled kubelet API diagnostics on node-off"
 fi
 
 if (( RSS_PODS > 0 )); then
