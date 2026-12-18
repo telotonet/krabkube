@@ -60,7 +60,7 @@ spec:
   nodeSelector: {kubernetes.io/hostname: $NODE}
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: [sleep, "3600"]
     volumeMounts: [{name: csi, mountPath: /data}]
   volumes:

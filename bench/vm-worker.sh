@@ -7,6 +7,7 @@ K8S_MINOR=${K8S_MINOR:-v1.34}
 KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.34.0}
 K3S_VERSION=${K3S_VERSION:-v1.34.1+k3s1}
 FLANNEL_VERSION=${FLANNEL_VERSION:-v0.28.11}
+BUSYBOX_IMAGE='public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028'
 PODS=${PODS:-20}
 SETTLE=${SETTLE:-180}
 PF_RSS=${PF_RSS:-0}
@@ -153,7 +154,7 @@ wait_until vm true
 vm 'sudo cloud-init status --wait' >/dev/null || true
 sleep "$SETTLE"
 
-: > "$OUT"
+printf '### workload image %s\n' "$BUSYBOX_IMAGE" > "$OUT"
 [[ -z $POD6_CIDR ]] || printf '### pod6 %s\n' "$POD6_CIDR" >> "$OUT"
 [[ $DUAL_STACK == 0 ]] || echo '### dual-stack' >> "$OUT"
 [[ $DUAL_SVC == 0 ]] || echo '### dual-stack services and DNS' >> "$OUT"
@@ -265,7 +266,7 @@ metadata:
 spec:
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: ["sleep", "infinity"]
 EOY
       done
@@ -334,7 +335,7 @@ spec:
   terminationGracePeriodSeconds: 1
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: ["sh", "-c", "nc -l -p 8080 -e cat; exec sleep infinity"]
     ports: [{containerPort: 8080}]
 ---
@@ -346,7 +347,7 @@ spec:
   terminationGracePeriodSeconds: 1
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: ["sleep", "infinity"]
 EOY
   p6_running() {
@@ -389,7 +390,7 @@ spec:
   terminationGracePeriodSeconds: 1
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: ["sh", "-c", "while :; do nc -l -p 8080 -e sh -c 'printf svc-hit'; done"]
     ports: [{containerPort: 8080}]
 ---
@@ -470,7 +471,7 @@ spec:
       terminationGracePeriodSeconds: 1
       containers:
       - name: c
-        image: busybox:1.37
+        image: $BUSYBOX_IMAGE
         $pod_workload
 EOY
 kc rollout status deployment/bb --timeout=420s >/dev/null

@@ -48,10 +48,6 @@ run_shutdown_logind() {
   shutdown_inhibitor_held || { echo "the agent must hold a shutdown delay inhibitor" >&2; return 1; }
   echo 'Passed the agent holds a logind shutdown delay inhibitor'
 
-  # Anonymous Docker Hub pulls from shared Actions IPs transiently return 429 (run 47744739783:
-  # sd-*/ErrImagePull on busybox:1.37 ate the timed kc waits below). Pull the image through one
-  # patient warm-up Pod first so the timed shutdown-ordering legs only ever hit the local cache.
-  # The waits themselves stay as they were.
   kci apply -f - >/dev/null <<WARM
 apiVersion: v1
 kind: Pod
@@ -61,14 +57,14 @@ spec:
   terminationGracePeriodSeconds: 0
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: [sleep, "3600"]
 WARM
   kc wait --for=condition=Ready pod/sd-warm --timeout=420s
   kci delete pod sd-warm >/dev/null
   sd_warm_gone() { ! kc get pod sd-warm >/dev/null 2>&1; }
   WAIT=120 wait_until sd_warm_gone
-  echo 'Passed busybox:1.37 is cached on the worker before the timed legs'
+  echo 'Passed the workload image is cached on the worker before the timed legs'
 
   kci apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -79,7 +75,7 @@ spec:
   terminationGracePeriodSeconds: 30
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: [sleep, "3600"]
     lifecycle:
       preStop:
@@ -97,7 +93,7 @@ spec:
   terminationGracePeriodSeconds: 30
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: [sleep, "3600"]
     lifecycle:
       preStop:
@@ -116,7 +112,7 @@ spec:
   terminationGracePeriodSeconds: 30
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: [sleep, "3600"]
     lifecycle:
       preStop:
@@ -159,7 +155,7 @@ spec:
   nodeName: $NODE
   containers:
   - name: c
-    image: busybox:1.37
+    image: $BUSYBOX_IMAGE
     command: ["sleep", "3600"]
 YAML
       late_applied=1
@@ -217,7 +213,7 @@ spec:
       terminationGracePeriodSeconds: 1
       containers:
       - name: c
-        image: busybox:1.37
+        image: $BUSYBOX_IMAGE
         command: ["sleep", "infinity"]
 EOY
   kc rollout status deployment/bb --timeout=420s >/dev/null

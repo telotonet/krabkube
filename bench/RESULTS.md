@@ -2,6 +2,10 @@
 
 All numbers are measured, not estimated. Host: Ubuntu 24.04, kernel 7.0, cgroup v2, 16 CPU (a shared dev machine; only memory is compared). Workload: busybox 1.37 `sleep 3600` pods. Control plane: k3s v1.34.1 without kubelet, in a container.
 
+The QEMU worker fixture pins the BusyBox 1.37 index from Docker's official
+Amazon ECR Public repository. Its digest matches Docker Hub's BusyBox 1.37
+index. The fixture records the image reference in each measurement artifact.
+
 ## Whole worker node, 20 pods (2026-12-01)
 
 Memory of the node container cgroup (`memory.current`, `memory.stat anon`), the same method for both.
