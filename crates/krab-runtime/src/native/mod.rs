@@ -3685,6 +3685,36 @@ mod tests {
         fs::remove_dir_all(&r).unwrap();
     }
 
+    #[tokio::test]
+    async fn reloads_legacy_and_uid_based_native_ids_together() {
+        let r = root("load-mixed-ids");
+        let legacy = "krab_default_p_c";
+        let uid_id = format!("krab_uid__{}_c", "a".repeat(64));
+        let ids = [legacy, uid_id.as_str()];
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        for (index, id) in ids.into_iter().enumerate() {
+            let m = Meta {
+                id: id.into(),
+                labels: [(MANAGED_LABEL.into(), "true".into())].into(),
+                state: "exited".into(),
+                restart_count: index as u64 + 1,
+                ..Default::default()
+            };
+            fs::create_dir_all(n.dir(id)).unwrap();
+            n.persist(&m).unwrap();
+        }
+        drop(n);
+        let n = Native::new(&r, "/nonexistent/youki").unwrap();
+        let list = n.list().await.unwrap();
+        assert_eq!(list.len(), 2);
+        for (index, id) in ids.into_iter().enumerate() {
+            let info = list.iter().find(|info| info.id == id).unwrap();
+            assert!(is_managed(info));
+            assert_eq!(info.restart_count, index as u64 + 1);
+        }
+        fs::remove_dir_all(&r).unwrap();
+    }
+
     fn managed(n: &Native, id: &str, state: &str) {
         let mut labels = BTreeMap::new();
         labels.insert(MANAGED_LABEL.to_string(), "true".to_string());

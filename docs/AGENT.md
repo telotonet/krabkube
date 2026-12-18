@@ -58,6 +58,10 @@ shutdown. After a forced exit, `krab net-clean --native-root /var/lib/krab-agent
 cleans up the native pod bridge, pod network namespaces and their nftables
 tables.
 
+Treat native container IDs as opaque values in scripts. The runtime can load
+both the original name-based ID and the format based on pod identity from its
+checkpoints, keeping the on-disk ID and cgroup path for each container.
+
 ### Tokens and certificates
 - Never pass the bootstrap token on the command line (visible in `ps`): use `--token-file` (0600) or `KRAB_JOIN_TOKEN`. The agent never prints the token and deletes its copy after the certificate is issued. If a copy cannot be deleted, the agent names the file in its log: delete it by hand, because while the token is still valid a reader of that file can request a client certificate.
 - After joining, `/etc/krab/join-token` can be deleted: while the client certificate is valid the token is not read. You need a new token only if the certificate expired while the agent was down.

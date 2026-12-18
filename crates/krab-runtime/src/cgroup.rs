@@ -55,7 +55,17 @@ pub fn container_usage(root: &str, id: &str) -> Option<Usage> {
 }
 
 pub fn native_cgroup_path(id: &str) -> Option<String> {
-    let mut it = id.strip_prefix(crate::NAME_PREFIX)?.splitn(3, '_');
+    let name = id.strip_prefix(crate::NAME_PREFIX)?;
+    if let Some(name) = name.strip_prefix("uid__") {
+        let (pod, container) = name.split_once('_')?;
+        let digest = pod.len() == 64
+            && pod
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+        return (digest && crate::policy::dns_label(container))
+            .then(|| format!("krab/_uid_{pod}/{container}"));
+    }
+    let mut it = name.splitn(3, '_');
     let (ns, pod, c) = (it.next()?, it.next()?, it.next()?);
     let ok = |s: &str| {
         !s.is_empty()
@@ -892,5 +902,33 @@ mod tests {
         // A container part with further underscores splits short of the id:
         // the third splitn part would carry '_' and is rejected.
         assert_eq!(native_cgroup_path("krab_default_web_ng_b"), None);
+    }
+
+    #[test]
+    fn uid_container_ids_group_by_pod_digest() {
+        let pod = "a".repeat(64);
+        let replacement = "b".repeat(64);
+        for (pod, container) in [(&pod, "app"), (&pod, "sidecar"), (&replacement, "app")] {
+            assert_eq!(
+                native_cgroup_path(&format!("krab_uid__{pod}_{container}")),
+                Some(format!("krab/_uid_{pod}/{container}"))
+            );
+        }
+        for bad in [
+            format!("krab_uid__{}_app", "a".repeat(63)),
+            format!("krab_uid__{}_app", "A".repeat(64)),
+            format!("krab_uid__{}_app", "g".repeat(64)),
+            format!("krab_uid__{pod}_"),
+            format!("krab_uid__{pod}_.."),
+            format!("krab_uid__{pod}_../app"),
+            format!("krab_uid__{pod}_app_extra"),
+            format!("krab_uid__{pod}_{}", "c".repeat(64)),
+        ] {
+            assert_eq!(native_cgroup_path(&bad), None, "must reject {bad:?}");
+        }
+        assert_eq!(
+            native_cgroup_path("krab_uid_web_app").as_deref(),
+            Some("krab/uid_web/app")
+        );
     }
 }
