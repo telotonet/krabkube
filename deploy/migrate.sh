@@ -165,8 +165,10 @@ case $(runtime_version) in
 esac
 [ "$(k get node "$node" -o jsonpath='{.spec.unschedulable}')" = true ] ||
     die "drain it first: kubectl drain $node --ignore-daemonsets --delete-emptydir-data"
-left=$(k get pods -A --field-selector "spec.nodeName=$node" \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.phase} {.metadata.ownerReferences[0].kind}{"\n"}{end}' |
+node_pods=$(k get pods -A --field-selector "spec.nodeName=$node" \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.phase} {.metadata.ownerReferences[0].kind}{"\n"}{end}') ||
+    die "cannot list pods on $node to verify the drain"
+left=$(printf '%s\n' "$node_pods" |
     awk '$2 != "Succeeded" && $2 != "Failed" && $3 != "DaemonSet" && $3 != "Node" { print $1 }')
 [ -z "$left" ] || die "pods are still on the node, drain it first: $(echo $left)"
 k auth can-i list endpointslices.discovery.k8s.io >/dev/null 2>&1 ||

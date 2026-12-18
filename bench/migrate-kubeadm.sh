@@ -317,30 +317,42 @@ if [[ $CNI == ptp ]]; then
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
 #!/bin/sh
 case "$*" in
-  *'jsonpath={.status.addresses['*) exit "$INTERNAL_IP_RESULT" ;;
+  *'get pods -A --field-selector spec.nodeName=w1 '*)
+    if [ "$PREFLIGHT_CASE" = pod-list-error ]; then
+      echo "simulated pod list timeout" >&2
+      exit 1
+    fi
+    ;;
+  *'jsonpath={.status.addresses['*)
+    case "$PREFLIGHT_CASE" in
+      missing-ip) exit 0 ;;
+      unreadable-ip) exit 1 ;;
+    esac
+    ;;
 esac
 exec "$KUBECTL_REAL" "$@"
 EOS
-  reject_internal_ip() {
-    local result=$1 expected=$2 out
+  reject_preflight() {
+    local scenario=$1 expected=$2 out
     if out=$(docker exec "$W" sh -ec '
       KUBECTL_REAL=$(command -v kubectl)
-      export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL INTERNAL_IP_RESULT="$1"
+      export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL PREFLIGHT_CASE="$1"
       if [ "$(command -v kubectl)" != /opt/migrate-preflight/kubectl ]; then
         echo "Migration test kubectl wrapper is missing from PATH" >&2
         exit 1
       fi
       sh /opt/deploy/migrate.sh --check
-    ' sh "$result" 2>&1) || [[ "$out" != *"$expected"* ]]; then
+    ' sh "$scenario" 2>&1) || [[ "$out" != *"$expected"* ]]; then
       printf 'Expected migration preflight to fail with %s, got:\n%s\n' "$expected" "$out" >&2
       return 1
     fi
   }
-  reject_internal_ip 0 'node w1 has no InternalIP'
-  reject_internal_ip 1 'cannot read InternalIP for node w1'
+  reject_preflight pod-list-error 'cannot list pods on w1 to verify the drain'
+  reject_preflight missing-ip 'node w1 has no InternalIP'
+  reject_preflight unreadable-ip 'cannot read InternalIP for node w1'
   docker exec "$W" rm /opt/migrate-preflight/kubectl
   docker exec "$W" systemctl is-active --quiet kubelet
-  echo "Passed migration preflight with missing and unreadable InternalIP"
+  echo "Passed migration preflight with a failed pod list and missing or unreadable InternalIP"
 
   docker exec "$W" mkdir -p /etc/krab/agent.env
   if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1) ||
