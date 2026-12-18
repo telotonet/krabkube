@@ -286,6 +286,20 @@ if [[ $CNI == calico ]]; then
 fi
 
 drain
+if [[ $CNI == calico ]]; then
+  for vxlan_iface in vxlan.calico vxlan-v6.calico; do
+    docker exec "$W" ip link add "$vxlan_iface" type vxlan id 4095 dstport 4789
+    if out=$(docker exec "$W" sh /opt/deploy/migrate.sh --check 2>&1) ||
+        [[ "$out" != *"Calico-VXLAN($vxlan_iface)"* ]]; then
+      printf 'Expected migration preflight to reject %s, got:\n%s\n' "$vxlan_iface" "$out" >&2
+      exit 1
+    fi
+    docker exec "$W" sh /opt/deploy/migrate.sh --check --force
+    docker exec "$W" ip link delete "$vxlan_iface"
+  done
+  docker exec "$W" systemctl is-active --quiet kubelet
+  echo "Passed migration preflight with Calico VXLAN interfaces"
+fi
 # A user chain whose name carries the KUBE- mark: the migration strips it and
 # only the saved-snapshot restore brings it back.
 for fw in iptables ip6tables; do

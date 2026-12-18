@@ -153,8 +153,8 @@ kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
   --agent-args "--allow-privileged --allow-host-network --allow-host-path /run/flannel --allow-host-path /run/xtables.lock --allow-host-path /etc/cni/net.d --allow-host-path /opt/cni/bin --allow-capability NET_ADMIN --allow-capability NET_RAW"'
 ```
 
-A running Calico is supported too: the script detects its config with a live
-`calico-node` or `tunl0`, keeps felix and bird (and their `CALI*` chains), and
+A running Calico with BGP routes is supported. The script detects its config
+with a live `calico-node` or `tunl0`, keeps felix and bird (and their `CALI*` chains), and
 accepts pod traffic from the cluster CIDR from any interface
 (`--native-trust-cidr`). Cross-node routes depend on BGP, so calico-node must
 keep running on the node. Pin its node address to the node's InternalIP
@@ -174,7 +174,9 @@ runs in its default iptables mode; the
 `mount-bpffs` init container of the kubeadm manifest asks for all of `/sys/fs`
 and must be dropped (or covered by exact `--allow-host-path` grants). If pod
 traffic can arrive from addresses outside the cluster pod CIDR, pass that range
-as an extra `--native-trust-cidr`.
+as an extra `--native-trust-cidr`. The preflight rejects Calico VXLAN when it
+finds `vxlan.calico` or `vxlan-v6.calico` on the worker. Verify that Calico
+uses BGP routes for your pod networks before moving the node.
 
 ```sh
 kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh \
@@ -190,7 +192,7 @@ kubectl uncordon worker1
 
 Limits:
 
-- krab joins a live Flannel (vxlan) or Calico. With Flannel it keeps
+- krab joins live Flannel VXLAN and Calico with BGP routes. With Flannel it keeps
   `flannel.1`, its routes and FDB entries, and accepts pod traffic arriving
   there. Pod interfaces keep the default MTU 1500 while the VXLAN path is
   1450: TCP adapts through PMTU, large UDP datagrams must be shrunk by the

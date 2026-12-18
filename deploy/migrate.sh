@@ -187,8 +187,13 @@ if ls /etc/cni/net.d 2>/dev/null | grep -qi 'calico'; then
         overlay="$overlay calico-config-without-calico-node"
     fi
 fi
+for vxlan_iface in vxlan.calico vxlan-v6.calico; do
+    if ip link show dev "$vxlan_iface" >/dev/null 2>&1; then
+        overlay="$overlay Calico-VXLAN($vxlan_iface)"
+    fi
+done
 if [ -n "$overlay" ] && [ -z "$force" ]; then
-    die "overlay CNI found ($(echo $overlay)). krab joins a live Flannel (flannel.1 + /run/flannel/subnet.env) or a live Calico (bird or tunl0) only; pods on this node would lose pods on other nodes. Nothing changed. See docs/AGENT.md"
+    die "unsupported overlay CNI found ($(echo $overlay)). krab joins live Flannel VXLAN (flannel.1 + /run/flannel/subnet.env) and Calico with BGP routes. See docs/AGENT.md"
 fi
 
 [ -n "$cluster_cidr" ] || cluster_cidr=$(k -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' |
