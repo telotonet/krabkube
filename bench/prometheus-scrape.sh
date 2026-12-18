@@ -54,6 +54,15 @@ scrape_configs:
     ca_file: /fixture/ca.crt
   static_configs:
   - targets: ['$node_ip:10250']
+- job_name: krab-cadvisor
+  metrics_path: /metrics/cadvisor
+  scheme: https
+  authorization:
+    credentials_file: /fixture/token
+  tls_config:
+    ca_file: /fixture/ca.crt
+  static_configs:
+  - targets: ['$node_ip:10250']
 YAML
   docker run -d --name "$PROM" --network "$NETWORK" --user "$(id -u):$(id -g)" \
     -v "$config:/fixture:ro" prom/prometheus:v3.5.0 \
@@ -61,6 +70,8 @@ YAML
   prom_ip=$(docker inspect "$PROM" -f "{{(index .NetworkSettings.Networks \"$NETWORK\").IPAddress}}")
   wait_until prometheus_has_worker_samples "$prom_ip"
   echo "Passed Prometheus scrape of node, pod and container metrics"
+  wait_until prometheus_has_cadvisor_samples "$prom_ip"
+  echo "Passed Prometheus queries for cAdvisor CPU, memory and filesystem metrics"
   record_rss "after Prometheus scrape" 15360
   docker rm -fv "$PROM" >/dev/null
 }
@@ -82,5 +93,16 @@ prometheus_has_worker_samples() {
   local ip=$1
   curl -fsS --max-time 5 -G "http://$ip:9090/api/v1/query" --data-urlencode \
     'query=(up{job="krab-kubelet"} == 1) and on(instance) (node_cpu_usage_seconds_total > 0) and on(instance) (pod_memory_working_set_bytes{namespace="default",pod="client"} > 0) and on(instance) (container_memory_working_set_bytes{namespace="default",pod="client",container="c"} > 0)' \
+    | jq -e '.status == "success" and (.data.result | length == 1)' >/dev/null
+}
+
+prometheus_has_cadvisor_samples() {
+  local ip=$1
+  curl -fsS --max-time 5 -G "http://$ip:9090/api/v1/query" --data-urlencode 'query=
+    (up{job="krab-cadvisor"} == 1)
+    and on(instance) (rate(container_cpu_usage_seconds_total{job="krab-cadvisor",namespace="default",pod="client",container="c"}[1m]) >= 0)
+    and on(instance) (container_memory_working_set_bytes{job="krab-cadvisor",namespace="default",pod="client",container="c"} > 0)
+    and on(instance) (container_fs_usage_bytes{job="krab-cadvisor",id="/"} >= 0)
+    and on(instance) (container_fs_limit_bytes{job="krab-cadvisor",id="/"} > 0)' \
     | jq -e '.status == "success" and (.data.result | length == 1)' >/dev/null
 }

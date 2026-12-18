@@ -238,7 +238,7 @@ authentication. The endpoint reports node, pod and container CPU and memory
 metrics in Prometheus text format. It collects them on each scrape.
 
 `GET https://NODE_INTERNAL_IP:10250/metrics/cadvisor`, same authorization,
-answers in the cAdvisor metric names that Grafana and Lens dashboards query:
+exposes these cAdvisor series for Prometheus:
 `machine_cpu_cores`, `machine_memory_bytes`, per-container
 `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`,
 `container_memory_usage_bytes`, `container_start_time_seconds` and node
@@ -254,7 +254,16 @@ kubectl get --raw /api/v1/nodes/worker1/proxy/metrics/cadvisor
 ```
 
 The k3s compatibility check verifies node, container and filesystem series
-through both the direct HTTPS scrape and the Kubernetes API proxy.
+through both the direct HTTPS scrape and the Kubernetes API proxy. It also
+uses Prometheus to scrape `/metrics/cadvisor` over HTTPS and query container
+CPU rates, memory working sets and node filesystem counters.
+
+For Lens charts backed by Prometheus, enable Lens Metrics or select your
+existing provider under the cluster's metric settings. If discovery fails,
+set the Prometheus service address and select the query format for your
+provider. The Lens provider's disk panels use Node Exporter
+`node_filesystem_*` series.
+See the [Lens metrics setup](https://docs.lenshq.io/k8slens/cluster/cluster-metrics/).
 
 ### Node summary
 
