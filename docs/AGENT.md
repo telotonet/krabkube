@@ -105,6 +105,9 @@ runtime or `InternalIP` in its Node status. The reported runtime must be
 Preflight lists existing krab nodes to decide whether to enable WireGuard.
 If reading the cordon status, listing pods, or listing krab nodes fails,
 resolve the API error and retry the preflight before migrating.
+When verifying the drain, preflight exempts completed pods and pods controlled
+by a DaemonSet or by the Node itself. It finds the controller regardless of
+where its reference appears in the pod's owner list.
 Preflight also requires a readable `/etc/cni/net.d` to identify the worker's
 CNI. If the directory is missing or listing it fails, restore the CNI
 configuration directory before retrying. `--force` only bypasses the

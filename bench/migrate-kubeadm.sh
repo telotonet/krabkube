@@ -346,6 +346,16 @@ check_firewall_rule() {
 }
 migrate_cmd=(sh /opt/deploy/migrate.sh)
 if [[ $CNI == ptp ]]; then
+  kc -n kube-system rollout status daemonset/kube-proxy --timeout=60s
+  proxy=$(kc -n kube-system get pods -l k8s-app=kube-proxy --field-selector spec.nodeName=w1 -o name)
+  config_uid=$(kc -n kube-system get configmap kube-proxy -o jsonpath='{.metadata.uid}')
+  kc -n kube-system patch "$proxy" --type=json -p \
+    "[{\"op\":\"add\",\"path\":\"/metadata/ownerReferences/0\",\"value\":{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"name\":\"kube-proxy\",\"uid\":\"$config_uid\"}}]"
+  [[ $(kc -n kube-system get "$proxy" -o jsonpath='{.metadata.ownerReferences[0].kind}') == ConfigMap ]]
+  docker exec "$W" sh /opt/deploy/migrate.sh --check
+  kc -n kube-system patch "$proxy" --type=json -p '[{"op":"remove","path":"/metadata/ownerReferences/0"}]'
+  echo "Passed migration preflight with a DaemonSet controller after another pod owner"
+
   docker exec "$W" mkdir -p /opt/migrate-preflight
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubeconfig' <<'EOS'
 apiVersion: v1

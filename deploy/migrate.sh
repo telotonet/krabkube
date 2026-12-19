@@ -231,7 +231,7 @@ unschedulable=$(k get node "$node" -o jsonpath='{.spec.unschedulable}') ||
 [ "$unschedulable" = true ] ||
     die "drain it first: kubectl drain $node --ignore-daemonsets --delete-emptydir-data"
 node_pods=$(k get pods -A --field-selector "spec.nodeName=$node" \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.phase} {.metadata.ownerReferences[0].kind}{"\n"}{end}') ||
+    -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.phase} {.metadata.ownerReferences[?(@.controller==true)].kind}{"\n"}{end}') ||
     die "cannot list pods on $node to verify the drain"
 left=$(printf '%s\n' "$node_pods" |
     awk '$2 != "Succeeded" && $2 != "Failed" && $3 != "DaemonSet" && $3 != "Node" { print $1 }')

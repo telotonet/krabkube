@@ -312,6 +312,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including when `--force` is set.
 - Automatic worker migration rollback waits for a successful Node status read
   reporting containerd and Ready before reporting that kubelet is restored.
+- Worker migration checks the pod's controlling owner when verifying the
+  drain, so another owner listed before its DaemonSet no longer blocks the move.
 
 ## [0.2.10] - 2026-12-08
 
