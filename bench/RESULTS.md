@@ -989,6 +989,46 @@ VmHWM was 12772 → 13092 KiB. The slope over rollouts 5–36 was
 covers one run per build.
 [Paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50416362934)
 
+### Matched release profiles on ffe5277 (2026-12-19)
+
+One Linux runner built five locked `x86_64-unknown-linux-musl` binaries
+with rustc 1.100.1 (`20ddd0171`) and musl-tools 1.2.4-2. At
+`opt-level = "s"`, the `.text` section grew
+from 6,524,423 bytes on v0.2.10 to 6,567,783 before the serde dependency
+update (`281ac7c`), then to 6,570,407 after the lockfile-only update
+(`c57eeef`). The last build with `"s"` (`ffe5277`) reached 6,715,111
+bytes. The dependency update accounted for 2,624 of the 190,688 added
+bytes. The executable `LOAD` segment grew by the same amounts. Changing
+`ffe5277` to `opt-level = "z"` cut both `.text` and the executable
+segment by 1,019,152 bytes and reduced the binary from 8,721,648 to
+8,013,040 bytes.
+[Linux ELF run and artifacts](https://github.com/telotonet/krabkube/actions/runs/50426408827)
+
+A separate QEMU job compared `ffe5277` with `3bf9e7b` on kernel
+6.8.0-155-generic, using the release profiles `"s"` and `"z"` respectively.
+Both guests used the same pinned BusyBox manifest and retained their
+respective agent PIDs through 36 rollouts. Each finished with 20 ready
+Pods and zero container restarts. Values are baseline → candidate in KiB.
+
+- **Idle.** VmRSS 7252 → 7016, RssAnon 1040 → 1124, RssFile 6212 → 5892.
+- **20 Pods.** VmRSS 9872 → 9512, RssAnon 3408 → 3432, RssFile 6464 → 6080.
+- **After 36 rollouts.** VmRSS 12104 → 11860, RssAnon 5640 → 5780,
+  RssFile 6464 → 6080.
+
+The executable mapping shrank from 6560 to 5564 KiB. Its resident
+file-backed pages fell by 420 KiB at idle and 484 KiB both with 20 Pods
+and after churn. Read-only mappings added 100 KiB to RssFile in each
+snapshot. The difference between RssFile and the sum of the captured
+file mappings was 4 KiB in all six snapshots.
+
+The sampled churn peak fell from 12112 to 11920 KiB and final VmHWM
+fell from 13168 to 12760 KiB. The slope over rollouts 5–36 increased
+from 10.8 to 17.5 KiB per rollout and stayed within the 40 KiB per
+rollout budget. This is one pair of runs. A second pair uses 48 rollouts
+to check whether the slope increase repeats.
+[36-rollout run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50426408630)
+[48-rollout run](https://github.com/telotonet/krabkube/actions/runs/50435069489)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
