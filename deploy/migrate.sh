@@ -95,6 +95,14 @@ restore_table() {
     return 1
 }
 
+strip_table() {
+    rules=$("$1") || return 1
+    rules=$(printf '%s\n' "$rules" | sed -E "/$strip/d") || return 1
+    [ -z "$rules" ] || "$2" <<EOF
+$rules
+EOF
+}
+
 stop_krab() {
     unit=$(systemctl show --property=LoadState --value krab-agent.service) ||
         die "could not inspect krab-agent.service"
@@ -311,9 +319,9 @@ done
 [ -n "$flannel" ] || ip link delete flannel.1 >/dev/null 2>&1 || true
 strip='KUBE-|CNI-'
 [ -n "$flannel" ] || strip="$strip|FLANNEL"
-iptables-save | grep -Ev "$strip" | iptables-restore
-if [ -s "$SNAPSHOT/iptables.v6" ]; then
-    ip6tables-save | grep -Ev "$strip" | ip6tables-restore || true
+strip_table iptables-save iptables-restore || die "could not clean IPv4 firewall rules"
+if [ -s "$SNAPSHOT/iptables.v6" ] && ! strip_table ip6tables-save ip6tables-restore; then
+    say "could not clean IPv6 firewall rules"
 fi
 
 say "starting krab"

@@ -115,6 +115,9 @@ stopping kubelet, before removing pod sandboxes or changing the network. The
 snapshots are published under `/etc/krab/migrate/iptables` and include rules
 changed during kubelet shutdown. If saving the required IPv4 snapshot fails,
 the script restarts kubelet and containerd so you can fix the error and retry.
+Before removing the old kube-proxy and CNI rules, the script reads the current
+firewall rules again. If the IPv4 cleanup fails, migration rolls back. If the
+IPv6 read fails, the script skips IPv6 cleanup and reports the error.
 If the CRI sandbox list fails, the script rolls back before removing any
 sandboxes. Resolve the `crictl pods` error before retrying.
 If `crictl rmp -f` fails during cleanup, the script rolls back to kubelet

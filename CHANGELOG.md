@@ -288,6 +288,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the pod CIDR. Passing `--cluster-cidr` skips that lookup.
 - `deploy/migrate.sh` confirms the expected runtime and Ready condition in one
   successful Node status read before reporting migration or rollback complete.
+- Worker migration applies filtered firewall rules only after a successful
+  read. A failed IPv4 cleanup triggers rollback and a failed IPv6 read skips
+  IPv6 cleanup.
 
 ## [0.2.10] - 2026-12-08
 

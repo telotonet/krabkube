@@ -456,6 +456,34 @@ EOS
   done
   docker exec "$W" rm /opt/migrate-preflight/crictl
 
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/iptables-save && chmod +x /opt/migrate-preflight/iptables-save' <<'EOS'
+#!/bin/sh
+set -e
+"$IPTABLES_SAVE_REAL" "$@"
+if [ -f /etc/krab/migrate/iptables/iptables.v4 ]; then
+  exit 1
+fi
+EOS
+  if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh -ec '
+    IPTABLES_SAVE_REAL=$(command -v iptables-save)
+    export PATH=/opt/migrate-preflight:$PATH IPTABLES_SAVE_REAL
+    [ "$(command -v iptables-save)" = /opt/migrate-preflight/iptables-save ]
+    exec sh /opt/deploy/migrate.sh "$@"
+  ' sh "${AA[@]}" 2>&1) ||
+      [[ "$out" != *"could not clean IPv4 firewall rules"* ||
+         "$out" != *"kubelet restored"* || "$out" == *"starting krab"* ]]; then
+    printf 'Expected migration to roll back on firewall cleanup read failure, got:\n%s\n' "$out" >&2
+    exit 1
+  fi
+  docker exec "$W" rm /opt/migrate-preflight/iptables-save
+  docker exec "$W" test ! -e /etc/krab/migrate/iptables/iptables.v4
+  docker exec "$W" test ! -e /etc/krab/join-token
+  wait_until docker exec "$W" systemctl is-active --quiet kubelet
+  docker exec "$W" systemctl is-active --quiet containerd
+  check_firewall_rule iptables
+  check_firewall_rule ip6tables
+  echo "Passed automatic rollback with a failed IPv4 firewall cleanup read"
+
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/systemctl && chmod +x /opt/migrate-preflight/systemctl' <<'EOS'
 #!/bin/sh
 set -e
