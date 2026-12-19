@@ -51,12 +51,13 @@ say() { echo "migrate: $*"; }
 k() { kubectl --kubeconfig="$KC" --request-timeout=20s "$@"; }
 
 agent_subnet_mode() (
-    envfile=$(mktemp /run/krab-migrate-args.XXXXXX) || exit 1
-    trap 'rm -f "$envfile"' EXIT
+    workdir=$(mktemp -d /run/krab-migrate-args.XXXXXX) || exit 1
+    trap 'rm -f "$workdir/args" "$workdir/mode"; rmdir "$workdir"' EXIT
     trap 'exit 1' HUP INT TERM
-    printf 'KRAB_ARGS=%s\n' "$args" > "$envfile" || exit 1
-    systemd-run --quiet --wait --pipe --collect --no-ask-password \
-        -p "EnvironmentFile=$envfile" -p TimeoutStartSec=20s -p RuntimeMaxSec=20s \
+    printf 'KRAB_ARGS=%s\n' "$args" > "$workdir/args" || exit 1
+    systemd-run --quiet --collect --no-ask-password --service-type=oneshot \
+        -p "EnvironmentFile=$workdir/args" -p "StandardOutput=file:$workdir/mode" \
+        -p TimeoutStartSec=20s \
         /bin/sh -ec '
             subnet=auto
             pod6=
@@ -73,7 +74,8 @@ agent_subnet_mode() (
             else
                 printf "explicit\n"
             fi
-        ' sh '$KRAB_ARGS' </dev/null
+        ' sh '$KRAB_ARGS' || exit 1
+    cat "$workdir/mode"
 )
 
 [ "$(id -u)" -eq 0 ] || die "run as root"

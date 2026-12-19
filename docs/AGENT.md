@@ -117,8 +117,9 @@ pod CIDR on the worker's Node. If the read fails or the subnet is missing,
 check that kube-controller-manager has `--allocate-node-cidrs` enabled and
 the node has received a subnet. This check applies to `--native-subnet auto`
 (the default) and `--native-pod6-cidr auto`. Pass `--agent-args` on a single
-line. Preflight uses `systemd-run` to split these flags with the same quoting
-rules as the worker service.
+line. Preflight runs a temporary systemd service to split these flags with the
+same quoting rules as the worker service. It connects directly to the local
+systemd manager and works without a separate system D-Bus daemon.
 Migration and both forms of rollback require one successful Node status read
 showing the expected container runtime and `Ready=True`. The script retries
 failed reads while waiting for the runtime. If krab does not become Ready, it

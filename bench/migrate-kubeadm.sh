@@ -389,6 +389,7 @@ EOS
     docker exec "$W" sh -ec '
       KUBECTL_REAL=$(command -v kubectl)
       export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL PREFLIGHT_CASE="$1"
+      export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/krab-preflight-no-system-bus
       if [ "$(command -v kubectl)" != /opt/migrate-preflight/kubectl ]; then
         echo "Migration test kubectl wrapper is missing from PATH" >&2
         exit 1
