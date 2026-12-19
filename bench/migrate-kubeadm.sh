@@ -940,6 +940,14 @@ EOS
     exit 1
   fi
   docker exec "$W" test -s /etc/krab/migrate/iptables/iptables.v4
+  for flags in '' --force; do
+    if out=$(docker exec "$W" sh /opt/deploy/migrate.sh --check ${flags:+"$flags"} 2>&1) ||
+        [[ "$out" != *"firewall snapshots are pending, run --rollback before migrating again"* ]]; then
+      printf 'Expected preflight to require a rollback retry, got:\n%s\n' "$out" >&2
+      exit 1
+    fi
+  done
+  echo "Passed preflight refusal with a pending firewall snapshot"
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
 #!/bin/sh
 case "$*" in
@@ -971,6 +979,7 @@ kc get node w1 -o json | jq -e '.metadata.labels | has("krab.io/agent") | not' >
 check_firewall_rule iptables
 check_firewall_rule ip6tables
 if [[ $CNI == ptp ]]; then
+  docker exec "$W" sh /opt/deploy/migrate.sh --check
   docker exec "$W" ip6tables -C KUBE-KEEP-TEST -p tcp --dport 12346 -j DROP
   echo "Passed retried IPv4 restore and rollback without an IPv6 snapshot"
   echo "Passed rollback retry after restoring node label updates"

@@ -98,6 +98,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before stopping kubelet.
 - Worker migration validates the assigned IPv4 primary pod CIDR before
   stopping kubelet when krab uses automatic subnet selection.
+- Worker migration `--check` reports firewall snapshots left by an
+  incomplete rollback and directs the operator to retry `--rollback`.
 
 - Worker pod and container memory working sets exclude inactive file cache
   for `kubectl top`, Prometheus and the kubelet Summary API. The cAdvisor and

@@ -352,6 +352,8 @@ case $subnet_mode in
     *) die "cannot determine the agent subnet mode" ;;
 esac
 
+[ ! -e "$SNAPSHOT/iptables.v4" ] && [ ! -e "$SNAPSHOT/iptables.v6" ] ||
+    die "firewall snapshots are pending, run --rollback before migrating again"
 say "checks passed: node $node, server $server, pod CIDR $cluster_cidr"
 if [ -n "$flannel" ]; then
     say "flannel.1 found: krab keeps it and takes the pod subnet; remote pods arrive over flannel.1"
@@ -377,8 +379,6 @@ if [ -z "$token" ]; then
     read -r token || true
 fi
 echo "$token" | grep -Eq '^[a-z0-9]{6}\.[a-z0-9]{16}$' || die "no valid join token, nothing changed"
-[ ! -e "$SNAPSHOT/iptables.v4" ] && [ ! -e "$SNAPSHOT/iptables.v6" ] ||
-    die "firewall snapshots are pending, run --rollback before migrating again"
 
 if [ -n "$krab_bin" ]; then
     sh "$script_dir/install-agent.sh" "$krab_bin" "$youki_bin" >/dev/null

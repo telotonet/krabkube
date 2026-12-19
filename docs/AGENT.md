@@ -187,9 +187,11 @@ including user rules with `KUBE-`/`CNI-` marks. It starts containerd before
 kubelet and reports a failure from either service. Keep the node cordoned,
 check the failing service's journal, and retry with `--rollback`.
 Each successful firewall restore consumes its snapshot, so a later rollback
-preserves rules added after the restore. If either restore fails, resolve the
-reported error and rerun `--rollback` before migrating again. The script uses
-`flock` to serialize migration and rollback.
+preserves rules added after the restore. Preflight fails if an IPv4 or IPv6
+snapshot remains, including when you run `--check` or pass `--force`. If
+either restore fails, resolve the reported error and rerun `--rollback`
+before migrating again. The script uses `flock` to serialize migration and
+rollback.
 For workers migrated with the previous snapshot layout, rollback imports the
 old files only while kubelet is stopped and disabled and there is no staged
 snapshot from a new migration. It skips an old IPv6 file whose modification
