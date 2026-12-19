@@ -286,6 +286,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is cordoned before it proceeds with the migration.
 - `deploy/migrate.sh` stops if reading `kubeadm-config` fails while inferring
   the pod CIDR. Passing `--cluster-cidr` skips that lookup.
+- `deploy/migrate.sh` confirms the expected runtime and Ready condition in one
+  successful Node status read before reporting migration or rollback complete.
 
 ## [0.2.10] - 2026-12-08
 

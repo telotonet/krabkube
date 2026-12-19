@@ -66,14 +66,15 @@ if [ "$mode" != check ]; then
 fi
 
 runtime_version() { k get node "$node" -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}' 2>/dev/null; }
-node_ready() { [ "$(k get node "$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
 
 wait_runtime() {
     i=0
     while [ "$i" -lt 60 ]; do
-        case $(runtime_version) in
-            "$1"*) node_ready && return 0 ;;
-        esac
+        if status=$(k get node "$node" -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}{"|"}{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null); then
+            case ${status%%|*} in
+                "$1"*) [ "${status#*|}" = True ] && return 0 ;;
+            esac
+        fi
         i=$((i + 1))
         sleep 3
     done

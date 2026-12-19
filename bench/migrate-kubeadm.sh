@@ -466,10 +466,26 @@ if [ "$*" = "disable --now kubelet" ]; then
   done
 fi
 EOS
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
+#!/bin/sh
+set -e
+case "$*" in
+  *'jsonpath={.status.nodeInfo.containerRuntimeVersion}{"|"}'*)
+    if [ ! -f /opt/migrate-preflight/status-error-seen ]; then
+      touch /opt/migrate-preflight/status-error-seen
+      printf 'krab-native://fixture|True'
+      exit 1
+    fi
+    ;;
+esac
+exec "$KUBECTL_REAL" "$@"
+EOS
   migrate_cmd=(sh -ec '
     SYSTEMCTL_REAL=$(command -v systemctl)
-    export PATH=/opt/migrate-preflight:$PATH SYSTEMCTL_REAL
+    KUBECTL_REAL=$(command -v kubectl)
+    export PATH=/opt/migrate-preflight:$PATH SYSTEMCTL_REAL KUBECTL_REAL
     [ "$(command -v systemctl)" = /opt/migrate-preflight/systemctl ]
+    [ "$(command -v kubectl)" = /opt/migrate-preflight/kubectl ]
     exec sh /opt/deploy/migrate.sh "$@"
   ' sh)
 fi
@@ -486,12 +502,15 @@ wait_until docker exec "$W" systemctl is-active --quiet kubelet
 check_firewall_rule iptables
 check_firewall_rule ip6tables
 if [[ $CNI == ptp ]]; then
-  docker exec "$W" rm /opt/migrate-preflight/systemctl
+  docker exec "$W" test -f /opt/migrate-preflight/status-error-seen
+  grep -q 'krab did not become Ready' <<<"$out"
+  docker exec "$W" rm /opt/migrate-preflight/systemctl /opt/migrate-preflight/kubectl /opt/migrate-preflight/status-error-seen
   for fw in iptables ip6tables; do
     docker exec "$W" "$fw" -C KUBE-KEEP-TEST -p tcp --dport 12348 -j DROP
     docker exec "$W" "$fw" -D KUBE-KEEP-TEST -p tcp --dport 12348 -j DROP
   done
   echo "Passed automatic rollback with firewall changes during kubelet shutdown"
+  echo "Passed migration readiness check with a failed Node status read"
 fi
 echo "Passed automatic rollback"
 

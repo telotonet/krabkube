@@ -107,11 +107,14 @@ resolve the API error and retry the preflight before migrating.
 When inferring the pod CIDR, preflight requires a successful read of
 `kubeadm-config` containing `podSubnet`. If that read fails or the field is
 missing, restore access or pass the cluster's pod CIDR with `--cluster-cidr`.
-If krab does not become Ready, the script attempts automatic rollback. Each migration saves the firewall rules after stopping kubelet,
-before removing pod sandboxes or changing the network. The snapshots are
-published under `/etc/krab/migrate/iptables` and include rules changed during
-kubelet shutdown. If saving the required IPv4 snapshot fails, the script
-restarts kubelet and containerd so you can fix the error and retry.
+Migration and manual rollback require one successful Node status read showing
+the expected container runtime and `Ready=True`. The script retries failed
+reads while waiting for the runtime. If krab does not become Ready, the script
+attempts automatic rollback. Each migration saves the firewall rules after
+stopping kubelet, before removing pod sandboxes or changing the network. The
+snapshots are published under `/etc/krab/migrate/iptables` and include rules
+changed during kubelet shutdown. If saving the required IPv4 snapshot fails,
+the script restarts kubelet and containerd so you can fix the error and retry.
 If the CRI sandbox list fails, the script rolls back before removing any
 sandboxes. Resolve the `crictl pods` error before retrying.
 If `crictl rmp -f` fails during cleanup, the script rolls back to kubelet
