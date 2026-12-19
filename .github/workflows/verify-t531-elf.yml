@@ -1,0 +1,53 @@
+name: T531 Linux ELF comparison
+on:
+  push:
+    branches: [verify/t531-elf]
+permissions:
+  contents: read
+jobs:
+  elf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl tools
+        run: |
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" update
+          sudo apt-get "${apt_sources[@]}" install -y musl-tools
+      - name: Measure sections and LOAD segments
+        shell: bash
+        run: |
+          rustc -Vv
+          cargo -V
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/elf-target"
+          source_dir="$RUNNER_TEMP/elf-source"
+          binary="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/krab"
+          measure() {
+            local label=$1 revision=$2 level=$3
+            git worktree add --detach "$source_dir" "$revision"
+            CARGO_PROFILE_RELEASE_OPT_LEVEL="$level" cargo build --locked --release \
+              --manifest-path "$source_dir/Cargo.toml" --target x86_64-unknown-linux-musl -p krabkube
+            {
+              git -C "$source_dir" rev-parse HEAD
+              echo "opt-level=$level"
+              stat -c 'file_bytes=%s' "$binary"
+              readelf -W -S -l "$binary"
+            } | tee "$label.txt"
+            git worktree remove "$source_dir"
+          }
+          measure 01-release 8aff8e89c7c5bbacad99e33e89965c1e34fd428b s
+          measure 02-before-deps 281ac7cdf7d7983a54351cad41555a3b0f7a1ca4 s
+          measure 03-after-deps c57eeef57c30b5723bd0d038d062d26683662a55 s
+          measure 04-main ffe527734ab0474761d3a4c79a6ed56a50265540 s
+          measure 05-main-size ffe527734ab0474761d3a4c79a6ed56a50265540 z
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: elf-sections
+          path: 0[1-5]-*.txt
