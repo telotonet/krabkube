@@ -458,16 +458,50 @@ case "$CRI_FAILURE:$*" in
 esac
 exec "$CRICTL_REAL" "$@"
 EOS
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
+#!/bin/sh
+case "$*" in
+  *'jsonpath={.status.nodeInfo.containerRuntimeVersion}{"|"}'*)
+    case "$CRI_FAILURE" in
+      list)
+        if [ ! -f /opt/migrate-preflight/rollback-status-error ]; then
+          touch /opt/migrate-preflight/rollback-status-error
+          printf 'containerd://fixture|True'
+          exit 1
+        fi
+        touch /opt/migrate-preflight/rollback-status-retried
+        ;;
+      remove)
+        printf 'containerd://fixture|False'
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+exec "$KUBECTL_REAL" "$@"
+EOS
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/sleep && chmod +x /opt/migrate-preflight/sleep' <<'EOS'
+#!/bin/sh
+[ "$CRI_FAILURE:$*" = remove:3 ] || exec "$SLEEP_REAL" "$@"
+EOS
   for failure in list remove; do
     if out=$(echo abcdef.0123456789abcdef | docker exec -i -e CRI_FAILURE="$failure" "$W" sh -ec '
       CRICTL_REAL=$(command -v crictl)
-      export PATH=/opt/migrate-preflight:$PATH CRICTL_REAL
+      KUBECTL_REAL=$(command -v kubectl)
+      SLEEP_REAL=$(command -v sleep)
+      export PATH=/opt/migrate-preflight:$PATH CRICTL_REAL KUBECTL_REAL SLEEP_REAL
       [ "$(command -v crictl)" = /opt/migrate-preflight/crictl ]
       exec sh /opt/deploy/migrate.sh "$@"
     ' sh "${AA[@]}" 2>&1) ||
-        [[ "$out" != *"could not $failure containerd pod sandboxes"* ||
-           "$out" != *"kubelet restored"* || "$out" == *"starting krab"* ]]; then
+        [[ "$out" != *"could not $failure containerd pod sandboxes"* || "$out" == *"starting krab"* ]]; then
       printf 'Expected migration to roll back on CRI sandbox %s failure, got:\n%s\n' "$failure" "$out" >&2
+      exit 1
+    fi
+    if [[ $failure == list ]]; then
+      docker exec "$W" test -f /opt/migrate-preflight/rollback-status-retried
+      grep -q 'kubelet restored' <<<"$out"
+    elif [[ "$out" != *"kubelet did not become Ready"* || "$out" == *"kubelet restored"* ]]; then
+      printf 'Expected automatic rollback to report that kubelet readiness could not be confirmed, got:\n%s\n' "$out" >&2
       exit 1
     fi
     docker exec "$W" test ! -e /opt/migrate-preflight/cri-cleanup-attempted
@@ -478,7 +512,8 @@ EOS
     check_firewall_rule ip6tables
     echo "Passed automatic rollback with a failed CRI sandbox $failure"
   done
-  docker exec "$W" rm /opt/migrate-preflight/crictl
+  docker exec "$W" rm /opt/migrate-preflight/{crictl,kubectl,sleep,rollback-status-error,rollback-status-retried}
+  echo "Passed automatic rollback readiness checks after failed and non-Ready Node status reads"
 
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/iptables-save && chmod +x /opt/migrate-preflight/iptables-save' <<'EOS'
 #!/bin/sh

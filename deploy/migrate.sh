@@ -157,13 +157,14 @@ restore_kubelet() {
     k label node "$node" krab.io/agent- >/dev/null 2>&1 || true
     systemctl enable --now kubelet >/dev/null ||
         die "could not enable and start kubelet, retry with --rollback"
+    wait_runtime containerd:// ||
+        die "kubelet did not become Ready, see journalctl -u kubelet and retry with --rollback"
 }
 
 if [ "$mode" = rollback ]; then
     umask 077
     say "returning $node to kubelet"
     restore_kubelet
-    wait_runtime containerd:// || die "kubelet did not become Ready, see journalctl -u kubelet"
     [ -z "$restore_failed" ] || die "kubelet is Ready but firewall restoration is incomplete"
     say "$node runs kubelet again. Run: kubectl uncordon $node"
     exit 0

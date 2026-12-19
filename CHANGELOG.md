@@ -297,6 +297,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rollback and starts kubelet only after containerd starts successfully.
 - Worker migration stops if listing `/etc/cni/net.d` fails during preflight,
   including when `--force` is set.
+- Automatic worker migration rollback waits for a successful Node status read
+  reporting containerd and Ready before reporting that kubelet is restored.
 
 ## [0.2.10] - 2026-12-08
 

@@ -112,10 +112,12 @@ unsupported-overlay check after a successful listing.
 When inferring the pod CIDR, preflight requires a successful read of
 `kubeadm-config` containing `podSubnet`. If that read fails or the field is
 missing, restore access or pass the cluster's pod CIDR with `--cluster-cidr`.
-Migration and manual rollback require one successful Node status read showing
-the expected container runtime and `Ready=True`. The script retries failed
-reads while waiting for the runtime. If krab does not become Ready, the script
-attempts automatic rollback. Each migration saves the firewall rules after
+Migration and both forms of rollback require one successful Node status read
+showing the expected container runtime and `Ready=True`. The script retries
+failed reads while waiting for the runtime. If krab does not become Ready, it
+attempts automatic rollback. If kubelet readiness cannot be confirmed after
+restarting it, keep the node cordoned, check `journalctl -u kubelet`, and
+retry with `--rollback`. Each migration saves the firewall rules after
 stopping kubelet, before removing pod sandboxes or changing the network. The
 snapshots are published under `/etc/krab/migrate/iptables` and include rules
 changed during kubelet shutdown. If saving the required IPv4 snapshot fails,
