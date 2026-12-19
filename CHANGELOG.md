@@ -280,6 +280,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   firewall snapshots if container cleanup is incomplete during rollback.
   The agent removes completed OCI containers during shutdown so their
   state no longer blocks rollback.
+- `deploy/migrate.sh` stops before installing krab if the node's current
+  container runtime cannot be read from the API.
 
 ## [0.2.10] - 2026-12-08
 

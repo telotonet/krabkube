@@ -317,6 +317,14 @@ if [[ $CNI == ptp ]]; then
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
 #!/bin/sh
 case "$*" in
+  *'jsonpath={.status.nodeInfo.containerRuntimeVersion}')
+    case "$PREFLIGHT_CASE" in
+      runtime-error) exit 1 ;;
+      partial-runtime-error) printf 'containerd://'; exit 1 ;;
+      missing-runtime) exit 0 ;;
+      already-krab) printf 'krab-native://fixture'; exit 0 ;;
+    esac
+    ;;
   *'get pods -A --field-selector spec.nodeName=w1 '*)
     if [ "$PREFLIGHT_CASE" = pod-list-error ]; then
       echo "simulated pod list timeout" >&2
@@ -353,6 +361,10 @@ EOS
       return 1
     fi
   }
+  reject_preflight runtime-error 'cannot read container runtime for node w1'
+  reject_preflight partial-runtime-error 'cannot read container runtime for node w1'
+  reject_preflight missing-runtime 'node w1 has no reported container runtime'
+  reject_preflight already-krab 'w1 already runs krab'
   reject_preflight pod-list-error 'cannot list pods on w1 to verify the drain'
   reject_preflight missing-ip 'node w1 has no InternalIP'
   reject_preflight unreadable-ip 'cannot read InternalIP for node w1'
@@ -360,7 +372,7 @@ EOS
   reject_preflight partial-krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
   docker exec "$W" rm /opt/migrate-preflight/kubectl
   docker exec "$W" systemctl is-active --quiet kubelet
-  echo "Passed migration preflight with failed pod and krab node lists and missing or unreadable InternalIP"
+  echo "Passed migration preflight with missing or unreadable runtime and InternalIP, krab runtime, and failed pod and node lists"
 
   docker exec "$W" mkdir -p /etc/krab/agent.env
   if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1) ||
