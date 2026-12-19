@@ -152,9 +152,11 @@ restore_kubelet() {
     restore_failed=
     restore_table iptables-restore "$SNAPSHOT/iptables.v4" || restore_failed=1
     restore_table ip6tables-restore "$SNAPSHOT/iptables.v6" || restore_failed=1
+    systemctl enable --now containerd >/dev/null ||
+        die "could not enable and start containerd, retry with --rollback"
     k label node "$node" krab.io/agent- >/dev/null 2>&1 || true
-    systemctl enable --now containerd >/dev/null 2>&1 || true
-    systemctl enable --now kubelet >/dev/null 2>&1
+    systemctl enable --now kubelet >/dev/null ||
+        die "could not enable and start kubelet, retry with --rollback"
 }
 
 if [ "$mode" = rollback ]; then

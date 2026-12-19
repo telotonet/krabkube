@@ -293,6 +293,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IPv6 cleanup.
 - Worker migration requires a versioned containerd runtime in the Node status
   before switching the worker.
+- Worker migration reports containerd and kubelet startup failures during
+  rollback and starts kubelet only after containerd starts successfully.
 
 ## [0.2.10] - 2026-12-08
 

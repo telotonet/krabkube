@@ -683,6 +683,32 @@ if [[ $CNI == ptp ]]; then
 #!/bin/sh
 exit 1
 EOS
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/systemctl && chmod +x /opt/migrate-preflight/systemctl' <<'EOS'
+#!/bin/sh
+if [ "$*" = "enable --now $FAIL_START" ]; then
+    exit 1
+fi
+if [ "$*" = 'enable --now kubelet' ]; then
+    echo 'unexpected kubelet start after containerd failure' >&2
+    exit 1
+fi
+exec "$SYSTEMCTL_REAL" "$@"
+EOS
+  for service in containerd kubelet; do
+    if rollback=$(docker exec "$W" sh -ec '
+      SYSTEMCTL_REAL=$(command -v systemctl)
+      export PATH=/opt/migrate-preflight:$PATH SYSTEMCTL_REAL FAIL_START="$1"
+      sh /opt/deploy/migrate.sh --rollback
+    ' sh "$service" 2>&1) ||
+        [[ "$rollback" != *"could not enable and start $service, retry with --rollback"* ||
+           "$rollback" == *"unexpected kubelet start after containerd failure"* ]]; then
+      printf 'Expected rollback to report failure starting %s, got:\n%s\n' "$service" "$rollback" >&2
+      exit 1
+    fi
+    docker exec "$W" test -s /etc/krab/migrate/iptables/iptables.v4
+    echo "Passed rollback with a failed $service start"
+  done
+  docker exec "$W" rm /opt/migrate-preflight/systemctl
   if rollback=$(docker exec "$W" sh -ec '
     export PATH=/opt/migrate-preflight:$PATH
     [ "$(command -v iptables-restore)" = /opt/migrate-preflight/iptables-restore ]
