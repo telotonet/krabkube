@@ -1,16 +1,21 @@
 function emit() {
-  if (path == "") return
-  printf "%s\t%s\t%d\t%d\t%d\t%d\t%s\n", perms, offset, size, rss, anon, rss - anon, path
+  if (perms == "") return
+  row = sprintf("%s\t%s\t%d\t%d\t%d\t%d\t%s", perms, offset, size, rss, anon, rss - anon, path)
+  if (path ~ /^\//) print row
+  else nonfile_rows[++count] = row
   if (path == "/usr/local/bin/krab") executable = 1
 }
 
 BEGIN {
-  print "perms\toffset_hex\tsize_kib\trss_kib\tanonymous_kib\tnonanonymous_kib\tpath"
+  header = "perms\toffset_hex\tsize_kib\trss_kib\tanonymous_kib\tnonanonymous_kib\tpath"
+  print header
 }
 
 /^[[:xdigit:]]+-[[:xdigit:]]+[[:space:]]/ {
   emit()
-  path = ($6 ~ /^\//) ? substr($0, index($0, "/")) : ""
+  if ($6 ~ /^\//) path = substr($0, index($0, "/"))
+  else if ($6 ~ /^\[/) path = substr($0, index($0, "["))
+  else path = "[anonymous]"
   perms = $2
   offset = $3
   size = rss = anon = 0
@@ -23,4 +28,7 @@ $1 == "Anonymous:" { anon = $2 }
 END {
   emit()
   if (!executable) exit 1
+  print "\nsmaps mappings without a file path"
+  print header
+  for (i = 1; i <= count; i++) print nonfile_rows[i]
 }

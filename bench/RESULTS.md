@@ -543,7 +543,7 @@ gh workflow run worker-memory.yml --ref main -f candidate=true -f churn=true -f 
 The release samples are in the `worker-krab-baseline` artifact and the
 candidate samples are in `worker-krab`.
 
-To collect file mappings at idle, with 20 Pods and after churn, build both
+To collect memory mappings at idle, with 20 Pods and after churn, build both
 revisions from source and enable `smaps`:
 
 ```sh
@@ -558,6 +558,14 @@ path, permissions, offset, size, RSS and anonymous RSS. Compare
 the sum with `RssFile` from the adjacent status sample and record any
 residual separately. The kernel reads these counters at different times,
 and shared memory can also contribute to non-anonymous mapping RSS.
+
+Each snapshot has a second table for mappings without a file path. Group its
+`anonymous_kib` by label and permissions to compare `[heap]`, `[stack]`,
+and unnamed or kernel-labeled mappings between snapshots. Unnamed mappings
+appear as `[anonymous]`. Sum `anonymous_kib` across both tables when
+comparing with `RssAnon`, since file mappings can include private anonymous
+pages. The mapping labels alone do not identify the allocations responsible
+for the growth.
 
 When changing the release profile, use the unchanged source revision as
 `baseline_sha` to isolate the compiler setting. Compare the executable

@@ -49,7 +49,7 @@ on:
         type: string
         default: '12'
       smaps:
-        description: Record file mappings in a paired source-build churn run with a pinned workload digest
+        description: Record memory mappings in a paired source-build churn run with a pinned workload digest
         type: boolean
         default: false
   push:
