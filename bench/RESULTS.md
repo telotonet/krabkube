@@ -1024,10 +1024,26 @@ file mappings was 4 KiB in all six snapshots.
 The sampled churn peak fell from 12112 to 11920 KiB and final VmHWM
 fell from 13168 to 12760 KiB. The slope over rollouts 5–36 increased
 from 10.8 to 17.5 KiB per rollout and stayed within the 40 KiB per
-rollout budget. This is one pair of runs. A second pair uses 48 rollouts
-to check whether the slope increase repeats.
+rollout budget.
 [36-rollout run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50426408630)
-[48-rollout run](https://github.com/telotonet/krabkube/actions/runs/50435069489)
+
+A second pair used the same revisions, workload image and kernel with
+48 rollouts. The SHA-256 digest of each installed binary matched its
+counterpart in the first run. Both agents again kept their PIDs and
+finished with 20 ready Pods and zero container restarts.
+
+- **Idle.** VmRSS 7288 → 6924, RssAnon 1076 → 1032, RssFile 6212 → 5892.
+- **20 Pods.** VmRSS 9872 → 9508, RssAnon 3408 → 3428, RssFile 6464 → 6080.
+- **After 48 rollouts.** VmRSS 12308 → 11960, RssAnon 5844 → 5880,
+  RssFile 6464 → 6080.
+
+The sampled churn peak fell from 12396 to 11968 KiB and final VmHWM
+fell from 13296 to 12860 KiB. In the second pair the slope was 13.8 →
+14.0 KiB per rollout over rollouts 5–36 and 13.1 → 12.7 KiB per rollout
+over rollouts 5–48. The reduction in RssFile matched the first pair at
+all three measurement points. These runs measured memory and did not
+benchmark CPU performance.
+[48-rollout run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50435069489)
 
 ## Not comparable
 
