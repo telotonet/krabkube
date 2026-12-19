@@ -108,7 +108,10 @@ resolve the API error and retry the preflight before migrating.
 Preflight also requires a readable `/etc/cni/net.d` to identify the worker's
 CNI. If the directory is missing or listing it fails, restore the CNI
 configuration directory before retrying. `--force` only bypasses the
-unsupported-overlay check after a successful listing.
+unsupported-overlay check after preflight has identified the CNI. If the
+worker has a Calico configuration and no `tunl0` interface, preflight needs
+a successful `crictl ps --name calico-node -q` to check for a running
+Calico container. Resolve any CRI listing error before retrying.
 When inferring the pod CIDR, preflight requires a successful read of
 `kubeadm-config` containing `podSubnet`. If that read fails or the field is
 missing, restore access or pass the cluster's pod CIDR with `--cluster-cidr`.

@@ -250,10 +250,16 @@ if printf '%s\n' "$cni_configs" | grep -qi flannel; then
     fi
 fi
 if printf '%s\n' "$cni_configs" | grep -qi calico; then
-    if ip link show tunl0 >/dev/null 2>&1 || crictl ps --name calico-node -q 2>/dev/null | grep -q .; then
+    if ip link show tunl0 >/dev/null 2>&1; then
         calico=1
     else
-        overlay="$overlay calico-config-without-calico-node"
+        calico_containers=$(crictl ps --name calico-node -q) ||
+            die "cannot list running calico-node containers with crictl"
+        if [ -n "$calico_containers" ]; then
+            calico=1
+        else
+            overlay="$overlay calico-config-without-calico-node"
+        fi
     fi
 fi
 for vxlan_iface in vxlan.calico vxlan-v6.calico; do
