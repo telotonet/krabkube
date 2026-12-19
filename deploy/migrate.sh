@@ -50,6 +50,32 @@ die() { echo "migrate: $*" >&2; exit 1; }
 say() { echo "migrate: $*"; }
 k() { kubectl --kubeconfig="$KC" --request-timeout=20s "$@"; }
 
+agent_subnet_mode() (
+    envfile=$(mktemp /run/krab-migrate-args.XXXXXX) || exit 1
+    trap 'rm -f "$envfile"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf 'KRAB_ARGS=%s\n' "$args" > "$envfile" || exit 1
+    systemd-run --quiet --wait --pipe --collect --no-ask-password \
+        -p "EnvironmentFile=$envfile" -p TimeoutStartSec=20s -p RuntimeMaxSec=20s \
+        /bin/sh -ec '
+            subnet=auto
+            pod6=
+            while [ "$$#" -gt 1 ]; do
+                case $$1:$$2 in
+                    --native-subnet:--*|--native-pod6-cidr:--*) ;;
+                    --native-subnet:*) subnet=$$2; shift ;;
+                    --native-pod6-cidr:*) pod6=$$2; shift ;;
+                esac
+                shift
+            done
+            if [ "$$subnet" = auto ] || [ "$$pod6" = auto ]; then
+                printf "auto\n"
+            else
+                printf "explicit\n"
+            fi
+        ' sh '$KRAB_ARGS' </dev/null
+)
+
 [ "$(id -u)" -eq 0 ] || die "run as root"
 [ -f "$KC" ] || die "$KC not found: this script moves kubeadm workers only"
 for c in kubectl crictl openssl ip nft systemctl iptables-save iptables-restore curl; do
@@ -229,24 +255,6 @@ if [ -z "$cluster_cidr" ]; then
     cluster_cidr=$(printf '%s\n' "$kubeadm_config" | sed -n 's/^ *podSubnet: *//p' | cut -d, -f1)
 fi
 [ -n "$cluster_cidr" ] || die "cannot read the pod CIDR, pass --cluster-cidr"
-native_subnet=auto
-native_pod6=
-set -f
-set -- $extra
-set +f
-while [ "$#" -gt 1 ]; do
-    case $1 in
-        --native-subnet) native_subnet=$2; shift ;;
-        --native-pod6-cidr) native_pod6=$2; shift ;;
-    esac
-    shift
-done
-if [ "$native_subnet" = auto ] || [ "$native_pod6" = auto ]; then
-    node_cidrs=$(k get node "$node" -o jsonpath='{.spec.podCIDR}{.spec.podCIDRs[*]}') ||
-        die "cannot read assigned pod CIDRs for node $node"
-    [ -n "$node_cidrs" ] ||
-        die "node $node has no assigned pod CIDRs; check kube-controller-manager --allocate-node-cidrs"
-fi
 server=$(sed -n 's/^ *server: *//p' "$KC" | head -1)
 hash=sha256:$(openssl x509 -in "$CA" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 | awk '{print $NF}')
 host=${server#https://}
@@ -270,6 +278,31 @@ if [ -n "$krab_nodes" ]; then
     args="$args --wireguard"
 fi
 [ -z "$extra" ] || args="$args $extra"
+
+case $args in
+    *'
+'*) die "agent arguments must be on one line" ;;
+esac
+subnet_mode=auto
+if [ -n "$extra" ]; then
+    subnet_mode=$(agent_subnet_mode) || die "cannot resolve agent arguments with systemd-run"
+fi
+case $subnet_mode in
+    auto)
+        node_cidrs=$(k get node "$node" -o jsonpath='{.spec.podCIDR}{"|"}{.spec.podCIDRs[*]}') ||
+            die "cannot read assigned pod CIDRs for node $node"
+        legacy_cidr=${node_cidrs%%|*}
+        primary_cidr=${node_cidrs#*|}
+        primary_cidr=${primary_cidr%% *}
+        [ -n "$primary_cidr" ] || primary_cidr=$legacy_cidr
+        case $primary_cidr in
+            '') die "node $node has no assigned pod CIDRs; check kube-controller-manager --allocate-node-cidrs" ;;
+            *:*) die "node $node has an IPv6-primary pod CIDR; krab requires an IPv4 primary" ;;
+        esac
+        ;;
+    explicit) ;;
+    *) die "cannot determine the agent subnet mode" ;;
+esac
 
 say "checks passed: node $node, server $server, pod CIDR $cluster_cidr"
 if [ -n "$flannel" ]; then

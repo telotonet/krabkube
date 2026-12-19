@@ -349,11 +349,14 @@ case "$*" in
       missing-pod-subnet) printf 'networking:\n'; exit 0 ;;
     esac
     ;;
-  *'jsonpath={.spec.podCIDR}{.spec.podCIDRs[*]}')
+  *'jsonpath={.spec.podCIDR}{"|"}{.spec.podCIDRs[*]}')
     case "$PREFLIGHT_CASE" in
       node-cidr-error) exit 1 ;;
-      partial-node-cidr-error) printf '10.42.1.0/24'; exit 1 ;;
-      missing-node-cidr) exit 0 ;;
+      partial-node-cidr-error) printf '10.42.1.0/24|'; exit 1 ;;
+      missing-node-cidr) printf '|'; exit 0 ;;
+      legacy-node-cidr) printf '10.42.1.0/24|'; exit 0 ;;
+      list-node-cidr) printf '|10.42.1.0/24 fd42:1::/64'; exit 0 ;;
+      ipv6-primary-node-cidr) printf '|fd42:1::/64 10.42.1.0/24'; exit 0 ;;
     esac
     ;;
   *'get nodes -l krab.io/agent=true -o name'*)
@@ -424,7 +427,20 @@ EOS
     --agent-args '--native-subnet 10.42.1.0/24 --native-pod6-cidr auto'
   reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' \
     --agent-args '--native-subnet 10.42.1.0/24 --native-subnet auto'
+  reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' \
+    --agent-args "--native-subnet 10.42.1.0/24 --native-pod6-cidr 'auto'"
+  reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' \
+    --agent-args "--native-subnet 10.42.1.0/24 --native-seccomp-profile '--native-subnet' --native-pod6-cidr auto"
+  reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' \
+    --agent-args "--native-seccomp-profile '/etc/profiles/test --native-subnet 10.42.1.0/24 profile.json'"
+  reject_preflight ipv6-primary-node-cidr 'node w1 has an IPv6-primary pod CIDR'
+  reject_preflight node-cidr-error 'agent arguments must be on one line' \
+    --agent-args $'--native-subnet 10.42.1.0/24\n--cluster-dns'
   check_preflight node-cidr-error --agent-args '--native-subnet 10.42.1.0/24'
+  check_preflight node-cidr-error --agent-args "'--native-subnet' '10.42.1.0/24'"
+  check_preflight node-cidr-error --agent-args "--native-subnet 10.42.1.0/24 --native-seccomp-profile '/etc/profiles/test --native-pod6-cidr auto profile.json'"
+  check_preflight legacy-node-cidr
+  check_preflight list-node-cidr
   reject_preflight missing-ip 'node w1 has no InternalIP'
   reject_preflight unreadable-ip 'cannot read InternalIP for node w1'
   reject_preflight krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
