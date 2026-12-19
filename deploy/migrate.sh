@@ -50,6 +50,20 @@ die() { echo "migrate: $*" >&2; exit 1; }
 say() { echo "migrate: $*"; }
 k() { kubectl --kubeconfig="$KC" --request-timeout=20s "$@"; }
 
+ca_pin() (
+    public_key=$(openssl x509 -in "$CA" -pubkey -noout) || exit 1
+    spki=$(mktemp /run/krab-migrate-ca.XXXXXX) || exit 1
+    trap 'rm -f "$spki"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s\n' "$public_key" | openssl pkey -pubin -outform der > "$spki" || exit 1
+    [ -s "$spki" ] || exit 1
+    digest=$(openssl dgst -sha256 < "$spki") || exit 1
+    digest=${digest##* }
+    case $digest in *[!0123456789abcdef]*) exit 1 ;; esac
+    [ "${#digest}" -eq 64 ] || exit 1
+    printf 'sha256:%s\n' "$digest"
+)
+
 agent_subnet_mode() (
     workdir=$(mktemp -d /run/krab-migrate-args.XXXXXX) || exit 1
     trap 'rm -f "$workdir/args" "$workdir/mode"; rmdir "$workdir"' EXIT
@@ -268,7 +282,7 @@ printf '%s\n' "$cluster_cidr" | LC_ALL=C awk -F '[./]' '
     END { exit !(NR == 1 && valid) }
 ' || die "cluster pod CIDR must be an IPv4 network address in CIDR notation, check podSubnet or --cluster-cidr"
 server=$(sed -n 's/^ *server: *//p' "$KC" | head -1)
-hash=sha256:$(openssl x509 -in "$CA" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 | awk '{print $NF}')
+hash=$(ca_pin) || die "cannot compute the discovery CA pin from $CA"
 host=${server#https://}
 host=${host%:*}
 api_ip=$(getent ahostsv4 "$host" | awk 'NR == 1 { print $1 }')

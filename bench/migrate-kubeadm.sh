@@ -387,10 +387,31 @@ case "$PREFLIGHT_CASE:$*" in
 esac
 exec /usr/bin/ls "$@"
 EOS
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/openssl && chmod +x /opt/migrate-preflight/openssl' <<'EOS'
+#!/bin/sh
+case "$PREFLIGHT_CASE:$*" in
+    missing-ca:x509\ -in\ /etc/kubernetes/pki/ca.crt\ *)
+        exec "$OPENSSL_REAL" x509 -in /opt/migrate-preflight/missing-ca.crt -pubkey -noout
+        ;;
+    partial-ca-key:x509\ -in\ /etc/kubernetes/pki/ca.crt\ *|partial-key-der:pkey\ *)
+        "$OPENSSL_REAL" "$@"
+        exit 1
+        ;;
+    empty-key-der:pkey\ *) exit 0 ;;
+    partial-ca-digest:dgst\ *)
+        "$OPENSSL_REAL" "$@"
+        exit 1
+        ;;
+    invalid-ca-digest:dgst\ *) printf 'SHA2-256(stdin)= invalid\n'; exit 0 ;;
+esac
+exec "$OPENSSL_REAL" "$@"
+EOS
   check_preflight() {
     docker exec "$W" sh -ec '
       KUBECTL_REAL=$(command -v kubectl)
+      OPENSSL_REAL=$(command -v openssl)
       export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL PREFLIGHT_CASE="$1"
+      export OPENSSL_REAL
       export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/krab-preflight-no-system-bus
       if [ "$(command -v kubectl)" != /opt/migrate-preflight/kubectl ]; then
         echo "Migration test kubectl wrapper is missing from PATH" >&2
@@ -429,6 +450,10 @@ EOS
     reject_preflight kubeadm-config-error 'cluster pod CIDR must be an IPv4 network address' --cluster-cidr "$cidr"
   done
   check_preflight dual-stack-pod-subnet
+  for scenario in missing-ca partial-ca-key partial-key-der empty-key-der partial-ca-digest invalid-ca-digest; do
+    reject_preflight "$scenario" 'cannot compute the discovery CA pin'
+  done
+  reject_preflight missing-ca 'cannot compute the discovery CA pin' --force
   reject_preflight node-cidr-error 'cannot read assigned pod CIDRs for node w1'
   reject_preflight partial-node-cidr-error 'cannot read assigned pod CIDRs for node w1'
   reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' --cluster-cidr "$POD_SUBNET"
@@ -463,9 +488,10 @@ EOS
     printf 'Expected explicit pod CIDR %s, got:\n%s\n' "$POD_SUBNET" "$out" >&2
     exit 1
   }
-  docker exec "$W" rm /opt/migrate-preflight/kubectl /opt/migrate-preflight/ls
+  docker exec "$W" rm /opt/migrate-preflight/{kubectl,ls,openssl}
   docker exec "$W" systemctl is-active --quiet kubelet
   echo "Passed migration preflight refusal on a failed CNI listing"
+  echo "Passed migration preflight refusal when the discovery CA pin cannot be computed"
   echo "Passed migration preflight checks for runtime, cordon status, cluster and node pod CIDRs, InternalIP, and pod and node lists"
 
   docker exec "$W" mkdir -p /etc/krab/agent.env

@@ -115,6 +115,9 @@ missing, restore access or pass the cluster's pod CIDR with `--cluster-cidr`.
 The IPv4 cluster CIDR must be written as a network address with a prefix,
 such as `10.42.0.0/16`. Preflight rejects invalid values from either source,
 including addresses with host bits set, even with `--force`.
+Preflight must be able to read `/etc/kubernetes/pki/ca.crt` and compute the
+discovery pin from its public key. If this fails, restore the cluster CA
+certificate at that path before migrating.
 With automatic subnet selection, preflight also requires an IPv4 primary
 pod CIDR on the worker's Node. If the read fails or the subnet is missing,
 check that kube-controller-manager has `--allocate-node-cidrs` enabled and
