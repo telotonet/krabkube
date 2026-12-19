@@ -90,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Worker migration stops during preflight if checking for a running Calico
   container fails on a worker without `tunl0`, even with `--force`.
+- Worker migration takes the HTTPS API server address from the current kubelet
+  kubeconfig context and stops during preflight if that lookup fails.
 - Worker migration stops during preflight if it cannot compute the discovery
   CA pin from the kubeadm CA certificate.
 - Worker migration rejects invalid IPv4 cluster CIDRs during preflight,

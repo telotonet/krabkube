@@ -287,7 +287,12 @@ printf '%s\n' "$cluster_cidr" | LC_ALL=C awk -F '[./]' '
     }
     END { exit !(NR == 1 && valid) }
 ' || die "cluster pod CIDR must be an IPv4 network address in CIDR notation, check podSubnet or --cluster-cidr"
-server=$(sed -n 's/^ *server: *//p' "$KC" | head -1)
+server=$(k config view --minify -o jsonpath='{.clusters[0].cluster.server}') ||
+    die "cannot read the API server from the current context in $KC"
+case $server in
+    https://?*) ;;
+    *) die "the current context in $KC must specify an HTTPS API server" ;;
+esac
 hash=$(ca_pin) || die "cannot compute the discovery CA pin from $CA"
 host=${server#https://}
 host=${host%:*}

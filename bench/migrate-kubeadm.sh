@@ -347,6 +347,22 @@ check_firewall_rule() {
 migrate_cmd=(sh /opt/deploy/migrate.sh)
 if [[ $CNI == ptp ]]; then
   docker exec "$W" mkdir -p /opt/migrate-preflight
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubeconfig' <<'EOS'
+apiVersion: v1
+kind: Config
+clusters:
+- name: inactive
+  cluster:
+    server: https://127.0.0.1:6443
+- name: active
+  cluster:
+    server: 'https://127.0.0.1:7443'
+contexts:
+- name: active-context
+  context:
+    cluster: active
+current-context: active-context
+EOS
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
 #!/bin/sh
 case "$*" in
@@ -382,6 +398,18 @@ case "$*" in
       missing-pod-subnet) printf 'networking:\n'; exit 0 ;;
       invalid-pod-subnet) printf 'networking:\n  podSubnet: 10.42.0.1/16\n'; exit 0 ;;
       dual-stack-pod-subnet) printf 'networking:\n  podSubnet: 10.42.0.0/16,fd42::/56\n'; exit 0 ;;
+    esac
+    ;;
+  *'config view --minify -o jsonpath={.clusters[0].cluster.server}')
+    case "$PREFLIGHT_CASE" in
+      kubeconfig-error) exit 1 ;;
+      partial-kubeconfig-error) printf 'https://127.0.0.1:7443'; exit 1 ;;
+      missing-server) exit 0 ;;
+      http-server) printf 'http://127.0.0.1:7443'; exit 0 ;;
+      current-context-server)
+        shift
+        exec "$KUBECTL_REAL" --kubeconfig=/opt/migrate-preflight/kubeconfig "$@"
+        ;;
     esac
     ;;
   *'jsonpath={.spec.podCIDR}{"|"}{.spec.podCIDRs[*]}')
@@ -483,6 +511,16 @@ EOS
     reject_preflight kubeadm-config-error 'cluster pod CIDR must be an IPv4 network address' --cluster-cidr "$cidr"
   done
   check_preflight dual-stack-pod-subnet
+  reject_preflight kubeconfig-error 'cannot read the API server from the current context'
+  reject_preflight partial-kubeconfig-error 'cannot read the API server from the current context' --force
+  for scenario in missing-server http-server; do
+    reject_preflight "$scenario" 'must specify an HTTPS API server'
+  done
+  out=$(check_preflight current-context-server)
+  [[ "$out" == *'server https://127.0.0.1:7443,'* ]] || {
+    printf 'Expected the API server from the current kubeconfig context, got:\n%s\n' "$out" >&2
+    exit 1
+  }
   for scenario in missing-ca partial-ca-key partial-key-der empty-key-der partial-ca-digest invalid-ca-digest; do
     reject_preflight "$scenario" 'cannot compute the discovery CA pin'
   done
@@ -521,8 +559,9 @@ EOS
     printf 'Expected explicit pod CIDR %s, got:\n%s\n' "$POD_SUBNET" "$out" >&2
     exit 1
   }
-  docker exec "$W" rm /opt/migrate-preflight/{kubectl,ls,openssl}
+  docker exec "$W" rm /opt/migrate-preflight/{kubeconfig,kubectl,ls,openssl}
   docker exec "$W" systemctl is-active --quiet kubelet
+  echo "Passed migration preflight checks for the API server in the current kubeconfig context"
   echo "Passed migration preflight refusal on a failed CNI listing"
   echo "Passed migration preflight refusal when the discovery CA pin cannot be computed"
   echo "Passed migration preflight checks for runtime, cordon status, cluster and node pod CIDRs, InternalIP, and pod and node lists"
