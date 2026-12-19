@@ -347,6 +347,8 @@ case "$*" in
       kubeadm-config-error) exit 1 ;;
       partial-kubeadm-config-error) printf 'networking:\n  podSubnet: 10.42.0.0/16\n'; exit 1 ;;
       missing-pod-subnet) printf 'networking:\n'; exit 0 ;;
+      invalid-pod-subnet) printf 'networking:\n  podSubnet: 10.42.0.1/16\n'; exit 0 ;;
+      dual-stack-pod-subnet) printf 'networking:\n  podSubnet: 10.42.0.0/16,fd42::/56\n'; exit 0 ;;
     esac
     ;;
   *'jsonpath={.spec.podCIDR}{"|"}{.spec.podCIDRs[*]}')
@@ -421,6 +423,12 @@ EOS
   reject_preflight kubeadm-config-error 'cannot read kubeadm-config to determine the pod CIDR'
   reject_preflight partial-kubeadm-config-error 'cannot read kubeadm-config to determine the pod CIDR'
   reject_preflight missing-pod-subnet 'cannot read the pod CIDR, pass --cluster-cidr'
+  reject_preflight invalid-pod-subnet 'cluster pod CIDR must be an IPv4 network address'
+  reject_preflight invalid-pod-subnet 'cluster pod CIDR must be an IPv4 network address' --force
+  for cidr in 10.256.0.0/16 10.42.0.0/33 fd42::/56 10.42.0.0; do
+    reject_preflight kubeadm-config-error 'cluster pod CIDR must be an IPv4 network address' --cluster-cidr "$cidr"
+  done
+  check_preflight dual-stack-pod-subnet
   reject_preflight node-cidr-error 'cannot read assigned pod CIDRs for node w1'
   reject_preflight partial-node-cidr-error 'cannot read assigned pod CIDRs for node w1'
   reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' --cluster-cidr "$POD_SUBNET"

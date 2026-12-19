@@ -257,6 +257,16 @@ if [ -z "$cluster_cidr" ]; then
     cluster_cidr=$(printf '%s\n' "$kubeadm_config" | sed -n 's/^ *podSubnet: *//p' | cut -d, -f1)
 fi
 [ -n "$cluster_cidr" ] || die "cannot read the pod CIDR, pass --cluster-cidr"
+printf '%s\n' "$cluster_cidr" | LC_ALL=C awk -F '[./]' '
+    NR == 1 && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {
+        for (i = 1; i <= 5; i++)
+            if ($i !~ /^(0|[1-9][0-9]*)$/ || $i > (i == 5 ? 32 : 255))
+                next
+        address = (($1 * 256 + $2) * 256 + $3) * 256 + $4
+        valid = address % (2 ^ (32 - $5)) == 0
+    }
+    END { exit !(NR == 1 && valid) }
+' || die "cluster pod CIDR must be an IPv4 network address in CIDR notation, check podSubnet or --cluster-cidr"
 server=$(sed -n 's/^ *server: *//p' "$KC" | head -1)
 hash=sha256:$(openssl x509 -in "$CA" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 | awk '{print $NF}')
 host=${server#https://}
