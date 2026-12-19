@@ -229,6 +229,24 @@ if [ -z "$cluster_cidr" ]; then
     cluster_cidr=$(printf '%s\n' "$kubeadm_config" | sed -n 's/^ *podSubnet: *//p' | cut -d, -f1)
 fi
 [ -n "$cluster_cidr" ] || die "cannot read the pod CIDR, pass --cluster-cidr"
+native_subnet=auto
+native_pod6=
+set -f
+set -- $extra
+set +f
+while [ "$#" -gt 1 ]; do
+    case $1 in
+        --native-subnet) native_subnet=$2; shift ;;
+        --native-pod6-cidr) native_pod6=$2; shift ;;
+    esac
+    shift
+done
+if [ "$native_subnet" = auto ] || [ "$native_pod6" = auto ]; then
+    node_cidrs=$(k get node "$node" -o jsonpath='{.spec.podCIDR}{.spec.podCIDRs[*]}') ||
+        die "cannot read assigned pod CIDRs for node $node"
+    [ -n "$node_cidrs" ] ||
+        die "node $node has no assigned pod CIDRs; check kube-controller-manager --allocate-node-cidrs"
+fi
 server=$(sed -n 's/^ *server: *//p' "$KC" | head -1)
 hash=sha256:$(openssl x509 -in "$CA" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 | awk '{print $NF}')
 host=${server#https://}

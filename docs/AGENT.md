@@ -112,6 +112,12 @@ unsupported-overlay check after a successful listing.
 When inferring the pod CIDR, preflight requires a successful read of
 `kubeadm-config` containing `podSubnet`. If that read fails or the field is
 missing, restore access or pass the cluster's pod CIDR with `--cluster-cidr`.
+With automatic subnet selection, preflight also reads the pod CIDRs assigned
+to the worker's Node. If the read fails or both `spec.podCIDR` and
+`spec.podCIDRs` are empty, migration stops before stopping kubelet. Check
+that kube-controller-manager has `--allocate-node-cidrs` enabled and the
+node has received a subnet. This check applies to `--native-subnet auto`
+(the default) and `--native-pod6-cidr auto`.
 Migration and both forms of rollback require one successful Node status read
 showing the expected container runtime and `Ready=True`. The script retries
 failed reads while waiting for the runtime. If krab does not become Ready, it

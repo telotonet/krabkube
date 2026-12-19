@@ -349,6 +349,13 @@ case "$*" in
       missing-pod-subnet) printf 'networking:\n'; exit 0 ;;
     esac
     ;;
+  *'jsonpath={.spec.podCIDR}{.spec.podCIDRs[*]}')
+    case "$PREFLIGHT_CASE" in
+      node-cidr-error) exit 1 ;;
+      partial-node-cidr-error) printf '10.42.1.0/24'; exit 1 ;;
+      missing-node-cidr) exit 0 ;;
+    esac
+    ;;
   *'get nodes -l krab.io/agent=true -o name'*)
     case "$PREFLIGHT_CASE" in
       krab-node-list-error) exit 1 ;;
@@ -375,10 +382,8 @@ case "$PREFLIGHT_CASE:$*" in
 esac
 exec /usr/bin/ls "$@"
 EOS
-  reject_preflight() {
-    local scenario=$1 expected=$2 out
-    shift 2
-    if out=$(docker exec "$W" sh -ec '
+  check_preflight() {
+    docker exec "$W" sh -ec '
       KUBECTL_REAL=$(command -v kubectl)
       export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL PREFLIGHT_CASE="$1"
       if [ "$(command -v kubectl)" != /opt/migrate-preflight/kubectl ]; then
@@ -387,7 +392,12 @@ EOS
       fi
       shift
       sh /opt/deploy/migrate.sh --check "$@"
-    ' sh "$scenario" "$@" 2>&1) || [[ "$out" != *"$expected"* ]]; then
+    ' sh "$@"
+  }
+  reject_preflight() {
+    local scenario=$1 expected=$2 out
+    shift 2
+    if out=$(check_preflight "$scenario" "$@" 2>&1) || [[ "$out" != *"$expected"* ]]; then
       printf 'Expected migration preflight to fail with %s, got:\n%s\n' "$expected" "$out" >&2
       return 1
     fi
@@ -407,6 +417,14 @@ EOS
   reject_preflight kubeadm-config-error 'cannot read kubeadm-config to determine the pod CIDR'
   reject_preflight partial-kubeadm-config-error 'cannot read kubeadm-config to determine the pod CIDR'
   reject_preflight missing-pod-subnet 'cannot read the pod CIDR, pass --cluster-cidr'
+  reject_preflight node-cidr-error 'cannot read assigned pod CIDRs for node w1'
+  reject_preflight partial-node-cidr-error 'cannot read assigned pod CIDRs for node w1'
+  reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' --cluster-cidr "$POD_SUBNET"
+  reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' \
+    --agent-args '--native-subnet 10.42.1.0/24 --native-pod6-cidr auto'
+  reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' \
+    --agent-args '--native-subnet 10.42.1.0/24 --native-subnet auto'
+  check_preflight node-cidr-error --agent-args '--native-subnet 10.42.1.0/24'
   reject_preflight missing-ip 'node w1 has no InternalIP'
   reject_preflight unreadable-ip 'cannot read InternalIP for node w1'
   reject_preflight krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
@@ -415,12 +433,7 @@ EOS
     reject_preflight "$scenario" 'cannot list CNI configurations in /etc/cni/net.d'
     reject_preflight "$scenario" 'cannot list CNI configurations in /etc/cni/net.d' --force
   done
-  out=$(docker exec "$W" sh -ec '
-    KUBECTL_REAL=$(command -v kubectl)
-    export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL PREFLIGHT_CASE=kubeadm-config-error
-    [ "$(command -v kubectl)" = /opt/migrate-preflight/kubectl ]
-    sh /opt/deploy/migrate.sh --check --cluster-cidr "$1"
-  ' sh "$POD_SUBNET")
+  out=$(check_preflight kubeadm-config-error --cluster-cidr "$POD_SUBNET")
   [[ "$out" == *"pod CIDR $POD_SUBNET"* ]] || {
     printf 'Expected explicit pod CIDR %s, got:\n%s\n' "$POD_SUBNET" "$out" >&2
     exit 1
@@ -428,7 +441,7 @@ EOS
   docker exec "$W" rm /opt/migrate-preflight/kubectl /opt/migrate-preflight/ls
   docker exec "$W" systemctl is-active --quiet kubelet
   echo "Passed migration preflight refusal on a failed CNI listing"
-  echo "Passed migration preflight checks for runtime, cordon status, pod CIDR, InternalIP, and pod and node lists"
+  echo "Passed migration preflight checks for runtime, cordon status, cluster and node pod CIDRs, InternalIP, and pod and node lists"
 
   docker exec "$W" mkdir -p /etc/krab/agent.env
   if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1) ||

@@ -88,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Worker migration checks the node's assigned pod CIDRs before stopping
+  kubelet when krab uses automatic subnet selection.
+
 - Worker pod and container memory working sets exclude inactive file cache
   for `kubectl top`, Prometheus and the kubelet Summary API. The cAdvisor and
   Summary API usage fields still report total memory consumption.
