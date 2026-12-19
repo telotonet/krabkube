@@ -154,11 +154,16 @@ restore_kubelet() {
     restore_table ip6tables-restore "$SNAPSHOT/iptables.v6" || restore_failed=1
     systemctl enable --now containerd >/dev/null ||
         die "could not enable and start containerd, retry with --rollback"
-    k label node "$node" krab.io/agent- >/dev/null 2>&1 || true
+    label_failed=
+    k label node "$node" krab.io/agent- >/dev/null 2>&1 || label_failed=1
     systemctl enable --now kubelet >/dev/null ||
         die "could not enable and start kubelet, retry with --rollback"
     wait_runtime containerd:// ||
         die "kubelet did not become Ready, see journalctl -u kubelet and retry with --rollback"
+    if [ -n "$label_failed" ]; then
+        k label node "$node" krab.io/agent- >/dev/null ||
+            die "kubelet is Ready but could not remove krab.io/agent from node $node, retry with --rollback"
+    fi
 }
 
 if [ "$mode" = rollback ]; then

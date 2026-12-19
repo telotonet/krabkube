@@ -117,7 +117,10 @@ showing the expected container runtime and `Ready=True`. The script retries
 failed reads while waiting for the runtime. If krab does not become Ready, it
 attempts automatic rollback. If kubelet readiness cannot be confirmed after
 restarting it, keep the node cordoned, check `journalctl -u kubelet`, and
-retry with `--rollback`. Each migration saves the firewall rules after
+retry with `--rollback`. Both forms of rollback remove `krab.io/agent` so
+kube-proxy can return to the node. If removal fails, rollback retries after
+kubelet is Ready. If it still fails, keep the node cordoned, resolve the API
+error and rerun `--rollback`. Each migration saves the firewall rules after
 stopping kubelet, before removing pod sandboxes or changing the network. The
 snapshots are published under `/etc/krab/migrate/iptables` and include rules
 changed during kubelet shutdown. If saving the required IPv4 snapshot fails,

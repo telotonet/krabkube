@@ -461,6 +461,16 @@ EOS
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
 #!/bin/sh
 case "$*" in
+  *'label node w1 krab.io/agent-')
+    if [ "$CRI_FAILURE" = list ]; then
+      if [ ! -f /opt/migrate-preflight/rollback-label-error ]; then
+        touch /opt/migrate-preflight/rollback-label-error
+        exit 1
+      fi
+      test -f /opt/migrate-preflight/rollback-status-retried || exit 1
+      touch /opt/migrate-preflight/rollback-label-retried
+    fi
+    ;;
   *'jsonpath={.status.nodeInfo.containerRuntimeVersion}{"|"}'*)
     case "$CRI_FAILURE" in
       list)
@@ -499,6 +509,7 @@ EOS
     fi
     if [[ $failure == list ]]; then
       docker exec "$W" test -f /opt/migrate-preflight/rollback-status-retried
+      docker exec "$W" test -f /opt/migrate-preflight/rollback-label-retried
       grep -q 'kubelet restored' <<<"$out"
     elif [[ "$out" != *"kubelet did not become Ready"* || "$out" == *"kubelet restored"* ]]; then
       printf 'Expected automatic rollback to report that kubelet readiness could not be confirmed, got:\n%s\n' "$out" >&2
@@ -512,8 +523,9 @@ EOS
     check_firewall_rule ip6tables
     echo "Passed automatic rollback with a failed CRI sandbox $failure"
   done
-  docker exec "$W" rm /opt/migrate-preflight/{crictl,kubectl,sleep,rollback-status-error,rollback-status-retried}
+  docker exec "$W" rm /opt/migrate-preflight/{crictl,kubectl,sleep,rollback-status-error,rollback-status-retried,rollback-label-error,rollback-label-retried}
   echo "Passed automatic rollback readiness checks after failed and non-Ready Node status reads"
+  echo "Passed automatic rollback after retrying a failed node label removal"
 
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/iptables-save && chmod +x /opt/migrate-preflight/iptables-save' <<'EOS'
 #!/bin/sh
@@ -771,6 +783,24 @@ EOS
     exit 1
   fi
   docker exec "$W" test -s /etc/krab/migrate/iptables/iptables.v4
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/kubectl && chmod +x /opt/migrate-preflight/kubectl' <<'EOS'
+#!/bin/sh
+case "$*" in
+  *'label node w1 krab.io/agent-') exit 1 ;;
+esac
+exec "$KUBECTL_REAL" "$@"
+EOS
+  kc label node w1 krab.io/agent=true --overwrite
+  if rollback=$(docker exec "$W" sh -ec '
+    KUBECTL_REAL=$(command -v kubectl)
+    export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL
+    sh /opt/deploy/migrate.sh --rollback
+  ' 2>&1) || [[ "$rollback" != *"kubelet is Ready but could not remove krab.io/agent"* || "$rollback" == *"kubectl uncordon"* ]]; then
+    printf 'Expected rollback to report the failed node label removal, got:\n%s\n' "$rollback" >&2
+    exit 1
+  fi
+  kc get node w1 -o json | jq -e '.metadata.labels["krab.io/agent"] == "true" and .spec.unschedulable' >/dev/null
+  docker exec "$W" rm /opt/migrate-preflight/kubectl
 elif [[ $CNI == flannel ]]; then
   docker exec "$W" sh -ec '
     cd /etc/krab/migrate
@@ -780,11 +810,13 @@ elif [[ $CNI == flannel ]]; then
 fi
 docker exec "$W" sh /opt/deploy/migrate.sh --rollback
 [[ $(runtime) == containerd://* ]]
+kc get node w1 -o json | jq -e '.metadata.labels | has("krab.io/agent") | not' >/dev/null
 check_firewall_rule iptables
 check_firewall_rule ip6tables
 if [[ $CNI == ptp ]]; then
   docker exec "$W" ip6tables -C KUBE-KEEP-TEST -p tcp --dport 12346 -j DROP
   echo "Passed retried IPv4 restore and rollback without an IPv6 snapshot"
+  echo "Passed rollback retry after restoring node label updates"
 elif [[ $CNI == flannel ]]; then
   echo "Passed rollback with legacy IPv4 and IPv6 snapshots"
 fi
