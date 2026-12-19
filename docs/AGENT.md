@@ -128,7 +128,9 @@ Preflight must be able to read `/etc/kubernetes/pki/ca.crt` and compute the
 discovery pin from its public key. If this fails, restore the cluster CA
 certificate at that path before migrating.
 With automatic subnet selection, preflight also requires an IPv4 primary
-pod CIDR on the worker's Node. If the read fails or the subnet is missing,
+pod CIDR on the worker's Node. It must be an IPv4 network address with a
+prefix from `/8` through `/29`. If both `spec.podCIDR` and `spec.podCIDRs[0]`
+are present, they must agree. If the read fails or the subnet is missing,
 check that kube-controller-manager has `--allocate-node-cidrs` enabled and
 the node has received a subnet. This check applies to `--native-subnet auto`
 (the default) and `--native-pod6-cidr auto`. Pass `--agent-args` on a single

@@ -50,6 +50,21 @@ die() { echo "migrate: $*" >&2; exit 1; }
 say() { echo "migrate: $*"; }
 k() { kubectl --kubeconfig="$KC" --request-timeout=20s "$@"; }
 
+valid_ipv4_cidr() {
+    printf '%s\n' "$1" | LC_ALL=C awk -v min="$2" -v max="$3" -F '[./]' '
+        NR == 1 && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {
+            for (i = 1; i <= 5; i++)
+                if ($i !~ /^(0|[1-9][0-9]*)$/ || $i > (i == 5 ? max : 255))
+                    next
+            if ($5 < min)
+                next
+            address = (($1 * 256 + $2) * 256 + $3) * 256 + $4
+            valid = address % (2 ^ (32 - $5)) == 0
+        }
+        END { exit !(NR == 1 && valid) }
+    '
+}
+
 ca_pin() (
     public_key=$(openssl x509 -in "$CA" -pubkey -noout) || exit 1
     spki=$(mktemp /run/krab-migrate-ca.XXXXXX) || exit 1
@@ -277,16 +292,8 @@ if [ -z "$cluster_cidr" ]; then
     cluster_cidr=$(printf '%s\n' "$kubeadm_config" | sed -n 's/^ *podSubnet: *//p' | cut -d, -f1)
 fi
 [ -n "$cluster_cidr" ] || die "cannot read the pod CIDR, pass --cluster-cidr"
-printf '%s\n' "$cluster_cidr" | LC_ALL=C awk -F '[./]' '
-    NR == 1 && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {
-        for (i = 1; i <= 5; i++)
-            if ($i !~ /^(0|[1-9][0-9]*)$/ || $i > (i == 5 ? 32 : 255))
-                next
-        address = (($1 * 256 + $2) * 256 + $3) * 256 + $4
-        valid = address % (2 ^ (32 - $5)) == 0
-    }
-    END { exit !(NR == 1 && valid) }
-' || die "cluster pod CIDR must be an IPv4 network address in CIDR notation, check podSubnet or --cluster-cidr"
+valid_ipv4_cidr "$cluster_cidr" 0 32 ||
+    die "cluster pod CIDR must be an IPv4 network address in CIDR notation, check podSubnet or --cluster-cidr"
 server=$(k config view --minify -o jsonpath='{.clusters[0].cluster.server}') ||
     die "cannot read the API server from the current context in $KC"
 case $server in
@@ -336,6 +343,10 @@ case $subnet_mode in
             '') die "node $node has no assigned pod CIDRs; check kube-controller-manager --allocate-node-cidrs" ;;
             *:*) die "node $node has an IPv6-primary pod CIDR; krab requires an IPv4 primary" ;;
         esac
+        [ -z "$legacy_cidr" ] || [ "$legacy_cidr" = "$primary_cidr" ] ||
+            die "node $node has conflicting spec.podCIDR and spec.podCIDRs[0]"
+        valid_ipv4_cidr "$primary_cidr" 8 29 ||
+            die "node $node primary pod CIDR must be an IPv4 network address with prefix /8 through /29"
         ;;
     explicit) ;;
     *) die "cannot determine the agent subnet mode" ;;

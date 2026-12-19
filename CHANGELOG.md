@@ -96,7 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CA pin from the kubeadm CA certificate.
 - Worker migration rejects invalid IPv4 cluster CIDRs during preflight,
   before stopping kubelet.
-- Worker migration checks for an assigned IPv4 primary pod CIDR before
+- Worker migration validates the assigned IPv4 primary pod CIDR before
   stopping kubelet when krab uses automatic subnet selection.
 
 - Worker pod and container memory working sets exclude inactive file cache

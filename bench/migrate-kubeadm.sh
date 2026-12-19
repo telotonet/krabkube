@@ -429,6 +429,11 @@ case "$*" in
       missing-node-cidr) printf '|'; exit 0 ;;
       legacy-node-cidr) printf '10.42.1.0/24|'; exit 0 ;;
       list-node-cidr) printf '|10.42.1.0/24 fd42:1::/64'; exit 0 ;;
+      matching-node-cidrs) printf '10.42.1.0/29|10.42.1.0/29 fd42:1::/64'; exit 0 ;;
+      broad-node-cidr) printf '10.0.0.0/7|'; exit 0 ;;
+      narrow-node-cidr) printf '|10.42.1.0/30'; exit 0 ;;
+      host-node-cidr) printf '|10.42.1.1/24'; exit 0 ;;
+      conflicting-node-cidrs) printf '10.42.1.0/24|10.42.2.0/24 fd42:1::/64'; exit 0 ;;
       ipv6-primary-node-cidr) printf '|fd42:1::/64 10.42.1.0/24'; exit 0 ;;
     esac
     ;;
@@ -549,6 +554,11 @@ EOS
   reject_preflight missing-node-cidr 'node w1 has no assigned pod CIDRs' \
     --agent-args "--native-seccomp-profile '/etc/profiles/test --native-subnet 10.42.1.0/24 profile.json'"
   reject_preflight ipv6-primary-node-cidr 'node w1 has an IPv6-primary pod CIDR'
+  for scenario in broad-node-cidr narrow-node-cidr host-node-cidr; do
+    reject_preflight "$scenario" 'node w1 primary pod CIDR must be an IPv4 network address with prefix /8 through /29'
+  done
+  reject_preflight conflicting-node-cidrs 'node w1 has conflicting spec.podCIDR and spec.podCIDRs[0]'
+  reject_preflight narrow-node-cidr 'node w1 primary pod CIDR must be an IPv4 network address with prefix /8 through /29' --force
   reject_preflight node-cidr-error 'agent arguments must be on one line' \
     --agent-args $'--native-subnet 10.42.1.0/24\n--cluster-dns'
   check_preflight node-cidr-error --agent-args '--native-subnet 10.42.1.0/24'
@@ -556,6 +566,7 @@ EOS
   check_preflight node-cidr-error --agent-args "--native-subnet 10.42.1.0/24 --native-seccomp-profile '/etc/profiles/test --native-pod6-cidr auto profile.json'"
   check_preflight legacy-node-cidr
   check_preflight list-node-cidr
+  check_preflight matching-node-cidrs
   reject_preflight missing-ip 'node w1 has no InternalIP'
   reject_preflight unreadable-ip 'cannot read InternalIP for node w1'
   reject_preflight krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
