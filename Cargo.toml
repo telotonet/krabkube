@@ -34,7 +34,7 @@ krab-crypt = { path = "crates/krab-crypt", version = "0.2.3" }
 krab-dns = { path = "crates/krab-dns", version = "0.2.3" }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "unwind"

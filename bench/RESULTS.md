@@ -559,6 +559,12 @@ the sum with `RssFile` from the adjacent status sample and record any
 residual separately. The kernel reads these counters at different times,
 and shared memory can also contribute to non-anonymous mapping RSS.
 
+When changing the release profile, use the unchanged source revision as
+`baseline_sha` to isolate the compiler setting. Compare the executable
+`LOAD` segment and `.text` section with `readelf -W -l -S` on the two Linux
+binaries. These sizes describe the file and its mapped address range.
+Use the QEMU samples to measure how much of that mapping becomes resident.
+
 ## Matched 36-rollout churn: main 60c20ef against v0.2.10 (2026-12-10)
 
 One QEMU CI runner measured both binaries with the same 20-Pod deployment,
