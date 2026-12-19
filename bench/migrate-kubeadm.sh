@@ -288,6 +288,11 @@ fi
 drain
 if [[ $CNI == calico ]]; then
   docker exec "$W" mkdir -p /opt/migrate-preflight
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/ip && chmod +x /opt/migrate-preflight/ip' <<'EOS'
+#!/bin/sh
+[ "$*" != "link show tunl0" ] || exit 1
+exec "$IP_REAL" "$@"
+EOS
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/crictl && chmod +x /opt/migrate-preflight/crictl' <<'EOS'
 #!/bin/sh
 if [ "$*" = "ps --name calico-node -q" ]; then
@@ -299,8 +304,11 @@ EOS
   for scenario in empty partial; do
     for flags in '' --force; do
       if out=$(docker exec "$W" sh -ec '
+        IP_REAL=$(command -v ip)
         CRICTL_REAL=$(command -v crictl)
-        export PATH=/opt/migrate-preflight:$PATH CRICTL_REAL CRI_CASE="$1"
+        export PATH=/opt/migrate-preflight:$PATH IP_REAL CRICTL_REAL CRI_CASE="$1"
+        [ "$(command -v ip)" = /opt/migrate-preflight/ip ]
+        [ "$(command -v crictl)" = /opt/migrate-preflight/crictl ]
         shift
         sh /opt/deploy/migrate.sh --check "$@"
       ' sh "$scenario" ${flags:+"$flags"} 2>&1) ||
@@ -310,7 +318,7 @@ EOS
       fi
     done
   done
-  docker exec "$W" rm /opt/migrate-preflight/crictl
+  docker exec "$W" rm /opt/migrate-preflight/{ip,crictl}
   echo "Passed migration preflight refusal on failed Calico CRI listings"
   for vxlan_iface in vxlan.calico vxlan-v6.calico; do
     docker exec "$W" ip link add "$vxlan_iface" type vxlan id 4095 dstport 4789
