@@ -284,6 +284,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   container runtime cannot be read from the API.
 - `deploy/migrate.sh` requires a successful API response confirming the node
   is cordoned before it proceeds with the migration.
+- `deploy/migrate.sh` stops if reading `kubeadm-config` fails while inferring
+  the pod CIDR. Passing `--cluster-cidr` skips that lookup.
 
 ## [0.2.10] - 2026-12-08
 

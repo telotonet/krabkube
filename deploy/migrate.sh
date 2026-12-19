@@ -202,8 +202,11 @@ if [ -n "$overlay" ] && [ -z "$force" ]; then
     die "unsupported overlay CNI found ($(echo $overlay)). krab joins live Flannel VXLAN (flannel.1 + /run/flannel/subnet.env) and Calico with BGP routes. See docs/AGENT.md"
 fi
 
-[ -n "$cluster_cidr" ] || cluster_cidr=$(k -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' |
-    sed -n 's/^ *podSubnet: *//p' | cut -d, -f1)
+if [ -z "$cluster_cidr" ]; then
+    kubeadm_config=$(k -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}') ||
+        die "cannot read kubeadm-config to determine the pod CIDR, pass --cluster-cidr"
+    cluster_cidr=$(printf '%s\n' "$kubeadm_config" | sed -n 's/^ *podSubnet: *//p' | cut -d, -f1)
+fi
 [ -n "$cluster_cidr" ] || die "cannot read the pod CIDR, pass --cluster-cidr"
 server=$(sed -n 's/^ *server: *//p' "$KC" | head -1)
 hash=sha256:$(openssl x509 -in "$CA" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 | awk '{print $NF}')

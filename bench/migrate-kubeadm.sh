@@ -339,6 +339,13 @@ case "$*" in
       exit 1
     fi
     ;;
+  *'get configmap kubeadm-config -o jsonpath={.data.ClusterConfiguration}')
+    case "$PREFLIGHT_CASE" in
+      kubeadm-config-error) exit 1 ;;
+      partial-kubeadm-config-error) printf 'networking:\n  podSubnet: 10.42.0.0/16\n'; exit 1 ;;
+      missing-pod-subnet) printf 'networking:\n'; exit 0 ;;
+    esac
+    ;;
   *'get nodes -l krab.io/agent=true -o name'*)
     case "$PREFLIGHT_CASE" in
       krab-node-list-error) exit 1 ;;
@@ -378,13 +385,26 @@ EOS
   reject_preflight uncordoned 'drain it first: kubectl drain w1'
   reject_preflight missing-cordon 'drain it first: kubectl drain w1'
   reject_preflight pod-list-error 'cannot list pods on w1 to verify the drain'
+  reject_preflight kubeadm-config-error 'cannot read kubeadm-config to determine the pod CIDR'
+  reject_preflight partial-kubeadm-config-error 'cannot read kubeadm-config to determine the pod CIDR'
+  reject_preflight missing-pod-subnet 'cannot read the pod CIDR, pass --cluster-cidr'
   reject_preflight missing-ip 'node w1 has no InternalIP'
   reject_preflight unreadable-ip 'cannot read InternalIP for node w1'
   reject_preflight krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
   reject_preflight partial-krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
+  out=$(docker exec "$W" sh -ec '
+    KUBECTL_REAL=$(command -v kubectl)
+    export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL PREFLIGHT_CASE=kubeadm-config-error
+    [ "$(command -v kubectl)" = /opt/migrate-preflight/kubectl ]
+    sh /opt/deploy/migrate.sh --check --cluster-cidr "$1"
+  ' sh "$POD_SUBNET")
+  [[ "$out" == *"pod CIDR $POD_SUBNET"* ]] || {
+    printf 'Expected explicit pod CIDR %s, got:\n%s\n' "$POD_SUBNET" "$out" >&2
+    exit 1
+  }
   docker exec "$W" rm /opt/migrate-preflight/kubectl
   docker exec "$W" systemctl is-active --quiet kubelet
-  echo "Passed migration preflight rejection checks for runtime, cordon status, InternalIP, and pod and node lists"
+  echo "Passed migration preflight checks for runtime, cordon status, pod CIDR, InternalIP, and pod and node lists"
 
   docker exec "$W" mkdir -p /etc/krab/agent.env
   if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1) ||

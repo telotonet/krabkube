@@ -104,6 +104,9 @@ runtime or `InternalIP` in its Node status.
 Preflight lists existing krab nodes to decide whether to enable WireGuard.
 If reading the cordon status, listing pods, or listing krab nodes fails,
 resolve the API error and retry the preflight before migrating.
+When inferring the pod CIDR, preflight requires a successful read of
+`kubeadm-config` containing `podSubnet`. If that read fails or the field is
+missing, restore access or pass the cluster's pod CIDR with `--cluster-cidr`.
 If krab does not become Ready, the script attempts automatic rollback. Each migration saves the firewall rules after stopping kubelet,
 before removing pod sandboxes or changing the network. The snapshots are
 published under `/etc/krab/migrate/iptables` and include rules changed during
