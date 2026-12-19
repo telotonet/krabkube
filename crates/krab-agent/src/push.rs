@@ -256,18 +256,23 @@ async fn push_pod(
     }
 }
 
-async fn push_event(c: &Client, ev: &Value, node: &str, posted: &mut HashSet<String>) -> bool {
+async fn push_event(
+    c: &Client,
+    key: &str,
+    ev: &Value,
+    node: &str,
+    posted: &mut HashSet<String>,
+) -> bool {
     let namespace = ns(ev);
     let event_name = name(ev);
-    let key = format!("{namespace}/{event_name}");
     let path = format!("/api/v1/namespaces/{namespace}/events");
-    if posted.contains(&key) {
+    if posted.contains(key) {
         let item = format!("{path}/{event_name}");
         let body = json!({"count": ev["count"], "lastTimestamp": ev["lastTimestamp"]});
         match c.patch(&item, "application/merge-patch+json", &body).await {
             Ok((200, _)) => return true,
             Ok((404, _)) => {
-                posted.remove(&key);
+                posted.remove(key);
             }
             _ => return false,
         }
@@ -280,7 +285,7 @@ async fn push_event(c: &Client, ev: &Value, node: &str, posted: &mut HashSet<Str
     body["source"]["host"] = json!(node);
     match c.post(&path, &body).await {
         Ok((code @ (200 | 201 | 409), _)) => {
-            posted.insert(key);
+            posted.insert(key.to_string());
             code != 409
         }
         Ok((code, out)) => {
@@ -727,7 +732,9 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                                 }
                                 dirty.remove(&*e.key);
                             }
-                            EventKind::Deleted => {}
+                            EventKind::Deleted => {
+                                posted.remove(&*e.key);
+                            }
                             _ => {
                                 dirty.insert(e.key.to_string());
                             }
@@ -735,6 +742,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
+                    posted.retain(|key| store.get(key).is_some());
                     for p in ["pods/", "events/"] {
                         dirty.extend(store.list(p).items.into_iter().map(|(k, _)| k.to_string()));
                     }
@@ -778,7 +786,7 @@ pub async fn run(c: Arc<Client>, store: Arc<MemStore>, node: String, statics: bo
                     let ok = if k.starts_with("pods/") {
                         push_pod(&c, &obj, uid(&obj), false, &mut last).await
                     } else {
-                        push_event(&c, &obj, &node, &mut posted).await
+                        push_event(&c, &k, &obj, &node, &mut posted).await
                     };
                     if !ok {
                         retry.insert(k);
@@ -1467,21 +1475,22 @@ mod tests {
     async fn republishes_an_expired_event_and_retries_a_failed_create() {
         let (_dir, client, api) = recreate_fixture(&[201, 404, 503, 201, 200], &[]).await;
         let mut posted = HashSet::new();
+        let key = "events/default/p1.event";
         let mut event = json!({
             "apiVersion": "v1", "kind": "Event",
             "metadata": {"namespace": "default", "name": "p1.event", "uid": "local", "resourceVersion": "7"},
             "source": {"component": "krab"}, "reason": "FailedMount",
             "count": 1, "lastTimestamp": "2026-12-16T00:00:00Z"
         });
-        assert!(push_event(&client, &event, "n1", &mut posted).await);
+        assert!(push_event(&client, key, &event, "n1", &mut posted).await);
 
         event["count"] = json!(2);
         event["lastTimestamp"] = json!("2026-12-16T01:00:00Z");
-        assert!(!push_event(&client, &event, "n1", &mut posted).await);
-        assert!(push_event(&client, &event, "n1", &mut posted).await);
+        assert!(!push_event(&client, key, &event, "n1", &mut posted).await);
+        assert!(push_event(&client, key, &event, "n1", &mut posted).await);
 
         event["count"] = json!(3);
-        assert!(push_event(&client, &event, "n1", &mut posted).await);
+        assert!(push_event(&client, key, &event, "n1", &mut posted).await);
 
         let state = api.state.lock().unwrap();
         let collection = "/api/v1/namespaces/default/events";
@@ -1515,17 +1524,18 @@ mod tests {
     async fn retries_a_conflicting_event_create_as_an_update() {
         let (_dir, client, api) = recreate_fixture(&[409, 503, 200], &[]).await;
         let mut posted = HashSet::new();
+        let key = "events/default/p1.event";
         let mut event = json!({
             "apiVersion": "v1", "kind": "Event",
             "metadata": {"namespace": "default", "name": "p1.event"},
             "count": 2, "lastTimestamp": "2026-12-16T00:00:00Z"
         });
-        assert!(!push_event(&client, &event, "n1", &mut posted).await);
-        assert!(!push_event(&client, &event, "n1", &mut posted).await);
+        assert!(!push_event(&client, key, &event, "n1", &mut posted).await);
+        assert!(!push_event(&client, key, &event, "n1", &mut posted).await);
 
         event["count"] = json!(3);
         event["lastTimestamp"] = json!("2026-12-16T00:00:06Z");
-        assert!(push_event(&client, &event, "n1", &mut posted).await);
+        assert!(push_event(&client, key, &event, "n1", &mut posted).await);
 
         let state = api.state.lock().unwrap();
         let requests = &state.event_requests;
@@ -1541,6 +1551,63 @@ mod tests {
             requests[2].2,
             json!({"count": event["count"], "lastTimestamp": event["lastTimestamp"]})
         );
+    }
+
+    async fn event_publication_after_local_deletion(queue_len: usize) {
+        let (_dir, client, api) = recreate_fixture(&[201, 201, 201, 200], &[]).await;
+        let store = MemStore::new(1 << 20, queue_len);
+        let mut push = Box::pin(run(client, store.clone(), "n1".to_string(), false));
+        tokio::select! {
+            biased;
+            () = &mut push => panic!("publisher exited"),
+            () = std::future::ready(()) => {}
+        }
+        let handle = tokio::spawn(push);
+
+        let put_event = |event_name: &str| {
+            let key = format!("events/default/{event_name}");
+            store.put(&key, |_| {
+                bytes::Bytes::from(
+                    json!({"metadata": {"namespace": "default", "name": event_name}}).to_string(),
+                )
+            });
+        };
+        for (count, event_name) in ["old", "live", "old", "live"].into_iter().enumerate() {
+            if count == 1 {
+                store.delete("events/default/old", |_, bytes| bytes.clone());
+            }
+            put_event(event_name);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if api.state.lock().unwrap().event_requests.len() > count {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        handle.abort();
+        let _ = handle.await;
+        let state = api.state.lock().unwrap();
+        let methods: Vec<_> = state
+            .event_requests
+            .iter()
+            .map(|(method, _, _)| method.as_str())
+            .collect();
+        assert_eq!(methods, ["POST", "POST", "POST", "PATCH"]);
+    }
+
+    #[tokio::test]
+    async fn forgets_a_deleted_local_event() {
+        event_publication_after_local_deletion(16).await;
+    }
+
+    #[tokio::test]
+    async fn forgets_a_deleted_local_event_after_lag() {
+        event_publication_after_local_deletion(1).await;
     }
 
     // A status version the API server rejects (validation, content type, bad

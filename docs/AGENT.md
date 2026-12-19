@@ -346,7 +346,9 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
 - If the API server expires a Kubernetes Event, the agent recreates it with
   the current count and last recorded timestamp when the event recurs.
   If the server already has the Event when the agent tries to create it,
-  the agent updates its count and timestamp on the next retry.
+  the agent updates its count and timestamp on the next retry. The agent
+  forgets publication state when the event leaves its local journal. The API
+  server continues to expire the published record according to its Event TTL.
 - If the API server rejects a Pod status update with `400`, `415` or `422`,
   the agent keeps retrying that version and names the server's message in
   the log; the published status stays at the last accepted version until a

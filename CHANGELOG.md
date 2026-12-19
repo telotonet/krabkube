@@ -211,7 +211,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unsupported internal addresses disappear from the API.
 - Recurring Kubernetes Events are published again with the current count and
   timestamp after the API server expires their previous record. A create
-  conflict schedules an update to the existing Event.
+  conflict schedules an update to the existing Event. The agent releases
+  cached publication keys when events leave the local journal.
 - A Pod status version the API server rejects with `400`, `415` or `422` is
   retried on the agent's regular retry schedule instead of being marked as
   published. Before, the rejected version was silently missing from the API
