@@ -165,7 +165,9 @@ case $runtime in
     '') die "node $node has no reported container runtime" ;;
     krab-native://*) die "$node already runs krab" ;;
 esac
-[ "$(k get node "$node" -o jsonpath='{.spec.unschedulable}')" = true ] ||
+unschedulable=$(k get node "$node" -o jsonpath='{.spec.unschedulable}') ||
+    die "cannot verify whether node $node is cordoned"
+[ "$unschedulable" = true ] ||
     die "drain it first: kubectl drain $node --ignore-daemonsets --delete-emptydir-data"
 node_pods=$(k get pods -A --field-selector "spec.nodeName=$node" \
     -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.phase} {.metadata.ownerReferences[0].kind}{"\n"}{end}') ||

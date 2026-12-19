@@ -102,8 +102,8 @@ nothing. The script stops if the node is not drained, is a control-plane node,
 has a CNI krab cannot join, already runs krab, or has no readable container
 runtime or `InternalIP` in its Node status.
 Preflight lists existing krab nodes to decide whether to enable WireGuard.
-If either the pod list or the krab node list request fails, resolve the API
-error and retry the preflight before migrating.
+If reading the cordon status, listing pods, or listing krab nodes fails,
+resolve the API error and retry the preflight before migrating.
 If krab does not become Ready, the script attempts automatic rollback. Each migration saves the firewall rules after stopping kubelet,
 before removing pod sandboxes or changing the network. The snapshots are
 published under `/etc/krab/migrate/iptables` and include rules changed during
