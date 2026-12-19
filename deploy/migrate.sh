@@ -190,16 +190,18 @@ left=$(printf '%s\n' "$node_pods" |
 [ -z "$left" ] || die "pods are still on the node, drain it first: $(echo $left)"
 k auth can-i list endpointslices.discovery.k8s.io >/dev/null 2>&1 ||
     die "run once on the cluster: kubectl apply -f deploy/cluster/krab-agent-rbac.yaml && sh deploy/cluster/exclude-kube-proxy.sh"
-overlay=$(ls /etc/cni/net.d 2>/dev/null | grep -Ei 'cilium|weave|antrea|canal' || true)
+cni_configs=$(ls -1 /etc/cni/net.d/) || die "cannot list CNI configurations in /etc/cni/net.d"
+overlay=$(printf '%s\n' "$cni_configs" | grep -Ei 'cilium|weave|antrea|canal' || true)
 flannel=
 calico=
-if ls /etc/cni/net.d 2>/dev/null | grep -qi flannel && ip link show flannel.1 >/dev/null 2>&1 &&
-    [ -e /run/flannel/subnet.env ]; then
-    flannel=1
-elif ls /etc/cni/net.d 2>/dev/null | grep -qi flannel; then
-    overlay="$overlay flannel-config-without-flannel.1"
+if printf '%s\n' "$cni_configs" | grep -qi flannel; then
+    if ip link show flannel.1 >/dev/null 2>&1 && [ -e /run/flannel/subnet.env ]; then
+        flannel=1
+    else
+        overlay="$overlay flannel-config-without-flannel.1"
+    fi
 fi
-if ls /etc/cni/net.d 2>/dev/null | grep -qi 'calico'; then
+if printf '%s\n' "$cni_configs" | grep -qi calico; then
     if ip link show tunl0 >/dev/null 2>&1 || crictl ps --name calico-node -q 2>/dev/null | grep -q .; then
         calico=1
     else

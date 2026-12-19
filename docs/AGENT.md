@@ -105,6 +105,10 @@ runtime or `InternalIP` in its Node status. The reported runtime must be
 Preflight lists existing krab nodes to decide whether to enable WireGuard.
 If reading the cordon status, listing pods, or listing krab nodes fails,
 resolve the API error and retry the preflight before migrating.
+Preflight also requires a readable `/etc/cni/net.d` to identify the worker's
+CNI. If the directory is missing or listing it fails, restore the CNI
+configuration directory before retrying. `--force` only bypasses the
+unsupported-overlay check after a successful listing.
 When inferring the pod CIDR, preflight requires a successful read of
 `kubeadm-config` containing `podSubnet`. If that read fails or the field is
 missing, restore access or pass the cluster's pod CIDR with `--cluster-cidr`.

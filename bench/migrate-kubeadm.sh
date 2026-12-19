@@ -364,8 +364,20 @@ case "$*" in
 esac
 exec "$KUBECTL_REAL" "$@"
 EOS
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/ls && chmod +x /opt/migrate-preflight/ls' <<'EOS'
+#!/bin/sh
+case "$PREFLIGHT_CASE:$*" in
+    cni-list-error:*/etc/cni/net.d|cni-list-error:*/etc/cni/net.d/) exit 1 ;;
+    partial-cni-list-error:*/etc/cni/net.d|partial-cni-list-error:*/etc/cni/net.d/)
+        printf '%s\n' 10-ptp.conflist
+        exit 1
+        ;;
+esac
+exec /usr/bin/ls "$@"
+EOS
   reject_preflight() {
     local scenario=$1 expected=$2 out
+    shift 2
     if out=$(docker exec "$W" sh -ec '
       KUBECTL_REAL=$(command -v kubectl)
       export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL PREFLIGHT_CASE="$1"
@@ -373,8 +385,9 @@ EOS
         echo "Migration test kubectl wrapper is missing from PATH" >&2
         exit 1
       fi
-      sh /opt/deploy/migrate.sh --check
-    ' sh "$scenario" 2>&1) || [[ "$out" != *"$expected"* ]]; then
+      shift
+      sh /opt/deploy/migrate.sh --check "$@"
+    ' sh "$scenario" "$@" 2>&1) || [[ "$out" != *"$expected"* ]]; then
       printf 'Expected migration preflight to fail with %s, got:\n%s\n' "$expected" "$out" >&2
       return 1
     fi
@@ -398,6 +411,10 @@ EOS
   reject_preflight unreadable-ip 'cannot read InternalIP for node w1'
   reject_preflight krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
   reject_preflight partial-krab-node-list-error 'cannot list krab nodes to determine whether WireGuard is required'
+  for scenario in cni-list-error partial-cni-list-error; do
+    reject_preflight "$scenario" 'cannot list CNI configurations in /etc/cni/net.d'
+    reject_preflight "$scenario" 'cannot list CNI configurations in /etc/cni/net.d' --force
+  done
   out=$(docker exec "$W" sh -ec '
     KUBECTL_REAL=$(command -v kubectl)
     export PATH=/opt/migrate-preflight:$PATH KUBECTL_REAL PREFLIGHT_CASE=kubeadm-config-error
@@ -408,8 +425,9 @@ EOS
     printf 'Expected explicit pod CIDR %s, got:\n%s\n' "$POD_SUBNET" "$out" >&2
     exit 1
   }
-  docker exec "$W" rm /opt/migrate-preflight/kubectl
+  docker exec "$W" rm /opt/migrate-preflight/kubectl /opt/migrate-preflight/ls
   docker exec "$W" systemctl is-active --quiet kubelet
+  echo "Passed migration preflight refusal on a failed CNI listing"
   echo "Passed migration preflight checks for runtime, cordon status, pod CIDR, InternalIP, and pod and node lists"
 
   docker exec "$W" mkdir -p /etc/krab/agent.env
