@@ -291,6 +291,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Worker migration applies filtered firewall rules only after a successful
   read. A failed IPv4 cleanup triggers rollback and a failed IPv6 read skips
   IPv6 cleanup.
+- Worker migration requires a versioned containerd runtime in the Node status
+  before switching the worker.
 
 ## [0.2.10] - 2026-12-08
 

@@ -323,6 +323,9 @@ case "$*" in
       partial-runtime-error) printf 'containerd://'; exit 1 ;;
       missing-runtime) exit 0 ;;
       already-krab) printf 'krab-native://fixture'; exit 0 ;;
+      cri-o-runtime) printf 'cri-o://1.35.0'; exit 0 ;;
+      docker-runtime) printf 'docker://28.0.0'; exit 0 ;;
+      missing-containerd-version) printf 'containerd://'; exit 0 ;;
     esac
     ;;
   *'jsonpath={.spec.unschedulable}')
@@ -380,6 +383,9 @@ EOS
   reject_preflight partial-runtime-error 'cannot read container runtime for node w1'
   reject_preflight missing-runtime 'node w1 has no reported container runtime'
   reject_preflight already-krab 'w1 already runs krab'
+  for scenario in cri-o-runtime docker-runtime missing-containerd-version; do
+    reject_preflight "$scenario" 'node w1 must report a containerd runtime with a version before migration'
+  done
   reject_preflight cordon-error 'cannot verify whether node w1 is cordoned'
   reject_preflight partial-cordon-error 'cannot verify whether node w1 is cordoned'
   reject_preflight uncordoned 'drain it first: kubectl drain w1'

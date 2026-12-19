@@ -100,7 +100,8 @@ sh deploy/cluster/approve-serving-csr.sh worker1 && kubectl uncordon worker1
 `sh deploy/migrate.sh --check` on the worker runs the checks and changes
 nothing. The script stops if the node is not drained, is a control-plane node,
 has a CNI krab cannot join, already runs krab, or has no readable container
-runtime or `InternalIP` in its Node status.
+runtime or `InternalIP` in its Node status. The reported runtime must be
+`containerd://<version>` because rollback restores kubelet and containerd.
 Preflight lists existing krab nodes to decide whether to enable WireGuard.
 If reading the cordon status, listing pods, or listing krab nodes fails,
 resolve the API error and retry the preflight before migrating.

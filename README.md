@@ -33,6 +33,8 @@ Requirements, RBAC and k3s notes: [docs/AGENT.md](docs/AGENT.md).
 
 ## Move a kubeadm worker over
 
+The kubeadm worker must be running containerd.
+
 ```sh
 kubectl drain worker1 --ignore-daemonsets --delete-emptydir-data
 kubeadm token create | ssh root@worker1 'sh krabkube/deploy/migrate.sh'

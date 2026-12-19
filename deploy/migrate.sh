@@ -173,6 +173,8 @@ runtime=$(runtime_version) || die "cannot read container runtime for node $node"
 case $runtime in
     '') die "node $node has no reported container runtime" ;;
     krab-native://*) die "$node already runs krab" ;;
+    containerd://?*) ;;
+    *) die "node $node must report a containerd runtime with a version before migration" ;;
 esac
 unschedulable=$(k get node "$node" -o jsonpath='{.spec.unschedulable}') ||
     die "cannot verify whether node $node is cordoned"
