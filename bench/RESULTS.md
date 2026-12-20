@@ -1480,6 +1480,32 @@ against its immediate parent `02cc940`.
 
 [Paired QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/50631391807)
 
+## Main versus v0.2.10 after 48 rollouts (2026-12-20)
+
+One QEMU runner measured the standard x86_64 musl build of v0.2.10
+(`8aff8e8`) first and main (`430c67b`) second, using the same
+digest-pinned BusyBox image. Both workers kept their agent PID throughout
+48 rollouts and finished with 20 Ready Pods and zero container restarts.
+
+| Measurement | v0.2.10 | Main |
+|---|---:|---:|
+| Idle VmRSS | 7004 KiB | 7032 KiB |
+| VmRSS with 20 Pods before churn | 9736 KiB | 9532 KiB |
+| Settled VmRSS range during churn | 10948–12280 KiB | 10872–11720 KiB |
+| Maximum VmHWM | 13244 KiB | 12948 KiB |
+| VmRSS after churn | 12188 KiB | 11636 KiB |
+| RssAnon after churn | 5856 KiB | 5556 KiB |
+| RssFile after churn | 6332 KiB | 6080 KiB |
+| Settled VmRSS slope over rollouts 5–48 | 12.4 KiB/rollout | 7.5 KiB/rollout |
+
+Both workers passed the 15360 KiB settled peak and 40 KiB/rollout slope
+budgets. In this pair, main reduced peak settled VmRSS by 560 KiB and
+VmHWM by 296 KiB. Of the 552 KiB reduction in final VmRSS, 300 KiB came
+from anonymous pages and 252 KiB from file-backed pages. The comparison
+covers the combined changes since v0.2.10 in one run order.
+
+[Paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50637980077)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
