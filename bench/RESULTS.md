@@ -1140,6 +1140,37 @@ main and read-only file-backed RSS was 40 KiB higher, accounting for
 the 252 KiB reduction in RssFile.
 [Paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50555122199)
 
+### Repeat 48-rollout comparison and 96-rollout soak (2026-12-20)
+
+The repeat pair used the same build commits, guest kernel, and pinned
+BusyBox manifest as the first pair. Both agents kept their PIDs through
+48 rollouts and finished with 20 ready Pods and zero container restarts.
+Values are v0.2.10 → `ed5b422` in KiB.
+
+- **Idle.** VmRSS 7060 → 7048.
+- **20 Pods.** VmRSS 9756 → 9552.
+- **After 48 rollouts.** VmRSS 12004 → 11516, RssAnon 5672 → 5436,
+  RssFile 6332 → 6080.
+
+Sampled churn VmRSS peaked at 12112 → 11684 KiB. VmHWM rose from 12728
+to 12908 KiB, a 180 KiB increase compared with the 56 KiB increase in
+the first pair. The least-squares VmRSS slope was 12.9 → 6.6 KiB per
+rollout over rollouts 5–36, 4.4 → 0.4 over 37–48, and 9.6 → 6.7 over
+5–48. Both builds passed the memory budgets. VmHWM increased and
+sampled VmRSS decreased in both pairs.
+[Repeat paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50562430587)
+
+A separate 96-rollout run used `ed5b422` and the BusyBox 1.37 tag.
+The same agent PID served all 96 rollouts and finished with 20 ready
+Pods and zero container restarts. VmRSS was 7016 KiB at idle, 9512 KiB
+with 20 Pods, and 11588 KiB after churn. Sampled VmRSS peaked at
+11752 KiB. VmHWM reached 12948 KiB at rollout 76 and held through
+rollout 96. The VmRSS slope was 2.883 KiB per rollout over rollouts
+5–96, 0.080 over 49–72, and 0.835 over 73–96. The run passed the memory
+budgets and shows slower growth in the later windows. Convergence
+beyond 96 rollouts remains unverified.
+[96-rollout QEMU run and artifact](https://github.com/telotonet/krabkube/actions/runs/50562440126)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
