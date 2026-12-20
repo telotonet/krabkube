@@ -1,6 +1,7 @@
 import errno
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -41,6 +42,7 @@ while not profile.is_file():
     time.sleep(0.01)
 
 with profile.open() as dump:
-    if dump.readline().split()[:1] != ["heap_v2/65536"]:
+    header = dump.readline().split()[:1]
+    if len(header) != 1 or re.fullmatch(r"heap_v2/[1-9]\d*", header[0]) is None:
         sys.exit(f"Invalid jemalloc profile header: {profile}")
-print(f"heap-dump sequence={sequence} elapsed_ns={time.monotonic_ns() - end}")
+print(f"heap-dump sequence={sequence} interval={header[0]} elapsed_ns={time.monotonic_ns() - end}")

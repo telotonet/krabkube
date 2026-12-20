@@ -1394,7 +1394,10 @@ jeprof --text --show_bytes --inuse_space --base="$maps/001.heap" "$krab" "$maps/
 The reported runs used a 64 KiB mean sampling interval. The next pair
 uses 256 KiB (`lg_prof_sample:18`) in both VM configurations to reduce
 the number of samples and backtraces collected in the profiling VM.
-The cumulative counts, snapshot phases and budgets are the same.
+The cumulative counts, snapshot phases and budgets are the same. The
+dump validator accepts any `heap_v2/<bytes>` header and prints the
+observed interval on each `heap-dump` line, so the run log records the
+sampling interval of the collected profiles.
 
 Compare the Ready and settled profiles to see which sites release
 bytes after the rollout. Correlate increases with the VmHWM observations
