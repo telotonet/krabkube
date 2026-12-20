@@ -1455,6 +1455,31 @@ pages, stacks and file mappings, and can rise between snapshots. This
 pair estimates the cost of profiling on the GNU diagnostic build.
 Validate any proposed fix with an ordinary musl pair.
 
+## Matched 36-rollout churn for the Pod mirror change (2026-12-20)
+
+The QEMU pair ran the standard x86_64 musl workers from `02cc940`
+(baseline) and `40cb4bd` (candidate) on the same runner, baseline first.
+Each worker used the same digest-pinned BusyBox image, kept the same
+agent PID through all 36 rollouts, and finished with 20 Ready Pods and
+zero container restarts.
+
+| Measurement | Baseline | Candidate |
+|---|---:|---:|
+| Idle VmRSS | 7020 KiB | 7012 KiB |
+| VmRSS with 20 Pods before churn | 9552 KiB | 9528 KiB |
+| Settled VmRSS range during churn | 10960–11632 KiB | 10824–11560 KiB |
+| Maximum VmHWM | 12696 KiB | 12380 KiB |
+| VmRSS after churn | 11448 KiB | 11424 KiB |
+| VmRSS slope over rollouts 5–36 | 2.2 KiB/rollout | 2.4 KiB/rollout |
+
+Both workers passed the 15360 KiB settled peak and 40 KiB/rollout slope
+budgets. The candidate's maximum VmHWM was 316 KiB lower in this pair.
+The slopes were close, and post-churn RssAnon accounted for the 24 KiB
+difference in the final RSS snapshot. This pair measures the change
+against its immediate parent `02cc940`.
+
+[Paired QEMU run and artifacts](https://github.com/telotonet/krabkube/actions/runs/50631391807)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
