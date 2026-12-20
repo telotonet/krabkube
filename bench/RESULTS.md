@@ -1212,9 +1212,34 @@ build. Values below are v0.2.10 → `ed5b422`.
 
 The candidate's final VmHWM was 724 KiB lower in this run. The two
 earlier pairs without phase sampling had increases of 56 and 180 KiB.
-The comparison establishes the window for high-water growth in this
-pair. The allocation source and the effect of run order remain unknown.
 [Paired QEMU run and phase artifacts](https://github.com/telotonet/krabkube/actions/runs/50569970374)
+
+### Reverse-order rollout phase comparison (2026-12-20)
+
+A second QEMU job ran `ed5b422` first and v0.2.10 second. Each build's
+binary checksum matched the forward run. The guest kernel and pinned
+BusyBox digest also matched. Each agent kept its PID through all 48
+rollouts, recorded 144 boundary samples, and finished with 20 ready
+Pods and zero container restarts. Values below are v0.2.10 → `ed5b422`.
+
+- **VmRSS.** Idle 7112 → 6992 KiB, 20 Pods 9688 → 9528 KiB, and after
+  churn 12260 → 11560 KiB. The sampled peak was 12744 → 12180 KiB
+  across all three boundaries and 12276 → 11716 KiB after settling.
+  Settled VmRSS grew 11.4 → 3.8 KiB per rollout over rollouts 5–48.
+  Both builds passed the memory and slope budgets.
+- **VmHWM.** From the sample before the first restart to the final
+  sample, the mark grew by 3340 → 2808 KiB, in nine → seven steps.
+  Each step appeared between the samples before the restart and after
+  readiness. The final mark was 13556 → 12960 KiB, first observed at
+  readiness on rollout 48 → 33.
+
+The candidate's final VmHWM was 724 KiB lower in the forward pair and
+596 KiB lower in the reverse pair. Across both pairs, all 29 increases
+appeared between the samples before restart and after readiness. One
+job in each order leaves the effect of order and run-to-run variability
+unresolved. The samples locate the growth window and leave the
+allocation source unknown.
+[Reverse-order QEMU run and phase artifacts](https://github.com/telotonet/krabkube/actions/runs/50576192719)
 
 ## Not comparable
 
