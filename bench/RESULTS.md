@@ -1397,7 +1397,11 @@ the number of samples and backtraces collected in the profiling VM.
 The cumulative counts, snapshot phases and budgets are the same. The
 dump validator accepts any `heap_v2/<bytes>` header and prints the
 observed interval on each `heap-dump` line, so the run log records the
-sampling interval of the collected profiles.
+sampling interval of the collected profiles. The first pair at the
+wider interval ([50605912271](https://github.com/telotonet/krabkube/actions/runs/50605912271))
+aborted at the first dump because the validator still required the
+64 KiB header; its control stayed within budgets at a settled peak of
+16488 KiB, maximum VmHWM 17160 KiB and slope −5.2 KiB/rollout.
 
 Compare the Ready and settled profiles to see which sites release
 bytes after the rollout. Correlate increases with the VmHWM observations
