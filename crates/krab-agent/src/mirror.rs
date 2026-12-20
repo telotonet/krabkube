@@ -82,9 +82,9 @@ pub async fn admit(store: &MemStore, proj: &Projector, mut pod: Value) {
         // A mirror Pod is the API-side copy of one of our static Pods.
         return;
     }
-    let cur = util::get(store, &key(&pod));
-    let known = cur.as_ref().is_some_and(|c| uid(c) == uid(&pod));
-    let eph = cur.as_ref().is_some_and(|c| ephemerals_changed(c, &pod));
+    let (known, eph) = util::get(store, &key(&pod))
+        .filter(|cur| uid(cur) == uid(&pod))
+        .map_or((false, false), |cur| (true, ephemerals_changed(&cur, &pod)));
     if !known {
         proj.prepare(store, &mut pod).await;
     } else if eph {
@@ -96,49 +96,43 @@ pub async fn admit(store: &MemStore, proj: &Projector, mut pod: Value) {
 pub fn apply(store: &MemStore, mut pod: Value) {
     sanitize(&mut pod);
     let k = key(&pod);
-    if util::get(store, &k).is_some_and(|cur| static_pods::is_static(&cur)) {
+    if let Some(cur) = util::get(store, &k) {
         // kubelet rejects API Pods whose namespace and name collide with a
         // static Pod: the manifest owns the key until the file is removed.
-        return;
-    }
-    if let Some(cur) = util::get(store, &k) {
-        if uid(&cur) != uid(&pod) {
+        if static_pods::is_static(&cur) {
+            return;
+        }
+        let same_uid = uid(&cur) == uid(&pod);
+        drop(cur);
+        if !same_uid {
             util::delete(store, &k);
         } else {
-            let (spec, labels, annotations) = (
-                pod["spec"].clone(),
-                pod["metadata"]["labels"].clone(),
-                pod["metadata"]["annotations"].clone(),
-            );
-            let (dts, dgs) = (
-                pod["metadata"]["deletionTimestamp"].clone(),
-                pod["metadata"]["deletionGracePeriodSeconds"].clone(),
-            );
-            let generation = &pod["metadata"]["generation"];
+            let metadata = &pod["metadata"];
             util::update(store, &k, |p| {
                 if uid(p) != uid(&pod) {
                     return false;
                 }
                 let before = (p["spec"].clone(), p["metadata"].clone());
                 let volumes = p["spec"]["volumes"].clone();
-                p["spec"] = spec.clone();
+                p["spec"] = pod["spec"].clone();
                 if !volumes.is_null() {
                     p["spec"]["volumes"] = volumes;
                 }
-                p["metadata"]["labels"] = labels.clone();
+                p["metadata"]["labels"] = metadata["labels"].clone();
                 let eviction = p["metadata"]["annotations"].get(EVICT_ANNOTATION).cloned();
-                p["metadata"]["annotations"] = annotations.clone();
+                p["metadata"]["annotations"] = metadata["annotations"].clone();
                 if let Some(eviction) = eviction {
                     util::fix_object(p, "/metadata/annotations");
                     p["metadata"]["annotations"][EVICT_ANNOTATION] = eviction;
                 }
-                p["metadata"]["deletionTimestamp"] = dts.clone();
-                p["metadata"]["deletionGracePeriodSeconds"] = dgs.clone();
-                if !generation.is_null() {
-                    p["metadata"]["generation"] = generation.clone();
+                p["metadata"]["deletionTimestamp"] = metadata["deletionTimestamp"].clone();
+                p["metadata"]["deletionGracePeriodSeconds"] =
+                    metadata["deletionGracePeriodSeconds"].clone();
+                if !metadata["generation"].is_null() {
+                    p["metadata"]["generation"] = metadata["generation"].clone();
                 }
                 let conditions_changed = sync_external_conditions(p, &pod);
-                conditions_changed || (p["spec"].clone(), p["metadata"].clone()) != before
+                conditions_changed || (&p["spec"], &p["metadata"]) != (&before.0, &before.1)
             });
             return;
         }
@@ -537,6 +531,9 @@ mod tests {
         let p = util::get(&st, "pods/d/p").unwrap();
         assert_eq!(p["status"]["phase"], "Running");
         assert_eq!(p["spec"]["containers"][0]["image"], "b");
+        let rev = st.rev();
+        apply(&st, pod("u1", "b"));
+        assert_eq!(st.rev(), rev);
         apply(&st, pod("u2", "a"));
         let p = util::get(&st, "pods/d/p").unwrap();
         assert_eq!(uid(&p), "u2");

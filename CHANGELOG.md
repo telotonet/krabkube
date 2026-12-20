@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The worker allocates fewer temporary copies of pod specs and metadata
+  when it synchronizes pods from the API.
 - `krab agent join --token TOKEN` and `krab serve --token TOKEN` now warn on
   stderr that the value is readable in the process list while the process
   runs. Pass `--token-file` or `KRAB_JOIN_TOKEN` to join, and `KRAB_TOKEN` to
