@@ -670,16 +670,21 @@ if (( CHURN > 0 )); then
     churn_peak_budget=20480
     churn_slope_budget=80.0
   fi
-  if (( max_rss > churn_peak_budget )); then
-    echo "Churn soak peak rss $max_rss KiB exceeds the 20-Pod budget $churn_peak_budget KiB" >&2
-    exit 1
-  fi
   if (( churn_restarts != 0 )); then
     echo "Churn soak left $churn_restarts container restarts" >&2
     exit 1
   fi
-  if [[ $slope != na ]] && ! awk -v s="$slope" -v budget="$churn_slope_budget" 'BEGIN { exit !(s <= budget) }'; then
-    echo "Churn soak rss grows $slope KiB per rolling restart, over the $churn_slope_budget KiB budget" >&2
+  budget_error=
+  if (( max_rss > churn_peak_budget )); then
+    budget_error="Churn soak peak rss $max_rss KiB exceeds the 20-Pod budget $churn_peak_budget KiB"
+  elif [[ $slope != na ]] && ! awk -v s="$slope" -v budget="$churn_slope_budget" 'BEGIN { exit !(s <= budget) }'; then
+    budget_error="Churn soak rss grows $slope KiB per rolling restart, over the $churn_slope_budget KiB budget"
+  fi
+  if [[ -n $budget_error ]]; then
+    printf '%s\n' "$budget_error" | tee -a "$OUT" >&2
+    if [[ $CHURN_HEAP == control && -n ${GITHUB_OUTPUT:-} ]]; then
+      printf 'heap_budget_exceeded=true\n' >> "$GITHUB_OUTPUT"
+    fi
     exit 1
   fi
   echo "Passed churn: $CHURN rolling restarts, peak rss $max_rss KiB, slope $slope KiB/rollout, restarts $churn_restarts" | tee -a "$OUT"

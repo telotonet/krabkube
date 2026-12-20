@@ -1311,6 +1311,12 @@ peak and 56.7 KiB per rollout over 8 rollouts. This build cannot fit
 the budgets sized for the stripped musl worker, so the jemalloc pair
 uses a 20480 KiB peak RSS budget and an 80 KiB per rollout slope. The
 normal musl build keeps the 15360 KiB and 40 KiB budgets.
+The next control in [worker memory run 50599458330](https://github.com/telotonet/krabkube/actions/runs/50599458330)
+reached 16596 KiB settled RSS and a slope of 86.4 KiB per rollout
+over eight rollouts. It exceeded the diagnostic slope budget and
+stopped before the profiling series. The workflow now collects the
+profiling series after a control RSS budget failure, and the control
+failure still fails the job.
 
 ```sh
 sha=$(git rev-parse HEAD)
