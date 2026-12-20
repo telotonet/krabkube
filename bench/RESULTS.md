@@ -1261,8 +1261,11 @@ record adds a guest monotonic timestamp in nanoseconds. Use those times
 to group the `worker-krab-faults` artifact's user-space minor-fault
 stacks by rollout and phase, then inspect the windows where VmHWM rose.
 Check that the two binary checksums match, the agent PID stays fixed in
-each VM, both runs meet the existing budgets and the trace has no lost
-events. Recording covers the agent threads present at attach time.
+each VM and both runs meet the existing budgets. The recording run
+reports the loss totals from the raw perf data for `PERF_RECORD_LOST`
+and `PERF_RECORD_LOST_SAMPLES`. Both totals must be zero for the run
+to pass. The stack artifact is retained if the loss check fails.
+Recording covers the agent threads present at attach time.
 Frame-pointer stacks can be incomplete in musl or optimized code. Minor
 faults identify page touches, including file-backed pages and
 copy-on-write. Measuring allocation size or retention requires allocator

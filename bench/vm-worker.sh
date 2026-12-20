@@ -578,11 +578,36 @@ if (( CHURN > 0 )); then
       test "$(systemctl show -p Result --value krab-churn-perf)" = success' ||
       { vm 'sudo journalctl --no-pager -n 20 -u krab-churn-perf' >&2; exit 1; }
     vm 'sudo journalctl --no-pager -o cat -u krab-churn-perf' >> "$OUT"
-    vm 'sudo perf script -i /var/tmp/krab-churn-perf.data --ns --show-lost-events -F comm,pid,tid,time,event,ip,sym,dso &&
-      sudo rm /var/tmp/krab-churn-perf.data' \
+    vm 'sudo perf script -i /var/tmp/krab-churn-perf.data --ns --show-lost-events -F comm,pid,tid,time,event,ip,sym,dso' \
       > "$TMP/churn-faults.txt"
     grep -Eq 'minor-faults(:u)?:' "$TMP/churn-faults.txt"
     mv "$TMP/churn-faults.txt" "${OUT%.txt}-faults.txt"
+    if ! loss=$(vm 'sudo env LC_ALL=C perf script -D -i /var/tmp/krab-churn-perf.data' | awk '
+      /\]: PERF_RECORD_SAMPLE([[:space:]]|\(|:|$)/ { samples++ }
+      /\]: PERF_RECORD_LOST(:|[[:space:]]|$)/ {
+        if (sub(/^.*: lost:/, "") && /^[0-9]+$/) lost += $0
+        else invalid = 1
+      }
+      /\]: PERF_RECORD_LOST_SAMPLES(:|[[:space:]]|$)/ {
+        if (sub(/^.*: lost samples :/, "") && /^[0-9]+$/) lost_samples += $0
+        else invalid = 1
+      }
+      END {
+        if (invalid || !samples) exit 1
+        printf "%.0f %.0f\n", lost, lost_samples
+      }
+    '); then
+      echo "Cannot audit churn fault losses from perf data" >&2
+      exit 1
+    fi
+    read -r lost lost_samples <<<"$loss"
+    printf 'churn-faults loss PERF_RECORD_LOST=%s PERF_RECORD_LOST_SAMPLES=%s\n' \
+      "$lost" "$lost_samples" | tee -a "$OUT"
+    if [[ $lost != 0 || $lost_samples != 0 ]]; then
+      echo "Churn fault trace has losses" >&2
+      exit 1
+    fi
+    vm 'sudo rm /var/tmp/krab-churn-perf.data'
   fi
   churn_restarts=$(kc get pods --field-selector "spec.nodeName=$NODE" -l app=bb -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')
   slope=$(awk 'NR <= 4 { next } { n++; x[n]=$1; y[n]=$2 } END {
