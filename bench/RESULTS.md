@@ -1292,6 +1292,47 @@ The raw loss counters were unavailable for that pair. In the repeat,
 frame. These traces show frequent page touches in the allocator. The
 allocation sites responsible for peak RSS remain unknown.
 
+### Sampling allocation and retention during rollout
+
+Run a 20-Pod pair with the same diagnostic build, the same workload
+digest and jemalloc in both VMs. Sampling is active only in the second
+VM. The normal worker build continues using musl.
+
+```sh
+sha=$(git rev-parse HEAD)
+gh workflow run worker-memory.yml -f candidate=true -f churn=true \
+  -f churn_rollouts=8 -f smaps=true -f churn_heap=true \
+  -f baseline_sha="$sha" -f churn_phase_sha="$sha"
+```
+
+The `worker-krab-heap` artifact contains the GNU binary with symbols and
+the numbered jemalloc profiles. The `churn-heap` lines map each file
+number to its rollout and phase and report the time from the RSS read
+to the completed profile. Use the paired logs to compare RSS, VmHWM
+and time to Ready. The profiling VM still has to meet the churn budgets.
+The heap profiles follow the RSS read, so events during the logged
+delay can fall on either side of the measurement boundary.
+
+For example, after extracting the profiles and binary, use jemalloc's
+`jeprof` to compare allocations during the first rollout and the net
+change in retained bytes at Ready:
+
+```sh
+jeprof --text --show_bytes --alloc_space --base=001.heap ./krab 002.heap
+jeprof --text --show_bytes --inuse_space --base=001.heap ./krab 002.heap
+```
+
+Compare the Ready and settled profiles to see which sites release
+bytes after the rollout. Correlate increases with the VmHWM observations
+in the same run. Jemalloc samples every 64 KiB on average, so small
+site deltas and individual rollouts can have substantial sampling
+error. Report repeated sites across windows, the profile delay and
+the difference from the control. Retained bytes describe live heap
+allocations. VmHWM also includes allocator metadata, unused resident
+pages, stacks and file mappings, and can rise between snapshots. This
+pair estimates the cost of profiling on the GNU diagnostic build.
+Validate any proposed fix with an ordinary musl pair.
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.

@@ -79,6 +79,15 @@ case $CHURN_FAULTS in
       { echo "CHURN_FAULTS requires CHURN_PHASES and 1 to 24 rollouts" >&2; exit 1; } ;;
   *) echo "CHURN_FAULTS must be off, control or record" >&2; exit 1 ;;
 esac
+CHURN_HEAP=${CHURN_HEAP:-off}
+case $CHURN_HEAP in
+  off) ;;
+  control|record)
+    [[ $CHURN_PHASES == 1 && $CHURN_FAULTS == off && $PODS == 20 &&
+       $CHURN =~ ^([1-9]|1[0-9]|2[0-4])$ && ${HEAP_PROBE:-} = /* && -f $HEAP_PROBE ]] ||
+      { echo "CHURN_HEAP requires CHURN_PHASES, 20 pods, 1 to 24 rollouts, HEAP_PROBE and no fault trace" >&2; exit 1; } ;;
+  *) echo "CHURN_HEAP must be off, control or record" >&2; exit 1 ;;
+esac
 if [[ $SMAPS == 1 ]]; then
   [[ $CHURN -gt 0 && -n $KRAB ]] ||
     { echo "SMAPS requires CHURN and a local KRAB binary" >&2; exit 1; }
@@ -175,6 +184,10 @@ if [[ $CHURN_FAULTS != off ]]; then
   vm 'sudo timeout 120 apt-get -o Acquire::Retries=3 update &&
     sudo timeout 120 apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends "linux-tools-$(uname -r)"'
   vm 'perf version'
+fi
+if [[ $CHURN_HEAP != off ]]; then
+  vm 'sudo timeout 120 apt-get -o Acquire::Retries=3 update &&
+    sudo timeout 120 apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends libjemalloc2'
 fi
 sleep "$SETTLE"
 
@@ -318,6 +331,24 @@ EOY
       installed_hash=$(vm 'sudo tee /usr/local/bin/krab >/dev/null && sha256sum < /usr/local/bin/krab' < "$KRAB")
       [[ "$candidate_hash" == "$installed_hash" ]] || { echo "Candidate binary checksum mismatch" >&2; exit 1; }
       printf '### krab candidate\n%s\n' "$installed_hash" >> "$OUT"
+    fi
+    if [[ $CHURN_HEAP != off ]]; then
+      vm 'sudo tee /usr/local/lib/krab-worker-heap.so >/dev/null' < "$HEAP_PROBE"
+      vm 'sudo tee /usr/local/lib/krab-worker-heap-sample.py >/dev/null' < worker-heap-sample.py
+      vm 'sudo mkdir -p /etc/systemd/system/krab-agent.service.d'
+      active=false
+      if [[ $CHURN_HEAP == record ]]; then active=true; fi
+      vm 'sudo tee /etc/systemd/system/krab-agent.service.d/heap.conf >/dev/null' <<EOH
+[Service]
+RuntimeDirectory=krab-churn-heap
+RuntimeDirectoryMode=0700
+Environment=KRAB_CHURN_HEAP=$CHURN_HEAP
+Environment=LD_PRELOAD=libjemalloc.so.2:/usr/local/lib/krab-worker-heap.so
+Environment=MALLOC_CONF=abort_conf:true,prof:true,prof_active:$active,prof_accum:true,lg_prof_sample:16
+EOH
+      vm 'sudo systemctl daemon-reload'
+      printf 'churn-heap mode=%s\n' "$CHURN_HEAP" >> "$OUT"
+      show "dpkg-query -W libjemalloc2"
     fi
     vm 'sudo systemctl enable -q --now krab-agent'
   fi
@@ -539,14 +570,23 @@ if (( CHURN > 0 )); then
     WAIT=15 wait_until vm 'sudo test -s /var/tmp/krab-churn-perf.data &&
       test "$(systemctl show -p SubState --value krab-churn-perf)" = running'
   fi
+  heap_sequence=0
   churn_sample() {
     local rollout=$1 phase=$2 sample rss hwm
-    sample=$(vm "$churn_status") || return 1
+    if [[ $CHURN_HEAP == off ]]; then
+      sample=$(vm "$churn_status") || return 1
+    else
+      if [[ $CHURN_HEAP == record ]]; then heap_sequence=$((heap_sequence + 1)); fi
+      sample=$(vm "sudo python3 /usr/local/lib/krab-worker-heap-sample.py $churn_pid $heap_sequence") || return 1
+      if [[ $CHURN_HEAP == record ]]; then
+        printf 'churn-heap %s %s %s\n' "$rollout" "$phase" "${sample##*$'\n'}" >> "$OUT"
+      fi
+    fi
     rss=$(sed -n 's/^VmRSS:[[:space:]]*\([0-9][0-9]*\) kB$/\1/p' <<<"$sample")
     hwm=$(sed -n 's/^VmHWM:[[:space:]]*\([0-9][0-9]*\) kB$/\1/p' <<<"$sample")
     [[ -n $rss && -n $hwm ]] ||
       { echo "churn $rollout $phase: no RSS sample for pid $churn_pid" >&2; return 1; }
-    if [[ $CHURN_FAULTS != off ]]; then
+    if [[ $CHURN_FAULTS != off || $CHURN_HEAP != off ]]; then
       [[ ${sample%%$'\n'*} =~ ^[0-9]+$ ]] || return 1
       printf 'churn-clock %s %s monotonic_ns=%s\n' "$rollout" "$phase" "${sample%%$'\n'*}" >> "$OUT"
     fi
@@ -608,6 +648,12 @@ if (( CHURN > 0 )); then
       exit 1
     fi
     vm 'sudo rm /var/tmp/krab-churn-perf.data'
+  fi
+  if [[ $CHURN_HEAP == record ]]; then
+    vm "sudo bash -ec 'cd /run/krab-churn-heap; profiles=(*.heap)
+      test \"\${#profiles[@]}\" = $heap_sequence
+      tar -czf - -- \"\${profiles[@]}\"'" > "$TMP/churn-heap.tar.gz"
+    mv "$TMP/churn-heap.tar.gz" "${OUT%.txt}-heap.tar.gz"
   fi
   churn_restarts=$(kc get pods --field-selector "spec.nodeName=$NODE" -l app=bb -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')
   slope=$(awk 'NR <= 4 { next } { n++; x[n]=$1; y[n]=$2 } END {
