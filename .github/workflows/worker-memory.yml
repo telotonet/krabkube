@@ -55,6 +55,10 @@ on:
       churn_phase_sha:
         description: Full candidate SHA for sampling memory at rollout phase boundaries in a paired smaps run
         default: ''
+      churn_faults:
+        description: Record minor page-fault stacks in the second run of an identical-build pair (up to 24 rollouts)
+        type: boolean
+        default: false
   push:
     branches: ['bench/**']
 permissions:
@@ -72,7 +76,7 @@ jobs:
         variant: ${{ (inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle || github.event_name == 'schedule' || inputs.churn) && fromJSON('["krab"]') || fromJSON('["kubeadm","k3s","krab"]') }}
     steps:
       - name: Validate churn and mapping diagnostics inputs
-        if: inputs.churn || inputs.smaps || inputs.churn_phase_sha != ''
+        if: inputs.churn || inputs.smaps || inputs.churn_phase_sha != '' || inputs.churn_faults
         env:
           CANDIDATE: ${{ inputs.candidate }}
           BASELINE_SHA: ${{ inputs.baseline_sha }}
@@ -83,6 +87,7 @@ jobs:
           INSTALL_LIFECYCLE: ${{ inputs.install_lifecycle }}
           SMAPS: ${{ inputs.smaps }}
           CHURN_PHASE_SHA: ${{ inputs.churn_phase_sha }}
+          CHURN_FAULTS: ${{ inputs.churn_faults }}
         run: |
           if [[ "$SMAPS" == true && ( "$CANDIDATE" != true || "$CHURN_ENABLED" != true || ! "$BASELINE_SHA" =~ ^[0-9a-f]{40}$ ) ]]; then
             echo 'smaps requires candidate=true, churn=true and a full baseline_sha' >&2
@@ -100,6 +105,10 @@ jobs:
             echo 'churn_rollouts must be a positive decimal integer without leading zeros' >&2
             exit 1
           fi
+          if [[ "$CHURN_FAULTS" == true && ( -z "$CHURN_PHASE_SHA" || "$BASELINE_SHA" != "$CHURN_PHASE_SHA" || ! "$CHURN_ROLLOUTS" =~ ^([1-9]|1[0-9]|2[0-4])$ ) ]]; then
+            echo 'churn_faults requires identical baseline_sha and churn_phase_sha and 1 to 24 rollouts' >&2
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         if: github.event_name == 'schedule' || inputs.churn || inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle
@@ -109,6 +118,7 @@ jobs:
         if: github.event_name == 'schedule' || inputs.churn || inputs.candidate || inputs.port_forward || inputs.pod6 || inputs.dual_stack || inputs.dual_rss || inputs.static_pods || inputs.install_lifecycle
         env:
           CHURN_PHASE_SHA: ${{ inputs.churn_phase_sha }}
+          CHURN_FAULTS: ${{ inputs.churn_faults }}
         run: |
           apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           sudo apt-get "${apt_sources[@]}" update
@@ -120,11 +130,15 @@ jobs:
             git worktree add --detach "$source_dir" "$CHURN_PHASE_SHA"
             git -C "$source_dir" rev-parse HEAD
           fi
+          if [[ "$CHURN_FAULTS" == true ]]; then
+            export CARGO_PROFILE_RELEASE_STRIP=none
+            export RUSTFLAGS='-C force-frame-pointers=yes'
+          fi
           cargo build --locked --release -p krabkube --target x86_64-unknown-linux-musl \
             --manifest-path "$source_dir/Cargo.toml" --target-dir "$PWD/target"
           echo "KRAB=$PWD/target/x86_64-unknown-linux-musl/release/krab" >> "$GITHUB_ENV"
       - name: Build the selected baseline commit
-        if: inputs.candidate && inputs.baseline_sha != ''
+        if: inputs.candidate && inputs.baseline_sha != '' && !inputs.churn_faults
         env:
           BASELINE_SHA: ${{ inputs.baseline_sha }}
         run: |
@@ -151,13 +165,15 @@ jobs:
         if: inputs.candidate || inputs.port_forward
         env:
           VARIANT: krab
-          KRAB: ''
           PF_RSS: ${{ inputs.port_forward && '1' || '0' }}
           CHURN: ${{ inputs.churn && inputs.churn_rollouts || '0' }}
           SMAPS: ${{ inputs.smaps && '1' || '0' }}
           CHURN_PHASES: ${{ inputs.churn_phase_sha != '' && '1' || '0' }}
+          CHURN_FAULTS: ${{ inputs.churn_faults && 'control' || 'off' }}
           OUT: ${{ github.workspace }}/bench/vm-krab-baseline.txt
-        run: KRAB="${KRAB_BASELINE:-}" bash bench/vm-worker.sh
+        run: |
+          if [[ "$CHURN_FAULTS" != control ]]; then KRAB=${KRAB_BASELINE:-}; fi
+          bash bench/vm-worker.sh
       - name: Measure a 1 GB worker
         if: ${{ !inputs.dual_stack }}
         env:
@@ -170,6 +186,7 @@ jobs:
           CHURN: ${{ github.event_name == 'schedule' && '12' || (inputs.churn && inputs.churn_rollouts || '0') }}
           SMAPS: ${{ inputs.smaps && '1' || '0' }}
           CHURN_PHASES: ${{ inputs.churn_phase_sha != '' && '1' || '0' }}
+          CHURN_FAULTS: ${{ inputs.churn_faults && 'record' || 'off' }}
         run: bash bench/vm-worker.sh
       - name: Measure the worker with the IPv6 pod CIDR
         if: inputs.pod6
@@ -205,6 +222,11 @@ jobs:
         with:
           name: worker-${{ matrix.variant }}
           path: bench/vm-${{ matrix.variant }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.churn_faults
+        with:
+          name: worker-krab-faults
+          path: bench/vm-krab-faults.txt
       - uses: actions/upload-artifact@v4
         if: always() && inputs.pod6
         with:

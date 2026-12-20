@@ -1241,6 +1241,34 @@ unresolved. The samples locate the growth window and leave the
 allocation source unknown.
 [Reverse-order QEMU run and phase artifacts](https://github.com/telotonet/krabkube/actions/runs/50576192719)
 
+### Sampling page faults during rollout
+
+Enable `churn_faults` in a paired `smaps` run to compare the same binary
+with and without `perf` recording. Use the full source commit for both
+SHA inputs. The workflow builds once with symbols and Rust frame pointers
+and runs the control first. For example:
+
+```sh
+sha=$(git rev-parse ed5b422^{commit})
+gh workflow run worker-memory.yml -f candidate=true -f churn=true \
+  -f churn_rollouts=24 -f smaps=true -f churn_faults=true \
+  -f baseline_sha="$sha" -f churn_phase_sha="$sha"
+```
+
+The worker artifact records the agent PID, VmRSS and VmHWM at the same
+phase boundaries as the paired memory benchmark. Each `churn-clock`
+record adds a guest monotonic timestamp in nanoseconds. Use those times
+to group the `worker-krab-faults` artifact's user-space minor-fault
+stacks by rollout and phase, then inspect the windows where VmHWM rose.
+Check that the two binary checksums match, the agent PID stays fixed in
+each VM, both runs meet the existing budgets and the trace has no lost
+events. Recording covers the agent threads present at attach time.
+Frame-pointer stacks can be incomplete in musl or optimized code. Minor
+faults identify page touches, including file-backed pages and
+copy-on-write. Measuring allocation size or retention requires allocator
+instrumentation. Compare the phase measurements with the control to
+assess recording overhead and account for run-to-run variance and order.
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.

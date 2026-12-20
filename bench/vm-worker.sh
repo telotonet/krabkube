@@ -68,9 +68,17 @@ if (( CHURN > 0 )); then
 fi
 SMAPS=${SMAPS:-0}
 CHURN_PHASES=${CHURN_PHASES:-0}
+CHURN_FAULTS=${CHURN_FAULTS:-off}
 if [[ $SMAPS != [01] ]]; then echo "SMAPS must be 0 or 1" >&2; exit 1; fi
 if [[ $CHURN_PHASES != [01] ]]; then echo "CHURN_PHASES must be 0 or 1" >&2; exit 1; fi
 if [[ $CHURN_PHASES == 1 && $SMAPS != 1 ]]; then echo "CHURN_PHASES requires SMAPS" >&2; exit 1; fi
+case $CHURN_FAULTS in
+  off) ;;
+  control|record)
+    [[ $CHURN_PHASES == 1 && $CHURN =~ ^([1-9]|1[0-9]|2[0-4])$ ]] ||
+      { echo "CHURN_FAULTS requires CHURN_PHASES and 1 to 24 rollouts" >&2; exit 1; } ;;
+  *) echo "CHURN_FAULTS must be off, control or record" >&2; exit 1 ;;
+esac
 if [[ $SMAPS == 1 ]]; then
   [[ $CHURN -gt 0 && -n $KRAB ]] ||
     { echo "SMAPS requires CHURN and a local KRAB binary" >&2; exit 1; }
@@ -163,6 +171,11 @@ sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m "$VM_MEM" \
   -display none -serial "file:$TMP/serial.log" -pidfile "$TMP/qemu.pid" -daemonize
 wait_until vm true
 vm 'sudo cloud-init status --wait' >/dev/null || true
+if [[ $CHURN_FAULTS != off ]]; then
+  vm 'sudo timeout 120 apt-get -o Acquire::Retries=3 update &&
+    sudo timeout 120 apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends "linux-tools-$(uname -r)"'
+  vm 'perf version'
+fi
 sleep "$SETTLE"
 
 printf '### workload image %s\n' "$BUSYBOX_IMAGE" > "$OUT"
@@ -513,13 +526,30 @@ if (( CHURN > 0 )); then
   churn_pid=$(agent_pid)
   [[ $churn_pid =~ ^[1-9][0-9]*$ && $churn_pid == "${smaps_pid:-$churn_pid}" ]] ||
     { echo "churn needs the same running krab-agent" >&2; exit 1; }
+  churn_status="grep -E '^(VmRSS|VmHWM):' /proc/$churn_pid/status"
+  if [[ $CHURN_FAULTS != off ]]; then
+    churn_status="python3 -c 'import time; print(time.monotonic_ns())' && $churn_status"
+    printf 'churn-faults mode=%s pid=%s\n' "$CHURN_FAULTS" "$churn_pid" >> "$OUT"
+  fi
+  if [[ $CHURN_FAULTS == record ]]; then
+    vm "sudo systemd-run --unit=krab-churn-perf --property=Type=exec --property=RemainAfterExit=yes \
+      --property=RuntimeMaxSec=55min --property=UMask=0077 \
+      /usr/bin/perf record -e minor-faults:u -c 1 --call-graph fp,32 --clockid CLOCK_MONOTONIC --no-inherit \
+      --max-size=64M -p $churn_pid -o /var/tmp/krab-churn-perf.data"
+    WAIT=15 wait_until vm 'sudo test -s /var/tmp/krab-churn-perf.data &&
+      test "$(systemctl show -p SubState --value krab-churn-perf)" = running'
+  fi
   churn_sample() {
     local rollout=$1 phase=$2 sample rss hwm
-    sample=$(vm "grep -E '^(VmRSS|VmHWM):' /proc/$churn_pid/status") || return 1
+    sample=$(vm "$churn_status") || return 1
     rss=$(sed -n 's/^VmRSS:[[:space:]]*\([0-9][0-9]*\) kB$/\1/p' <<<"$sample")
     hwm=$(sed -n 's/^VmHWM:[[:space:]]*\([0-9][0-9]*\) kB$/\1/p' <<<"$sample")
     [[ -n $rss && -n $hwm ]] ||
       { echo "churn $rollout $phase: no RSS sample for pid $churn_pid" >&2; return 1; }
+    if [[ $CHURN_FAULTS != off ]]; then
+      [[ ${sample%%$'\n'*} =~ ^[0-9]+$ ]] || return 1
+      printf 'churn-clock %s %s monotonic_ns=%s\n' "$rollout" "$phase" "${sample%%$'\n'*}" >> "$OUT"
+    fi
     if [[ $phase == settled ]]; then
       if (( rss > max_rss )); then max_rss=$rss; fi
       printf 'churn %s rss=%s hwm=%s\n' "$rollout" "$rss" "$hwm" | tee -a "$OUT"
@@ -540,6 +570,20 @@ if (( CHURN > 0 )); then
       { echo "krab-agent restarted during the churn soak" >&2; exit 1; }
     churn_sample "$i" settled
   done
+  if [[ $CHURN_FAULTS == record ]]; then
+    vm 'test "$(systemctl show -p SubState --value krab-churn-perf)" = running &&
+      sudo systemctl kill --signal=SIGINT krab-churn-perf' ||
+      { vm 'sudo journalctl --no-pager -n 20 -u krab-churn-perf' >&2; exit 1; }
+    WAIT=30 wait_until vm 'test "$(systemctl show -p SubState --value krab-churn-perf)" = exited &&
+      test "$(systemctl show -p Result --value krab-churn-perf)" = success' ||
+      { vm 'sudo journalctl --no-pager -n 20 -u krab-churn-perf' >&2; exit 1; }
+    vm 'sudo journalctl --no-pager -o cat -u krab-churn-perf' >> "$OUT"
+    vm 'sudo perf script -i /var/tmp/krab-churn-perf.data --ns --show-lost-events -F comm,pid,tid,time,event,ip,sym,dso &&
+      sudo rm /var/tmp/krab-churn-perf.data' \
+      > "$TMP/churn-faults.txt"
+    grep -Eq 'minor-faults(:u)?:' "$TMP/churn-faults.txt"
+    mv "$TMP/churn-faults.txt" "${OUT%.txt}-faults.txt"
+  fi
   churn_restarts=$(kc get pods --field-selector "spec.nodeName=$NODE" -l app=bb -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')
   slope=$(awk 'NR <= 4 { next } { n++; x[n]=$1; y[n]=$2 } END {
       if (n < 4) { print "na"; exit }
