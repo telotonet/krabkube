@@ -11,7 +11,7 @@ on:
 jobs:
   dns-parser:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -19,6 +19,7 @@ jobs:
       - run: cargo fuzz build
       - run: cargo fuzz run parse_query -- -max_total_time=120 -max_len=1024
       - run: cargo fuzz run reverse_name_query -- -max_total_time=60
+      - run: cargo fuzz run patch_apply -- -max_total_time=180 -max_len=4096
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
