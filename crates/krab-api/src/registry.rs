@@ -175,6 +175,18 @@ pub static RESOURCES: &[ResDef] = &[
         true,
     ),
     ResDef {
+        short: &["es"],
+        categories: ALL,
+        ..res(
+            "discovery.k8s.io",
+            "v1",
+            "endpointslices",
+            "endpointslice",
+            "EndpointSlice",
+            true,
+        )
+    },
+    ResDef {
         verbs: &["create"],
         stored: false,
         ..res(
@@ -312,5 +324,12 @@ mod tests {
             "storageclasses/local-path"
         );
         assert_eq!(group_versions()[0], ("apps", "v1"));
+        let es = find("discovery.k8s.io", "v1", "endpointslices").unwrap();
+        assert_eq!(
+            es.key(Some("default"), "web-abc"),
+            "endpointslices/default/web-abc"
+        );
+        assert_eq!(es.qualified(), "endpointslices.discovery.k8s.io");
+        assert!(es.can("watch"));
     }
 }

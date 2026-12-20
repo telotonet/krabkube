@@ -170,6 +170,72 @@ async fn discovery_v2_and_legacy() {
         (c, v["resources"][0]["name"].as_str()),
         (200, Some("leases"))
     );
+    let (c, v) = call(addr, "GET", "/apis/discovery.k8s.io/v1", "", "").await;
+    assert_eq!(
+        (
+            c,
+            v["resources"][0]["name"].as_str(),
+            v["resources"][0]["kind"].as_str(),
+            v["resources"][0]["shortNames"][0].as_str()
+        ),
+        (
+            200,
+            Some("endpointslices"),
+            Some("EndpointSlice"),
+            Some("es")
+        )
+    );
+}
+
+#[tokio::test]
+async fn endpointslices_crud_over_api() {
+    let addr = start(1 << 20).await;
+    mk_ns(addr, "d").await;
+    let slice = json!({"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+        "metadata": {"name": "web-abcde", "namespace": "d",
+            "labels": {"kubernetes.io/service-name": "web"}},
+        "addressType": "IPv4",
+        "endpoints": [{"addresses": ["10.42.0.7"],
+            "conditions": {"ready": true, "serving": true, "terminating": false}}],
+        "ports": [{"name": "http", "protocol": "TCP", "port": 8080}]});
+    let (c, v) = call(
+        addr,
+        "POST",
+        "/apis/discovery.k8s.io/v1/namespaces/d/endpointslices",
+        J,
+        &slice.to_string(),
+    )
+    .await;
+    assert_eq!(c, 201, "{v}");
+    let (c, v) = call(
+        addr,
+        "GET",
+        "/apis/discovery.k8s.io/v1/namespaces/d/endpointslices/web-abcde",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert_eq!(v["addressType"], "IPv4");
+    assert_eq!(v["metadata"]["labels"]["kubernetes.io/service-name"], "web");
+    let (c, v) = call(
+        addr,
+        "GET",
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!((c, v["items"].as_array().unwrap().len()), (200, 1));
+    let (c, _) = call(
+        addr,
+        "DELETE",
+        "/apis/discovery.k8s.io/v1/namespaces/d/endpointslices/web-abcde",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(c, 200);
 }
 
 #[tokio::test]

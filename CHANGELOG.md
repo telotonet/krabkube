@@ -63,6 +63,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on Kubernetes v1.39+ (which adds `SYS_PTRACE`) works with
   `--allow-capability SYS_PTRACE`. Names are case-insensitive and the `CAP_`
   prefix is optional.
+- `krab serve` serves `discovery.k8s.io/v1` EndpointSlices. A built-in
+  controller mirrors each Service's `Endpoints` into slices of at most 100
+  endpoints per address family and port set, labelled
+  `kubernetes.io/service-name` and
+  `endpointslice.kubernetes.io/managed-by=endpointslice-controller.k8s.io`;
+  an `Endpoints` object carrying
+  `endpointslice.kubernetes.io/skip-mirror=true` and slices managed by
+  others stay untouched. The agent's service proxy and cluster DNS pointed at
+  native serve now build DNAT and DNS records instead of retrying a 404.
 
 ### Changed
 
