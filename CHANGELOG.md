@@ -68,8 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoints per address family and port set, labelled
   `kubernetes.io/service-name` and
   `endpointslice.kubernetes.io/managed-by=endpointslice-controller.k8s.io`;
-  an `Endpoints` object carrying
-  `endpointslice.kubernetes.io/skip-mirror=true` and slices managed by
+  an `Endpoints` object carrying the
+  `endpointslice.kubernetes.io/skip-mirror=true` label and slices managed by
   others stay untouched. The agent's service proxy and cluster DNS pointed at
   native serve now build DNAT and DNS records instead of retrying a 404.
 
