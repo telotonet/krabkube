@@ -664,16 +664,22 @@ if (( CHURN > 0 )); then
       for (i = 1; i <= n; i++) { sx += x[i]; sy += y[i]; sxx += x[i]*x[i]; sxy += x[i]*y[i] }
       printf "%.1f", (n*sxy - sx*sy) / (n*sxx - sx*sx)
     }' "$TMP/churn.tsv")
-  if (( max_rss > 15360 )); then
-    echo "Churn soak peak rss $max_rss KiB exceeds the 20-Pod budget 15360 KiB" >&2
+  churn_peak_budget=15360
+  churn_slope_budget=40.0
+  if [[ $CHURN_HEAP != off ]]; then
+    churn_peak_budget=20480
+    churn_slope_budget=80.0
+  fi
+  if (( max_rss > churn_peak_budget )); then
+    echo "Churn soak peak rss $max_rss KiB exceeds the 20-Pod budget $churn_peak_budget KiB" >&2
     exit 1
   fi
   if (( churn_restarts != 0 )); then
     echo "Churn soak left $churn_restarts container restarts" >&2
     exit 1
   fi
-  if [[ $slope != na ]] && ! awk -v s="$slope" 'BEGIN { exit !(s <= 40.0) }'; then
-    echo "Churn soak rss grows $slope KiB per rolling restart, over the 40 KiB budget" >&2
+  if [[ $slope != na ]] && ! awk -v s="$slope" -v budget="$churn_slope_budget" 'BEGIN { exit !(s <= budget) }'; then
+    echo "Churn soak rss grows $slope KiB per rolling restart, over the $churn_slope_budget KiB budget" >&2
     exit 1
   fi
   echo "Passed churn: $CHURN rolling restarts, peak rss $max_rss KiB, slope $slope KiB/rollout, restarts $churn_restarts" | tee -a "$OUT"

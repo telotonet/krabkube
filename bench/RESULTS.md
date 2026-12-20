@@ -1304,6 +1304,14 @@ reached 18628 KiB settled RSS and 20380 KiB VmHWM at Ready, exceeding
 the 15360 KiB settled RSS budget. The workflow stopped before the
 profiling series. [Worker memory run 50594186468](https://github.com/telotonet/krabkube/actions/runs/50594186468)
 
+The retuned control in [worker memory run 50596778301](https://github.com/telotonet/krabkube/actions/runs/50596778301)
+reported 12240 KiB idle RSS with 10636 KiB of file-backed mappings in
+the unstripped GNU build, 14756 KiB with 20 Pods, a 16564 KiB settled
+peak and 56.7 KiB per rollout over 8 rollouts. This build cannot fit
+the budgets sized for the stripped musl worker, so the jemalloc pair
+uses a 20480 KiB peak RSS budget and an 80 KiB per rollout slope. The
+normal musl build keeps the 15360 KiB and 40 KiB budgets.
+
 ```sh
 sha=$(git rev-parse HEAD)
 gh workflow run worker-memory.yml -f candidate=true -f churn=true \
@@ -1315,7 +1323,8 @@ The `worker-krab-heap` artifact contains the GNU binary with symbols and
 the numbered jemalloc profiles. The `churn-heap` lines map each file
 number to its rollout and phase and report the time from the RSS read
 to the completed profile. Use the paired logs to compare RSS, VmHWM
-and time to Ready. The profiling VM still has to meet the churn budgets.
+and time to Ready. Both diagnostic VMs must meet the diagnostic churn
+budgets described above.
 The heap profiles follow the RSS read, so events during the logged
 delay can fall on either side of the measurement boundary.
 
