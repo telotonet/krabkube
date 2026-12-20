@@ -1272,6 +1272,26 @@ copy-on-write. Measuring allocation size or retention requires allocator
 instrumentation. Compare the phase measurements with the control to
 assess recording overhead and account for run-to-run variance and order.
 
+Two QEMU pairs ran 24 rollouts per series with the control first. In
+the first pair, peak VmRSS across phases went from 11960 to 11784 KiB
+and VmHWM from 12416 to 12128 KiB. In the repeat, peak VmRSS went from
+11844 to 11648 KiB and VmHWM from 12296 to 12324 KiB. Median time from
+the pre-restart sample to Ready went from 3.695 to 4.082 s in the first
+pair and from 4.363 to 4.958 s in the repeat. A fixed run order and the
+variation between pairs limit what can be attributed to recording.
+[First QEMU pair](https://github.com/telotonet/krabkube/actions/runs/50584450853)
+[Repeat QEMU pair](https://github.com/telotonet/krabkube/actions/runs/50586894086)
+
+The repeat exported all 434651 recorded faults and reported zero for
+both perf loss counters. The four pre-Ready windows ending in a new
+VmHWM maximum contained 56141 faults. The three most frequent allocator
+frames topped 79.2% of those stacks and 79.6% of the stacks in the other
+pre-Ready windows. In the first pair those shares were 79.9% and 80.2%.
+The raw loss counters were unavailable for that pair. In the repeat,
+81.4% of stacks in the new-maximum windows contained only one resolved
+frame. These traces show frequent page touches in the allocator. The
+allocation sites responsible for peak RSS remain unknown.
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
