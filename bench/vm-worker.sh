@@ -339,7 +339,7 @@ EOY
       active=false
       if [[ $CHURN_HEAP == record ]]; then active=true; fi
       malloc_conf="abort_conf:true,narenas:1,tcache:false,dirty_decay_ms:0,muzzy_decay_ms:0"
-      malloc_conf+=",prof:true,prof_active:$active,prof_accum:true,lg_prof_sample:16"
+      malloc_conf+=",prof:true,prof_active:$active,prof_accum:true,lg_prof_sample:18"
       vm 'sudo tee /etc/systemd/system/krab-agent.service.d/heap.conf >/dev/null' <<EOH
 [Service]
 RuntimeDirectory=krab-churn-heap

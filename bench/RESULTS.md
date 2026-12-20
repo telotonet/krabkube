@@ -1391,9 +1391,14 @@ jeprof --text --show_bytes --alloc_space --base="$maps/001.heap" "$krab" "$maps/
 jeprof --text --show_bytes --inuse_space --base="$maps/001.heap" "$krab" "$maps/002.heap"
 ```
 
+The reported runs used a 64 KiB mean sampling interval. The next pair
+uses 256 KiB (`lg_prof_sample:18`) in both VM configurations to reduce
+the number of samples and backtraces collected in the profiling VM.
+The cumulative counts, snapshot phases and budgets are the same.
+
 Compare the Ready and settled profiles to see which sites release
 bytes after the rollout. Correlate increases with the VmHWM observations
-in the same run. Jemalloc samples every 64 KiB on average, so small
+in the same run. The wider sampling interval reduces precision, so small
 site deltas and individual rollouts can have substantial sampling
 error. Report repeated sites across windows, the profile delay and
 the difference from the control. Retained bytes describe live heap
