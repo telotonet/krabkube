@@ -1108,6 +1108,38 @@ the mapping labeled `[heap]` added 28 → 24 KiB. This comparison covers
 one run per build.
 [Paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50493240083)
 
+### Main ed5b422 against v0.2.10 after 48 rollouts (2026-12-20)
+
+One QEMU job ran source builds of v0.2.10 (`8aff8e89`) and main
+(`ed5b422`), in that order, on kernel 6.8.0-155-generic with the same
+pinned BusyBox manifest. Each agent kept its PID through 48 rollouts
+and finished with 20 ready Pods and zero container restarts. Values are
+v0.2.10 → main in KiB.
+
+- **Idle.** VmRSS 7096 → 6992, RssAnon 1076 → 1036, RssFile 6020 → 5956.
+- **20 Pods.** VmRSS 9732 → 9520, RssAnon 3404 → 3440, RssFile 6328 → 6080.
+- **After 48 rollouts.** VmRSS 12128 → 11664, RssAnon 5796 → 5584,
+  RssFile 6332 → 6080.
+
+Sampled churn VmRSS peaked at 12192 → 11676 KiB. Final VmHWM increased
+from 12680 to 12736 KiB. Main first reached that high-water mark by the
+eighth rollout sample. Both builds passed the idle (10240 KiB), load
+and churn (15360 KiB), and slope (40 KiB per rollout) limits. The
+least-squares VmRSS slope was 10.5 → 6.9 KiB per rollout over rollouts
+5–36, 21.6 → 16.3 over 37–48, and 11.3 → 5.4 over 5–48. The last
+12 samples still had a positive slope on both builds. The run leaves
+convergence and repeatability of the VmHWM increase unresolved.
+
+From 20 Pods to the final snapshot, `smaps` recorded anonymous RSS
+growth of 2392 → 2124 KiB. Unnamed private writable mappings accounted
+for 2364 → 2096 KiB of that growth and the mapping labeled `[heap]`
+added 28 KiB on each build. The anonymous mapping sums matched RssAnon
+in five snapshots and exceeded it by 20 KiB in the 20-Pod snapshot on
+main. After churn, executable file-backed RSS was 292 KiB lower on
+main and read-only file-backed RSS was 40 KiB higher, accounting for
+the 252 KiB reduction in RssFile.
+[Paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50555122199)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
