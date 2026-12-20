@@ -102,9 +102,32 @@ fn bearer(req: &Request<Incoming>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn bounded<V>(m: &mut HashMap<String, V>) {
-    if m.len() >= CACHE_MAX {
-        m.clear();
+/// Keep a cache inside CACHE_MAX without wiping live entries: drop the
+/// expired ones first, then make room for one new entry by evicting the
+/// oldest. A single client rotating fresh keys can evict at most one
+/// entry per insert instead of resetting everyone else's cache.
+fn bounded<V>(
+    m: &mut HashMap<String, V>,
+    stamp: impl Fn(&V) -> Instant,
+    now: Instant,
+    ttl: Duration,
+) {
+    if m.len() < CACHE_MAX {
+        return;
+    }
+    m.retain(|_, v| {
+        now.checked_duration_since(stamp(v))
+            .is_some_and(|d| d < ttl)
+    });
+    if m.len() < CACHE_MAX {
+        return;
+    }
+    if let Some(oldest) = m
+        .iter()
+        .min_by_key(|(_, v)| stamp(v))
+        .map(|(k, _)| k.clone())
+    {
+        m.remove(&oldest);
     }
 }
 
@@ -149,7 +172,7 @@ impl Denials {
 
     fn deny(&self, key: String, now: Instant) {
         let mut m = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        bounded(&mut m);
+        bounded(&mut m, |seen| *seen, now, DENIAL_TTL);
         m.insert(key, now);
     }
 }
@@ -200,8 +223,9 @@ impl<R: Runtime + Clone> Ctx<R> {
             return None;
         };
         let mut m = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        bounded(&mut m);
-        m.insert(key, (Instant::now(), Some(id.clone())));
+        let now = Instant::now();
+        bounded(&mut m, |(t, _)| *t, now, CACHE_TTL);
+        m.insert(key, (now, Some(id.clone())));
         Some(id)
     }
 
@@ -236,9 +260,24 @@ impl<R: Runtime + Clone> Ctx<R> {
             _ => return false,
         };
         let mut m = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        bounded(&mut m);
-        m.insert(key, (Instant::now(), ok));
+        let now = Instant::now();
+        bounded(&mut m, |(t, _)| *t, now, CACHE_TTL);
+        m.insert(key, (now, ok));
         ok
+    }
+}
+
+/// Content type for endpoints that upstream kubelet answers to HEAD with
+/// 200 and no body: Go runs the GET handler and the server suppresses the
+/// body. Streaming and proxy endpoints keep answering through the GET/POST
+/// arms below, which a HEAD never reaches.
+fn head_only(segs: &[&str]) -> Option<&'static str> {
+    match segs {
+        ["metrics"] | ["metrics", "resource"] | ["metrics", "cadvisor"] => {
+            Some("text/plain; version=0.0.4")
+        }
+        ["configz"] | ["stats", "summary"] | ["pods"] => Some("application/json"),
+        _ => None,
     }
 }
 
@@ -270,6 +309,12 @@ async fn handle<R: Runtime + Clone>(
         );
     }
     let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if req.method() == Method::HEAD {
+        return match head_only(&segs) {
+            Some(ctype) => reply(ctype, String::new()),
+            None => status(404, "NotFound", "page not found"),
+        };
+    }
     match (req.method().clone(), segs.as_slice()) {
         (Method::GET, ["containerLogs", n, p, c]) => {
             kubelet_bridge::handle(&cx.app, req, n, p, Some(c), Op::Logs).await
@@ -376,6 +421,7 @@ fn esc(v: &str) -> String {
     v.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 async fn resource_metrics<R: Runtime + Clone>(cx: &Ctx<R>, with_timestamps: bool) -> String {
@@ -1054,9 +1100,74 @@ mod tests {
     fn cadvisor_text_escapes_label_values() {
         let mut s = sample("id\"1", 0, 0, 0);
         s.pod = "p\\1".into();
+        s.ns = "d\r1\nx".into();
         let body = cadvisor_text(&[s], 1, &NODE_USAGE, None);
-        let needle = "id=\"id\\\"1\",namespace=\"default\",pod=\"p\\\\1\"";
+        let needle = "id=\"id\\\"1\",namespace=\"d\\r1\\nx\",pod=\"p\\\\1\"";
         assert_eq!(body.matches(needle).count(), 4);
+        assert!(!body.contains("d\r"), "a raw CR must never reach the wire");
+    }
+
+    #[test]
+    fn head_only_covers_the_readonly_get_endpoints() {
+        for segs in [
+            ["metrics"].as_slice(),
+            ["metrics", "resource"].as_ref(),
+            ["metrics", "cadvisor"].as_ref(),
+            ["configz"].as_ref(),
+            ["stats", "summary"].as_ref(),
+            ["pods"].as_ref(),
+        ] {
+            assert!(head_only(segs).is_some(), "{segs:?} must answer HEAD");
+        }
+        for segs in [
+            [].as_slice(),
+            ["exec", "d", "p", "c"].as_ref(),
+            ["containerLogs", "d", "p", "c"].as_ref(),
+            ["portForward", "d", "p"].as_ref(),
+            ["unknown"].as_ref(),
+        ] {
+            assert!(head_only(segs).is_none(), "{segs:?} must not answer HEAD");
+        }
+    }
+
+    #[test]
+    fn bounded_evicts_the_oldest_entry_instead_of_clearing() {
+        let now = Instant::now();
+        let mut m: HashMap<String, (Instant, u32)> = HashMap::new();
+        for i in 0..CACHE_MAX {
+            m.insert(
+                format!("k{i}"),
+                (
+                    now - Duration::from_millis((CACHE_MAX - i) as u64),
+                    i as u32,
+                ),
+            );
+        }
+        bounded(&mut m, |(t, _)| *t, now, CACHE_TTL);
+        assert_eq!(m.len(), CACHE_MAX - 1);
+        assert!(!m.contains_key("k0"), "only the oldest entry is evicted");
+        assert!(m.contains_key(&format!("k{}", CACHE_MAX - 1)));
+    }
+
+    #[test]
+    fn bounded_drops_expired_entries_before_evicting_live_ones() {
+        let now = Instant::now();
+        let mut m: HashMap<String, (Instant, u32)> = HashMap::new();
+        for i in 0..CACHE_MAX {
+            let expired = i < CACHE_MAX / 2;
+            let stamp = if expired {
+                now - CACHE_TTL
+            } else {
+                now - Duration::from_millis(i as u64)
+            };
+            m.insert(format!("k{i}"), (stamp, i as u32));
+        }
+        bounded(&mut m, |(t, _)| *t, now, CACHE_TTL);
+        assert_eq!(m.len(), CACHE_MAX / 2);
+        assert!(
+            m.values().all(|(_, v)| *v >= (CACHE_MAX / 2) as u32),
+            "no fresh entry may be evicted while expired ones remain"
+        );
     }
 
     #[test]

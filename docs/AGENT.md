@@ -479,6 +479,15 @@ WireGuard interface and Service proxy tables. Inspect with `ip link`,
   from the cache instead of posting a new review, so a token flood cannot
   amplify onto the control plane. Transient review failures are not cached:
   the next request reviews again.
+- Each kubelet API cache (token identities, authorization decisions, denial
+  replays) holds at most 256 entries. At the limit it first drops expired
+  entries and, if still full, evicts the oldest one, so a client replaying
+  fresh keys can evict a single entry per insert instead of resetting the
+  whole cache.
+- `HEAD` on the read-only kubelet API endpoints (`/metrics`,
+  `/metrics/resource`, `/metrics/cadvisor`, `/configz`, `/stats/summary`,
+  `/pods`) answers `200` with the content type and no body, as on kubelet;
+  `HEAD` on other paths answers `404` after the same authorization as `GET`.
 - The kubelet-serving certificate is renewed at 80% of its lifetime with a new CSR that an admin must approve again. A failure while generating the request is retried after a minute; the node keeps serving with its current certificate meanwhile.
 - Termination message files live under `<volume-root>/<pod-uid>/termlog/<container-name>` and are bind-mounted read-write into the container's `terminationMessagePath` (default `/dev/termination-log`). The agent creates them mode 0666 on purpose: the writing side is the container process, which may run as any UID, and the agent reads the file back into the terminated container's `message`. Anyone who can traverse the volume root on the node can therefore read those messages. A container name that is not a valid DNS label gets no file and no mount, and the message falls back to the container log tail.
 

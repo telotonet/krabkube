@@ -88,6 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The agent's kubelet API answers `HEAD` on `/metrics`, `/metrics/resource`,
+  `/metrics/cadvisor`, `/configz`, `/stats/summary` and `/pods` with
+  `200` and no body, as kubelet does, instead of `404`.
+- The agent's kubelet API token and authorization caches evict expired
+  entries and then the oldest one when full, instead of dropping the whole
+  cache at 256 entries, so a client replaying fresh tokens can no longer
+  force a webhook review for every other cached client.
+- `/metrics` and `/metrics/cadvisor` escape carriage returns in Prometheus
+  label values as `\r`, as the text format requires.
 - Worker migration stops during preflight if checking for a running Calico
   container fails on a worker without `tunl0`, even with `--force`.
 - Worker migration takes the HTTPS API server address from the current kubelet
