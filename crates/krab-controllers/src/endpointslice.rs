@@ -11,6 +11,7 @@ const MANAGED_BY: &str = "endpointslice.kubernetes.io/managed-by";
 const MANAGED_BY_VALUE: &str = "endpointslice-controller.k8s.io";
 const SERVICE_NAME: &str = "kubernetes.io/service-name";
 const SKIP_MIRROR: &str = "endpointslice.kubernetes.io/skip-mirror";
+const LEADER_ELECTION: &str = "control-plane.alpha.kubernetes.io/leader";
 const MAX_ENDPOINTS_PER_SLICE: usize = 100;
 
 fn stable_suffix(seed: &str) -> String {
@@ -92,6 +93,9 @@ pub fn sync_all(store: &MemStore) {
     let mut desired: BTreeMap<String, Value> = BTreeMap::new();
     for (_, ep) in util::list(store, "endpoints/") {
         if ep["metadata"]["labels"][SKIP_MIRROR].as_str() == Some("true") {
+            continue;
+        }
+        if ep["metadata"]["annotations"].get(LEADER_ELECTION).is_some() {
             continue;
         }
         let service = format!("services/{}/{}", ns(&ep), name(&ep));
@@ -340,6 +344,55 @@ mod tests {
                 "endpoints": [{"addresses": ["10.9.9.9"], "conditions": {"ready": true}}],
                 "ports": [{"port": 8080, "protocol": "TCP"}]}),
         );
+        sync_all(&st);
+        let slices = listed(&st);
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].1["metadata"]["name"], "external-abc");
+    }
+
+    #[test]
+    fn leader_election_endpoints_stay_out_of_slices() {
+        let st = MemStore::new(1 << 22, 256);
+        service(&st);
+        util::create(
+            &st,
+            "endpoints/default/web",
+            json!({"apiVersion": "v1", "kind": "Endpoints",
+                "metadata": {"name": "web", "namespace": "default",
+                    "annotations": {LEADER_ELECTION: "{\"holderIdentity\":\"node-a\"}"}},
+                "subsets": [{"addresses": [addr("10.0.0.1", "a")],
+                              "ports": [{"port": 8080, "protocol": "TCP"}]}]}),
+        );
+        sync_all(&st);
+        assert!(listed(&st).is_empty());
+    }
+
+    #[test]
+    fn leader_annotation_reclaims_mirrored_slices() {
+        let st = MemStore::new(1 << 22, 256);
+        service(&st);
+        endpoints(
+            &st,
+            json!([{"addresses": [addr("10.0.0.1", "a")],
+                    "ports": [{"port": 8080, "protocol": "TCP"}]}]),
+        );
+        sync_all(&st);
+        assert_eq!(listed(&st).len(), 1);
+        util::create(
+            &st,
+            "endpointslices/default/external-abc",
+            json!({"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+                "metadata": {"name": "external-abc", "namespace": "default",
+                    "labels": {"kubernetes.io/service-name": "web"}},
+                "addressType": "IPv4",
+                "endpoints": [{"addresses": ["10.9.9.9"], "conditions": {"ready": true}}],
+                "ports": [{"port": 8080, "protocol": "TCP"}]}),
+        );
+        util::update(&st, "endpoints/default/web", |e| {
+            e["metadata"]["annotations"] =
+                json!({LEADER_ELECTION: "{\"holderIdentity\":\"node-b\"}"});
+            true
+        });
         sync_all(&st);
         let slices = listed(&st);
         assert_eq!(slices.len(), 1);
