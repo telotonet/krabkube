@@ -1421,6 +1421,29 @@ observed control slope. The 20480 KiB diagnostic peak budget and the
 musl budgets of 15360 KiB and 40 KiB per rollout are unchanged; leak
 regressions are still detected by the ordinary musl series.
 
+The confirming pair at 256 KiB ([50613795958](https://github.com/telotonet/krabkube/actions/runs/50613795958))
+passed both steps under the new budget. The control settled at a peak
+of 16616 KiB, maximum VmHWM 17264 KiB and slope 30.8 KiB per rollout.
+Profiling raised the settled peak to 18728 KiB and the maximum VmHWM
+to 19472 KiB, with a slope of 109.2 KiB per rollout, inside the
+20480 KiB and 128 KiB budgets. Each series kept one PID (2770 control,
+2766 profiling), 20 Ready Pods and zero restarts, and collected all
+24 profiles with `heap_v2/262144` headers. The median and maximum dump
+delays were 10.58 and 12.82 ms; the median before-restart to Ready
+interval was 3.66 s in the control and 3.72 s with profiling, the
+profile delay subtracted. The uploaded binary is byte-identical to the
+first 256 KiB pair (SHA-256 ec487640...), so the two wide-interval
+pairs measured the same worker build.
+
+Replaying the jeprof recipe on the 24 profiles of this run reproduces
+the attribution from the narrower interval: cumulative allocations of
+71.2–83.7 MiB per before-restart to Ready window, with
+`krab_agent::mirror::admit` and `krab_agent::push::run` again in all
+eight windows at 8.0–14.3 and 4.5–8.0 MiB inclusive. Net live heap
+moved −1.0..+1.5 MiB before Ready and −1.5..+0.5 MiB between Ready and
+settled. The ranges match the 64 KiB series within 256 KiB
+quantization, so the rare sampling keeps the allocation attribution.
+
 Compare the Ready and settled profiles to see which sites release
 bytes after the rollout. Correlate increases with the VmHWM observations
 in the same run. The wider sampling interval reduces precision, so small
