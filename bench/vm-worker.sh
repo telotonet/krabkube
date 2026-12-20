@@ -338,16 +338,18 @@ EOY
       vm 'sudo mkdir -p /etc/systemd/system/krab-agent.service.d'
       active=false
       if [[ $CHURN_HEAP == record ]]; then active=true; fi
+      malloc_conf="abort_conf:true,narenas:1,tcache:false,dirty_decay_ms:0,muzzy_decay_ms:0"
+      malloc_conf+=",prof:true,prof_active:$active,prof_accum:true,lg_prof_sample:16"
       vm 'sudo tee /etc/systemd/system/krab-agent.service.d/heap.conf >/dev/null' <<EOH
 [Service]
 RuntimeDirectory=krab-churn-heap
 RuntimeDirectoryMode=0700
 Environment=KRAB_CHURN_HEAP=$CHURN_HEAP
 Environment=LD_PRELOAD=libjemalloc.so.2:/usr/local/lib/krab-worker-heap.so
-Environment=MALLOC_CONF=abort_conf:true,prof:true,prof_active:$active,prof_accum:true,lg_prof_sample:16
+Environment=MALLOC_CONF=$malloc_conf
 EOH
       vm 'sudo systemctl daemon-reload'
-      printf 'churn-heap mode=%s\n' "$CHURN_HEAP" >> "$OUT"
+      printf 'churn-heap mode=%s malloc_conf=%s\n' "$CHURN_HEAP" "$malloc_conf" >> "$OUT"
       show "dpkg-query -W libjemalloc2"
     fi
     vm 'sudo systemctl enable -q --now krab-agent'

@@ -1295,8 +1295,14 @@ allocation sites responsible for peak RSS remain unknown.
 ### Sampling allocation and retention during rollout
 
 Run a 20-Pod pair with the same diagnostic build, the same workload
-digest and jemalloc in both VMs. Sampling is active only in the second
-VM. The normal worker build continues using musl.
+digest and jemalloc in both VMs. Both use one arena, disable thread
+caches and purge unused pages immediately. Sampling is active only in
+the second VM. The normal worker build continues using musl.
+
+The first control with jemalloc's default arena, cache and purge settings
+reached 18628 KiB settled RSS and 20380 KiB VmHWM at Ready, exceeding
+the 15360 KiB settled RSS budget. The workflow stopped before the
+profiling series. [Worker memory run 50594186468](https://github.com/telotonet/krabkube/actions/runs/50594186468)
 
 ```sh
 sha=$(git rev-parse HEAD)
@@ -1313,13 +1319,30 @@ and time to Ready. The profiling VM still has to meet the churn budgets.
 The heap profiles follow the RSS read, so events during the logged
 delay can fall on either side of the measurement boundary.
 
-For example, after extracting the profiles and binary, use jemalloc's
-`jeprof` to compare allocations during the first rollout and the net
-change in retained bytes at Ready:
+On Linux, extract the profiles and place the matching ELF beside them
+as `krab` in a directory whose path contains no whitespace. Check its
+SHA-256 against the paired worker logs. Point the main executable's
+mappings in copies of the profiles to that ELF so jemalloc's `jeprof`
+can resolve addresses in the position-independent binary. Compare
+allocations between the first restart request and Ready, along with
+the net change in retained bytes:
 
 ```sh
-jeprof --text --show_bytes --alloc_space --base=001.heap ./krab 002.heap
-jeprof --text --show_bytes --inuse_space --base=001.heap ./krab 002.heap
+krab="$(pwd -P)/krab"
+maps=$(mktemp -d)
+for profile in 001.heap 002.heap; do
+  KRAB_ELF="$krab" awk '
+    $0 == "MAPPED_LIBRARIES:" { maps = 1 }
+    maps && $NF == "/usr/local/bin/krab" {
+      if ($2 ~ /^..x./) executable = 1
+      $0 = substr($0, 1, length($0) - length($NF)) ENVIRON["KRAB_ELF"]
+    }
+    { print }
+    END { if (!executable) exit 1 }
+  ' "$profile" > "$maps/$profile" || exit 1
+done
+jeprof --text --show_bytes --alloc_space --base="$maps/001.heap" "$krab" "$maps/002.heap"
+jeprof --text --show_bytes --inuse_space --base="$maps/001.heap" "$krab" "$maps/002.heap"
 ```
 
 Compare the Ready and settled profiles to see which sites release
