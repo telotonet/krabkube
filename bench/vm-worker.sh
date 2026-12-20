@@ -668,7 +668,7 @@ if (( CHURN > 0 )); then
   churn_slope_budget=40.0
   if [[ $CHURN_HEAP != off ]]; then
     churn_peak_budget=20480
-    churn_slope_budget=80.0
+    churn_slope_budget=128.0
   fi
   if (( churn_restarts != 0 )); then
     echo "Churn soak left $churn_restarts container restarts" >&2

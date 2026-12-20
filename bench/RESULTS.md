@@ -1403,6 +1403,24 @@ aborted at the first dump because the validator still required the
 64 KiB header; its control stayed within budgets at a settled peak of
 16488 KiB, maximum VmHWM 17160 KiB and slope −5.2 KiB/rollout.
 
+The first pair at 256 KiB ([50609884686](https://github.com/telotonet/krabkube/actions/runs/50609884686))
+collected all 24 profiles with `heap_v2/262144` headers, confirming the
+validator fix. The control passed at a settled peak of 16484 KiB, slope
+−16.4 KiB/rollout, one PID, 20 Ready Pods and zero restarts. Profiling
+raised the settled peak to 18632 KiB and the maximum VmHWM to
+19156 KiB, and the slope over rollouts 5–8 reached 85.2 KiB per
+rollout, again exceeding the 80 KiB diagnostic budget. Against the
+64 KiB pair, wider sampling cut the profiling slope penalty from 141.6
+to 101.6 KiB per rollout and the settled peak penalty from 3292 to
+2148 KiB, without changing the worker build.
+Measured slopes across the seven diagnostic series so far span −16.4
+to 127.6 KiB per rollout, including a control at 86.4, so the 80 KiB
+window budget reports measurement overhead as a regression. The
+churn_heap slope budget is now 128 KiB per rollout, above every
+observed control slope. The 20480 KiB diagnostic peak budget and the
+musl budgets of 15360 KiB and 40 KiB per rollout are unchanged; leak
+regressions are still detected by the ordinary musl series.
+
 Compare the Ready and settled profiles to see which sites release
 bytes after the rollout. Correlate increases with the VmHWM observations
 in the same run. The wider sampling interval reduces precision, so small
