@@ -1190,6 +1190,32 @@ budgets. A change in VmHWM places the process high-water mark between
 two observations. VmRSS at either boundary is the resident size at that
 instant, so these samples cannot identify the allocation behind a peak.
 
+### Rollout phase comparison (2026-12-20)
+
+One QEMU job ran v0.2.10 (`8aff8e89`) followed by `ed5b422` on guest
+kernel 6.8.0-155-generic with the same pinned BusyBox digest. Each agent
+kept its PID through 48 rollouts and finished with 20 ready Pods and
+zero container restarts. The run recorded 144 boundary samples per
+build. Values below are v0.2.10 → `ed5b422`.
+
+- **VmRSS.** Idle 7052 → 7048 KiB, 20 Pods 9824 → 9572 KiB, and
+  after churn 12132 → 11604 KiB. The sampled peak was 12552 → 12088 KiB
+  across all three boundaries and 12212 → 11708 KiB after the
+  15-second settle. Both builds passed the memory and slope budgets.
+  The settled VmRSS slope across rollouts 5–48 was 11.0 → 3.3 KiB per
+  rollout.
+- **VmHWM.** The mark before the first restart was 10296 → 10096 KiB.
+  It increased by 3068 → 2544 KiB across nine → four steps. Every step
+  occurred between the sample before the restart request and the sample
+  after readiness. The final mark was 13364 → 12640 KiB, first observed
+  at readiness on rollout 45 → 10.
+
+The candidate's final VmHWM was 724 KiB lower in this run. The two
+earlier pairs without phase sampling had increases of 56 and 180 KiB.
+The comparison establishes the window for high-water growth in this
+pair. The allocation source and the effect of run order remain unknown.
+[Paired QEMU run and phase artifacts](https://github.com/telotonet/krabkube/actions/runs/50569970374)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
