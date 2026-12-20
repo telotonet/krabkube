@@ -1171,6 +1171,25 @@ budgets and shows slower growth in the later windows. Convergence
 beyond 96 rollouts remains unverified.
 [96-rollout QEMU run and artifact](https://github.com/telotonet/krabkube/actions/runs/50562440126)
 
+To locate changes in VmHWM within a rollout, set `churn_phase_sha` to
+the full candidate commit in a paired `smaps` run. The workflow builds
+that commit and `baseline_sha` from source and uses the pinned BusyBox
+digest for both workers:
+
+```bash
+gh workflow run worker-memory.yml --ref main -f candidate=true -f churn=true \
+  -f churn_rollouts=48 -f smaps=true \
+  -f baseline_sha="$(git rev-parse v0.2.10^{commit})" \
+  -f churn_phase_sha="$(git rev-parse ed5b422^{commit})"
+```
+
+Each artifact adds `churn-phase` records before the restart request and
+after `kubectl rollout status` reports readiness. The `churn` record
+still follows the 15-second settle period and feeds the existing RSS
+budgets. A change in VmHWM places the process high-water mark between
+two observations. VmRSS at either boundary is the resident size at that
+instant, so these samples cannot identify the allocation behind a peak.
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.

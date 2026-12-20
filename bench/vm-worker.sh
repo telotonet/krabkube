@@ -67,7 +67,10 @@ if (( CHURN > 0 )); then
     { echo "CHURN requires the krab variant and no other feature toggles" >&2; exit 1; }
 fi
 SMAPS=${SMAPS:-0}
+CHURN_PHASES=${CHURN_PHASES:-0}
 if [[ $SMAPS != [01] ]]; then echo "SMAPS must be 0 or 1" >&2; exit 1; fi
+if [[ $CHURN_PHASES != [01] ]]; then echo "CHURN_PHASES must be 0 or 1" >&2; exit 1; fi
+if [[ $CHURN_PHASES == 1 && $SMAPS != 1 ]]; then echo "CHURN_PHASES requires SMAPS" >&2; exit 1; fi
 if [[ $SMAPS == 1 ]]; then
   [[ $CHURN -gt 0 && -n $KRAB ]] ||
     { echo "SMAPS requires CHURN and a local KRAB binary" >&2; exit 1; }
@@ -510,21 +513,32 @@ if (( CHURN > 0 )); then
   churn_pid=$(agent_pid)
   [[ $churn_pid =~ ^[1-9][0-9]*$ && $churn_pid == "${smaps_pid:-$churn_pid}" ]] ||
     { echo "churn needs the same running krab-agent" >&2; exit 1; }
+  churn_sample() {
+    local rollout=$1 phase=$2 sample rss hwm
+    sample=$(vm "grep -E '^(VmRSS|VmHWM):' /proc/$churn_pid/status") || return 1
+    rss=$(sed -n 's/^VmRSS:[[:space:]]*\([0-9][0-9]*\) kB$/\1/p' <<<"$sample")
+    hwm=$(sed -n 's/^VmHWM:[[:space:]]*\([0-9][0-9]*\) kB$/\1/p' <<<"$sample")
+    [[ -n $rss && -n $hwm ]] ||
+      { echo "churn $rollout $phase: no RSS sample for pid $churn_pid" >&2; return 1; }
+    if [[ $phase == settled ]]; then
+      if (( rss > max_rss )); then max_rss=$rss; fi
+      printf 'churn %s rss=%s hwm=%s\n' "$rollout" "$rss" "$hwm" | tee -a "$OUT"
+      printf '%s %s\n' "$rollout" "$rss" >> "$TMP/churn.tsv"
+    else
+      printf 'churn-phase %s %s rss=%s hwm=%s\n' "$rollout" "$phase" "$rss" "$hwm" >> "$OUT"
+    fi
+  }
   : > "$TMP/churn.tsv"
   max_rss=0
   for i in $(seq 1 "$CHURN"); do
+    if [[ $CHURN_PHASES == 1 ]]; then churn_sample "$i" before-restart; fi
     kc rollout restart deployment/bb >/dev/null
     kc rollout status deployment/bb --timeout=300s >/dev/null
+    if [[ $CHURN_PHASES == 1 ]]; then churn_sample "$i" ready; fi
     sleep 15
     [[ $(agent_pid) == "$churn_pid" ]] ||
       { echo "krab-agent restarted during the churn soak" >&2; exit 1; }
-    sample=$(vm "grep -E '^(VmRSS|VmHWM):' /proc/$churn_pid/status")
-    rss=$(sed -n 's/^VmRSS:[[:space:]]*\([0-9]*\) kB$/\1/p' <<<"$sample")
-    hwm=$(sed -n 's/^VmHWM:[[:space:]]*\([0-9]*\) kB$/\1/p' <<<"$sample")
-    [[ -n $rss && -n $hwm ]] || { echo "churn $i: no RSS sample for pid $churn_pid" >&2; exit 1; }
-    if (( rss > max_rss )); then max_rss=$rss; fi
-    printf 'churn %s rss=%s hwm=%s\n' "$i" "$rss" "$hwm" | tee -a "$OUT"
-    printf '%s %s\n' "$i" "$rss" >> "$TMP/churn.tsv"
+    churn_sample "$i" settled
   done
   churn_restarts=$(kc get pods --field-selector "spec.nodeName=$NODE" -l app=bb -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')
   slope=$(awk 'NR <= 4 { next } { n++; x[n]=$1; y[n]=$2 } END {
