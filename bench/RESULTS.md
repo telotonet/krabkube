@@ -1307,16 +1307,47 @@ profiling series. [Worker memory run 50594186468](https://github.com/telotonet/k
 The retuned control in [worker memory run 50596778301](https://github.com/telotonet/krabkube/actions/runs/50596778301)
 reported 12240 KiB idle RSS with 10636 KiB of file-backed mappings in
 the unstripped GNU build, 14756 KiB with 20 Pods, a 16564 KiB settled
-peak and 56.7 KiB per rollout over 8 rollouts. This build cannot fit
+peak and slopes of 56.7 KiB per rollout over all eight rollouts and
+17.6 KiB per rollout over rollouts 5–8. This build cannot fit
 the budgets sized for the stripped musl worker, so the jemalloc pair
 uses a 20480 KiB peak RSS budget and an 80 KiB per rollout slope. The
 normal musl build keeps the 15360 KiB and 40 KiB budgets.
 The next control in [worker memory run 50599458330](https://github.com/telotonet/krabkube/actions/runs/50599458330)
-reached 16596 KiB settled RSS and a slope of 86.4 KiB per rollout
-over eight rollouts. It exceeded the diagnostic slope budget and
-stopped before the profiling series. The workflow now collects the
-profiling series after a control RSS budget failure, and the control
-failure still fails the job.
+reached 16596 KiB settled RSS. The slope was 60.6 KiB per rollout
+over all eight rollouts and 86.4 over rollouts 5–8, the budget window.
+It exceeded the diagnostic slope budget and stopped before the
+profiling series. The workflow now collects the profiling series after
+a control RSS budget failure, and the control failure still fails the
+job.
+
+The complete [QEMU pair 50601557443](https://github.com/telotonet/krabkube/actions/runs/50601557443)
+used the same `ed5b422` ELF and BusyBox digest in both VMs. Each
+completed eight rollouts with one agent PID, 20 Ready Pods and zero
+container restarts. The control passed. Enabling profiling raised the
+settled RSS peak from 16428 to 19720 KiB and the maximum observed VmHWM
+from 17240 to 20584 KiB. The settled RSS slope over rollouts 5–8 rose
+from −14.0 to 127.6 KiB per rollout, exceeding the 80 KiB budget and
+failing the profiling step. All 24 heap profiles were collected. The
+median and maximum dump delays were 10.30 and 12.77 ms. The median
+before-restart to Ready sample interval was 3.74 s in the control and
+3.81 s with profiling after subtracting the logged before-restart dump
+delay. These intervals include the rollout command and readiness
+polling.
+
+Symbolized `jeprof` deltas estimate 69.5–89.0 MiB of cumulative
+allocations per before-restart to Ready window. The
+`krab_agent::mirror::admit` and `krab_agent::push::run` stacks appeared
+in all eight windows, with inclusive allocation estimates of
+12.6–15.0 MiB and 5.2–7.4 MiB respectively. Net live heap fell by
+0.57–1.40 MiB between Ready and settled in every rollout. In rollout
+5, where VmHWM rose by 988 KiB to its maximum, net live heap fell by
+0.24 MiB from before-restart to Ready. The profile therefore identifies
+repeated allocation traffic in the diagnostic build. These phase
+snapshots leave the cause of the instantaneous RSS peak unresolved.
+RSS was already higher with profiling before churn started, and the
+profiling series exceeded the diagnostic growth budget. Treat the
+allocation estimates as leads for measurements with lower profiling
+overhead.
 
 ```sh
 sha=$(git rev-parse HEAD)
