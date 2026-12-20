@@ -63,6 +63,7 @@ pub struct Config {
     pub watch_log_bytes: usize,
     pub bookmark_interval: Duration,
     pub allow_host_paths: Arc<Vec<PathBuf>>,
+    pub allow_caps: Arc<Vec<String>>,
     pub svc6: Option<Arc<Svc6>>,
 }
 
@@ -76,6 +77,7 @@ impl Default for Config {
             watch_log_bytes: 512 * 1024,
             bookmark_interval: Duration::from_secs(60),
             allow_host_paths: Arc::default(),
+            allow_caps: Arc::default(),
             svc6: None,
         }
     }
@@ -235,6 +237,7 @@ impl Query {
             force: self.force,
             propagation: self.propagation.clone(),
             allow_host: cfg.allow_host_paths.clone(),
+            allow_caps: cfg.allow_caps.clone(),
             svc6: cfg.svc6.clone(),
         }
     }

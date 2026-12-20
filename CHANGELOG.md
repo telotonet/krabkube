@@ -57,6 +57,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`IP_AUTODETECTION_METHOD=kubernetes-internal-ip`), or it would take over the
   krab0 bridge's pod-gateway address as its BGP identity and lose every peering.
   Cilium and other overlays still refuse without `--force`.
+- `krab serve --allow-capability NAME` (repeatable) lets the API admit pods
+  and ephemeral containers that add exactly those capabilities. Every other
+  capability add stays rejected, so `kubectl debug` with the default profile
+  on Kubernetes v1.39+ (which adds `SYS_PTRACE`) works with
+  `--allow-capability SYS_PTRACE`. Names are case-insensitive and the `CAP_`
+  prefix is optional.
 
 ### Changed
 

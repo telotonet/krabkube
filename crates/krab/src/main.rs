@@ -19,7 +19,7 @@ fn usage() -> ! {
          \x20            [--store-sync immediate|eventual] [--volume-root PATH] [--network NAME]\n\
          \x20            [--node-name NAME] [--insecure-http] [--no-controllers] [--service-aliases]\n\
          \x20            [--encryption-key-file PATH]\n\
-         \x20            [--allow-host-path PATH]... [--runtime docker|native]\n\
+         \x20            [--allow-host-path PATH]... [--allow-capability NAME]... [--runtime docker|native]\n\
          \x20            [--youki PATH] [--native-root DIR] [--native-seccomp-profile FILE] [--native-hostnet]\n\
          \x20            [--native-bridge NAME] [--native-subnet CIDR] [--native-pod6-cidr CIDR] [--native-svc6-cidr CIDR] [--native-allow-cidr CIDR]...\n\
          \x20  krab agent --kubeconfig FILE --node-name NAME [--runtime docker|native] [--node-ip IP]\n\
@@ -57,6 +57,11 @@ fn next_val(rest: &mut Vec<String>, name: &str) -> String {
         std::process::exit(2);
     }
     rest.remove(0)
+}
+
+fn norm_cap(v: &str) -> String {
+    let cap = v.to_ascii_uppercase();
+    cap.strip_prefix("CAP_").unwrap_or(&cap).to_string()
 }
 
 fn data_dir(cli: Option<String>) -> PathBuf {
@@ -310,10 +315,7 @@ fn agent(args: &[String]) {
             "--allow-privileged" => allow_privileged = true,
             "--allow-probe-host" => allow_probe_host = true,
             "--network-policy" => network_policy = true,
-            "--allow-capability" => {
-                let cap = next_val(&mut rest, &name).to_ascii_uppercase();
-                allow_caps.push(cap.strip_prefix("CAP_").unwrap_or(&cap).to_string());
-            }
+            "--allow-capability" => allow_caps.push(norm_cap(&next_val(&mut rest, &name))),
             "--cpu-cfs-quota-period" => {
                 let ms = next_val(&mut rest, &name);
                 let period_us = ms
@@ -619,6 +621,7 @@ fn serve(args: &[String]) {
     let mut no_controllers = false;
     let mut service_aliases = false;
     let mut allow_host: Vec<PathBuf> = Vec::new();
+    let mut allow_caps: Vec<String> = Vec::new();
     let mut runtime = "docker".to_string();
     let mut youki = "youki".to_string();
     let mut native_root: Option<String> = None;
@@ -676,6 +679,7 @@ fn serve(args: &[String]) {
                     Err(e) => fail(&d, e),
                 }
             }
+            "--allow-capability" => allow_caps.push(norm_cap(&next_val(&mut rest, &name))),
             other => {
                 eprintln!("unknown flag {other}");
                 std::process::exit(2);
@@ -704,6 +708,7 @@ fn serve(args: &[String]) {
         std::process::exit(2);
     }
     cfg.allow_host_paths = Arc::new(allow_host.clone());
+    cfg.allow_caps = Arc::new(allow_caps.clone());
     let dir = data_dir(data);
     private_dir(&dir);
     let mode = match SyncMode::from_str(&store_sync) {
@@ -745,6 +750,7 @@ fn serve(args: &[String]) {
         no_controllers,
         service_aliases,
         allow_host,
+        allow_caps,
     };
     match runtime.as_str() {
         "docker" => launch(Docker::new(sock), opts),
@@ -798,6 +804,7 @@ struct ServeOpts {
     no_controllers: bool,
     service_aliases: bool,
     allow_host: Vec<PathBuf>,
+    allow_caps: Vec<String>,
 }
 
 fn launch<R: Runtime + Clone>(docker: R, o: ServeOpts) {
@@ -813,6 +820,7 @@ fn launch<R: Runtime + Clone>(docker: R, o: ServeOpts) {
         no_controllers,
         service_aliases,
         allow_host,
+        allow_caps,
     } = o;
     let bind_addr = cfg.listen.clone();
     let tls_pki = if insecure {
@@ -849,6 +857,7 @@ fn launch<R: Runtime + Clone>(docker: R, o: ServeOpts) {
                     no_controllers,
                     service_aliases,
                     allow_host,
+                    allow_caps,
                 );
                 krab_api::serve(app, bind().await).await
             })
@@ -881,6 +890,7 @@ fn launch<R: Runtime + Clone>(docker: R, o: ServeOpts) {
                     no_controllers,
                     service_aliases,
                     allow_host,
+                    allow_caps,
                 );
                 krab_api::serve_tls(app, bind().await, p).await
             })
@@ -899,6 +909,7 @@ fn start_controllers<R: Runtime>(
     no_controllers: bool,
     service_aliases: bool,
     allow_host: Vec<PathBuf>,
+    allow_caps: Vec<String>,
 ) {
     if no_controllers {
         return;
@@ -912,6 +923,7 @@ fn start_controllers<R: Runtime>(
         kcfg.network = v;
     }
     kcfg.allow_host_paths = allow_host;
+    kcfg.allow_caps = allow_caps;
     kcfg.service_aliases = service_aliases;
     tokio::spawn(krab_controllers::run_with(store, Arc::new(docker), kcfg));
 }

@@ -445,7 +445,7 @@ fn check_containers(
     }
 }
 
-pub fn admit(kind: &str, o: &Value, allow: &[PathBuf]) -> Option<String> {
+pub fn admit(kind: &str, o: &Value, allow: &[PathBuf], allow_caps: &[String]) -> Option<String> {
     let spec = match kind {
         "Pod" => o.get("spec"),
         "Deployment" | "ReplicaSet" => o.pointer("/spec/template/spec"),
@@ -467,12 +467,20 @@ pub fn admit(kind: &str, o: &Value, allow: &[PathBuf]) -> Option<String> {
             if sc["privileged"].as_bool() == Some(true) {
                 return Some("privileged containers are not allowed".into());
             }
-            if sc
+            for cap in sc
                 .pointer("/capabilities/add")
                 .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
+                .into_iter()
+                .flatten()
             {
-                return Some("adding capabilities is not allowed".into());
+                let raw = cap.as_str().unwrap_or_default().to_ascii_uppercase();
+                let n = raw.strip_prefix("CAP_").unwrap_or(&raw);
+                if !allow_caps.iter().any(|a| a == n) {
+                    return Some(format!(
+                        "adding capability {n} is not allowed on this node: \
+                         start krab serve with --allow-capability {n}"
+                    ));
+                }
             }
         }
     }
@@ -706,6 +714,32 @@ mod tests {
         );
         let pod = json!({"spec": {"containers": [{"name": "c-1", "image": "x"}]}});
         assert!(validate("Pod", &pod).is_empty());
+    }
+
+    #[test]
+    fn admit_capability_allow_list() {
+        let caps = ["SYS_PTRACE".to_string()];
+        let pod_with = |add: Value| {
+            json!({"spec": {"containers": [{"name": "c", "image": "x",
+                "securityContext": {"capabilities": {"add": add}}}]}})
+        };
+        assert!(admit("Pod", &pod_with(json!([])), &[], &caps).is_none());
+        assert!(admit("Pod", &pod_with(json!(["sys_ptrace"])), &[], &caps).is_none());
+        assert!(admit("Pod", &pod_with(json!(["CAP_SYS_PTRACE"])), &[], &caps).is_none());
+        let err = admit("Pod", &pod_with(json!(["SYS_ADMIN"])), &[], &caps).unwrap();
+        assert!(
+            err.contains("SYS_ADMIN") && err.contains("--allow-capability"),
+            "{err}"
+        );
+        assert!(admit("Pod", &pod_with(json!(["SYS_PTRACE"])), &[], &[]).is_some());
+        let eph = json!({"spec": {"containers": [{"name": "c", "image": "x"}],
+            "ephemeralContainers": [{"name": "d", "image": "y",
+                "securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}]}});
+        assert!(admit("Pod", &eph, &[], &caps).is_some());
+        let deployment = json!({"spec": {"template": {"spec": {"containers": [
+            {"name": "c", "image": "x",
+                "securityContext": {"capabilities": {"add": ["NET_RAW"]}}}]}}}});
+        assert!(admit("Deployment", &deployment, &[], &caps).is_some());
     }
 
     #[test]

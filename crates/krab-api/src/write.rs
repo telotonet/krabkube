@@ -44,6 +44,7 @@ pub struct Opts {
     pub force: bool,
     pub propagation: Option<String>,
     pub allow_host: Arc<Vec<PathBuf>>,
+    pub allow_caps: Arc<Vec<String>>,
     pub svc6: Option<Arc<Svc6>>,
 }
 
@@ -109,7 +110,7 @@ fn keep_reserved(m: &mut serde_json::Map<String, Value>, old: Option<&Value>) {
 }
 
 fn admit(def: &ResDef, name: &str, o: &Value, opts: &Opts) -> Result<(), ApiError> {
-    match defaults::admit(def.kind, o, &opts.allow_host) {
+    match defaults::admit(def.kind, o, &opts.allow_host, &opts.allow_caps) {
         Some(msg) => Err(status::forbidden(def, name, &msg)),
         None => Ok(()),
     }

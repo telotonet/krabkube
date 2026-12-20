@@ -67,6 +67,23 @@ async fn start_with(fake: Fake, allow: Vec<PathBuf>, auth: Option<Authn>) -> Soc
     addr
 }
 
+async fn start_with_caps(caps: Vec<String>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = Config {
+        listen: addr.to_string(),
+        poll_interval: Duration::from_millis(50),
+        allow_caps: Arc::new(caps),
+        ..Default::default()
+    };
+    let store = new_store(&cfg);
+    tokio::spawn(serve(
+        App::with_auth(cfg, Fake::default(), store, None),
+        listener,
+    ));
+    addr
+}
+
 async fn start() -> SocketAddr {
     start_with(Fake::default(), Vec::new(), None).await
 }
@@ -285,6 +302,65 @@ async fn admission_rejects_host_access() {
     .await;
     assert_eq!(code, 403);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn admission_allows_only_listed_capabilities() {
+    let addr = start_with_caps(vec!["SYS_PTRACE".into()]).await;
+    let pods = "/api/v1/namespaces/default/pods";
+    let with_caps =
+        |list: Value| nginx(json!({"securityContext": {"capabilities": {"add": list}}}));
+    assert_eq!(
+        call(
+            addr,
+            "POST",
+            pods,
+            J,
+            &pod(
+                "ptrace",
+                json!({"containers": [with_caps(json!(["cap_sys_ptrace"]))]})
+            )
+        )
+        .await
+        .0,
+        201
+    );
+    let (code, v) = call(
+        addr,
+        "POST",
+        pods,
+        J,
+        &pod(
+            "admin",
+            json!({"containers": [with_caps(json!(["SYS_ADMIN"]))]}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (code, v["reason"].as_str()),
+        (403, Some("Forbidden")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("SYS_ADMIN") && m.contains("--allow-capability")),
+        "{v}"
+    );
+    let eph = pod(
+        "eph",
+        json!({"containers": [nginx(json!({}))], "ephemeralContainers": [nginx(json!({
+            "name": "dbg",
+            "targetContainerName": "c",
+            "securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}
+        }))]}),
+    );
+    let (code, v) = call(addr, "POST", pods, J, &eph).await;
+    assert_eq!(
+        (code, v["reason"].as_str()),
+        (403, Some("Forbidden")),
+        "{v}"
+    );
 }
 
 #[tokio::test]
