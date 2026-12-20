@@ -498,6 +498,17 @@ For authenticated pulls, use a registry with Basic authentication or a Bearer
 issuer on the same HTTPS host and port. Docker Hub also supports its separate
 issuer at `https://auth.docker.io/token`.
 
+A pull connects the worker to the host and port the image reference names over
+HTTPS and reports a failure in the container's `ErrImagePull` waiting message
+and the `Failed` event as the connection answered it: refused, timed out, a TLS
+error, or an authentication rejection from the registry. That is the feedback
+kubelet and containerd give for the same failures, and it means anyone allowed
+to create Pods can make the worker open a connection to an arbitrary address
+and read how it ended; treat permission to create Pods as able to probe
+networks reachable from the node. The pull trust store is read once and
+`SSL_CERT_FILE` replaces the system roots, the override the Go runtimes honor
+too; controlling that environment already means root on the node.
+
 ## Experimental CSI filesystem claims
 
 Build on Linux with `cargo build --locked --release -p krabkube --features csi`.
