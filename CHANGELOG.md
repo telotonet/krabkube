@@ -107,6 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The README and the agent docs no longer list `kubectl attach` as
+  supported: the streaming endpoints answer `attach` with a `NotImplemented`
+  failure on the error channel, as they always did. Use `kubectl exec`.
 - The agent's kubelet API answers `HEAD` on `/metrics`, `/metrics/resource`,
   `/metrics/cadvisor`, `/configz`, `/stats/summary` and `/pods` with
   `200` and no body, as kubelet does, instead of `404`.
