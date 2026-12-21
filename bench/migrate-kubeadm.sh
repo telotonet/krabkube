@@ -712,6 +712,35 @@ EOS
   check_firewall_rule ip6tables
   echo "Passed automatic rollback with a failed IPv4 firewall cleanup read"
 
+  docker exec "$W" iptables -A KUBE-KEEP-TEST -p tcp --dport 12349 -j DROP
+  docker exec "$W" sh -ec 'mkdir -p /etc/krab/migrate && iptables-save > /etc/krab/migrate/iptables.v4'
+  docker exec "$W" iptables -D KUBE-KEEP-TEST -p tcp --dport 12349 -j DROP
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/iptables-save && chmod +x /opt/migrate-preflight/iptables-save' <<'EOS'
+#!/bin/sh
+exit 1
+EOS
+  if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh -ec '
+    export PATH=/opt/migrate-preflight:$PATH
+    [ "$(command -v iptables-save)" = /opt/migrate-preflight/iptables-save ]
+    exec sh /opt/deploy/migrate.sh "$@"
+  ' sh "${AA[@]}" 2>&1) ||
+      [[ "$out" != *"could not save IPv4 firewall rules"* || "$out" != *"kubelet restored"* ||
+         "$out" == *"starting krab"* ]]; then
+    printf 'Expected migration to roll back on a failed IPv4 snapshot save, got:\n%s\n' "$out" >&2
+    exit 1
+  fi
+  docker exec "$W" rm /opt/migrate-preflight/iptables-save
+  docker exec "$W" test ! -e /etc/krab/join-token
+  docker exec "$W" test ! -e /etc/krab/migrate/iptables/iptables.v4
+  wait_until docker exec "$W" systemctl is-active --quiet kubelet
+  docker exec "$W" systemctl is-active --quiet containerd
+  docker exec "$W" iptables -C KUBE-KEEP-TEST -p tcp --dport 12349 -j DROP
+  check_firewall_rule iptables
+  check_firewall_rule ip6tables
+  docker exec "$W" rm /etc/krab/migrate/iptables.v4
+  docker exec "$W" iptables -D KUBE-KEEP-TEST -p tcp --dport 12349 -j DROP
+  echo "Passed rollback importing the operator firewall backup after a failed IPv4 snapshot save"
+
   docker exec -i "$W" sh -c \
     'mkdir -p /etc/systemd/system/kubelet.service.d && cat > /etc/systemd/system/kubelet.service.d/99-stop-hang.conf && systemctl daemon-reload' <<'EOS'
 [Service]

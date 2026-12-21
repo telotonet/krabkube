@@ -194,17 +194,29 @@ stop_krab() {
 
 restore_kubelet() {
     stop_krab
-    if [ ! -d "$SNAPSHOT" ] && [ ! -d "$SNAPSHOT.new" ] &&
-        ! systemctl is-active --quiet kubelet &&
-        ! systemctl is-enabled --quiet kubelet; then
-        stage_snapshot "$SNAPSHOT.import"
-        if [ -f "$STATE/iptables.v4" ]; then
+    if ! systemctl is-active --quiet kubelet &&
+        ! systemctl is-enabled --quiet kubelet &&
+        [ ! -f "$SNAPSHOT/iptables.v4" ] && [ ! -f "$SNAPSHOT/iptables.v6" ]; then
+        for f in iptables.v4 iptables.v6; do
+            if [ -f "$SNAPSHOT.new/$f" ]; then
+                if [ -s "$SNAPSHOT.new/$f" ]; then
+                    mkdir -p "$SNAPSHOT"
+                    mv -f "$SNAPSHOT.new/$f" "$SNAPSHOT/$f" ||
+                        die "could not publish the staged firewall snapshot, retry with --rollback"
+                else
+                    rm -f "$SNAPSHOT.new/$f"
+                fi
+            fi
+        done
+        if [ ! -f "$SNAPSHOT/iptables.v4" ] && [ ! -f "$SNAPSHOT/iptables.v6" ] &&
+            [ -f "$STATE/iptables.v4" ]; then
+            stage_snapshot "$SNAPSHOT.import"
             cp "$STATE/iptables.v4" "$SNAPSHOT.import/iptables.v4"
             if [ -f "$STATE/iptables.v6" ] && [ ! "$STATE/iptables.v6" -ot "$STATE/iptables.v4" ]; then
                 cp "$STATE/iptables.v6" "$SNAPSHOT.import/iptables.v6"
             fi
+            mv -T "$SNAPSHOT.import" "$SNAPSHOT"
         fi
-        mv -T "$SNAPSHOT.import" "$SNAPSHOT"
     fi
     restore_failed=
     restore_table iptables-restore "$SNAPSHOT/iptables.v4" || restore_failed=1
