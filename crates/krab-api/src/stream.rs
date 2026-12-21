@@ -392,6 +392,9 @@ async fn exec<R: Runtime>(
     let Some(mut got) = collect(need, &mut accept, &mut dead, &sess).await else {
         return;
     };
+    // exec reads no more streams: release queued unaccepted Incomings so
+    // their buffered data goes now instead of with the session.
+    while accept.try_recv().is_ok() {}
     let err_id = got.get("error").map(|(id, _)| *id);
     let stdin_s = got.remove("stdin");
     let stdout_s = got.remove("stdout");
@@ -519,6 +522,10 @@ async fn exec<R: Runtime>(
         tokio::select! {
             v = fin_rx.recv() => if v.is_none() { break },
             _ = dead.recv() => return,
+            inc = accept.recv() => match inc {
+                Some(_) => {},
+                None => return,
+            },
         }
     }
 

@@ -107,6 +107,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The agent caps SPDY stream data buffered for unread streams at 64 MiB per
+  exec or port-forward session: frames past the cap reset the offending
+  stream instead of buffering, a stream whose reader stalls is dropped after
+  30 seconds, and unaccepted streams left over by session setup are released
+  right away. A client with exec rights can no longer inflate the agent heap
+  by roughly 2 GiB in one session.
 - The README and the agent docs no longer list `kubectl attach` as
   supported: the streaming endpoints answer `attach` with a `NotImplemented`
   failure on the error channel, as they always did. Use `kubectl exec`.

@@ -3,6 +3,8 @@ use flate2::Decompress;
 use flate2::FlushDecompress;
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
@@ -28,6 +30,52 @@ const ACCEPT_CHAN: usize = 16;
 const OUT_CHAN: usize = 64;
 const IDLE: Duration = Duration::from_secs(4 * 3600);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const SESSION_BUFFER_MAX: usize = 64 << 20;
+
+/// Bytes currently buffered for not-yet-read stream data in one session.
+/// Every buffered frame holds a [`BufferGuard`] that releases its share when
+/// the frame is dropped or consumed, so the session total cannot exceed
+/// [`SESSION_BUFFER_MAX`] no matter how many streams the peer opens.
+#[derive(Clone)]
+struct SessionBuffer(Arc<AtomicUsize>);
+
+impl SessionBuffer {
+    fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn reserve(&self, len: usize) -> Option<BufferGuard> {
+        let shared = self.0.clone();
+        let prev = shared.fetch_add(len, Ordering::Relaxed);
+        if prev.saturating_add(len) > SESSION_BUFFER_MAX {
+            shared.fetch_sub(len, Ordering::Relaxed);
+            return None;
+        }
+        Some(BufferGuard { shared, len })
+    }
+
+    fn empty(&self) -> BufferGuard {
+        BufferGuard {
+            shared: self.0.clone(),
+            len: 0,
+        }
+    }
+}
+
+/// Credits [`SESSION_BUFFER_MAX`] back to the session when the buffered frame
+/// it travels with is consumed or dropped.
+pub struct BufferGuard {
+    shared: Arc<AtomicUsize>,
+    len: usize,
+}
+
+impl Drop for BufferGuard {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            self.shared.fetch_sub(self.len, Ordering::Relaxed);
+        }
+    }
+}
 
 fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
@@ -196,7 +244,7 @@ enum Frame {
 pub struct Incoming {
     pub id: u32,
     pub headers: Vec<(String, String)>,
-    pub data: mpsc::Receiver<(Bytes, bool)>,
+    pub data: mpsc::Receiver<(Bytes, bool, BufferGuard)>,
 }
 
 impl Incoming {
@@ -277,11 +325,12 @@ async fn read_task<S>(
     out: mpsc::Sender<Frame>,
     accept: mpsc::Sender<Incoming>,
     dead: mpsc::Sender<()>,
+    buffer: SessionBuffer,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut dec = HeaderDecoder::new();
-    let mut streams: HashMap<u32, mpsc::Sender<(Bytes, bool)>> = HashMap::new();
+    let mut streams: HashMap<u32, mpsc::Sender<(Bytes, bool, BufferGuard)>> = HashMap::new();
     let mut next_id = 1u32;
     loop {
         let mut head = [0u8; 8];
@@ -309,12 +358,25 @@ async fn read_task<S>(
         if !ctrl {
             let id = w0 & 0x7fff_ffff;
             if let Some(tx) = streams.get(&id).cloned() {
-                let gone = !payload.is_empty()
-                    && !matches!(
-                        timeout(IDLE, tx.send((Bytes::from(payload), fin))).await,
+                if !payload.is_empty() {
+                    let Some(guard) = buffer.reserve(payload.len()) else {
+                        if timeout(FRAME_TIMEOUT, out.send(Frame::Rst { id }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        streams.remove(&id);
+                        continue;
+                    };
+                    let gone = !matches!(
+                        timeout(FRAME_TIMEOUT, tx.send((Bytes::from(payload), fin, guard))).await,
                         Ok(Ok(()))
                     );
-                if gone || fin {
+                    if gone || fin {
+                        streams.remove(&id);
+                    }
+                } else if fin {
                     streams.remove(&id);
                 }
             }
@@ -352,7 +414,7 @@ async fn read_task<S>(
                     Err(TrySendError::Closed(_)) => break,
                 }
                 if fin {
-                    let _ = tx.try_send((Bytes::new(), true));
+                    let _ = tx.try_send((Bytes::new(), true, buffer.empty()));
                 } else if !uni {
                     streams.insert(id, tx);
                 }
@@ -362,7 +424,7 @@ async fn read_task<S>(
                     break;
                 }
                 if fin && let Some(tx) = streams.remove(&(word(0) & 0x7fff_ffff)) {
-                    let _ = tx.try_send((Bytes::new(), true));
+                    let _ = tx.try_send((Bytes::new(), true, buffer.empty()));
                 }
             }
             TYPE_RST_STREAM => {
@@ -395,7 +457,13 @@ impl Session {
         let (acc_tx, acc_rx) = mpsc::channel(ACCEPT_CHAN);
         let (dead_tx, dead_rx) = mpsc::channel(1);
         tokio::spawn(write_task(w, rx));
-        tokio::spawn(read_task(r, tx.clone(), acc_tx, dead_tx));
+        tokio::spawn(read_task(
+            r,
+            tx.clone(),
+            acc_tx,
+            dead_tx,
+            SessionBuffer::new(),
+        ));
         (Session { tx }, acc_rx, dead_rx)
     }
 
@@ -444,13 +512,13 @@ impl Session {
 }
 
 pub struct DataReader {
-    rx: mpsc::Receiver<(Bytes, bool)>,
+    rx: mpsc::Receiver<(Bytes, bool, BufferGuard)>,
     buf: BytesMut,
     eof: bool,
 }
 
 impl DataReader {
-    pub fn new(rx: mpsc::Receiver<(Bytes, bool)>) -> Self {
+    pub fn new(rx: mpsc::Receiver<(Bytes, bool, BufferGuard)>) -> Self {
         Self {
             rx,
             buf: BytesMut::new(),
@@ -467,7 +535,7 @@ impl DataReader {
             return Ok(());
         }
         match self.rx.recv().await {
-            Some((b, fin)) => {
+            Some((b, fin, _guard)) => {
                 self.buf.put_slice(&b);
                 if fin {
                     self.eof = true;
@@ -592,6 +660,109 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(w0 & 0x1fff, TYPE_RST_STREAM as u32);
+    }
+
+    async fn syn_stream<CW>(cw: &mut CW, enc: &mut HeaderEncoder, id: u32)
+    where
+        CW: AsyncWriteExt + Unpin,
+    {
+        let hdr = enc.encode(&encode_block(&[("streamtype", "data")]));
+        let mut f = Vec::new();
+        ctrl(&mut f, TYPE_SYN_STREAM, 0, 10 + hdr.len());
+        f.extend(id.to_be_bytes());
+        f.extend(0u32.to_be_bytes());
+        f.extend([0u8; 2]);
+        f.extend(hdr);
+        cw.write_all(&f).await.unwrap();
+    }
+
+    async fn data_frame<CW>(cw: &mut CW, id: u32, payload: &[u8])
+    where
+        CW: AsyncWriteExt + Unpin,
+    {
+        let mut f = Vec::with_capacity(8 + payload.len());
+        f.extend(id.to_be_bytes());
+        f.extend((payload.len() as u32).to_be_bytes());
+        f.extend_from_slice(payload);
+        cw.write_all(&f).await.unwrap();
+    }
+
+    async fn read_frame_id<CR>(cr: &mut CR, budget: Duration) -> u32
+    where
+        CR: AsyncReadExt + Unpin,
+    {
+        let w0 = timeout(budget, cr.read_u32()).await.unwrap().unwrap();
+        assert_eq!(w0 & 0x8000_0000, 0x8000_0000);
+        assert_eq!(w0 & 0x1fff, TYPE_RST_STREAM as u32);
+        let w1 = cr.read_u32().await.unwrap();
+        let mut p = vec![0u8; (w1 & 0x00ff_ffff) as usize];
+        cr.read_exact(&mut p).await.unwrap();
+        u32::from_be_bytes([p[0], p[1], p[2], p[3]])
+    }
+
+    #[tokio::test]
+    async fn session_watermark_resets_overflowing_streams() {
+        let (a, b) = duplex(1 << 20);
+        let (_sess, _accept, mut dead) = Session::new(b);
+        let (mut cr, mut cw) = tokio::io::split(a);
+        let mut enc = HeaderEncoder { started: false };
+        for id in [1, 3, 5] {
+            syn_stream(&mut cw, &mut enc, id).await;
+        }
+        let block = vec![7u8; MAX_DATA];
+        for id in [1, 3] {
+            for _ in 0..DATA_CHAN {
+                data_frame(&mut cw, id, &block).await;
+            }
+        }
+        data_frame(&mut cw, 5, &block).await;
+        assert_eq!(read_frame_id(&mut cr, Duration::from_secs(10)).await, 5);
+        assert!(
+            timeout(Duration::from_millis(300), dead.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn consumed_data_releases_session_buffer() {
+        let (a, b) = duplex(1 << 20);
+        let (_sess, mut accept, mut dead) = Session::new(b);
+        let (mut cr, mut cw) = tokio::io::split(a);
+        let mut enc = HeaderEncoder { started: false };
+        for id in [1, 3, 5] {
+            syn_stream(&mut cw, &mut enc, id).await;
+        }
+        let block = vec![9u8; MAX_DATA];
+        for id in [1, 3] {
+            for _ in 0..DATA_CHAN {
+                data_frame(&mut cw, id, &block).await;
+            }
+        }
+        let inc = accept.recv().await.expect("stream accepted");
+        assert_eq!(inc.id, 1);
+        let mut dr = DataReader::new(inc.data);
+        for _ in 0..DATA_CHAN {
+            dr.fill().await.unwrap();
+            assert_eq!(dr.take(usize::MAX).len(), MAX_DATA);
+        }
+        let _held = accept.recv().await.expect("stream accepted");
+        data_frame(&mut cw, 5, &block).await;
+        let inc = accept.recv().await.expect("stream accepted");
+        assert_eq!(inc.id, 5);
+        let mut dr = DataReader::new(inc.data);
+        dr.fill().await.unwrap();
+        assert_eq!(&dr.take(usize::MAX)[..], &block[..]);
+        assert!(
+            timeout(Duration::from_millis(300), cr.read_u32())
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_millis(100), dead.recv())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
