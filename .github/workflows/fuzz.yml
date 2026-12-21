@@ -6,6 +6,9 @@ on:
   pull_request:
     paths:
       - crates/krab-dns/**
+      - crates/krab-api/src/patch.rs
+      - crates/krab-api/src/spdy.rs
+      - crates/krab-api/src/spdy_dict.rs
       - fuzz/**
       - .github/workflows/fuzz.yml
 jobs:
@@ -20,6 +23,7 @@ jobs:
       - run: cargo fuzz run parse_query -- -max_total_time=120 -max_len=1024
       - run: cargo fuzz run reverse_name_query -- -max_total_time=60
       - run: cargo fuzz run patch_apply -- -max_total_time=180 -max_len=4096
+      - run: cargo fuzz run spdy_headers -- -max_total_time=120 -max_len=70000
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

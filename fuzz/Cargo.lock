@@ -484,6 +484,7 @@ dependencies = [
  "krab-runtime",
  "krab-store",
  "krab-tls",
+ "libc",
  "serde",
  "serde_json",
  "sha1",

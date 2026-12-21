@@ -86,6 +86,12 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+/// Adler-32 digest of the header dictionary, the id a client echoes in its
+/// zlib preamble.
+pub fn header_dict_id() -> u32 {
+    adler32(SPDY_DICT)
+}
+
 fn encode_block(pairs: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(pairs.len() as u32).to_be_bytes());
@@ -160,9 +166,17 @@ impl HeaderEncoder {
     }
 }
 
-struct HeaderDecoder {
+/// One direction of the SPDY header stream, shared by the session and the
+/// `spdy_headers` fuzz target.
+pub struct HeaderDecoder {
     dec: Decompress,
     started: bool,
+}
+
+impl Default for HeaderDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn inflate(dec: &mut Decompress, input: &[u8], limit: usize) -> io::Result<Vec<u8>> {
@@ -190,14 +204,14 @@ fn inflate(dec: &mut Decompress, input: &[u8], limit: usize) -> io::Result<Vec<u
 }
 
 impl HeaderDecoder {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             dec: Decompress::new(false),
             started: false,
         }
     }
 
-    fn decode(&mut self, payload: &[u8]) -> io::Result<Vec<(String, String)>> {
+    pub fn decode(&mut self, payload: &[u8]) -> io::Result<Vec<(String, String)>> {
         let mut p = payload;
         if !self.started {
             if p.len() < 6 || p[0] & 0x0f != 8 || (p[1] >> 5) & 1 != 1 {

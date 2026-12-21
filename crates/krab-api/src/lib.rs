@@ -18,6 +18,11 @@ mod table;
 mod util;
 mod write;
 
+#[doc(hidden)]
+pub mod fuzz_hooks {
+    pub use crate::spdy::{HeaderDecoder, header_dict_id};
+}
+
 pub use body::Body;
 use bytes::Bytes;
 use http_body_util::BodyExt;

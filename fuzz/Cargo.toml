@@ -32,3 +32,9 @@ name = "patch_apply"
 path = "fuzz_targets/patch_apply.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "spdy_headers"
+path = "fuzz_targets/spdy_headers.rs"
+test = false
+doc = false
