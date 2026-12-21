@@ -1506,6 +1506,36 @@ covers the combined changes since v0.2.10 in one run order.
 
 [Paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50637980077)
 
+## Main versus v0.2.10 after T565 and T567 (2026-12-22)
+
+One QEMU runner measured the standard x86_64 musl build of v0.2.10
+(`8aff8e8`) first and main (`9f9aa0f`) second, using the same
+digest-pinned BusyBox image. Main added the SPDY session buffer
+watermark (T565) and TCP keepalive on accept (T567) since the previous
+pair. Both workers kept their agent PID throughout 48 rollouts and
+finished with 20 Ready Pods and zero container restarts.
+
+| Measurement | v0.2.10 | Main |
+|---|---:|---:|
+| Idle VmRSS | 7108 KiB | 6844 KiB |
+| VmRSS with 20 Pods before churn | 9704 KiB | 9352 KiB |
+| Settled VmRSS range during churn | 11132–12216 KiB | 11100–11648 KiB |
+| Maximum VmHWM | 13192 KiB | 12880 KiB |
+| VmRSS after churn | 12104 KiB | 11408 KiB |
+| RssAnon after churn | 5772 KiB | 5456 KiB |
+| RssFile after churn | 6332 KiB | 5952 KiB |
+| Settled VmRSS slope over rollouts 5–48 | 15.0 KiB/rollout | 7.3 KiB/rollout |
+
+Both workers passed the 15360 KiB settled peak and 40 KiB/rollout slope
+budgets. In this pair, main reduced peak settled VmRSS by 568 KiB,
+VmHWM by 312 KiB, and final VmRSS by 696 KiB (316 KiB anonymous,
+380 KiB file-backed). The v0.2.10 side drifted between runs (slope
+15.0 now against 12.4 in the 430c67b pair, peak 12216 against 12280),
+so same-run paired comparisons remain the valid unit. The two
+agent-runtime changes since the previous pair caused no RSS regression.
+
+[Paired QEMU run and smaps artifacts](https://github.com/telotonet/krabkube/actions/runs/50875164626)
+
 ## Not comparable
 
 The k3s process figures include containerd and kube-proxy, the krab agent RSS excludes the per-container youki shim (small, about 0.4 MiB each) and the containers. Use the whole-node table for a like-for-like comparison.
