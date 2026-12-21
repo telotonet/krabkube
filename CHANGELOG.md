@@ -67,13 +67,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller mirrors each Service's `Endpoints` into slices of at most 100
   endpoints per address family and port set, labelled
   `kubernetes.io/service-name` and
-  `endpointslice.kubernetes.io/managed-by=endpointslice-controller.k8s.io`;
-  an `Endpoints` object carrying the
-  `endpointslice.kubernetes.io/skip-mirror=true` label, an `Endpoints` used
-  for leader election (annotated `control-plane.alpha.kubernetes.io/leader`,
-  as upstream keeps those out of service endpoints), and slices managed by
-  others stay untouched. The agent's service proxy and cluster DNS pointed at
-  native serve now build DNAT and DNS records instead of retrying a 404.
+  `endpointslice.kubernetes.io/managed-by=endpointslice-controller.k8s.io`.
+  Mirrored endpoints carry `hostname`, `nodeName` and `targetRef`, mirrored
+  ports keep only `name`, `port`, `protocol` and `appProtocol` (as upstream
+  drops `hostPort`), and slice names carry a deterministic 5-character
+  suffix from the same alphabet as upstream generated names. An `Endpoints`
+  object carrying the `endpointslice.kubernetes.io/skip-mirror=true` label,
+  an `Endpoints` used for leader election (annotated
+  `control-plane.alpha.kubernetes.io/leader`, as upstream keeps those out of
+  service endpoints), and slices without the `krab.io/managed-by` annotation
+  stay untouched: the controller never adopts or rewrites a slice another
+  owner holds. The agent's service proxy and cluster DNS pointed at native
+  serve now build DNAT and DNS records instead of retrying a 404.
 
 ### Changed
 

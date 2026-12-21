@@ -17,7 +17,7 @@ const MAX_ENDPOINTS_PER_SLICE: usize = 100;
 fn stable_suffix(seed: &str) -> String {
     let h = fnv32a(seed.as_bytes());
     let mut out = String::new();
-    for i in 0..4 {
+    for i in 0..5 {
         let idx = (h >> (i * 6)) % ALPHABET.len() as u32;
         out.push(ALPHABET[idx as usize] as char);
     }
@@ -40,14 +40,32 @@ fn endpoint(addr: &Value, ready: bool) -> Value {
     if let Some(node) = addr.get("nodeName") {
         e["nodeName"] = node.clone();
     }
+    if let Some(host) = addr["hostname"].as_str().filter(|h| !h.is_empty()) {
+        e["hostname"] = json!(host);
+    }
     e
+}
+
+fn mirror_port(port: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for field in ["name", "port", "protocol", "appProtocol"] {
+        if let Some(v) = port.get(field) {
+            out.insert(field.into(), v.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 pub fn slices_for(svc: &str, ep: &Value) -> Vec<Value> {
     let namespace = ns(ep);
     let mut groups: BTreeMap<(String, String), Vec<(Value, bool)>> = BTreeMap::new();
     for sub in ep["subsets"].as_array().into_iter().flatten() {
-        let ports: Vec<Value> = sub["ports"].as_array().cloned().unwrap_or_default();
+        let ports: Vec<Value> = sub["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(mirror_port)
+            .collect();
         let ports_json = serde_json::to_string(&ports).unwrap_or_default();
         for (field, ready) in [("addresses", true), ("notReadyAddresses", false)] {
             for addr in sub[field].as_array().into_iter().flatten() {
@@ -116,6 +134,9 @@ pub fn sync_all(store: &MemStore) {
             util::create(store, key, want.clone());
         } else {
             util::update(store, key, |cur| {
+                if !cur["metadata"]["annotations"][MANAGED].is_string() {
+                    return false;
+                }
                 let mut changed = false;
                 for field in ["addressType", "endpoints", "ports"] {
                     if cur[field] != want[field] {
@@ -397,5 +418,92 @@ mod tests {
         let slices = listed(&st);
         assert_eq!(slices.len(), 1);
         assert_eq!(slices[0].1["metadata"]["name"], "external-abc");
+    }
+
+    #[test]
+    fn mirror_carries_hostname_and_drops_unknown_port_fields() {
+        let st = MemStore::new(1 << 22, 256);
+        service(&st);
+        let mut named = addr("10.0.0.1", "a");
+        named["hostname"] = json!("alpha");
+        named["nodeName"] = json!("node-1");
+        let mut blank = addr("10.0.0.2", "b");
+        blank["hostname"] = json!("");
+        endpoints(
+            &st,
+            json!([{"addresses": [named, blank],
+                    "ports": [{"name": "http", "port": 8080, "protocol": "TCP",
+                               "appProtocol": "http2", "hostPort": 30080}]}]),
+        );
+        sync_all(&st);
+        let (key, sl) = listed(&st).remove(0);
+        assert_eq!(sl["endpoints"][0]["hostname"], "alpha");
+        assert_eq!(sl["endpoints"][0]["nodeName"], "node-1");
+        assert!(sl["endpoints"][1].get("hostname").is_none());
+        assert_eq!(
+            sl["ports"][0],
+            json!({"name": "http", "port": 8080, "protocol": "TCP", "appProtocol": "http2"})
+        );
+        let suffix = key
+            .strip_prefix("endpointslices/default/web-")
+            .expect("slice key")
+            .to_string();
+        assert_eq!(suffix.len(), 5);
+        assert!(suffix.bytes().all(|b| ALPHABET.contains(&b)));
+    }
+
+    #[test]
+    fn foreign_slice_keeps_a_contested_name_until_deleted() {
+        let st = MemStore::new(1 << 22, 256);
+        service(&st);
+        endpoints(
+            &st,
+            json!([{"addresses": [addr("10.0.0.1", "a")],
+                    "ports": [{"port": 8080, "protocol": "TCP"}]}]),
+        );
+        sync_all(&st);
+        let (key, ours) = listed(&st).remove(0);
+        let contested = ours["metadata"]["name"].as_str().unwrap().to_string();
+        util::delete(&st, &key);
+        util::create(
+            &st,
+            &key,
+            json!({"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+                "metadata": {"name": contested, "namespace": "default"},
+                "addressType": "IPv4",
+                "endpoints": [{"addresses": ["10.9.9.9"], "conditions": {"ready": true}}],
+                "ports": [{"port": 8080, "protocol": "TCP"}]}),
+        );
+        util::update(&st, "endpoints/default/web", |e| {
+            e["subsets"][0]["addresses"] = json!([addr("10.0.0.7", "z")]);
+            true
+        });
+        sync_all(&st);
+        let slices = listed(&st);
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].1["endpoints"][0]["addresses"][0], "10.9.9.9");
+        assert!(
+            slices[0].1["metadata"]["annotations"]
+                .get(MANAGED)
+                .is_none()
+        );
+        util::delete(&st, &key);
+        sync_all(&st);
+        let slices = listed(&st);
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].1["endpoints"][0]["addresses"][0], "10.0.0.7");
+        assert_eq!(
+            slices[0].1["metadata"]["annotations"][MANAGED],
+            "endpointslice-controller"
+        );
+    }
+
+    #[test]
+    fn suffixes_stay_unique_across_many_groups() {
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..1000 {
+            let ports = format!("[{{\"port\":{i},\"protocol\":\"TCP\"}}]");
+            assert!(seen.insert(slice_name("web", "default", "IPv4", &ports, i % 3)));
+        }
     }
 }
