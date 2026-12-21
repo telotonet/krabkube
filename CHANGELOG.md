@@ -112,6 +112,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `migrate.sh` rollback now picks the firewall source by files, not by
+  directories: a crash between staging and publishing the snapshot used to
+  leave an empty `iptables.new` that blocked the operator backup import and
+  `restore_kubelet` silently restored nothing. Non-empty staged files are now
+  published by the rollback, unusable empty ones are discarded, and the
+  `/etc/krab/migrate/iptables.v4` backup is imported whenever no usable
+  snapshot file exists.
 - `migrate.sh` no longer continues moving a kubeadm worker when kubelet could
   not be stopped: a `systemctl stop kubelet` failure aborts the migration into
   its automatic rollback, a stop systemd force-terminated after
