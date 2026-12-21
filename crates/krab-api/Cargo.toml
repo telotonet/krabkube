@@ -28,6 +28,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 sha1 = "0.10"
 base64 = "0.22"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { version = "0.30", features = ["connect"] }

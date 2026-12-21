@@ -112,6 +112,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Accepted API connections (agent kubelet API, `serve` HTTP and HTTPS) now
+  enable TCP keepalive with a 60-second idle time and 10-second probes: a
+  half-open `kubectl exec` or port-forward session is torn down in about two
+  minutes and releases its streaming seat, instead of holding one of the 64
+  seats for the full four-hour idle timeout.
 - The agent caps SPDY stream data buffered for unread streams at 64 MiB per
   exec or port-forward session: frames past the cap reset the offending
   stream instead of buffering, a stream whose reader stalls is dropped after

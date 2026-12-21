@@ -54,6 +54,54 @@ const MAX_CONNS: usize = 128;
 const MAX_CONNS_PER_IP: u32 = 64;
 const MAX_WATCH_SECS: u64 = 3600;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEPALIVE_IDLE_SECS: i32 = 60;
+const KEEPALIVE_INTERVAL_SECS: i32 = 10;
+const KEEPALIVE_PROBES: i32 = 6;
+
+#[cfg(unix)]
+fn setsockopt_int(
+    fd: libc::c_int,
+    level: libc::c_int,
+    opt: libc::c_int,
+    value: i32,
+) -> io::Result<()> {
+    let value = value as libc::c_int;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            &value as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn enable_tcp_keepalive(stream: &impl std::os::fd::AsFd) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_fd().as_raw_fd();
+        setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+        #[cfg(target_os = "macos")]
+        let idle_opt = libc::TCP_KEEPALIVE;
+        #[cfg(not(target_os = "macos"))]
+        let idle_opt = libc::TCP_KEEPIDLE;
+        setsockopt_int(fd, libc::IPPROTO_TCP, idle_opt, KEEPALIVE_IDLE_SECS)?;
+        setsockopt_int(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            KEEPALIVE_INTERVAL_SECS,
+        )?;
+        setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEPALIVE_PROBES)?;
+    }
+    Ok(())
+}
 
 pub struct Config {
     pub listen: String,
@@ -362,6 +410,9 @@ pub async fn serve<R: Runtime>(app: Arc<App<R>>, listener: TcpListener) -> io::R
                 continue;
             }
         };
+        if let Err(e) = enable_tcp_keepalive(&stream) {
+            eprintln!("krab-api: keepalive {addr}: {e}");
+        }
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
@@ -399,6 +450,9 @@ pub async fn serve_tls<R: Runtime>(
                 continue;
             }
         };
+        if let Err(e) = enable_tcp_keepalive(&stream) {
+            eprintln!("krab-api: keepalive {addr}: {e}");
+        }
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
@@ -1284,6 +1338,56 @@ fn prometheus<R: Runtime>(app: &Arc<App<R>>) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn getsockopt_int(fd: libc::c_int, level: libc::c_int, opt: libc::c_int) -> io::Result<i32> {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                opt,
+                &mut value as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(value as i32)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enable_tcp_keepalive_applies_all_options() {
+        use std::os::fd::{AsFd, AsRawFd};
+        use tokio::net::TcpStream;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            enable_tcp_keepalive(&stream).unwrap();
+            let fd = stream.as_fd().as_raw_fd();
+            #[cfg(target_os = "macos")]
+            let idle_opt = libc::TCP_KEEPALIVE;
+            #[cfg(not(target_os = "macos"))]
+            let idle_opt = libc::TCP_KEEPIDLE;
+            (
+                getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE).unwrap(),
+                getsockopt_int(fd, libc::IPPROTO_TCP, idle_opt).unwrap(),
+                getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL).unwrap(),
+                getsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT).unwrap(),
+            )
+        });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (on, idle, interval, probes) = accepted.await.unwrap();
+        drop(client);
+        assert_ne!(on, 0);
+        assert_eq!(idle, KEEPALIVE_IDLE_SECS);
+        assert_eq!(interval, KEEPALIVE_INTERVAL_SECS);
+        assert_eq!(probes, KEEPALIVE_PROBES);
+    }
 
     #[test]
     fn percent_decode_is_byte_safe() {

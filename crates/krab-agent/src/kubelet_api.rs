@@ -3,7 +3,7 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use krab_api::kubelet_bridge::{self, Op};
-use krab_api::{App, Body};
+use krab_api::{App, Body, enable_tcp_keepalive};
 use krab_controllers::util::{self, s};
 use krab_runtime::cgroup::container_usage;
 use krab_runtime::host::{FsStats, cpu_busy_ticks, fs_stats, meminfo};
@@ -907,6 +907,9 @@ pub async fn run<R: Runtime + Clone>(
                 continue;
             }
         };
+        if let Err(e) = enable_tcp_keepalive(&stream) {
+            eprintln!("krab-agent: kubelet api keepalive {addr}: {e}");
+        }
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
