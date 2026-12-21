@@ -400,7 +400,12 @@ printf '%s' "$token" > /etc/krab/join-token
 stage_snapshot "$SNAPSHOT.new"
 say "stopping kubelet and containerd"
 trap 'echo "migrate: failed, restoring kubelet" >&2; rm -f /etc/krab/join-token; restore_kubelet; [ -z "$restore_failed" ] || die "kubelet restored but firewall restoration is incomplete"; echo "migrate: kubelet restored" >&2' EXIT
-systemctl disable --now kubelet >/dev/null 2>&1
+systemctl stop kubelet >/dev/null ||
+    die "could not stop kubelet, see journalctl -u kubelet and retry with --rollback"
+if systemctl is-active --quiet kubelet; then
+    die "kubelet is still active, see journalctl -u kubelet and retry with --rollback"
+fi
+systemctl disable kubelet >/dev/null 2>&1
 
 iptables-save > "$SNAPSHOT.new/iptables.v4" || die "could not save IPv4 firewall rules"
 if command -v ip6tables-save >/dev/null 2>&1; then

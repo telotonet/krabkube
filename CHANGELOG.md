@@ -112,6 +112,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `migrate.sh` no longer continues moving a kubeadm worker when kubelet could
+  not be stopped: a `systemctl stop kubelet` failure aborts the migration into
+  its automatic rollback, and a post-check refuses to proceed while the unit
+  is still active. A stuck stop (a timed-out CNI teardown, say) used to let
+  the move print success while the old kubelet kept reporting `containerd://`
+  next to krab and kube-proxy brought the stripped firewall chains back.
 - Accepted API connections (agent kubelet API, `serve` HTTP and HTTPS) now
   enable TCP keepalive with a 60-second idle time and 10-second probes: a
   half-open `kubectl exec` or port-forward session is torn down in about two

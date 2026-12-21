@@ -712,11 +712,63 @@ EOS
   check_firewall_rule ip6tables
   echo "Passed automatic rollback with a failed IPv4 firewall cleanup read"
 
+  docker exec -i "$W" sh -c \
+    'mkdir -p /etc/systemd/system/kubelet.service.d && cat > /etc/systemd/system/kubelet.service.d/99-stop-hang.conf && systemctl daemon-reload' <<'EOS'
+[Service]
+ExecStop=/bin/sleep 600
+TimeoutStopSec=10
+EOS
+  if out=$(docker exec "$CP" kubeadm token create | docker exec -i "$W" sh /opt/deploy/migrate.sh "${AA[@]}" 2>&1); then
+    echo "migration with a kubelet stop that timed out succeeded" >&2
+    exit 1
+  fi
+  echo "$out"
+  grep -q 'could not stop kubelet' <<<"$out"
+  grep -q 'kubelet restored' <<<"$out"
+  [[ "$out" != *"starting krab"* ]]
+  docker exec "$W" test ! -e /etc/krab/join-token
+  docker exec "$W" rm -f /etc/systemd/system/kubelet.service.d/99-stop-hang.conf
+  docker exec "$W" systemctl daemon-reload
+  [[ $(runtime) == containerd://* ]]
+  wait_until docker exec "$W" systemctl is-active --quiet kubelet
+  docker exec "$W" systemctl is-active --quiet containerd
+  check_firewall_rule iptables
+  check_firewall_rule ip6tables
+  echo "Passed automatic rollback with a kubelet stop that timed out"
+
+  docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/systemctl && chmod +x /opt/migrate-preflight/systemctl' <<'EOS'
+#!/bin/sh
+if [ "$*" = "is-active --quiet kubelet" ]; then
+  printf 'active\n'
+  exit 0
+fi
+exec "$SYSTEMCTL_REAL" "$@"
+EOS
+  if out=$(echo abcdef.0123456789abcdef | docker exec -i "$W" sh -ec '
+    SYSTEMCTL_REAL=$(command -v systemctl)
+    export PATH=/opt/migrate-preflight:$PATH SYSTEMCTL_REAL
+    [ "$(command -v systemctl)" = /opt/migrate-preflight/systemctl ]
+    exec sh /opt/deploy/migrate.sh "$@"
+  ' sh "${AA[@]}" 2>&1) ||
+      [[ "$out" != *"kubelet is still active"* || "$out" != *"kubelet restored"* ||
+         "$out" == *"starting krab"* ]]; then
+    printf 'Expected migration to abort with kubelet still active after stop, got:\n%s\n' "$out" >&2
+    exit 1
+  fi
+  docker exec "$W" rm /opt/migrate-preflight/systemctl
+  docker exec "$W" test ! -e /etc/krab/join-token
+  [[ $(runtime) == containerd://* ]]
+  wait_until docker exec "$W" systemctl is-active --quiet kubelet
+  docker exec "$W" systemctl is-active --quiet containerd
+  check_firewall_rule iptables
+  check_firewall_rule ip6tables
+  echo "Passed automatic rollback with kubelet still active after stop"
+
   docker exec -i "$W" sh -c 'cat > /opt/migrate-preflight/systemctl && chmod +x /opt/migrate-preflight/systemctl' <<'EOS'
 #!/bin/sh
 set -e
 "$SYSTEMCTL_REAL" "$@"
-if [ "$*" = "disable --now kubelet" ]; then
+if [ "$*" = "stop kubelet" ]; then
   for fw in iptables ip6tables; do
     "$fw" -A KUBE-KEEP-TEST -p tcp --dport 12348 -j DROP
   done
