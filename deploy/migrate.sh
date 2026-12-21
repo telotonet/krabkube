@@ -400,8 +400,13 @@ printf '%s' "$token" > /etc/krab/join-token
 stage_snapshot "$SNAPSHOT.new"
 say "stopping kubelet and containerd"
 trap 'echo "migrate: failed, restoring kubelet" >&2; rm -f /etc/krab/join-token; restore_kubelet; [ -z "$restore_failed" ] || die "kubelet restored but firewall restoration is incomplete"; echo "migrate: kubelet restored" >&2' EXIT
+stop_result=$(systemctl show kubelet -p Result --value 2>/dev/null || true)
 systemctl stop kubelet >/dev/null ||
     die "could not stop kubelet, see journalctl -u kubelet and retry with --rollback"
+if [ "$(systemctl show kubelet -p Result --value 2>/dev/null || true)" = timeout ] &&
+    [ "$stop_result" != timeout ]; then
+    die "could not stop kubelet: systemd timed out stopping it, see journalctl -u kubelet and retry with --rollback"
+fi
 if systemctl is-active --quiet kubelet; then
     die "kubelet is still active, see journalctl -u kubelet and retry with --rollback"
 fi

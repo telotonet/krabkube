@@ -723,7 +723,7 @@ EOS
     exit 1
   fi
   echo "$out"
-  grep -q 'could not stop kubelet' <<<"$out"
+  grep -q 'could not stop kubelet: systemd timed out' <<<"$out"
   grep -q 'kubelet restored' <<<"$out"
   [[ "$out" != *"starting krab"* ]]
   docker exec "$W" test ! -e /etc/krab/join-token
