@@ -112,6 +112,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A missing subPath now follows the mount type kubelet uses: a volumeMount
+  whose `mountPath` has no trailing `/` gets an empty file at the subPath
+  (parents stay directories), and only a trailing `/` creates the whole path
+  as a directory. Before, krab always created a directory, so a configMap
+  subPath of an absent key hit "subPath mount target has the wrong type"
+  against a file mount target and the pod refused to start where kubelet
+  starts it with an empty file.
 - `migrate.sh` rollback now picks the firewall source by files, not by
   directories: a crash between staging and publishing the snapshot used to
   leave an empty `iptables.new` that blocked the operator backup import and

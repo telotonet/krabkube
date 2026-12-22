@@ -105,9 +105,10 @@ pod p-vol Never '  volumes:
     projected:
       sources:
       - configMap: {name: cm1, items: [{key: k, path: cmk}]}
-      - secret: {name: sec1, items: [{key: pw, path: pw}]}' '["sh","-c","echo data > /ed/f; cat /ed/f; cat /cm/sub/a.txt; echo; stat -c %a /cm/sub/a.txt; cat /sec/pw; echo; cat /dw/name; echo; cat /dw/labels; cat /pj/cmk; echo; cat /pj/pw; echo; touch /cm/x 2>&1 || echo ro-ok; cat /one"]' '    volumeMounts:
+      - secret: {name: sec1, items: [{key: pw, path: pw}]}' '["sh","-c","echo data > /ed/f; cat /ed/f; cat /cm/sub/a.txt; echo; stat -c %a /cm/sub/a.txt; cat /sec/pw; echo; cat /dw/name; echo; cat /dw/labels; cat /pj/cmk; echo; cat /pj/pw; echo; touch /cm/x 2>&1 || echo ro-ok; cat /one; echo; if [ -f /missfile ] && [ ! -s /missfile ]; then echo missfile-ok; fi"]' '    volumeMounts:
     - {name: ed, mountPath: /ed}
     - {name: cmv, mountPath: /one, subPath: sub/a.txt, readOnly: true}
+    - {name: cmv, mountPath: /missfile, subPath: missing.txt}
     - {name: cmv, mountPath: /cm, readOnly: true}
     - {name: secv, mountPath: /sec}
     - {name: dw, mountPath: /dw}
@@ -207,6 +208,7 @@ check "downwardAPI volume name and labels" bash -c "grep -q '^p-vol' <<<'$VOL' &
 check "projected configMap and secret" bash -c "grep -q 'cmval' <<<'$VOL'"
 check "readOnly mount rejects writes" bash -c "grep -q 'ro-ok' <<<'$VOL'"
 check "subPath mount of a single configMap file" bash -c "[ \$(grep -c '^aval' <<<'$VOL') -ge 2 ]"
+check "missing file subPath is created as an empty file" bash -c "grep -q '^missfile-ok' <<<'$VOL'"
 until_true 90 phase_is p-tmpfs Succeeded
 check "emptyDir medium Memory is tmpfs" bash -c "$KC -n $NS logs p-tmpfs | grep -q ' /mem tmpfs '"
 until_true 90 phase_is p-init Succeeded
