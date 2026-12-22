@@ -546,7 +546,7 @@ pub(super) fn prepare_volume_sources(
     Ok(out)
 }
 
-fn sub_path(base: &str, sub: &str, is_dir: bool) -> Result<String, String> {
+fn sub_path(base: &str, sub: &str) -> Result<String, String> {
     if sub.is_empty() {
         return Ok(base.to_string());
     }
@@ -554,22 +554,14 @@ fn sub_path(base: &str, sub: &str, is_dir: bool) -> Result<String, String> {
         return Err(format!("invalid subPath {sub:?}"));
     }
     let root = fs::canonicalize(base).map_err(|e| format!("volume {base}: {e}"))?;
-    let parts: Vec<&str> = sub.split('/').collect();
     let mut cur = root.clone();
-    for (i, part) in parts.iter().enumerate() {
+    for part in sub.split('/') {
         cur.push(part);
         match fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() => {
                 return Err(format!("subPath {sub:?} must not contain symlinks"));
             }
             Ok(_) => {}
-            Err(_) if i + 1 == parts.len() && !is_dir => {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&cur)
-                    .map_err(|e| e.to_string())?;
-            }
             Err(_) => fs::create_dir(&cur).map_err(|e| e.to_string())?,
         }
     }
@@ -580,23 +572,16 @@ fn sub_path(base: &str, sub: &str, is_dir: bool) -> Result<String, String> {
     Ok(real.to_string_lossy().into_owned())
 }
 
-fn pinned(
-    base: &str,
-    sub: &str,
-    pin: Option<&Path>,
-    i: usize,
-    is_dir: bool,
-) -> Result<String, String> {
+fn pinned(base: &str, sub: &str, pin: Option<&Path>, i: usize) -> Result<String, String> {
     let Some(dir) = pin.filter(|_| !sub.is_empty()) else {
-        return sub_path(base, sub, is_dir);
+        return sub_path(base, sub);
     };
     if !rel_path_ok(sub) {
         return Err(format!("invalid subPath {sub:?}"));
     }
     let target = dir.join(i.to_string());
     let root = fs::canonicalize(base).map_err(|e| format!("volume {base}: {e}"))?;
-    krab_runtime::subpath::pin(&root, sub, &target, is_dir)
-        .map_err(|e| format!("subPath {sub:?}: {e}"))?;
+    krab_runtime::subpath::pin(&root, sub, &target).map_err(|e| format!("subPath {sub:?}: {e}"))?;
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -630,7 +615,6 @@ fn mounts_with_env(
         if !dst.starts_with('/') || dst.contains(':') {
             return Err(format!("invalid mountPath {dst:?}"));
         }
-        let as_dir = dst.ends_with('/');
         let ro = m["readOnly"].as_bool() == Some(true);
         let raw_sub = s(m, "/subPath");
         let expression = s(m, "/subPathExpr");
@@ -649,17 +633,17 @@ fn mounts_with_env(
         };
         out.push(match v {
             VolSrc::Bind(p) => Mount::Bind {
-                src: pinned(p, sub, pin, i, as_dir)?,
+                src: pinned(p, sub, pin, i)?,
                 dst,
                 read_only: ro,
             },
             VolSrc::ReadOnly(p) => Mount::Bind {
-                src: pinned(p, sub, pin, i, as_dir)?,
+                src: pinned(p, sub, pin, i)?,
                 dst,
                 read_only: true,
             },
             VolSrc::Image(p) => Mount::ImageVolume {
-                src: pinned(p, sub, pin, i, as_dir)?,
+                src: pinned(p, sub, pin, i)?,
                 dst,
             },
             VolSrc::ImagePending => {
@@ -676,7 +660,7 @@ fn mounts_with_env(
                     })?;
                 let base = path.to_str().ok_or("volume path is not valid UTF-8")?;
                 Mount::Bind {
-                    src: pinned(base, sub, pin, i, as_dir)?,
+                    src: pinned(base, sub, pin, i)?,
                     dst,
                     read_only: ro,
                 }
@@ -2125,7 +2109,7 @@ mod tests {
         pod["metadata"]["annotations"]["dir"] = json!("ready");
         let spec = build(&pod).unwrap();
         let expected = fs::canonicalize(&root).unwrap().join("ready/p");
-        assert!(expected.is_file());
+        assert!(expected.is_dir());
         assert!(
             matches!(&spec.mounts[0], Mount::Bind { src, dst, read_only: false }
             if Path::new(src) == expected && dst == "/path")
@@ -2405,7 +2389,6 @@ mod tests {
         let c = json!({"volumeMounts": [{"name": "h", "mountPath": "/m", "subPath": "inner"}]});
         let m = mounts(&c, &vols).unwrap();
         assert!(matches!(&m[0], Mount::Bind { src, .. } if src.ends_with("data/inner")));
-        assert!(matches!(&m[0], Mount::Bind { src, .. } if Path::new(src).is_file()));
         let link_dir = root.join("u6/c");
         fs::create_dir_all(&link_dir).unwrap();
         #[cfg(unix)]
@@ -2568,39 +2551,6 @@ mod tests {
         assert!(e.contains("not supported for emptyDir"), "{e}");
         let ok = json!({"volumeMounts": [{"name": "e", "mountPath": "/m"}]});
         assert!(mounts(&ok, &vols).is_ok());
-    }
-
-    #[test]
-    fn missing_subpath_type_follows_the_mount_path_suffix() {
-        let st = MemStore::new(1 << 20, 16);
-        let root = std::env::temp_dir().join(format!("krab-subpath-type-{}", util::rand_suffix(8)));
-        util::create(
-            &st,
-            "configmaps/default/cm",
-            json!({"metadata": {"name": "cm"}, "data": {"present": "v"}}),
-        );
-        let pod = json!({"metadata": {"name": "p", "namespace": "default", "uid": "u8"}, "spec": {"volumes": [{"name": "c", "configMap": {"name": "cm"}}]}});
-        let vols = prepare_volumes(&st, &pod, &root, &[], false).unwrap();
-        let c = json!({"volumeMounts": [
-            {"name": "c", "mountPath": "/file", "subPath": "missing/nested/file.txt"},
-            {"name": "c", "mountPath": "/dir/", "subPath": "missingdir"},
-            {"name": "c", "mountPath": "/existing", "subPath": "present"},
-        ]});
-        let m = mounts(&c, &vols).unwrap();
-        let Mount::Bind { src, .. } = &m[0] else {
-            panic!("expected a bind mount");
-        };
-        assert!(Path::new(src).is_file(), "{src}");
-        assert_eq!(fs::metadata(src).unwrap().len(), 0);
-        let Mount::Bind { src, .. } = &m[1] else {
-            panic!("expected a bind mount");
-        };
-        assert!(Path::new(src).is_dir(), "{src}");
-        let Mount::Bind { src, .. } = &m[2] else {
-            panic!("expected a bind mount");
-        };
-        assert_eq!(fs::read_to_string(src).unwrap(), "v");
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -88,23 +88,7 @@ mod imp {
         Ok(st)
     }
 
-    fn create_file(dir: &OwnedFd, name: &CString) -> libc::c_int {
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o666,
-            )
-        };
-        if fd < 0 {
-            return -1;
-        }
-        unsafe { libc::close(fd) };
-        0
-    }
-
-    pub fn open_beneath(base: &Path, sub: &str, is_dir: bool) -> io::Result<OwnedFd> {
+    pub fn open_beneath(base: &Path, sub: &str) -> io::Result<OwnedFd> {
         let b = cstr(base.as_os_str().as_bytes())?;
         let fd = unsafe {
             libc::open(
@@ -124,22 +108,17 @@ mod imp {
                     "bad subPath component",
                 ));
             }
-            let want_dir = i + 1 < parts.len() || is_dir;
-            let next = match openat2(&cur, p, want_dir) {
+            let last = i + 1 == parts.len();
+            let next = match openat2(&cur, p, !last) {
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                     let c = cstr(p.as_bytes())?;
-                    let made = if want_dir {
-                        unsafe { libc::mkdirat(cur.as_raw_fd(), c.as_ptr(), 0o755) }
-                    } else {
-                        create_file(&cur, &c)
-                    };
-                    if made != 0 {
+                    if unsafe { libc::mkdirat(cur.as_raw_fd(), c.as_ptr(), 0o755) } != 0 {
                         let e = io::Error::last_os_error();
                         if e.raw_os_error() != Some(libc::EEXIST) {
                             return Err(e);
                         }
                     }
-                    openat2(&cur, p, want_dir)?
+                    openat2(&cur, p, !last)?
                 }
                 r => r?,
             };
@@ -154,8 +133,8 @@ mod imp {
         Ok(cur)
     }
 
-    pub fn pin(base: &Path, sub: &str, target: &Path, is_dir: bool) -> io::Result<()> {
-        let fd = open_beneath(base, sub, is_dir)?;
+    pub fn pin(base: &Path, sub: &str, target: &Path) -> io::Result<()> {
+        let fd = open_beneath(base, sub)?;
         let is_dir = fstat(&fd)?.st_mode & libc::S_IFMT == libc::S_IFDIR;
         if let Some(p) = target.parent() {
             fs::create_dir_all(p)?;
@@ -405,7 +384,7 @@ pub fn tmpfs_mounted(_target: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn pin(_base: &Path, _sub: &str, _target: &Path, _is_dir: bool) -> io::Result<()> {
+pub fn pin(_base: &Path, _sub: &str, _target: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "subPath requires Linux",
@@ -476,34 +455,17 @@ mod tests {
         std::os::unix::fs::symlink("../outside", d.join("vol/real/up")).unwrap();
         let vol = d.join("vol");
         for bad in ["link", "link/x", "real/up", "real/up/x", "..", "real/../.."] {
-            assert!(open_beneath(&vol, bad, true).is_err(), "{bad}");
-            assert!(open_beneath(&vol, bad, false).is_err(), "{bad}");
+            assert!(open_beneath(&vol, bad).is_err(), "{bad}");
         }
         assert!(!d.join("outside/x").exists());
-        let fd = open_beneath(&vol, "real/a/b", true).unwrap();
+        let fd = open_beneath(&vol, "real/a/b").unwrap();
         let got = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
         assert_eq!(got, vol.join("real/a/b"));
-        assert!(vol.join("real/a/b").is_dir());
-        let fd = open_beneath(&vol, "miss/x/file", false).unwrap();
-        let got = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
-        assert_eq!(got, vol.join("miss/x/file"));
-        assert!(vol.join("miss/x").is_dir());
-        assert_eq!(std::fs::metadata(vol.join("miss/x/file")).unwrap().len(), 0);
-        std::fs::write(vol.join("miss/x/file"), b"v").unwrap();
-        drop(fd);
-        let fd = open_beneath(&vol, "miss/x/file", false).unwrap();
-        let got = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
-        assert_eq!(got, vol.join("miss/x/file"));
         if crate::native::sys::is_root() {
             let t = d.join("pins/c/0");
-            pin(&vol, "real/a", &t, true).unwrap();
+            pin(&vol, "real/a", &t).unwrap();
             std::fs::write(d.join("vol/real/a/f"), b"x").unwrap();
             assert_eq!(std::fs::read(t.join("f")).unwrap(), b"x");
-            let tf = d.join("pins/c/1");
-            pin(&vol, "miss/x/file", &tf, false).unwrap();
-            assert_eq!(std::fs::read(&tf).unwrap(), b"v");
-            std::fs::write(&tf, b"w").unwrap();
-            assert_eq!(std::fs::read(vol.join("miss/x/file")).unwrap(), b"w");
             remove_dir_safely(&d.join("pins")).unwrap();
             assert!(d.join("vol/real/a/f").exists());
         }
