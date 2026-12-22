@@ -112,6 +112,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A missing subPath is created as a directory again, which is what kubelet
+  does (SafeMakeDir in kubelet_pods.go, unchanged v1.20 through v1.36): a
+  brief change on main created an empty file for mounts whose `mountPath`
+  has no trailing `/`, diverging from kubelet, and was reverted.
 - `migrate.sh` rollback now picks the firewall source by files, not by
   directories: a crash between staging and publishing the snapshot used to
   leave an empty `iptables.new` that blocked the operator backup import and
